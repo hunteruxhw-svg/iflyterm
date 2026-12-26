@@ -365,7 +365,9 @@ func TestLimitedListenerTrustedProxyExempt(t *testing.T) {
 	ll := newLimitedListener(rawLn, 5, 2, []netip.Prefix{pfx})
 
 	accepted := make([]net.Conn, 0, 4)
+	doneCh := make(chan struct{})
 	go func() {
+		defer close(doneCh)
 		for i := 0; i < 4; i++ {
 			c, err := ll.Accept()
 			if err != nil {
@@ -383,7 +385,14 @@ func TestLimitedListenerTrustedProxyExempt(t *testing.T) {
 		}
 		clients = append(clients, c)
 	}
-	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for 4 trusted proxy connections to be accepted")
+	}
+	if len(accepted) != 4 {
+		t.Fatalf("expected 4 accepted trusted connections, got %d", len(accepted))
+	}
 	for _, c := range clients {
 		_ = c.Close()
 	}
