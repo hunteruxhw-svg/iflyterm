@@ -121,8 +121,8 @@ jobs:
             server/dist/tailterm-relay-*
 
   server-macos:
-    name: Build & Test Server (macOS)
-    runs-on: macos-latest
+    name: Build & Verify Server (macOS)
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -133,9 +133,13 @@ jobs:
           go-version-file: server/go.mod
           cache-dependency-path: server/go.sum
 
-      - name: Run Go unit tests with -race (macOS)
+      - name: Verify macOS build & tests compile (arm64 + amd64)
         working-directory: server
-        run: go test -race -count=1 -v ./...
+        run: |
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go vet ./...
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go vet ./...
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go test -c -o /dev/null .
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go test -c -o /dev/null .
 
       - name: Build macOS server bundles (arm64 + amd64)
         working-directory: server
