@@ -178,18 +178,33 @@ func discoverProviderSessions(provider string, limit int) []discoveredSession {
 	switch provider {
 	case providerAgy:
 		if entries, err := os.ReadDir(agyBrainDir()); err == nil {
+			var candidates []discoveredSession
 			for _, e := range entries {
 				if !e.IsDir() || !isValidMultiConvID(e.Name()) {
 					continue
 				}
 				tp := agyTranscriptPath(e.Name())
 				if fi, err := os.Stat(tp); err == nil {
-					out = append(out, discoveredSession{
+					candidates = append(candidates, discoveredSession{
 						ConvID:   e.Name(),
 						Provider: providerAgy,
 						Path:     tp,
 						Info:     fi,
 					})
+				}
+			}
+			// Sort newest-first before opening transcript heads so we never thrash subagentCache
+			// across hundreds of historical brain directories.
+			sort.Slice(candidates, func(i, j int) bool {
+				return candidates[i].Info.ModTime().After(candidates[j].Info.ModTime())
+			})
+			for _, cand := range candidates {
+				if isSubagentTranscript(cand.ConvID) {
+					continue
+				}
+				out = append(out, cand)
+				if limit > 0 && len(out) >= limit {
+					break
 				}
 			}
 		}

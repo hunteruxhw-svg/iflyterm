@@ -113,3 +113,18 @@ func TestNativeQueryProcessCommandLine(t *testing.T) {
 		t.Fatal("expected non-empty command line for current process via NtQueryInformationProcess")
 	}
 }
+
+func TestIsSideThreadHead(t *testing.T) {
+	mainHead := `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"hello"}` + "\n"
+	if isSideThreadHead(mainHead) {
+		t.Fatal("expected normal step_index=0 main transcript NOT to be flagged as side thread")
+	}
+	subagentHead := `{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"subagent task"}` + "\n"
+	if !isSideThreadHead(subagentHead) {
+		t.Fatal("expected SYSTEM_MESSAGE-only subagent transcript to be flagged as side thread")
+	}
+	btwHead := `{"step_index":1951,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nbtw\n</USER_REQUEST>"}` + "\n"
+	if !isSideThreadHead(btwHead) {
+		t.Fatal("expected /btw side branch with step_index>0 to be flagged as side thread")
+	}
+}

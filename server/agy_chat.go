@@ -96,6 +96,7 @@ type AgyConversationSummary struct {
 type agyBinding struct {
 	WTPID          uint32    `json:"wt_pid"`
 	AgyPID         uint32    `json:"agy_pid,omitempty"`
+	AgentPID       uint32    `json:"agent_pid,omitempty"`
 	ConversationID string    `json:"conversation_id"`
 	Source         string    `json:"source"` // "hook" | "manual" | "cmdline"
 	RunState       string    `json:"run_state,omitempty"`
@@ -268,7 +269,10 @@ func (m *agyManager) setBinding(b agyBinding) {
 		if b.AgyPID == 0 {
 			b.AgyPID = prev.AgyPID
 		}
-		if b.RunState == "" {
+		if b.AgentPID == 0 && prev.ConversationID == b.ConversationID {
+			b.AgentPID = prev.AgentPID
+		}
+		if b.RunState == "" && prev.ConversationID == b.ConversationID {
 			b.RunState = prev.RunState
 		}
 	}
@@ -287,9 +291,37 @@ var (
 	})
 )
 
+// isSideThreadHead reports whether the leading bytes of an Antigravity transcript.jsonl
+// belong to a non-main side thread:
+//  1. A background subagent (starts with SYSTEM_MESSAGE and has no USER_INPUT), or
+//  2. A /btw branched side-question (first step starts at step_index > 0).
+func isSideThreadHead(head string) bool {
+	if head == "" {
+		return false
+	}
+	if !strings.Contains(head, `"type":"USER_INPUT"`) && !strings.Contains(head, `"source":"USER"`) {
+		if strings.Contains(head, `"type":"SYSTEM_MESSAGE"`) || strings.Contains(head, `"source":"SYSTEM"`) {
+			return true
+		}
+	}
+	for _, rawLine := range strings.Split(head, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		var first struct {
+			StepIndex int `json:"step_index"`
+		}
+		if json.Unmarshal([]byte(line), &first) == nil && first.StepIndex > 0 {
+			return true
+		}
+		break
+	}
+	return false
+}
+
 // isSubagentTranscript reports whether an Antigravity conversation ID belongs to a
-// background subagent (which starts with SYSTEM_MESSAGE and has no USER_INPUT) rather
-// than a user-facing main conversation.
+// background subagent or /btw side branch rather than a user-facing main conversation.
 func isSubagentTranscript(convID string) bool {
 	prov, rawID := splitConvID(convID)
 	if prov != providerAgy || rawID == "" {
@@ -319,14 +351,11 @@ func isSubagentTranscript(convID string) bool {
 	n, _ := f.Read(buf)
 	isSub := false
 	if n > 0 {
-		head := string(buf[:n])
-		if !strings.Contains(head, `"type":"USER_INPUT"`) && !strings.Contains(head, `"source":"USER"`) {
-			isSub = strings.Contains(head, `"type":"SYSTEM_MESSAGE"`) || strings.Contains(head, `"source":"SYSTEM"`)
-		}
+		isSub = isSideThreadHead(string(buf[:n]))
 	}
 
 	subagentCacheMu.Lock()
-	if len(subagentCache) > 256 {
+	if len(subagentCache) > 1024 {
 		subagentCache = make(map[string]struct {
 			size    int64
 			modNano int64
@@ -343,8 +372,13 @@ func isSubagentTranscript(convID string) bool {
 }
 
 func (m *agyManager) updateHookState(wtPID, agyPID uint32, convID, event string) {
-	if wtPID == 0 && agyPID != 0 {
-		wtPID = findAncestorWTPID(agyPID)
+	var agentPID uint32
+	if agyPID != 0 {
+		foundWT, foundAgent := findAncestorWTAndAgentPID(agyPID)
+		if wtPID == 0 {
+			wtPID = foundWT
+		}
+		agentPID = foundAgent
 	}
 	runState := ""
 	switch strings.ToLower(strings.TrimSpace(event)) {
@@ -353,7 +387,7 @@ func (m *agyManager) updateHookState(wtPID, agyPID uint32, convID, event string)
 	case "stop", "idle":
 		runState = "idle"
 	}
-	// Never let a background subagent's hook overwrite the parent terminal tab's main conversation binding.
+	// Never let a background subagent or /btw side branch overwrite the parent terminal tab's main binding.
 	if isSubagentTranscript(convID) {
 		return
 	}
@@ -361,6 +395,7 @@ func (m *agyManager) updateHookState(wtPID, agyPID uint32, convID, event string)
 		m.setBinding(agyBinding{
 			WTPID:          wtPID,
 			AgyPID:         agyPID,
+			AgentPID:       agentPID,
 			ConversationID: convID,
 			Source:         "hook",
 			RunState:       runState,
@@ -415,27 +450,43 @@ func snapshotProcesses() map[uint32]procEntry {
 	return out
 }
 
-func findAncestorWTPID(startPID uint32) uint32 {
+func findAncestorWTAndAgentPID(startPID uint32) (uint32, uint32) {
 	if startPID == 0 {
-		return 0
+		return 0, 0
 	}
 	procs := snapshotProcesses()
 	liveSet := make(map[uint32]bool)
 	for _, sf := range loadLiveSessionFiles() {
 		liveSet[sf.PID] = true
 	}
+	var wtPID, agentPID uint32
 	cur := startPID
 	for i := 0; i < 16 && cur != 0; i++ {
 		if liveSet[cur] {
-			return cur
+			wtPID = cur
+			break
 		}
 		p, ok := procs[cur]
 		if !ok || p.PPID == cur {
 			break
 		}
+		if agentPID == 0 {
+			if p.Name == "agy.exe" || p.Name == "claude.exe" || p.Name == "codex.exe" {
+				agentPID = cur
+			} else if p.Name == "node.exe" || p.Name == "bun.exe" {
+				if classifyAgentFromCmd(p.Name, queryProcessCommandLineNative(cur)) != "" {
+					agentPID = cur
+				}
+			}
+		}
 		cur = p.PPID
 	}
-	return 0
+	return wtPID, agentPID
+}
+
+func findAncestorWTPID(startPID uint32) uint32 {
+	wtPID, _ := findAncestorWTAndAgentPID(startPID)
+	return wtPID
 }
 
 // mapAgyPIDsToWT returns wt_pid -> agy_pid for all currently running agy.exe processes.
@@ -1238,7 +1289,52 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 			Cwd:      info.Cwd,
 			RunState: "idle",
 		}
-		if b, ok := savedBindings[info.PID]; ok && isValidConvID(b.ConversationID) {
+		cmdCID := ""
+		if ap.PID != 0 {
+			if cid := extractProviderConvIDFromCmdLine(ap.Provider, ap.CmdLine); cid != "" && !isSubagentTranscript(cid) {
+				cmdCID = cid
+			}
+		}
+		b, hasSaved := savedBindings[info.PID]
+		savedValid := hasSaved && isValidConvID(b.ConversationID) && !isSubagentTranscript(b.ConversationID)
+		if savedValid && ap.PID != 0 && b.AgentPID != 0 && b.AgentPID != ap.PID {
+			// Agent CLI process in this tab was restarted (e.g. user ran `agxy resume`); drop stale binding.
+			savedValid = false
+		}
+		// If a live hook already reported a conversation for THIS exact agent process PID
+		// (e.g. user ran /new or /resume inside the same CLI process), prefer the hook over the
+		// immutable startup cmdline flag.
+		sameProcHook := savedValid && b.Source == "hook" && b.AgentPID != 0 && ap.PID != 0 && b.AgentPID == ap.PID
+
+		if cmdCID != "" && !sameProcHook {
+			tab.ConversationID = cmdCID
+			if hasSaved && b.ConversationID == cmdCID && b.Source != "" {
+				tab.BindSource = b.Source
+			} else {
+				tab.BindSource = "cmdline"
+			}
+			if hasSaved && b.ConversationID == cmdCID && b.RunState != "" {
+				if b.RunState == "running" && time.Since(b.UpdatedAt) > 3*time.Minute {
+					tab.RunState = "idle"
+				} else {
+					tab.RunState = b.RunState
+				}
+			}
+			usedConvs[cmdCID] = true
+			if !hasSaved || b.ConversationID != cmdCID || (ap.PID != 0 && b.AgentPID != ap.PID) {
+				src := "cmdline"
+				if hasSaved && b.ConversationID == cmdCID && b.Source != "" {
+					src = b.Source
+				}
+				m.setBinding(agyBinding{
+					WTPID:          info.PID,
+					AgentPID:       ap.PID,
+					ConversationID: cmdCID,
+					Source:         src,
+					UpdatedAt:      time.Now(),
+				})
+			}
+		} else if savedValid {
 			bProv, _ := splitConvID(b.ConversationID)
 			if ap.Provider == "" || bProv == ap.Provider {
 				tab.ConversationID = b.ConversationID
@@ -1256,12 +1352,6 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 					}
 				}
 				usedConvs[b.ConversationID] = true
-			}
-		} else if ap.PID != 0 {
-			if cid := extractProviderConvIDFromCmdLine(ap.Provider, ap.CmdLine); cid != "" {
-				tab.ConversationID = cid
-				tab.BindSource = "cmdline"
-				usedConvs[cid] = true
 			}
 		}
 		tabs = append(tabs, tab)
