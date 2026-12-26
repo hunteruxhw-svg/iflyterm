@@ -1,0 +1,358 @@
+package io.qzz.ifly.agychat.data
+
+import okhttp3.Call
+import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.io.OutputStream
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+
+data class DownloadedFileInfo(
+    val fileName: String,
+    val mimeType: String,
+    val totalBytes: Long
+)
+
+class AgyApiClient(
+    private val baseUrlProvider: () -> String,
+    localAuthInterceptor: Interceptor? = null
+) {
+    private val jsonMedia = "application/json; charset=utf-8".toMediaType()
+
+    private val client: OkHttpClient = OkHttpClient.Builder()
+        .apply { if (localAuthInterceptor != null) addInterceptor(localAuthInterceptor) }
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
+        .build()
+
+    private val downloadClient: OkHttpClient = OkHttpClient.Builder()
+        .apply { if (localAuthInterceptor != null) addInterceptor(localAuthInterceptor) }
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.MINUTES)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    fun downloadFile(
+        remotePath: String,
+        outputFactory: (fileName: String, mimeType: String) -> OutputStream,
+        onProgress: (downloaded: Long, total: Long) -> Unit,
+        onCallCreated: ((Call) -> Unit)? = null
+    ): DownloadedFileInfo {
+        val base = requireBaseUrl()
+        val encoded = URLEncoder.encode(remotePath, "UTF-8")
+        val req = Request.Builder().url("$base/api/agy/file?path=$encoded").get().build()
+        val call = downloadClient.newCall(req)
+        onCallCreated?.invoke(call)
+        call.execute().use { resp ->
+            if (!resp.isSuccessful) {
+                val errBody = resp.body?.string().orEmpty().take(160)
+                throw IOException("下载失败 HTTP ${resp.code}: $errBody")
+            }
+            val body = resp.body ?: throw IOException("空响应体")
+            val total = body.contentLength()
+            val mimeType = resp.header("Content-Type")?.substringBefore(';')?.trim()
+                ?.ifBlank { "application/octet-stream" } ?: "application/octet-stream"
+            val fileName = parseFileName(resp.header("Content-Disposition"), remotePath)
+
+            var written = 0L
+            outputFactory(fileName, mimeType).use { out ->
+                body.byteStream().use { input ->
+                    val buf = ByteArray(32 * 1024)
+                    var lastNotify = 0L
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        written += n
+                        val now = System.currentTimeMillis()
+                        if (now - lastNotify >= 120L || written == total) {
+                            lastNotify = now
+                            onProgress(written, total)
+                        }
+                    }
+                    out.flush()
+                }
+            }
+            onProgress(written, if (total > 0) total else written)
+            return DownloadedFileInfo(fileName, mimeType, written)
+        }
+    }
+
+    private fun parseFileName(disposition: String?, fallbackPath: String): String {
+        if (!disposition.isNullOrBlank()) {
+            val utf8Match = Regex("filename\\*=UTF-8''([^;]+)", RegexOption.IGNORE_CASE).find(disposition)
+            if (utf8Match != null) {
+                val decoded = runCatching { URLDecoder.decode(utf8Match.groupValues[1], "UTF-8") }.getOrNull()
+                if (!decoded.isNullOrBlank()) return DownloadTaskStore.sanitizeFileName(decoded)
+            }
+            val plainMatch = Regex("filename=\"?([^\";]+)\"?", RegexOption.IGNORE_CASE).find(disposition)
+            if (plainMatch != null && plainMatch.groupValues[1].isNotBlank()) {
+                return DownloadTaskStore.sanitizeFileName(plainMatch.groupValues[1])
+            }
+        }
+        val clean = fallbackPath.substringBefore('#').trimEnd('/', '\\')
+        val name = clean.substringAfterLast('/').substringAfterLast('\\')
+        return DownloadTaskStore.sanitizeFileName(name.ifBlank { "download.bin" })
+    }
+
+    fun fetchConversations(): ConversationsPayload {
+        val base = requireBaseUrl()
+        val req = Request.Builder().url("$base/api/agy/conversations").get().build()
+        client.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}: ${body.take(160)}")
+            }
+            return AgyJsonParser.parseConversations(body)
+        }
+    }
+
+    fun fetchMonitor(
+        conversationId: String = "",
+        wtPid: Long = 0L,
+        includeRbuild: Boolean = false
+    ): MonitorPayload {
+        val base = requireBaseUrl()
+        val parts = mutableListOf<String>()
+        if (conversationId.isNotBlank()) {
+            parts.add("conversation_id=${URLEncoder.encode(conversationId, "UTF-8")}")
+        }
+        if (wtPid > 0L) {
+            parts.add("pid=$wtPid")
+        }
+        if (includeRbuild) {
+            parts.add("include_rbuild=1")
+        }
+        val qs = if (parts.isEmpty()) "" else "?" + parts.joinToString("&")
+        val req = Request.Builder().url("$base/api/agy/monitor$qs").get().build()
+        client.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}: ${body.take(160)}")
+            }
+            return AgyJsonParser.parseMonitorPayload(body)
+        }
+    }
+
+    fun fetchChat(
+        conversationId: String,
+        wtPid: Long,
+        limit: Int = 25,
+        beforeSeq: Int = 0
+    ): ChatSnapshot {
+        val base = requireBaseUrl()
+        val qs = buildQuery(conversationId, wtPid, limit, beforeSeq)
+        val req = Request.Builder().url("$base/api/agy/chat?$qs").get().build()
+        client.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}: ${body.take(160)}")
+            }
+            return AgyJsonParser.parseChatSnapshot(body)
+        }
+    }
+
+    fun sendPrompt(
+        wtPid: Long,
+        conversationId: String,
+        text: String,
+        mode: String = ""
+    ) {
+        val base = requireBaseUrl()
+        val payload = JSONObject().apply {
+            put("pid", wtPid)
+            put("conversation_id", conversationId)
+            put("text", text)
+            if (mode.isNotBlank()) put("mode", mode)
+        }
+        postJson("$base/api/agy/send", payload)
+    }
+
+    fun closeTab(wtPid: Long) {
+        val base = requireBaseUrl()
+        val req = Request.Builder().url("$base/api/sessions?pid=$wtPid").delete().build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful && resp.code != 204) {
+                throw IOException("关闭失败 HTTP ${resp.code}")
+            }
+        }
+    }
+
+    fun sendControl(wtPid: Long, conversationId: String, control: String) {
+        val base = requireBaseUrl()
+        val payload = JSONObject().apply {
+            put("pid", wtPid)
+            put("conversation_id", conversationId)
+            put("control", control)
+        }
+        postJson("$base/api/agy/send", payload)
+    }
+
+    fun submitQuestionAnswers(
+        wtPid: Long,
+        conversationId: String,
+        answers: List<AgyAnswerItem>
+    ) {
+        val base = requireBaseUrl()
+        val arr = JSONArray()
+        for (a in answers) {
+            val idxArr = JSONArray()
+            a.selectedIndices.forEach { idxArr.put(it) }
+            arr.put(
+                JSONObject().apply {
+                    put("selected_indices", idxArr)
+                    put("use_other", a.useOther)
+                    put("other_text", a.otherText)
+                }
+            )
+        }
+        val payload = JSONObject().apply {
+            put("pid", wtPid)
+            put("conversation_id", conversationId)
+            put("answers", arr)
+        }
+        postJson("$base/api/agy/answer", payload)
+    }
+
+    fun createNewSession(cwd: String, command: String = "", args: String = ""): Long {
+        val base = requireBaseUrl()
+        val payload = JSONObject().apply {
+            put("cwd", cwd)
+            if (command.isNotBlank()) put("command", command)
+            if (args.isNotBlank()) put("args", args)
+        }
+        val resp = postJson("$base/api/agy/new", payload)
+        return JSONObject(resp).optLong("wt_pid", 0)
+    }
+
+    fun resumeConversation(
+        conversationId: String,
+        cwd: String,
+        command: String = "",
+        args: String = ""
+    ): Long {
+        val base = requireBaseUrl()
+        val payload = JSONObject().apply {
+            put("conversation_id", conversationId)
+            put("cwd", cwd)
+            if (command.isNotBlank()) put("command", command)
+            if (args.isNotBlank()) put("args", args)
+        }
+        val resp = postJson("$base/api/agy/resume", payload)
+        return JSONObject(resp).optLong("wt_pid", 0)
+    }
+
+    fun bindConversation(wtPid: Long, conversationId: String) {
+        val base = requireBaseUrl()
+        val payload = JSONObject().apply {
+            put("pid", wtPid)
+            put("conversation_id", conversationId)
+        }
+        postJson("$base/api/agy/bind", payload)
+    }
+
+    fun uploadDiagLog(
+        report: String,
+        device: String = "",
+        version: String = "",
+        reason: String = "manual_upload"
+    ) {
+        val base = requireBaseUrl()
+        val payload = JSONObject().apply {
+            put("report", report)
+            if (device.isNotBlank()) put("device", device)
+            if (version.isNotBlank()) put("version", version)
+            if (reason.isNotBlank()) put("reason", reason)
+        }
+        postJson("$base/api/diag/log", payload)
+    }
+
+    fun openDiagWebSocket(
+        device: String,
+        version: String,
+        listener: WebSocketListener
+    ): WebSocket {
+        val base = requireBaseUrl()
+        val wsBase = when {
+            base.startsWith("https://") -> "wss://" + base.removePrefix("https://")
+            base.startsWith("http://") -> "ws://" + base.removePrefix("http://")
+            else -> base
+        }
+        val devEnc = URLEncoder.encode(device, "UTF-8")
+        val verEnc = URLEncoder.encode(version, "UTF-8")
+        val req = Request.Builder().url("$wsBase/ws/diag/agent?device=$devEnc&version=$verEnc").build()
+        return client.newWebSocket(req, listener)
+    }
+
+    fun openChatWebSocket(
+        conversationId: String,
+        wtPid: Long,
+        limit: Int = 25,
+        listener: WebSocketListener
+    ): WebSocket {
+        val base = requireBaseUrl()
+        val wsBase = when {
+            base.startsWith("https://") -> "wss://" + base.removePrefix("https://")
+            base.startsWith("http://") -> "ws://" + base.removePrefix("http://")
+            else -> base
+        }
+        val qs = buildQuery(conversationId, wtPid, limit, 0)
+        val req = Request.Builder().url("$wsBase/ws/agy/chat?$qs").build()
+        return client.newWebSocket(req, listener)
+    }
+
+    private fun postJson(url: String, body: JSONObject): String {
+        val req = Request.Builder()
+            .url(url)
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}: ${raw.take(200)}")
+            }
+            return raw
+        }
+    }
+
+    private fun buildQuery(
+        conversationId: String,
+        wtPid: Long,
+        limit: Int = 0,
+        beforeSeq: Int = 0
+    ): String {
+        val parts = mutableListOf<String>()
+        if (conversationId.isNotBlank()) {
+            parts.add("conversation_id=${URLEncoder.encode(conversationId, "UTF-8")}")
+        }
+        if (wtPid > 0) {
+            parts.add("pid=$wtPid")
+        }
+        if (limit > 0) {
+            parts.add("limit=$limit")
+        }
+        if (beforeSeq > 0) {
+            parts.add("before_seq=$beforeSeq")
+        }
+        return parts.joinToString("&")
+    }
+
+    private fun requireBaseUrl(): String {
+        val base = baseUrlProvider().trim().trimEnd('/')
+        if (base.isEmpty()) {
+            throw IOException("尚未就绪：请先完成公网加密中转配对、内置 Tailscale 登录或切换到直连模式")
+        }
+        return base
+    }
+}

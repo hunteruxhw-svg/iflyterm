@@ -1,0 +1,377 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"wt-mirror/internal/relayproto"
+)
+
+type adminInfoFile struct {
+	PID   uint32 `json:"pid"`
+	Addr  string `json:"addr"`
+	Token string `json:"token"`
+}
+
+// RelayAdminServer runs on an isolated 127.0.0.1:0 port with a fresh per-boot CSPRNG token.
+// It is NEVER mounted on the business mux, so Relay tunnels and Tailscale peers cannot reach it.
+type RelayAdminServer struct {
+	mgr        *RelayManager
+	token      string
+	addr       string
+	httpSrv    *http.Server
+	ln         net.Listener
+	onShutdown func()
+}
+
+func startRelayAdminServer(mgr *RelayManager, onShutdown func()) (*RelayAdminServer, error) {
+	tok, err := relayproto.RandomHex(32) // 256-bit fresh per-boot token
+	if err != nil {
+		return nil, err
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+
+	as := &RelayAdminServer{
+		mgr:        mgr,
+		token:      tok,
+		addr:       ln.Addr().String(),
+		ln:         ln,
+		onShutdown: onShutdown,
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/admin/relay/status", as.auth(as.handleStatus))
+	mux.HandleFunc("/admin/relay/reload", as.auth(as.handleReload))
+	mux.HandleFunc("/admin/relay/pair/start", as.auth(as.handlePairStart))
+	mux.HandleFunc("/admin/relay/pair/status", as.auth(as.handlePairStatus))
+	mux.HandleFunc("/admin/relay/devices", as.auth(as.handleDevices))
+	mux.HandleFunc("/admin/relay/devices/revoke", as.auth(as.handleRevoke))
+	mux.HandleFunc("/admin/shutdown", as.auth(as.handleShutdown))
+
+	as.httpSrv = &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		MaxHeaderBytes:    16 * 1024,
+	}
+
+	info := adminInfoFile{
+		PID:   uint32(os.Getpid()),
+		Addr:  as.addr,
+		Token: as.token,
+	}
+	if b, err := json.MarshalIndent(info, "", "  "); err == nil {
+		_ = atomicWriteFileWindows(relayAdminInfoPath(), append(b, '\n'))
+	}
+
+	go func() {
+		_ = as.httpSrv.Serve(ln)
+	}()
+	return as, nil
+}
+
+func (as *RelayAdminServer) Close() {
+	if as == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	_ = as.httpSrv.Shutdown(ctx)
+	cancel()
+	_ = os.Remove(relayAdminInfoPath())
+}
+
+func (as *RelayAdminServer) auth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			host = r.RemoteAddr
+		}
+		ip := net.ParseIP(host)
+		if ip == nil || !ip.IsLoopback() {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if r.Header.Get("Origin") != "" {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		authHdr := r.Header.Get("Authorization")
+		if !strings.HasPrefix(authHdr, "Bearer ") {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		got := strings.TrimPrefix(authHdr, "Bearer ")
+		if subtle.ConstantTimeCompare([]byte(got), []byte(as.token)) != 1 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func writeAdminJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func (as *RelayAdminServer) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "GET only", http.StatusMethodNotAllowed)
+		return
+	}
+	writeAdminJSON(w, http.StatusOK, as.mgr.Status())
+}
+
+func (as *RelayAdminServer) handleReload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Enabled    *bool   `json:"enabled"`
+		RelayURL   *string `json:"relay_url"`
+		RelayToken *string `json:"relay_token"`
+		WaitSec    int     `json:"wait_sec"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&req)
+
+	cfg, err := loadRelayConfig()
+	if err != nil {
+		writeAdminJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	if req.Enabled != nil {
+		cfg.Enabled = *req.Enabled
+	}
+	if req.RelayURL != nil {
+		u := strings.TrimSpace(*req.RelayURL)
+		if u != "" {
+			if _, _, uerr := relayproto.BuildRelayWSURL(u, relayproto.PathPC, ""); uerr != nil {
+				writeAdminJSON(w, http.StatusBadRequest, map[string]any{"error": uerr.Error()})
+				return
+			}
+		}
+		cfg.RelayURL = u
+	}
+	if req.RelayToken != nil {
+		cfg.RelayToken = strings.TrimSpace(*req.RelayToken)
+	}
+	if err := saveRelayConfig(cfg); err != nil {
+		writeAdminJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	as.mgr.StartOrReload(cfg)
+	if cfg.Enabled && req.WaitSec > 0 {
+		if req.WaitSec > 15 {
+			req.WaitSec = 15
+		}
+		_ = as.mgr.WaitRegistered(time.Duration(req.WaitSec) * time.Second)
+	}
+	writeAdminJSON(w, http.StatusOK, as.mgr.Status())
+}
+
+func (as *RelayAdminServer) handlePairStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		RelayURL   string `json:"relay_url"`
+		RelayToken string `json:"relay_token"`
+		TTLSec     int    `json:"ttl_sec"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&req)
+
+	// Dynamically cold-start or update RelayClient if new config passed or Relay not yet started.
+	cfg, err := loadRelayConfig()
+	if err != nil {
+		writeAdminJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	changed := false
+	if u := strings.TrimSpace(req.RelayURL); u != "" && u != cfg.RelayURL {
+		cfg.RelayURL = u
+		cfg.Enabled = true
+		changed = true
+	}
+	if t := strings.TrimSpace(req.RelayToken); t != "" && t != cfg.RelayToken {
+		cfg.RelayToken = t
+		changed = true
+	}
+	if cfg.RelayURL != "" && !cfg.Enabled {
+		cfg.Enabled = true
+		changed = true
+	}
+	if cfg.RelayURL == "" {
+		writeAdminJSON(w, http.StatusBadRequest, map[string]any{"error": "尚未配置 Relay 地址，请通过 --relay-url 指定（如 wss://relay.example.com/v1）"})
+		return
+	}
+	if _, _, uerr := relayproto.BuildRelayWSURL(cfg.RelayURL, relayproto.PathPC, ""); uerr != nil {
+		writeAdminJSON(w, http.StatusBadRequest, map[string]any{"error": uerr.Error()})
+		return
+	}
+	if changed {
+		if err := saveRelayConfig(cfg); err != nil {
+			writeAdminJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+	}
+	st := as.mgr.Status()
+	if changed || !st.Enabled || !st.Connected {
+		if changed || !st.Enabled {
+			as.mgr.StartOrReload(cfg)
+		}
+		if err := as.mgr.WaitRegistered(10 * time.Second); err != nil {
+			writeAdminJSON(w, http.StatusBadGateway, map[string]any{
+				"error": fmt.Sprintf("连接中转服务器失败（%s）：%v", cfg.RelayURL, err),
+			})
+			return
+		}
+	}
+
+	ttl := time.Duration(req.TTLSec) * time.Second
+	if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+	res, err := as.mgr.StartPairing(ttl)
+	if err != nil {
+		writeAdminJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	writeAdminJSON(w, http.StatusOK, res)
+}
+
+func (as *RelayAdminServer) handlePairStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "GET only", http.StatusMethodNotAllowed)
+		return
+	}
+	writeAdminJSON(w, http.StatusOK, as.mgr.PairStatus())
+}
+
+func (as *RelayAdminServer) handleDevices(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "GET only", http.StatusMethodNotAllowed)
+		return
+	}
+	writeAdminJSON(w, http.StatusOK, map[string]any{
+		"devices": as.mgr.ListDevices(),
+		"path":    authorizedDevicesPath(),
+	})
+}
+
+func (as *RelayAdminServer) handleRevoke(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&req); err != nil {
+		writeAdminJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+		return
+	}
+	dev, err := as.mgr.RevokeDevice(req.ID)
+	if err != nil {
+		writeAdminJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		return
+	}
+	writeAdminJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"device": dev,
+	})
+}
+
+func (as *RelayAdminServer) handleShutdown(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	writeAdminJSON(w, http.StatusOK, map[string]any{"ok": true})
+	if as.onShutdown != nil {
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			as.onShutdown()
+		}()
+	}
+}
+
+// --- Client helper used by CLI processes to communicate with running wt-mirror web adminServer ---
+
+func readLiveAdminInfo() (*adminInfoFile, bool) {
+	raw, err := os.ReadFile(relayAdminInfoPath())
+	if err != nil {
+		return nil, false
+	}
+	var info adminInfoFile
+	if json.Unmarshal(raw, &info) != nil || info.Addr == "" || info.Token == "" {
+		return nil, false
+	}
+	if !isProcessAlive(info.PID) {
+		_ = os.Remove(relayAdminInfoPath())
+		return nil, false
+	}
+	return &info, true
+}
+
+func callRelayAdmin(method, path string, body any, out any, timeout time.Duration) (int, error) {
+	info, alive := readLiveAdminInfo()
+	if !alive {
+		return 0, errors.New("wt-mirror web daemon is not running")
+	}
+	var r io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return 0, err
+		}
+		r = bytes.NewReader(b)
+	}
+	if timeout <= 0 {
+		timeout = 12 * time.Second
+	}
+	req, err := http.NewRequest(method, "http://"+info.Addr+path, r)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+info.Token)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	cli := &http.Client{Timeout: timeout}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if resp.StatusCode >= 400 {
+		var errObj struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(raw, &errObj) == nil && errObj.Error != "" {
+			return resp.StatusCode, errors.New(errObj.Error)
+		}
+		return resp.StatusCode, fmt.Errorf("admin HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	if out != nil && len(raw) > 0 {
+		if err := json.Unmarshal(raw, out); err != nil {
+			return resp.StatusCode, err
+		}
+	}
+	return resp.StatusCode, nil
+}

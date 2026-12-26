@@ -1,0 +1,988 @@
+package main
+
+/*
+#include <stdlib.h>
+*/
+import "C"
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	_ "golang.org/x/crypto/x509roots/fallback"
+	"tailscale.com/ipn"
+	"tailscale.com/net/netmon"
+	"tailscale.com/tsnet"
+)
+
+type androidIfaceDTO struct {
+	Name   string   `json:"name"`
+	Index  int      `json:"index"`
+	MTU    int      `json:"mtu"`
+	Up     bool     `json:"up"`
+	Loop   bool     `json:"loop"`
+	Active bool     `json:"active"`
+	Addrs  []string `json:"addrs"`
+}
+
+// statusSnapshot is serialized to Kotlin TsnetStatus.
+// SECURITY: local_proxy_token is intentionally NEVER included here.
+type statusSnapshot struct {
+	Mode        string `json:"mode"`         // tsnet | relay | ""
+	State       string `json:"state"`        // stopped | starting | pairing | needs_login | running | pc_offline | revoked | error
+	AuthURL     string `json:"auth_url"`     // non-empty when interactive TS login is required
+	TailscaleIP string `json:"tailscale_ip"` // 100.x.y.z when TS running
+	Hostname    string `json:"hostname"`
+	ProxyPort   int    `json:"proxy_port"`
+	TargetAddr  string `json:"target_addr"`
+	TargetHost  string `json:"target_host"`
+	Scheme      string `json:"scheme"`
+	DialAddr    string `json:"dial_addr"`
+	RelayURL    string `json:"relay_url"`
+	NodeID      string `json:"node_id"`
+	DeviceID    string `json:"device_id"`
+	DeviceFP    string `json:"device_fp"`
+	PCFP        string `json:"pc_fp"`
+	RTTMs       int    `json:"rtt_ms"`
+	LastError   string `json:"last_error"`
+	LastLog     string `json:"last_log"`
+}
+
+const maxDiagLogs = 250
+
+var (
+	secretRedactRe = regexp.MustCompile(`(?i)(tskey-auth-[A-Za-z0-9_-]+|Bearer\s+[A-Za-z0-9._-]+|([?&](?:code|rt|local_token|token)=)[^&\s"]+|(X-TailTerm-Local-Token:\s*[^\s]+)|(X-TT-Sig:\s*[^\s]+)|((?:relay_token|tt_local_token|admin_token|wt_mirror_token|pair_code|pairCode|auth_key|authKey|password|secret)\s*[:=]\s*"?[^\s&",}]+))`)
+
+	envInitOnce sync.Once
+
+	ifaceMu    sync.RWMutex
+	ifaceCache []netmon.Interface
+
+	logMu    sync.Mutex
+	logLines []string
+
+	// bridgeMu ONLY protects in-memory state snapshots & pointer swaps (NEVER held during network I/O or Close!).
+	bridgeMu         sync.Mutex
+	bridgeGen        uint64
+	bridgeServer     *tsnet.Server
+	bridgeRelay      *relayTunnelManager
+	bridgeProxy      *http.Server
+	bridgeTransport  *http.Transport
+	bridgeCancel     context.CancelFunc
+	bridgeLocalToken string
+	bridgeLastPoke   time.Time
+	bridgeStatus     = statusSnapshot{State: "stopped"}
+
+	pairMu     sync.Mutex
+	pairGen    uint64
+	pairCancel context.CancelFunc
+)
+
+func redactTsnetText(s string) string {
+	return secretRedactRe.ReplaceAllStringFunc(s, func(m string) string {
+		low := strings.ToLower(m)
+		switch {
+		case strings.HasPrefix(low, "tskey-auth-"):
+			return "tskey-auth-***"
+		case strings.HasPrefix(low, "bearer "):
+			return "Bearer ***"
+		case strings.HasPrefix(low, "x-tailterm-local-token:"):
+			return "X-TailTerm-Local-Token: ***"
+		case strings.HasPrefix(low, "x-tt-sig:"):
+			return "X-TT-Sig: ***"
+		default:
+			if eq := strings.IndexByte(m, '='); eq > 0 {
+				return m[:eq+1] + "***"
+			}
+			return "***"
+		}
+	})
+}
+
+func truncateUTF8Runes(s string, maxRunes int) string {
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes]) + "..."
+}
+
+func appendDiagLog(cat, msg string) {
+	clean := redactTsnetText(strings.TrimSpace(strings.ReplaceAll(msg, "\r", "")))
+	if clean == "" {
+		return
+	}
+	clean = truncateUTF8Runes(clean, 360)
+	line := fmt.Sprintf("[%s] [%s] %s", time.Now().Format("15:04:05.000"), cat, clean)
+	logMu.Lock()
+	logLines = append(logLines, line)
+	if len(logLines) > maxDiagLogs {
+		logLines = logLines[len(logLines)-maxDiagLogs:]
+	}
+	logMu.Unlock()
+}
+
+//export tsnet_logs_text
+func tsnet_logs_text() *C.char {
+	logMu.Lock()
+	joined := strings.Join(logLines, "\n")
+	logMu.Unlock()
+	return C.CString(joined)
+}
+
+//export tsnet_clear_logs
+func tsnet_clear_logs() {
+	logMu.Lock()
+	logLines = nil
+	logMu.Unlock()
+}
+
+func init() {
+	// Register an Android-safe interface getter BEFORE tsnet/netmon initializes,
+	// avoiding SELinux "netlinkrib: permission denied" on Android 11+ (API 30+).
+	netmon.RegisterInterfaceGetter(func() ([]netmon.Interface, error) {
+		ifaceMu.RLock()
+		defer ifaceMu.RUnlock()
+		if len(ifaceCache) > 0 {
+			cp := make([]netmon.Interface, len(ifaceCache))
+			copy(cp, ifaceCache)
+			return cp, nil
+		}
+		_, loNet, _ := net.ParseCIDR("127.0.0.1/8")
+		return []netmon.Interface{
+			{
+				Interface: &net.Interface{
+					Index: 1,
+					MTU:   65536,
+					Name:  "lo",
+					Flags: net.FlagUp | net.FlagLoopback | net.FlagRunning,
+				},
+				AltAddrs: []net.Addr{loNet},
+			},
+		}, nil
+	})
+}
+
+func updateStatusForGen(gen uint64, fn func(*statusSnapshot)) {
+	bridgeMu.Lock()
+	if bridgeGen == gen {
+		fn(&bridgeStatus)
+	}
+	bridgeMu.Unlock()
+}
+
+func isVirtualTunnelIface(name string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	for _, pfx := range []string{"tun", "tailscale", "utun", "wg", "ppp", "dummy", "ipsec", "v4-"} {
+		if strings.HasPrefix(n, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTailscaleCGNAT(ip net.IP) bool {
+	v4 := ip.To4()
+	if v4 == nil {
+		return false
+	}
+	return v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127
+}
+
+//export tsnet_update_interfaces
+func tsnet_update_interfaces(cJson *C.char) {
+	raw := C.GoString(cJson)
+	if strings.TrimSpace(raw) == "" {
+		return
+	}
+	var dtos []androidIfaceDTO
+	if err := json.Unmarshal([]byte(raw), &dtos); err != nil {
+		return
+	}
+	out := make([]netmon.Interface, 0, len(dtos))
+	var keptNames, skippedNames []string
+	defaultIf := ""
+	fallbackIf := ""
+	for i, d := range dtos {
+		if isVirtualTunnelIface(d.Name) {
+			skippedNames = append(skippedNames, d.Name)
+			continue
+		}
+		flags := net.FlagMulticast | net.FlagBroadcast
+		if d.Up {
+			flags |= net.FlagUp | net.FlagRunning
+		}
+		if d.Loop {
+			flags |= net.FlagLoopback
+		}
+		idx := d.Index
+		if idx <= 0 {
+			idx = i + 1
+		}
+		mtu := d.MTU
+		if mtu <= 0 {
+			mtu = 1500
+		}
+		addrs := make([]net.Addr, 0, len(d.Addrs))
+		hasRoutable := false
+		for _, a := range d.Addrs {
+			if ip, ipNet, err := net.ParseCIDR(a); err == nil {
+				if isTailscaleCGNAT(ip) {
+					continue
+				}
+				ipNet.IP = ip
+				addrs = append(addrs, ipNet)
+				if !ip.IsLoopback() && !ip.IsLinkLocalUnicast() {
+					hasRoutable = true
+				}
+			} else if ip := net.ParseIP(a); ip != nil {
+				if isTailscaleCGNAT(ip) {
+					continue
+				}
+				mask := net.CIDRMask(32, 32)
+				if ip.To4() == nil {
+					mask = net.CIDRMask(128, 128)
+				}
+				addrs = append(addrs, &net.IPNet{IP: ip, Mask: mask})
+				if !ip.IsLoopback() && !ip.IsLinkLocalUnicast() {
+					hasRoutable = true
+				}
+			}
+		}
+		if d.Up && !d.Loop && hasRoutable {
+			keptNames = append(keptNames, fmt.Sprintf("%s(%d)", d.Name, len(addrs)))
+			ln := strings.ToLower(d.Name)
+			if d.Active {
+				defaultIf = d.Name
+			} else if defaultIf == "" && (strings.HasPrefix(ln, "wlan") || strings.HasPrefix(ln, "eth") || strings.HasPrefix(ln, "rmnet")) {
+				defaultIf = d.Name
+			}
+			if fallbackIf == "" {
+				fallbackIf = d.Name
+			}
+		}
+		out = append(out, netmon.Interface{
+			Interface: &net.Interface{
+				Index: idx,
+				MTU:   mtu,
+				Name:  d.Name,
+				Flags: flags,
+			},
+			AltAddrs: addrs,
+		})
+	}
+	if defaultIf == "" {
+		defaultIf = fallbackIf
+	}
+	if defaultIf != "" {
+		netmon.UpdateLastKnownDefaultRouteInterface(defaultIf)
+	}
+	appendDiagLog("netmon", fmt.Sprintf("ifaces kept=%v skipped=%v defaultIf=%s", keptNames, skippedNames, defaultIf))
+	ifaceMu.Lock()
+	ifaceCache = out
+	ifaceMu.Unlock()
+}
+
+type engineHandles struct {
+	cancel    context.CancelFunc
+	transport *http.Transport
+	proxy     *http.Server
+	server    *tsnet.Server
+	relay     *relayTunnelManager
+}
+
+func (h engineHandles) closeAll() {
+	if h.cancel != nil {
+		h.cancel()
+	}
+	if h.proxy != nil {
+		// Force-close active client connections immediately so no in-flight dial lingers past tsnet.Close().
+		_ = h.proxy.Close()
+	}
+	if h.relay != nil {
+		h.relay.Close()
+	}
+	if h.transport != nil {
+		h.transport.CloseIdleConnections()
+	}
+	if h.server != nil {
+		// Give canceled in-flight dials a brief moment to unwind before closing tsnet.Server.
+		time.Sleep(80 * time.Millisecond)
+		func() {
+			defer func() { _ = recover() }()
+			_ = h.server.Close()
+		}()
+	}
+}
+
+// detachEngineLocked swaps out active engine pointers under bridgeMu so I/O Close happens unlocked.
+func detachEngineLocked() engineHandles {
+	bridgeGen++
+	h := engineHandles{
+		cancel:    bridgeCancel,
+		transport: bridgeTransport,
+		proxy:     bridgeProxy,
+		server:    bridgeServer,
+		relay:     bridgeRelay,
+	}
+	bridgeCancel = nil
+	bridgeTransport = nil
+	bridgeProxy = nil
+	bridgeServer = nil
+	bridgeRelay = nil
+	bridgeLocalToken = ""
+	bridgeStatus.State = "stopped"
+	bridgeStatus.ProxyPort = 0
+	return h
+}
+
+func cancelActivePair() {
+	pairMu.Lock()
+	c := pairCancel
+	pairCancel = nil
+	pairMu.Unlock()
+	if c != nil {
+		c()
+	}
+}
+
+func pokeNetworkInternal(minInterval time.Duration, reason string) {
+	// Do not consume debounce window on "lost" events (Android fires onLost right before onAvailable).
+	if reason == "lost" {
+		appendDiagLog("netmon", "network lost observed (waiting for onAvailable)")
+		return
+	}
+
+	bridgeMu.Lock()
+	srv := bridgeServer
+	rel := bridgeRelay
+	tr := bridgeTransport
+	now := time.Now()
+	if rel != nil {
+		bridgeMu.Unlock()
+		rel.PokeNetwork(reason)
+		return
+	}
+	if minInterval > 0 && now.Sub(bridgeLastPoke) < minInterval {
+		bridgeMu.Unlock()
+		return
+	}
+	bridgeLastPoke = now
+	bridgeMu.Unlock()
+
+	if tr != nil {
+		tr.CloseIdleConnections()
+	}
+	if srv != nil {
+		if sys := srv.Sys(); sys != nil {
+			if nm, ok := sys.NetMon.GetOK(); ok && nm != nil {
+				nm.InjectEvent()
+			}
+		}
+	}
+	appendDiagLog("netmon", fmt.Sprintf("pokeNetwork(%s) triggered (closed idle conns + injected netmon event)", reason))
+}
+
+//export tsnet_notify_network_change
+func tsnet_notify_network_change() {
+	pokeNetworkInternal(1500*time.Millisecond, "available")
+}
+
+//export tsnet_notify_network_change_ex
+func tsnet_notify_network_change_ex(cReason *C.char) {
+	reason := strings.TrimSpace(C.GoString(cReason))
+	if reason == "" {
+		reason = "available"
+	}
+	pokeNetworkInternal(1500*time.Millisecond, reason)
+}
+
+//export tsnet_stop
+func tsnet_stop() {
+	cancelActivePair()
+	bridgeMu.Lock()
+	h := detachEngineLocked()
+	bridgeMu.Unlock()
+	h.closeAll()
+}
+
+//export tsnet_logout
+func tsnet_logout() {
+	cancelActivePair()
+	bridgeMu.Lock()
+	gen := bridgeGen
+	srv := bridgeServer
+	stateDir := ""
+	if srv != nil {
+		stateDir = srv.Dir
+	}
+	bridgeMu.Unlock()
+
+	if srv != nil {
+		if lc, err := srv.LocalClient(); err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = lc.Logout(ctx)
+			cancel()
+		}
+	}
+
+	bridgeMu.Lock()
+	if bridgeGen != gen {
+		bridgeMu.Unlock()
+		return
+	}
+	h := detachEngineLocked()
+	bridgeStatus.AuthURL = ""
+	bridgeStatus.TailscaleIP = ""
+	bridgeStatus.LastError = ""
+	bridgeMu.Unlock()
+
+	h.closeAll()
+	if stateDir != "" {
+		_ = os.RemoveAll(stateDir)
+		_ = os.MkdirAll(stateDir, 0700)
+	}
+}
+
+//export tsnet_status_json
+func tsnet_status_json() *C.char {
+	bridgeMu.Lock()
+	snap := bridgeStatus
+	bridgeMu.Unlock()
+	b, _ := json.Marshal(snap)
+	return C.CString(string(b))
+}
+
+//export tsnet_local_proxy_token
+func tsnet_local_proxy_token() *C.char {
+	bridgeMu.Lock()
+	tok := bridgeLocalToken
+	bridgeMu.Unlock()
+	return C.CString(tok)
+}
+
+//export relay_reset_identity
+func relay_reset_identity(cStateDir *C.char) {
+	stateDir := strings.TrimSpace(C.GoString(cStateDir))
+	cancelActivePair()
+	bridgeMu.Lock()
+	h := detachEngineLocked()
+	bridgeMu.Unlock()
+	h.closeAll()
+	if stateDir != "" {
+		_ = os.Remove(filepath.Join(stateDir, "device-identity.key"))
+		_ = os.Remove(filepath.Join(stateDir, "device-identity.crt"))
+	}
+}
+
+//export relay_pair
+func relay_pair(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cPairCode, cDevName, cDevModel, cAppVer *C.char) *C.char {
+	stateDir := strings.TrimSpace(C.GoString(cStateDir))
+	relayURL := strings.TrimSpace(C.GoString(cRelayURL))
+	nodeID := strings.ToLower(strings.TrimSpace(C.GoString(cNodeID)))
+	pcFP := strings.ToLower(strings.TrimSpace(C.GoString(cPCFP)))
+	relayToken := strings.TrimSpace(C.GoString(cRelayToken))
+	pairCode := strings.ToLower(strings.TrimSpace(C.GoString(cPairCode)))
+	devName := strings.TrimSpace(C.GoString(cDevName))
+	devModel := strings.TrimSpace(C.GoString(cDevModel))
+	appVer := strings.TrimSpace(C.GoString(cAppVer))
+
+	// Cancel any prior in-flight pairing without holding bridgeMu.
+	cancelActivePair()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	pairMu.Lock()
+	pairGen++
+	myPairGen := pairGen
+	pairCancel = cancel
+	pairMu.Unlock()
+	defer func() {
+		cancel()
+		pairMu.Lock()
+		if pairGen == myPairGen {
+			pairCancel = nil
+		}
+		pairMu.Unlock()
+	}()
+
+	appendDiagLog("relay", fmt.Sprintf("pair start node=%s pcFP=%s...", nodeID, pcFP[:minInt(12, len(pcFP))]))
+	resp, err := performRelayPair(ctx, stateDir, relayURL, relayToken, nodeID, pcFP, pairCode, devName, devModel, appVer, nil)
+	out := map[string]any{
+		"ok":        err == nil && resp.OK,
+		"device_id": resp.DeviceID,
+		"pc_name":   resp.PCName,
+		"device_fp": resp.DeviceFP,
+	}
+	if err != nil {
+		out["error"] = err.Error()
+		appendDiagLog("relay", "pair failed: "+err.Error())
+	} else {
+		appendDiagLog("relay", fmt.Sprintf("pair OK device_id=%s pc=%s", resp.DeviceID, resp.PCName))
+	}
+	b, _ := json.Marshal(out)
+	return C.CString(string(b))
+}
+
+//export relay_start
+func relay_start(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cDeviceID *C.char) C.int {
+	stateDir := strings.TrimSpace(C.GoString(cStateDir))
+	relayURL := strings.TrimSpace(C.GoString(cRelayURL))
+	nodeID := strings.ToLower(strings.TrimSpace(C.GoString(cNodeID)))
+	pcFP := strings.ToLower(strings.TrimSpace(C.GoString(cPCFP)))
+	relayToken := strings.TrimSpace(C.GoString(cRelayToken))
+	deviceID := strings.TrimSpace(C.GoString(cDeviceID))
+
+	if stateDir == "" || relayURL == "" || !relayIsLowerHex(nodeID, 32) || !relayIsLowerHex(pcFP, 64) {
+		bridgeMu.Lock()
+		old := detachEngineLocked()
+		bridgeStatus = statusSnapshot{
+			Mode:      "relay",
+			State:     "error",
+			LastError: "公网中转参数不完整，请在连接设置中粘贴有效的配对链接",
+		}
+		bridgeMu.Unlock()
+		old.closeAll()
+		return -1
+	}
+
+	_ = os.MkdirAll(stateDir, 0700)
+	id, err := loadOrCreateDeviceIdentity(stateDir)
+	if err != nil {
+		bridgeMu.Lock()
+		old := detachEngineLocked()
+		bridgeStatus = statusSnapshot{
+			Mode:      "relay",
+			State:     "error",
+			LastError: "加载手机加密身份失败: " + err.Error(),
+		}
+		bridgeMu.Unlock()
+		old.closeAll()
+		return -1
+	}
+
+	localTok, err := relayRandomHex(16)
+	if err != nil {
+		return -1
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		bridgeMu.Lock()
+		old := detachEngineLocked()
+		bridgeStatus = statusSnapshot{
+			Mode:      "relay",
+			State:     "error",
+			LastError: "listen loopback failed: " + err.Error(),
+		}
+		bridgeMu.Unlock()
+		old.closeAll()
+		return -1
+	}
+	proxyPort := ln.Addr().(*net.TCPAddr).Port
+
+	bridgeMu.Lock()
+	old := detachEngineLocked()
+	gen := bridgeGen
+	bridgeMu.Unlock()
+	old.closeAll()
+
+	var mgr *relayTunnelManager
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return mgr.OpenStream(ctx)
+		},
+		ForceAttemptHTTP2:     false,
+		MaxIdleConns:          16,
+		IdleConnTimeout:       60 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+	}
+
+	mgr = newRelayTunnelManager(relayClientConfig{
+		StateDir:   stateDir,
+		RelayURL:   relayURL,
+		NodeID:     nodeID,
+		PCFP:       pcFP,
+		RelayToken: relayToken,
+		DeviceID:   deviceID,
+	}, id, transport, gen, updateStatusForGen)
+
+	targetURL := &url.URL{
+		Scheme: "http",
+		Host:   "tailterm.relay.local",
+	}
+	rp := &httputil.ReverseProxy{
+		Rewrite: func(r *httputil.ProxyRequest) {
+			r.SetURL(targetURL)
+			r.Out.Host = "tailterm.relay.local"
+			// Only stripped AFTER localAuthMiddleware verified Origin & local_proxy_token.
+			r.Out.Header.Del("Origin")
+			r.Out.Header.Del(localProxyTokenHeader)
+			stripLocalTokenCookie(r.Out.Header)
+		},
+		Transport:     transport,
+		FlushInterval: -1,
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, e error) {
+			if errors.Is(e, context.Canceled) {
+				return
+			}
+			appendDiagLog("proxy", fmt.Sprintf("RELAY ERROR %s %s: %v", r.Method, r.URL.Path, e))
+			updateStatusForGen(gen, func(s *statusSnapshot) {
+				if s.State != "revoked" && s.State != "pc_offline" {
+					s.LastError = e.Error()
+				}
+			})
+			go mgr.PokeNetwork("proxy_error")
+			http.Error(w, "relay proxy error: "+e.Error(), http.StatusBadGateway)
+		},
+	}
+
+	httpSrv := &http.Server{
+		Handler:           newLocalAuthMiddleware(proxyPort, localTok, rp),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	bridgeMu.Lock()
+	if bridgeGen != gen {
+		// Another start/stop raced us while initializing.
+		bridgeMu.Unlock()
+		_ = ln.Close()
+		mgr.Close()
+		return -1
+	}
+	bridgeRelay = mgr
+	bridgeProxy = httpSrv
+	bridgeTransport = transport
+	bridgeLocalToken = localTok
+	bridgeStatus = statusSnapshot{
+		Mode:      "relay",
+		State:     "starting",
+		ProxyPort: proxyPort,
+		RelayURL:  relayURL,
+		NodeID:    nodeID,
+		DeviceID:  deviceID,
+		DeviceFP:  id.SPKIFP,
+		PCFP:      pcFP,
+		Scheme:    "relay-e2ee",
+		DialAddr:  nodeID,
+	}
+	bridgeMu.Unlock()
+
+	appendDiagLog("bridge", fmt.Sprintf("relay_start node=%s proxyPort=%d devFP=%s...", nodeID, proxyPort, id.SPKIFP[:12]))
+	go func() {
+		_ = httpSrv.Serve(ln)
+	}()
+	mgr.Start()
+	return C.int(proxyPort)
+}
+
+//export tsnet_start
+func tsnet_start(cStateDir, cHostname, cTargetAddr, cTargetHost, cAuthKey *C.char) C.int {
+	stateDir := strings.TrimSpace(C.GoString(cStateDir))
+	hostname := strings.TrimSpace(C.GoString(cHostname))
+	targetAddr := strings.TrimSpace(C.GoString(cTargetAddr))
+	targetHost := strings.TrimSpace(C.GoString(cTargetHost))
+	authKey := strings.TrimSpace(C.GoString(cAuthKey))
+
+	if hostname == "" {
+		hostname = "iflyterm-android"
+	}
+	if targetAddr == "" {
+		bridgeMu.Lock()
+		old := detachEngineLocked()
+		bridgeStatus = statusSnapshot{
+			Mode:      "tsnet",
+			State:     "error",
+			LastError: "未配置目标电脑地址，请在连接设置中填写或粘贴配对链接",
+		}
+		bridgeMu.Unlock()
+		old.closeAll()
+		return -1
+	}
+
+	rawTarget := targetAddr
+	scheme := ""
+	if strings.HasPrefix(strings.ToLower(rawTarget), "http://") {
+		scheme = "http"
+		rawTarget = rawTarget[len("http://"):]
+	} else if strings.HasPrefix(strings.ToLower(rawTarget), "https://") {
+		scheme = "https"
+		rawTarget = rawTarget[len("https://"):]
+	}
+	rawTarget = strings.TrimSuffix(strings.TrimSpace(rawTarget), "/")
+	if !strings.Contains(rawTarget, ":") {
+		if scheme == "https" {
+			rawTarget += ":443"
+		} else {
+			rawTarget += ":7681"
+		}
+	}
+	dialAddr := rawTarget
+
+	if targetHost == "" {
+		if h, _, splitErr := net.SplitHostPort(dialAddr); splitErr == nil && h != "" {
+			targetHost = h
+		} else {
+			targetHost = dialAddr
+		}
+	}
+	tlsServerName := targetHost
+	if h, _, splitErr := net.SplitHostPort(targetHost); splitErr == nil && h != "" {
+		tlsServerName = h
+	}
+	if scheme == "" {
+		if strings.HasSuffix(dialAddr, ":80") || net.ParseIP(tlsServerName) != nil {
+			scheme = "http"
+		} else {
+			scheme = "https"
+		}
+	}
+	useTLS := scheme == "https"
+
+	if stateDir != "" {
+		_ = os.MkdirAll(stateDir, 0700)
+		_ = os.MkdirAll(filepath.Join(stateDir, "tmp"), 0700)
+		envInitOnce.Do(func() {
+			_ = os.Setenv("HOME", stateDir)
+			_ = os.Setenv("TMPDIR", filepath.Join(stateDir, "tmp"))
+		})
+	}
+
+	localTok, err := relayRandomHex(16)
+	if err != nil {
+		return -1
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		bridgeMu.Lock()
+		old := detachEngineLocked()
+		bridgeStatus = statusSnapshot{
+			Mode:      "tsnet",
+			State:     "error",
+			LastError: "listen loopback failed: " + err.Error(),
+		}
+		bridgeMu.Unlock()
+		old.closeAll()
+		return -1
+	}
+	proxyPort := ln.Addr().(*net.TCPAddr).Port
+
+	bridgeMu.Lock()
+	old := detachEngineLocked()
+	gen := bridgeGen
+	bridgeMu.Unlock()
+	old.closeAll()
+
+	srv := &tsnet.Server{
+		Hostname: hostname,
+		Dir:      stateDir,
+		AuthKey:  authKey,
+		Logf: func(format string, args ...any) {
+			msg := fmt.Sprintf(format, args...)
+			appendDiagLog("tsnet", msg)
+			safe := truncateUTF8Runes(redactTsnetText(strings.TrimSpace(msg)), 220)
+			updateStatusForGen(gen, func(s *statusSnapshot) {
+				s.LastLog = safe
+			})
+		},
+	}
+
+	targetURLHost := dialAddr
+	if useTLS {
+		targetURLHost = targetHost
+	}
+	targetURL := &url.URL{
+		Scheme: scheme,
+		Host:   targetURLHost,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+
+	transport := &http.Transport{
+		DialContext: func(reqCtx context.Context, network, _ string) (net.Conn, error) {
+			if ctx.Err() != nil {
+				return nil, context.Canceled
+			}
+			dctx, dcancel := context.WithCancel(reqCtx)
+			stopAfter := context.AfterFunc(ctx, dcancel)
+			defer func() {
+				stopAfter()
+				dcancel()
+			}()
+			return srv.Dial(dctx, network, dialAddr)
+		},
+		ForceAttemptHTTP2:     false,
+		MaxIdleConns:          16,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+	}
+	if useTLS {
+		transport.TLSClientConfig = &tls.Config{
+			ServerName: tlsServerName,
+			MinVersion: tls.VersionTLS12,
+		}
+	}
+
+	rp := &httputil.ReverseProxy{
+		Rewrite: func(r *httputil.ProxyRequest) {
+			r.SetURL(targetURL)
+			r.Out.Host = targetURLHost
+			r.Out.Header.Del("Origin")
+			r.Out.Header.Del(localProxyTokenHeader)
+			stripLocalTokenCookie(r.Out.Header)
+		},
+		Transport:     transport,
+		FlushInterval: -1,
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, e error) {
+			if errors.Is(e, context.Canceled) {
+				return
+			}
+			appendDiagLog("proxy", fmt.Sprintf("ERROR %s %s -> %s (%s): %v", r.Method, r.URL.Path, dialAddr, scheme, e))
+			updateStatusForGen(gen, func(s *statusSnapshot) {
+				s.LastError = e.Error()
+			})
+			go pokeNetworkInternal(4*time.Second, "proxy_error")
+			http.Error(w, "tsnet proxy error: "+e.Error(), http.StatusBadGateway)
+		},
+	}
+
+	httpSrv := &http.Server{
+		Handler:           newLocalAuthMiddleware(proxyPort, localTok, rp),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	bridgeMu.Lock()
+	if bridgeGen != gen {
+		bridgeMu.Unlock()
+		cancel()
+		_ = ln.Close()
+		_ = srv.Close()
+		return -1
+	}
+	bridgeServer = srv
+	bridgeProxy = httpSrv
+	bridgeTransport = transport
+	bridgeCancel = cancel
+	bridgeLocalToken = localTok
+	bridgeStatus = statusSnapshot{
+		Mode:       "tsnet",
+		State:      "starting",
+		Hostname:   hostname,
+		ProxyPort:  proxyPort,
+		TargetAddr: targetAddr,
+		TargetHost: targetHost,
+		Scheme:     scheme,
+		DialAddr:   dialAddr,
+	}
+	bridgeMu.Unlock()
+	appendDiagLog("bridge", fmt.Sprintf("tsnet_start hostname=%s scheme=%s dial=%s host=%s proxyPort=%d", hostname, scheme, dialAddr, targetHost, proxyPort))
+
+	go func() {
+		_ = httpSrv.Serve(ln)
+	}()
+
+	go func() {
+		if err := srv.Start(); err != nil {
+			updateStatusForGen(gen, func(s *statusSnapshot) {
+				s.State = "error"
+				s.LastError = "tsnet.Start: " + err.Error()
+			})
+			return
+		}
+		lc, err := srv.LocalClient()
+		if err != nil {
+			updateStatusForGen(gen, func(s *statusSnapshot) {
+				s.State = "error"
+				s.LastError = "LocalClient: " + err.Error()
+			})
+			return
+		}
+		watcher, err := lc.WatchIPNBus(ctx, ipn.NotifyInitialState)
+		if err != nil {
+			updateStatusForGen(gen, func(s *statusSnapshot) {
+				s.State = "error"
+				s.LastError = "WatchIPNBus: " + err.Error()
+			})
+			return
+		}
+		defer watcher.Close()
+
+		consecutiveErrs := 0
+		for {
+			n, err := watcher.Next()
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				consecutiveErrs++
+				safeErr := redactTsnetText(err.Error())
+				updateStatusForGen(gen, func(s *statusSnapshot) {
+					s.LastError = "WatchIPNBus next: " + safeErr
+					if consecutiveErrs >= 10 {
+						s.State = "error"
+					}
+				})
+				if consecutiveErrs >= 10 {
+					return
+				}
+				time.Sleep(time.Second)
+				continue
+			}
+			consecutiveErrs = 0
+			updateStatusForGen(gen, func(s *statusSnapshot) {
+				if n.BrowseToURL != nil && *n.BrowseToURL != "" {
+					s.AuthURL = *n.BrowseToURL
+					s.State = "needs_login"
+				}
+				if n.State != nil {
+					switch *n.State {
+					case ipn.NeedsLogin:
+						s.State = "needs_login"
+					case ipn.Running:
+						s.State = "running"
+						s.AuthURL = ""
+						s.LastError = ""
+					case ipn.Starting:
+						if s.State != "needs_login" {
+							s.State = "starting"
+						}
+					case ipn.Stopped:
+						s.State = "stopped"
+					}
+				}
+				if n.NetMap != nil && n.NetMap.SelfNode.Valid() {
+					addrs := n.NetMap.SelfNode.Addresses()
+					for i := 0; i < addrs.Len(); i++ {
+						ip := addrs.At(i).Addr()
+						if ip.Is4() {
+							s.TailscaleIP = ip.String()
+							break
+						}
+					}
+				}
+			})
+		}
+	}()
+
+	return C.int(proxyPort)
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func main() {}

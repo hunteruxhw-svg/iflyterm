@@ -1,0 +1,255 @@
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"os/signal"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+type certReloader struct {
+	certPath string
+	keyPath  string
+	current  atomic.Pointer[tls.Certificate]
+	logger   *log.Logger
+}
+
+func newCertReloader(certPath, keyPath string, logger *log.Logger) (*certReloader, error) {
+	cr := &certReloader{certPath: certPath, keyPath: keyPath, logger: logger}
+	if err := cr.reload(); err != nil {
+		return nil, err
+	}
+	return cr, nil
+}
+
+func (cr *certReloader) reload() error {
+	c, err := tls.LoadX509KeyPair(cr.certPath, cr.keyPath)
+	if err != nil {
+		return err
+	}
+	cr.current.Store(&c)
+	return nil
+}
+
+func (cr *certReloader) reloadWithRetry() {
+	if err := cr.reload(); err != nil {
+		cr.logger.Printf("[WARN] reload TLS cert failed (keeping previous cert): %v; retrying in 2s", err)
+		time.Sleep(2 * time.Second)
+		if err2 := cr.reload(); err2 != nil {
+			cr.logger.Printf("[ERROR] reload TLS cert retry failed (keeping previous cert): %v", err2)
+			return
+		}
+	}
+	cr.logger.Printf("[INFO] TLS certificate reloaded successfully")
+}
+
+func (cr *certReloader) getCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	return cr.current.Load(), nil
+}
+
+func loadTokensFromFile(path string) ([]string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if len(line) < 16 {
+			continue
+		}
+		out = append(out, line)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("token file %s contains no valid token (>=16 chars)", path)
+	}
+	return out, nil
+}
+
+func parseCIDRs(raw string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, item := range strings.Split(raw, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		if !strings.Contains(item, "/") {
+			addr, err := netip.ParseAddr(item)
+			if err != nil {
+				return nil, fmt.Errorf("invalid trusted proxy ip %q: %w", item, err)
+			}
+			bits := 32
+			if addr.Is6() {
+				bits = 128
+			}
+			out = append(out, netip.PrefixFrom(addr.Unmap(), bits))
+			continue
+		}
+		pfx, err := netip.ParsePrefix(item)
+		if err != nil {
+			return nil, fmt.Errorf("invalid trusted proxy cidr %q: %w", item, err)
+		}
+		out = append(out, pfx)
+	}
+	return out, nil
+}
+
+func isLoopbackListenAddr(listenAddr string) bool {
+	host, _, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.IsLoopback()
+}
+
+func main() {
+	var (
+		listenAddr         = flag.String("listen", ":443", "Listen address (e.g. :443 or 127.0.0.1:18445)")
+		publicHost         = flag.String("public-host", "", "Canonical public hostname[:port] (required for non-loopback listen)")
+		tlsCert            = flag.String("tls-cert", "", "Path to TLS certificate PEM (empty for plain HTTP behind reverse proxy)")
+		tlsKey             = flag.String("tls-key", "", "Path to TLS private key PEM")
+		tokenFile          = flag.String("token-file", "", "Path to newline-separated relay access tokens (>=16 chars, # comments supported)")
+		allowAnonymous     = flag.Bool("allow-anonymous", false, "Allow connections without edge HMAC token (open public relay mode)")
+		trustedProxyCIDRs  = flag.String("trusted-proxy-cidrs", "", "Comma-separated trusted reverse proxy CIDRs (e.g. 127.0.0.1/32)")
+		clientIPHeader     = flag.String("client-ip-header", "", "Explicit client IP header when behind trusted proxy (e.g. CF-Connecting-IP)")
+		maxTCPConns        = flag.Int("max-tcp-conns", 512, "Max global concurrent TCP connections")
+		maxTCPPerIP        = flag.Int("max-tcp-per-ip", 16, "Max concurrent TCP connections per untrusted source IP")
+		maxNodes           = flag.Int("max-nodes", 64, "Max concurrent online PC nodes")
+		maxSessions        = flag.Int("max-sessions", 128, "Max global concurrent data sessions (active + pending)")
+		maxSessionsPerNode = flag.Int("max-sessions-per-node", 8, "Max concurrent data sessions per PC node")
+		maxPendingPerNode  = flag.Int("max-pending-per-node", 4, "Max pending sessions per PC node")
+		maxPendingPerIP    = flag.Int("max-pending-per-ip", 2, "Max pending sessions per client IP")
+		pendingTimeout     = flag.Duration("pending-timeout", 6*time.Second, "Pending session wait timeout")
+		idleTimeout        = flag.Duration("idle-timeout", 90*time.Second, "Data bridge idle timeout")
+	)
+	flag.Parse()
+
+	logger := log.New(os.Stdout, "[tailterm-relay] ", log.LstdFlags)
+
+	if strings.TrimSpace(*publicHost) == "" && (!isLoopbackListenAddr(*listenAddr) || strings.TrimSpace(*trustedProxyCIDRs) != "") {
+		logger.Fatalf("FATAL: --public-host is required when listening on non-loopback address %q or behind trusted proxies", *listenAddr)
+	}
+
+	var tokens []string
+	if !*allowAnonymous {
+		if strings.TrimSpace(*tokenFile) == "" {
+			logger.Fatalf("FATAL: --token-file is required unless --allow-anonymous is explicitly set")
+		}
+		var err error
+		tokens, err = loadTokensFromFile(*tokenFile)
+		if err != nil {
+			logger.Fatalf("FATAL: %v", err)
+		}
+		logger.Printf("loaded %d active relay access token(s)", len(tokens))
+	} else {
+		logger.Printf("WARNING: running in --allow-anonymous mode (no edge HMAC token)")
+	}
+
+	cidrs, err := parseCIDRs(*trustedProxyCIDRs)
+	if err != nil {
+		logger.Fatalf("FATAL: %v", err)
+	}
+
+	srv := NewRelayServer(ServerConfig{
+		PublicHost:         strings.TrimSpace(*publicHost),
+		AllowAnonymous:     *allowAnonymous,
+		Tokens:             tokens,
+		TrustedProxyCIDRs:  cidrs,
+		ClientIPHeader:     strings.TrimSpace(*clientIPHeader),
+		MaxNodes:           *maxNodes,
+		MaxSessions:        *maxSessions,
+		MaxSessionsPerNode: *maxSessionsPerNode,
+		MaxPendingPerNode:  *maxPendingPerNode,
+		MaxPendingPerIP:    *maxPendingPerIP,
+		PendingTimeout:     *pendingTimeout,
+		IdleTimeout:        *idleTimeout,
+		Logger:             logger,
+	})
+
+	var reloader *certReloader
+	useTLS := strings.TrimSpace(*tlsCert) != "" || strings.TrimSpace(*tlsKey) != ""
+	if useTLS {
+		if *tlsCert == "" || *tlsKey == "" {
+			logger.Fatalf("FATAL: both --tls-cert and --tls-key must be specified")
+		}
+		reloader, err = newCertReloader(*tlsCert, *tlsKey, logger)
+		if err != nil {
+			logger.Fatalf("FATAL: load TLS keypair: %v", err)
+		}
+	}
+
+	rawLn, err := net.Listen("tcp", *listenAddr)
+	if err != nil {
+		logger.Fatalf("FATAL: listen %s: %v", *listenAddr, err)
+	}
+	limLn := newLimitedListener(rawLn, *maxTCPConns, *maxTCPPerIP, cidrs)
+
+	var serveLn net.Listener = limLn
+	if useTLS {
+		tlsCfg := &tls.Config{
+			MinVersion:     tls.VersionTLS12,
+			GetCertificate: reloader.getCertificate,
+		}
+		serveLn = tls.NewListener(limLn, tlsCfg)
+	}
+
+	httpSrv := &http.Server{
+		Handler:           srv,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       30 * time.Second,
+		MaxHeaderBytes:    8 * 1024,
+	}
+
+	// Handle SIGHUP hot-reload (certs + tokens) and graceful shutdown.
+	sigCh := make(chan os.Signal, 4)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	registerReloadSignal(sigCh)
+
+	go func() {
+		for sig := range sigCh {
+			if isReloadSignal(sig) {
+				if reloader != nil {
+					go reloader.reloadWithRetry()
+				}
+				if !*allowAnonymous && *tokenFile != "" {
+					if newToks, err := loadTokensFromFile(*tokenFile); err != nil {
+						logger.Printf("[WARN] reload token-file failed (keeping previous tokens): %v", err)
+					} else if err := srv.SetTokens(newToks); err != nil {
+						logger.Printf("[WARN] apply reloaded tokens failed (keeping previous tokens): %v", err)
+					} else {
+						logger.Printf("[INFO] reloaded %d active relay access token(s)", len(newToks))
+					}
+				}
+				continue
+			}
+			logger.Printf("received signal %v, shutting down...", sig)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = httpSrv.Shutdown(ctx)
+			cancel()
+			return
+		}
+	}()
+
+	logger.Printf("listening on %s (tls=%v, public_host=%q, max_nodes=%d, max_sessions=%d)",
+		*listenAddr, useTLS, *publicHost, *maxNodes, *maxSessions)
+	if err := httpSrv.Serve(serveLn); err != nil && err != http.ErrServerClosed {
+		logger.Fatalf("serve error: %v", err)
+	}
+}

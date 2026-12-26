@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <external-files-path name="downloads" path="Download/" />
+    <cache-path name="cache_downloads" path="downloads/" />
+    <cache-path name="shared_logs" path="shared_logs/" />
+</paths>

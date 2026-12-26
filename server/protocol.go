@@ -1,0 +1,620 @@
+package main
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	msgAuth        byte = 1
+	msgAuthOK      byte = 2
+	msgAuthErr     byte = 3
+	msgOut         byte = 4
+	msgIn          byte = 5
+	msgResize      byte = 6
+	msgRestoreSize byte = 7
+	msgSetMode     byte = 8
+	msgInfoReq     byte = 9
+	msgInfoResp    byte = 10
+	msgPing        byte = 11
+	msgPong        byte = 12
+	msgRetryState  byte = 13
+	msgRetryCtrl   byte = 14
+
+	maxFrameSize = 4 * 1024 * 1024
+)
+
+type SessionFile struct {
+	PID       uint32    `json:"pid"`
+	ChildPID  uint32    `json:"child_pid"`
+	Addr      string    `json:"addr"`
+	Token     string    `json:"token"`
+	Title     string    `json:"title"`
+	Shell     string    `json:"shell"`
+	Cwd       string    `json:"cwd"`
+	StartedAt time.Time `json:"started_at"`
+}
+
+type SessionInfo struct {
+	PID          uint32    `json:"pid"`
+	ChildPID     uint32    `json:"child_pid"`
+	Addr         string    `json:"addr"`
+	Title        string    `json:"title"`
+	Shell        string    `json:"shell"`
+	Foreground   string    `json:"foreground"`
+	Cwd          string    `json:"cwd"`
+	Cols         uint16    `json:"cols"`
+	Rows         uint16    `json:"rows"`
+	Viewers          int             `json:"viewers"`
+	StartedAt        time.Time       `json:"started_at"`
+	LastActivity     time.Time       `json:"last_activity"`
+	AutoRetryCapable bool            `json:"auto_retry_capable,omitempty"`
+	AutoRetry        *AutoRetryState `json:"auto_retry,omitempty"`
+}
+
+type authRequest struct {
+	Token    string `json:"token"`
+	ReadOnly bool   `json:"readonly"`
+	NoSnap   bool   `json:"nosnap,omitempty"`
+	Client   string `json:"client"`
+}
+
+func randomHexToken(nBytes int) string {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b)
+}
+
+func stateRootDir() string {
+	base := os.Getenv("LOCALAPPDATA")
+	if base == "" {
+		home, _ := os.UserHomeDir()
+		base = filepath.Join(home, ".wt-mirror")
+	} else {
+		base = filepath.Join(base, "wt-mirror")
+	}
+	_ = os.MkdirAll(base, 0700)
+	return base
+}
+
+func sessionsDir() string {
+	d := filepath.Join(stateRootDir(), "sessions")
+	_ = os.MkdirAll(d, 0700)
+	return d
+}
+
+func writeSessionFile(sf SessionFile) (string, error) {
+	p := filepath.Join(sessionsDir(), fmt.Sprintf("%d.json", sf.PID))
+	data, err := json.MarshalIndent(sf, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(p, data, 0600); err != nil {
+		return "", err
+	}
+	return p, nil
+}
+
+func loadLiveSessionFiles() []SessionFile {
+	entries, err := os.ReadDir(sessionsDir())
+	if err != nil {
+		return nil
+	}
+	var result []SessionFile
+	for _, e := range entries {
+		if e.IsDir() || filepath.Ext(e.Name()) != ".json" {
+			continue
+		}
+		p := filepath.Join(sessionsDir(), e.Name())
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		var sf SessionFile
+		if err := json.Unmarshal(raw, &sf); err != nil {
+			_ = os.Remove(p)
+			continue
+		}
+		if !isProcessAlive(sf.PID) {
+			_ = os.Remove(p)
+			continue
+		}
+		result = append(result, sf)
+	}
+	sort.Slice(result, func(i, j int) bool {
+		return result[i].StartedAt.Before(result[j].StartedAt)
+	})
+	return result
+}
+
+func writeFrame(w io.Writer, typ byte, payload []byte) error {
+	if len(payload) > maxFrameSize {
+		return errors.New("frame too large")
+	}
+	var hdr [5]byte
+	hdr[0] = typ
+	binary.BigEndian.PutUint32(hdr[1:5], uint32(len(payload)))
+	if _, err := w.Write(hdr[:]); err != nil {
+		return err
+	}
+	if len(payload) > 0 {
+		if _, err := w.Write(payload); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func readFrame(r io.Reader) (byte, []byte, error) {
+	var hdr [5]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return 0, nil, err
+	}
+	n := binary.BigEndian.Uint32(hdr[1:5])
+	if n > maxFrameSize {
+		return 0, nil, fmt.Errorf("frame size %d exceeds limit", n)
+	}
+	var payload []byte
+	if n > 0 {
+		payload = make([]byte, n)
+		if _, err := io.ReadFull(r, payload); err != nil {
+			return 0, nil, err
+		}
+	}
+	return hdr[0], payload, nil
+}
+
+// vtRingBuffer keeps the last capBytes of VT output plus alt-screen / reset markers
+// so newly attached remote clients immediately see clean context.
+type vtRingBuffer struct {
+	mu           sync.Mutex
+	buf          []byte
+	capBytes     int
+	totalWritten uint64
+	lastResetSeq uint64
+	inAltScreen  bool
+}
+
+func newVTRingBuffer(capBytes int) *vtRingBuffer {
+	return &vtRingBuffer{
+		capBytes: capBytes,
+		buf:      make([]byte, 0, capBytes),
+	}
+}
+
+var (
+	seqAltEnter1 = []byte("\x1b[?1049h")
+	seqAltEnter2 = []byte("\x1b[?47h")
+	seqAltExit1  = []byte("\x1b[?1049l")
+	seqAltExit2  = []byte("\x1b[?47l")
+	seqClearAll  = []byte("\x1b[2J")
+	seqRIS       = []byte("\x1bc")
+)
+
+func (r *vtRingBuffer) Write(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	baseSeq := r.totalWritten
+	if idx := bytes.LastIndex(p, seqAltEnter1); idx >= 0 {
+		r.inAltScreen = true
+		r.lastResetSeq = baseSeq + uint64(idx)
+	}
+	if idx := bytes.LastIndex(p, seqAltEnter2); idx >= 0 {
+		r.inAltScreen = true
+		if baseSeq+uint64(idx) > r.lastResetSeq {
+			r.lastResetSeq = baseSeq + uint64(idx)
+		}
+	}
+	if idx := bytes.LastIndex(p, seqAltExit1); idx >= 0 {
+		if baseSeq+uint64(idx) >= r.lastResetSeq {
+			r.inAltScreen = false
+		}
+	}
+	if idx := bytes.LastIndex(p, seqAltExit2); idx >= 0 {
+		if baseSeq+uint64(idx) >= r.lastResetSeq {
+			r.inAltScreen = false
+		}
+	}
+	if idx := bytes.LastIndex(p, seqRIS); idx >= 0 {
+		r.inAltScreen = false
+		if baseSeq+uint64(idx) > r.lastResetSeq {
+			r.lastResetSeq = baseSeq + uint64(idx)
+		}
+	}
+	if r.inAltScreen {
+		if idx := bytes.LastIndex(p, seqClearAll); idx >= 0 {
+			if baseSeq+uint64(idx) > r.lastResetSeq {
+				r.lastResetSeq = baseSeq + uint64(idx)
+			}
+		}
+	}
+
+	if len(p) >= r.capBytes {
+		r.buf = append(r.buf[:0], p[len(p)-r.capBytes:]...)
+	} else if len(r.buf)+len(p) <= r.capBytes {
+		r.buf = append(r.buf, p...)
+	} else {
+		overflow := len(r.buf) + len(p) - r.capBytes
+		copy(r.buf, r.buf[overflow:])
+		r.buf = r.buf[:len(r.buf)-overflow]
+		r.buf = append(r.buf, p...)
+	}
+	r.totalWritten += uint64(len(p))
+}
+
+func (r *vtRingBuffer) Snapshot() []byte {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if len(r.buf) == 0 {
+		return nil
+	}
+	startSeq := r.totalWritten - uint64(len(r.buf))
+	sliceStart := 0
+	trimmed := false
+	if r.lastResetSeq > startSeq && r.lastResetSeq < r.totalWritten {
+		sliceStart = int(r.lastResetSeq - startSeq)
+	} else if len(r.buf) > 1536*1024 {
+		// Cap initial replay to last 1.5 MiB so newly attached clients get rich scrollback.
+		sliceStart = len(r.buf) - 1536*1024
+		trimmed = true
+	}
+	data := r.buf[sliceStart:]
+	if trimmed && len(data) > 0 {
+		// Avoid slicing mid-UTF-8 or mid-escape sequence (e.g. broken OSC 8 / CSI).
+		limit := len(data)
+		if limit > 512 {
+			limit = 512
+		}
+		if nl := bytes.IndexByte(data[:limit], '\n'); nl >= 0 && nl+1 < len(data) {
+			data = data[nl+1:]
+		} else {
+			for len(data) > 0 && (data[0]&0xC0) == 0x80 {
+				data = data[1:]
+			}
+		}
+	}
+
+	// Always reset SGR and close any dangling OSC 8 hyperlink before replaying snapshot.
+	resetPrefix := []byte("\x1b[0m\x1b]8;;\x1b\\")
+	extra := len(resetPrefix)
+	needAlt := r.inAltScreen && !bytes.HasPrefix(data, seqAltEnter1) && !bytes.HasPrefix(data, seqAltEnter2)
+	if needAlt {
+		extra += len(seqAltEnter1)
+	}
+	out := make([]byte, 0, extra+len(data))
+	out = append(out, resetPrefix...)
+	if needAlt {
+		out = append(out, seqAltEnter1...)
+	}
+	out = append(out, data...)
+	return out
+}
+
+// oscStateTracker parses OSC 0 / OSC 2 (terminal window/tab title) and
+// OSC 9;9 (Windows Terminal CWD) across arbitrary chunk boundaries.
+type oscStateTracker struct {
+	mu       sync.Mutex
+	state    int // 0=normal, 1=saw ESC, 2=in OSC, 3=in OSC saw ESC
+	oscBuf   []byte
+	title    string
+	cwd      string
+}
+
+func (t *oscStateTracker) Feed(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	for _, b := range p {
+		switch t.state {
+		case 0:
+			if b == 0x1b {
+				t.state = 1
+			}
+		case 1:
+			if b == ']' {
+				t.state = 2
+				t.oscBuf = t.oscBuf[:0]
+			} else if b == 0x1b {
+				t.state = 1
+			} else {
+				t.state = 0
+			}
+		case 2:
+			if b == 0x07 {
+				t.handleOSC(t.oscBuf)
+				t.oscBuf = t.oscBuf[:0]
+				t.state = 0
+			} else if b == 0x1b {
+				t.state = 3
+			} else {
+				if len(t.oscBuf) < 1024 {
+					t.oscBuf = append(t.oscBuf, b)
+				} else {
+					// Overlong OSC (e.g. clipboard OSC 52): abandon until next ESC.
+					t.oscBuf = t.oscBuf[:0]
+					t.state = 0
+				}
+			}
+		case 3:
+			if b == '\\' {
+				t.handleOSC(t.oscBuf)
+				t.oscBuf = t.oscBuf[:0]
+				t.state = 0
+			} else if b == ']' {
+				t.oscBuf = t.oscBuf[:0]
+				t.state = 2
+			} else {
+				t.oscBuf = t.oscBuf[:0]
+				t.state = 0
+			}
+		}
+	}
+}
+
+func (t *oscStateTracker) handleOSC(body []byte) {
+	s := string(body)
+	if strings.HasPrefix(s, "0;") || strings.HasPrefix(s, "2;") {
+		title := strings.TrimSpace(s[2:])
+		if title != "" {
+			t.title = title
+		}
+	} else if strings.HasPrefix(s, "9;9;") {
+		cwd := strings.TrimSpace(s[4:])
+		if cwd != "" {
+			t.cwd = cwd
+		}
+	}
+}
+
+func (t *oscStateTracker) State() (title, cwd string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.title, t.cwd
+}
+
+func extractLastOSCTitle(raw []byte) string {
+	var tr oscStateTracker
+	tr.Feed(raw)
+	title, _ := tr.State()
+	return title
+}
+
+// webLinkSanitizer transforms the mirrored VT stream sent to Web browsers:
+//   - Strips OSC 8 `file://` hyperlinks and suppresses SGR underline (4 / 4:x) within them,
+//     since remote browsers cannot open local `file://` paths and file paths look cleaner without underlines.
+//   - Preserves `http://` / `https://` OSC 8 hyperlinks intact (rendered with solid underlines via CSS).
+// Stateful across arbitrary chunk boundaries.
+type webLinkSanitizer struct {
+	state      int // 0=normal, 1=ESC, 2=OSC, 3=OSC_ESC, 4=CSI
+	seqBuf     []byte
+	inFileLink bool
+}
+
+func (s *webLinkSanitizer) Filter(in []byte) []byte {
+	if len(in) == 0 {
+		return in
+	}
+	out := make([]byte, 0, len(in))
+	for _, b := range in {
+		switch s.state {
+		case 0:
+			if b == 0x1b {
+				s.state = 1
+				s.seqBuf = append(s.seqBuf[:0], b)
+			} else {
+				out = append(out, b)
+			}
+		case 1:
+			if b == ']' {
+				s.state = 2
+				s.seqBuf = append(s.seqBuf, b)
+			} else if b == '[' {
+				s.state = 4
+				s.seqBuf = append(s.seqBuf, b)
+			} else if b == 0x1b {
+				out = append(out, s.seqBuf...)
+				s.seqBuf = append(s.seqBuf[:0], b)
+			} else {
+				out = append(out, s.seqBuf...)
+				out = append(out, b)
+				s.seqBuf = s.seqBuf[:0]
+				s.state = 0
+			}
+		case 2: // inside OSC
+			s.seqBuf = append(s.seqBuf, b)
+			if b == 0x07 {
+				out = s.flushOSC(out, 1)
+				s.state = 0
+			} else if b == 0x1b {
+				s.state = 3
+			} else if len(s.seqBuf) > 4096 {
+				out = append(out, s.seqBuf...)
+				s.seqBuf = s.seqBuf[:0]
+				s.state = 0
+			}
+		case 3: // saw ESC inside OSC
+			s.seqBuf = append(s.seqBuf, b)
+			if b == '\\' {
+				out = s.flushOSC(out, 2)
+				s.state = 0
+			} else {
+				out = append(out, s.seqBuf...)
+				s.seqBuf = s.seqBuf[:0]
+				s.state = 0
+			}
+		case 4: // inside CSI
+			s.seqBuf = append(s.seqBuf, b)
+			if b >= 0x40 && b <= 0x7E {
+				out = s.flushCSI(out, b)
+				s.state = 0
+			} else if len(s.seqBuf) > 128 {
+				out = append(out, s.seqBuf...)
+				s.seqBuf = s.seqBuf[:0]
+				s.state = 0
+			}
+		}
+	}
+	return out
+}
+
+func (s *webLinkSanitizer) flushOSC(out []byte, termLen int) []byte {
+	// seqBuf starts with ESC ] and ends with BEL (termLen=1) or ESC \ (termLen=2).
+	if len(s.seqBuf) >= 2+termLen {
+		body := string(s.seqBuf[2 : len(s.seqBuf)-termLen])
+		if strings.HasPrefix(body, "8;") {
+			rest := body[2:]
+			if semi := strings.IndexByte(rest, ';'); semi >= 0 {
+				uri := strings.TrimSpace(rest[semi+1:])
+				lowerURI := strings.ToLower(uri)
+				if uri == "" {
+					if s.inFileLink {
+						s.inFileLink = false
+						s.seqBuf = s.seqBuf[:0]
+						return out
+					}
+				} else if strings.HasPrefix(lowerURI, "file://") {
+					s.inFileLink = true
+					s.seqBuf = s.seqBuf[:0]
+					// Also clear any pre-existing underline attribute (e.g. \x1b[4m emitted before OSC 8).
+					return append(out, "\x1b[24m"...)
+				} else {
+					s.inFileLink = false
+				}
+			}
+		}
+	}
+	out = append(out, s.seqBuf...)
+	s.seqBuf = s.seqBuf[:0]
+	return out
+}
+
+func (s *webLinkSanitizer) flushCSI(out []byte, final byte) []byte {
+	if s.inFileLink && final == 'm' && len(s.seqBuf) >= 3 {
+		params := string(s.seqBuf[2 : len(s.seqBuf)-1])
+		if params != "" {
+			parts := strings.Split(params, ";")
+			kept := make([]string, 0, len(parts))
+			changed := false
+			for _, part := range parts {
+				if part == "4" || strings.HasPrefix(part, "4:") {
+					changed = true
+					continue
+				}
+				kept = append(kept, part)
+			}
+			if changed {
+				s.seqBuf = s.seqBuf[:0]
+				if len(kept) == 0 {
+					return out
+				}
+				out = append(out, 0x1b, '[')
+				out = append(out, strings.Join(kept, ";")...)
+				out = append(out, 'm')
+				return out
+			}
+		}
+	}
+	out = append(out, s.seqBuf...)
+	s.seqBuf = s.seqBuf[:0]
+	return out
+}
+
+// stripTerminalQueries removes active terminal query sequences (DSR, DA1/DA2, OSC color queries)
+// ONLY from the mirrored copy sent to remote clients so remote terminals do not send duplicate
+// query responses into the shell stdin alongside the local Windows Terminal.
+func stripTerminalQueries(in []byte) []byte {
+	if !bytes.ContainsRune(in, 0x1b) {
+		return in
+	}
+	out := make([]byte, 0, len(in))
+	i := 0
+	n := len(in)
+	for i < n {
+		if in[i] != 0x1b || i+1 >= n {
+			out = append(out, in[i])
+			i++
+			continue
+		}
+		next := in[i+1]
+		if next == '[' {
+			// Scan CSI sequence: ESC [ <params 0x30-0x3F>* <intermediates 0x20-0x2F>* <final 0x40-0x7E>
+			j := i + 2
+			for j < n && in[j] >= 0x30 && in[j] <= 0x3F {
+				j++
+			}
+			paramEnd := j
+			for j < n && in[j] >= 0x20 && in[j] <= 0x2F {
+				j++
+			}
+			if j < n && in[j] >= 0x40 && in[j] <= 0x7E {
+				final := in[j]
+				params := in[i+2 : paramEnd]
+				isQuery := false
+				switch final {
+				case 'n':
+					// CSI 5 n / CSI 6 n / CSI ? 6 n (Device Status Report)
+					if bytes.Equal(params, []byte("6")) || bytes.Equal(params, []byte("5")) || bytes.Equal(params, []byte("?6")) {
+						isQuery = true
+					}
+				case 'c':
+					// CSI c / CSI 0 c / CSI > c / CSI > 0 c (DA1 / DA2)
+					if len(params) == 0 || bytes.Equal(params, []byte("0")) || bytes.Equal(params, []byte(">")) || bytes.Equal(params, []byte(">0")) {
+						isQuery = true
+					}
+				}
+				if isQuery {
+					i = j + 1
+					continue
+				}
+			}
+		} else if next == ']' {
+			// OSC 10/11/12 ; ? (BEL or ST)
+			j := i + 2
+			for j < n {
+				if in[j] == 0x07 {
+					break
+				}
+				if in[j] == 0x1b && j+1 < n && in[j+1] == '\\' {
+					break
+				}
+				j++
+			}
+			if j < n {
+				body := in[i+2 : j]
+				if bytes.Equal(body, []byte("10;?")) || bytes.Equal(body, []byte("11;?")) || bytes.Equal(body, []byte("12;?")) {
+					if in[j] == 0x07 {
+						i = j + 1
+					} else {
+						i = j + 2
+					}
+					continue
+				}
+			}
+		}
+		out = append(out, in[i])
+		i++
+	}
+	return out
+}

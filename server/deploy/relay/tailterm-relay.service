@@ -1,0 +1,45 @@
+[Unit]
+Description=TailTerm Zero-Trust E2EE Relay Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tailterm
+Group=tailterm
+WorkingDirectory=/opt/tailterm-relay
+Environment="GOMEMLIMIT=96MiB"
+Environment="GOGC=50"
+ExecStart=/opt/tailterm-relay/tailterm-relay \
+  --listen :443 \
+  --public-host relay.example.com \
+  --tls-cert /etc/tailterm-relay/certs/fullchain.pem \
+  --tls-key /etc/tailterm-relay/certs/privkey.pem \
+  --token-file /etc/tailterm-relay/relay.token \
+  --max-tcp-conns 512 \
+  --max-tcp-per-ip 16 \
+  --max-nodes 64 \
+  --max-sessions 128 \
+  --max-sessions-per-node 8 \
+  --max-pending-per-node 4 \
+  --max-pending-per-ip 2 \
+  --pending-timeout 6s \
+  --idle-timeout 90s
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=3
+LimitNOFILE=8192
+MemoryHigh=128M
+MemoryMax=160M
+
+# Least-privilege hardening
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/etc/tailterm-relay
+
+[Install]
+WantedBy=multi-user.target

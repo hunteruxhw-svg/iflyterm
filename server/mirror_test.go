@@ -1,0 +1,160 @@
+package main
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"net"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestStripTerminalQueries(t *testing.T) {
+	in := []byte("你好\x1b[32mgreen\x1b[0m\x1b[6nA\x1b[cB\x1b[>0cC\x1b]11;?\x07D\x1b]10;?\x1b\\E")
+	got := stripTerminalQueries(in)
+	want := []byte("你好\x1b[32mgreen\x1b[0mABCDE")
+	if !bytes.Equal(got, want) {
+		t.Fatalf("stripTerminalQueries mismatch:\ngot:  %q\nwant: %q", got, want)
+	}
+}
+
+func TestVTRingBufferAltScreen(t *testing.T) {
+	r := newVTRingBuffer(1024)
+	r.Write([]byte("old scrollback line 1\r\nold line 2\r\n"))
+	r.Write([]byte("\x1b[?1049hFULLSCREEN_TUI_FRAME"))
+	snap := r.Snapshot()
+	if !bytes.Contains(snap, []byte("\x1b[?1049h")) || !bytes.Contains(snap, []byte("FULLSCREEN_TUI_FRAME")) {
+		t.Fatalf("unexpected alt-screen snapshot: %q", snap)
+	}
+	if bytes.Contains(snap, []byte("old scrollback")) {
+		t.Fatalf("snapshot should start from alt-screen enter, got: %q", snap)
+	}
+	r.Write([]byte("\x1b[?1049lback to normal"))
+	snap2 := r.Snapshot()
+	if !bytes.Contains(snap2, []byte("back to normal")) {
+		t.Fatalf("expected normal output in snapshot, got: %q", snap2)
+	}
+	if !bytes.HasPrefix(snap2, []byte("\x1b[0m\x1b]8;;\x1b\\")) {
+		t.Fatalf("expected SGR/OSC8 reset prefix in snapshot, got: %q", snap2[:20])
+	}
+}
+
+func TestOSCStateTracker(t *testing.T) {
+	var tr oscStateTracker
+	// Feed split across chunks: OSC 0 with BEL, OSC 2 with ST, OSC 9;9 CWD.
+	tr.Feed([]byte("hello \x1b]0;✦ First"))
+	tr.Feed([]byte(" Title\x07world"))
+	title, cwd := tr.State()
+	if title != "✦ First Title" || cwd != "" {
+		t.Fatalf("unexpected state 1: title=%q cwd=%q", title, cwd)
+	}
+	tr.Feed([]byte("\x1b]2;Second Title\x1b\\\x1b]9;9;C:\\workspace\\demo\x07"))
+	title, cwd = tr.State()
+	if title != "Second Title" || cwd != `C:\workspace\demo` {
+		t.Fatalf("unexpected state 2: title=%q cwd=%q", title, cwd)
+	}
+}
+
+func TestWebLinkSanitizer(t *testing.T) {
+	var san webLinkSanitizer
+	// File link split across chunks + SGR 4 underline -> file OSC 8 and underline stripped, color preserved.
+	c1 := san.Filter([]byte("\x1b[34m\x1b]8;id=abc;file:///C:/workspace/a.ts"))
+	c2 := san.Filter([]byte("\x1b\\\x1b[4ma.ts\x1b[m\x1b]8;;\x1b\\ and "))
+	// HTTP URL link -> OSC 8 preserved intact!
+	c3 := san.Filter([]byte("\x1b[94m\x1b]8;id=xyz;https://example.com\x1b\\https://example.com\x1b[m\x1b]8;;\x1b\\"))
+	got := string(c1) + string(c2) + string(c3)
+	if strings.Contains(got, "file:///") {
+		t.Fatalf("expected file:// OSC 8 to be stripped, got: %q", got)
+	}
+	if strings.Contains(got, "\x1b[4ma.ts") {
+		t.Fatalf("expected underline on file link to be stripped, got: %q", got)
+	}
+	if !strings.Contains(got, "a.ts") {
+		t.Fatalf("expected file path text preserved, got: %q", got)
+	}
+	if !strings.Contains(got, "\x1b]8;id=xyz;https://example.com\x1b\\") {
+		t.Fatalf("expected https:// OSC 8 preserved, got: %q", got)
+	}
+}
+
+func TestEndToEndConPTYBrokerMirror(t *testing.T) {
+	pty, err := startConPTY(`cmd.exe /Q /K "prompt $G"`, "", 100, 30)
+	if err != nil {
+		t.Fatalf("startConPTY failed: %v", err)
+	}
+	defer pty.Close()
+
+	broker, err := newSessionBroker(pty, "test", "cmd.exe", ".", 100, 30)
+	if err != nil {
+		t.Fatalf("newSessionBroker failed: %v", err)
+	}
+	defer broker.Close()
+
+	go func() {
+		buf := make([]byte, 8192)
+		for {
+			n, rerr := pty.Read(buf)
+			if n > 0 {
+				broker.Broadcast(buf[:n])
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+
+	// Connect as a remote viewer and interact.
+	conn, err := net.DialTimeout("tcp", broker.ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial broker failed: %v", err)
+	}
+	defer conn.Close()
+
+	authBytes, _ := json.Marshal(authRequest{Token: broker.token, ReadOnly: false, Client: "test"})
+	if err := writeFrame(conn, msgAuth, authBytes); err != nil {
+		t.Fatalf("write auth: %v", err)
+	}
+	typ, resp, err := readFrame(conn)
+	if err != nil || typ != msgAuthOK {
+		t.Fatalf("auth failed: typ=%d err=%v resp=%s", typ, err, string(resp))
+	}
+
+	// Test resize and restore.
+	var sz [4]byte
+	binary.BigEndian.PutUint16(sz[0:2], 80)
+	binary.BigEndian.PutUint16(sz[2:4], 24)
+	if err := writeFrame(conn, msgResize, sz[:]); err != nil {
+		t.Fatalf("write resize: %v", err)
+	}
+	if err := writeFrame(conn, msgIn, []byte("echo WT_MIRROR_E2E_OK\r\n")); err != nil {
+		t.Fatalf("write input: %v", err)
+	}
+
+	deadline := time.Now().Add(6 * time.Second)
+	var captured strings.Builder
+	for time.Now().Before(deadline) {
+		_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		ft, fp, rerr := readFrame(conn)
+		if rerr != nil {
+			continue
+		}
+		if ft == msgOut {
+			captured.Write(fp)
+			if strings.Contains(captured.String(), "WT_MIRROR_E2E_OK") {
+				break
+			}
+		}
+	}
+	if !strings.Contains(captured.String(), "WT_MIRROR_E2E_OK") {
+		t.Fatalf("did not observe echoed output from mirrored ConPTY; got: %q", captured.String())
+	}
+
+	// Restore local size on disconnect.
+	_ = conn.Close()
+	time.Sleep(150 * time.Millisecond)
+	cols, rows := pty.Size()
+	if cols != 100 || rows != 30 {
+		t.Fatalf("expected local size restored to 100x30 after disconnect, got %dx%d", cols, rows)
+	}
+}

@@ -1,0 +1,676 @@
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/hashicorp/yamux"
+)
+
+type relayClientConfig struct {
+	StateDir   string
+	RelayURL   string
+	NodeID     string
+	PCFP       string
+	RelayToken string
+	DeviceID   string
+	OuterTLS   *tls.Config // optional for tests
+}
+
+// relayTunnelManager maintains a single-flight mTLS+yamux session to PC via Relay.
+type relayTunnelManager struct {
+	cfg       relayClientConfig
+	id        *relayIdentity
+	transport *http.Transport
+	gen       uint64
+	onStatus  func(gen uint64, fn func(*statusSnapshot))
+
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	mu           sync.Mutex
+	sess         *yamux.Session
+	tlsConn      *tls.Conn
+	outerWS      *websocket.Conn
+	connCancel   context.CancelFunc
+	sessionEpoch uint64
+	attemptSeq   uint64
+	connecting   bool
+	terminalErr  string // non-empty when revoked or hard fatal
+	lastErr      string
+	lastState    string // running | starting | pc_offline | revoked | error
+	stateChanged chan struct{}
+	pokeCh       chan struct{}
+	lastPokeAt   time.Time
+	closed       bool
+}
+
+func newRelayTunnelManager(cfg relayClientConfig, id *relayIdentity, tr *http.Transport, gen uint64, onStatus func(uint64, func(*statusSnapshot))) *relayTunnelManager {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &relayTunnelManager{
+		cfg:          cfg,
+		id:           id,
+		transport:    tr,
+		gen:          gen,
+		onStatus:     onStatus,
+		ctx:          ctx,
+		cancel:       cancel,
+		lastState:    "starting",
+		stateChanged: make(chan struct{}),
+		pokeCh:       make(chan struct{}, 1),
+	}
+}
+
+func (m *relayTunnelManager) Start() {
+	go m.maintainLoop()
+}
+
+func (m *relayTunnelManager) Close() {
+	m.cancel()
+	m.mu.Lock()
+	m.closed = true
+	sess := m.sess
+	tlsConn := m.tlsConn
+	outerWS := m.outerWS
+	cCancel := m.connCancel
+	m.sess = nil
+	m.tlsConn = nil
+	m.outerWS = nil
+	m.connCancel = nil
+	m.broadcastStateLocked()
+	m.mu.Unlock()
+
+	if cCancel != nil {
+		cCancel()
+	}
+	if sess != nil {
+		_ = sess.Close()
+	}
+	if tlsConn != nil {
+		_ = tlsConn.Close()
+	}
+	if outerWS != nil {
+		_ = outerWS.CloseNow()
+	}
+}
+
+func (m *relayTunnelManager) broadcastStateLocked() {
+	close(m.stateChanged)
+	m.stateChanged = make(chan struct{})
+}
+
+func (m *relayTunnelManager) notifyStatus(fn func(*statusSnapshot)) {
+	if m.onStatus != nil {
+		m.onStatus(m.gen, fn)
+	}
+}
+
+// PokeNetwork probes the current yamux session (2s timeout) and immediately triggers 0-backoff reconnect if stale.
+func (m *relayTunnelManager) PokeNetwork(reason string) {
+	if m.transport != nil {
+		m.transport.CloseIdleConnections()
+	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	// Trailing/available dedup: do not throttle if last poke was >1.5s ago.
+	if reason != "force" && now.Sub(m.lastPokeAt) < 1500*time.Millisecond {
+		m.mu.Unlock()
+		return
+	}
+	m.lastPokeAt = now
+	sess := m.sess
+	m.mu.Unlock()
+
+	if sess != nil && !sess.IsClosed() {
+		done := make(chan time.Duration, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			rtt, err := sess.Ping()
+			if err != nil {
+				errCh <- err
+				return
+			}
+			done <- rtt
+		}()
+		select {
+		case rtt := <-done:
+			m.notifyStatus(func(s *statusSnapshot) {
+				s.RTTMs = int(rtt.Milliseconds())
+			})
+			appendDiagLog("relay", fmt.Sprintf("pokeNetwork(%s): tunnel healthy rtt=%dms", reason, rtt.Milliseconds()))
+			return
+		case err := <-errCh:
+			appendDiagLog("relay", fmt.Sprintf("pokeNetwork(%s): ping failed (%v), forcing fast reconnect", reason, err))
+			m.dropSession(sess)
+		case <-time.After(2 * time.Second):
+			appendDiagLog("relay", fmt.Sprintf("pokeNetwork(%s): ping timeout (>2s), forcing fast reconnect", reason))
+			m.dropSession(sess)
+		}
+	}
+
+	// Signal maintainLoop for immediate 0-backoff reconnect.
+	select {
+	case m.pokeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (m *relayTunnelManager) dropSession(target *yamux.Session) {
+	m.mu.Lock()
+	if m.sess != target || target == nil {
+		m.mu.Unlock()
+		return
+	}
+	tlsConn := m.tlsConn
+	outerWS := m.outerWS
+	cCancel := m.connCancel
+	m.sess = nil
+	m.tlsConn = nil
+	m.outerWS = nil
+	m.connCancel = nil
+	m.mu.Unlock()
+
+	if cCancel != nil {
+		cCancel()
+	}
+	_ = target.Close()
+	if tlsConn != nil {
+		_ = tlsConn.Close()
+	}
+	if outerWS != nil {
+		_ = outerWS.CloseNow()
+	}
+}
+
+// OpenStream returns a multiplexed stream over the active mTLS+yamux session, using single-flight
+// waiting (up to min(ctx deadline, 6s)) with instant wakeup on deterministic failures (revoked / pc_offline / error).
+func (m *relayTunnelManager) OpenStream(ctx context.Context) (net.Conn, error) {
+	waitDeadline := time.Now().Add(6 * time.Second)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(waitDeadline) {
+		waitDeadline = dl
+	}
+
+	pokedOnce := false
+	var waitFromAttempt uint64
+
+	for {
+		m.mu.Lock()
+		if m.closed {
+			m.mu.Unlock()
+			return nil, errors.New("relay tunnel stopped")
+		}
+		if m.sess != nil && !m.sess.IsClosed() {
+			s := m.sess
+			m.mu.Unlock()
+			stream, err := s.OpenStream()
+			if err == nil {
+				return stream, nil
+			}
+			// Session broke mid-open: drop it and wait at most ONE reconnect cycle if time permits.
+			m.dropSession(s)
+			if pokedOnce || time.Now().After(waitDeadline) || ctx.Err() != nil {
+				return nil, err
+			}
+			m.mu.Lock()
+			waitFromAttempt = m.attemptSeq
+			m.mu.Unlock()
+			pokedOnce = true
+			select {
+			case m.pokeCh <- struct{}{}:
+			default:
+			}
+			continue
+		}
+		if m.lastState == "revoked" {
+			errMsg := m.terminalErr
+			if errMsg == "" {
+				errMsg = "此设备已被电脑吊销，请重新配对"
+			}
+			m.mu.Unlock()
+			return nil, errors.New(errMsg)
+		}
+		// If a reconnect attempt has already completed with failure (pc_offline or error), fail fast without spin-looping!
+		if !m.connecting && (m.lastState == "pc_offline" || m.lastState == "error") && (pokedOnce && m.attemptSeq > waitFromAttempt || !pokedOnce) {
+			errMsg := m.lastErr
+			if errMsg == "" {
+				if m.lastState == "pc_offline" {
+					errMsg = "中转已连接，但目标电脑当前离线"
+				} else {
+					errMsg = "中转连接异常"
+				}
+			}
+			m.mu.Unlock()
+			return nil, errors.New(errMsg)
+		}
+		if !pokedOnce {
+			waitFromAttempt = m.attemptSeq
+			pokedOnce = true
+			if !m.connecting {
+				select {
+				case m.pokeCh <- struct{}{}:
+				default:
+				}
+			}
+		}
+		ch := m.stateChanged
+		m.mu.Unlock()
+
+		rem := time.Until(waitDeadline)
+		if rem <= 0 {
+			return nil, errors.New("等待中转加密隧道就绪超时")
+		}
+		timer := time.NewTimer(rem)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+			return nil, errors.New("等待中转加密隧道就绪超时")
+		case <-ch:
+			timer.Stop()
+		}
+	}
+}
+
+func (m *relayTunnelManager) maintainLoop() {
+	backoff := 1 * time.Second
+	for {
+		if m.ctx.Err() != nil {
+			return
+		}
+		m.mu.Lock()
+		m.connecting = true
+		m.mu.Unlock()
+
+		sess, tlsConn, outerWS, connCancel, errCode, err := m.dialMuxSession()
+		if m.ctx.Err() != nil {
+			if connCancel != nil {
+				connCancel()
+			}
+			if sess != nil {
+				_ = sess.Close()
+			}
+			if tlsConn != nil {
+				_ = tlsConn.Close()
+			}
+			if outerWS != nil {
+				_ = outerWS.CloseNow()
+			}
+			return
+		}
+
+		if err != nil {
+			m.mu.Lock()
+			m.connecting = false
+			m.attemptSeq++
+			m.lastErr = err.Error()
+			switch errCode {
+			case "revoked":
+				m.lastState = "revoked"
+				m.terminalErr = err.Error()
+			case "pc_offline":
+				m.lastState = "pc_offline"
+			default:
+				m.lastState = "error"
+			}
+			stateCopy := m.lastState
+			m.broadcastStateLocked()
+			m.mu.Unlock()
+
+			safeErr := redactTsnetText(err.Error())
+			m.notifyStatus(func(s *statusSnapshot) {
+				s.State = stateCopy
+				s.LastError = safeErr
+				s.LastLog = safeErr
+			})
+			appendDiagLog("relay", fmt.Sprintf("connect failed (%s): %v", errCode, err))
+
+			// Stop aggressive retries when revoked; wait for poke or user re-pair.
+			waitDur := backoff
+			if errCode == "revoked" {
+				waitDur = 60 * time.Second
+			} else if errCode == "pc_offline" {
+				if waitDur < 3*time.Second {
+					waitDur = 3 * time.Second
+				}
+				if waitDur > 15*time.Second {
+					waitDur = 15 * time.Second
+				}
+			} else {
+				backoff *= 2
+				if backoff > 20*time.Second {
+					backoff = 20 * time.Second
+				}
+			}
+			select {
+			case <-m.ctx.Done():
+				return
+			case <-m.pokeCh:
+				backoff = 1 * time.Second
+			case <-time.After(waitDur):
+			}
+			continue
+		}
+
+		// Connected! Clear stale HTTP keep-alive conns & broadcast session ready.
+		if m.transport != nil {
+			m.transport.CloseIdleConnections()
+		}
+		m.mu.Lock()
+		m.connecting = false
+		m.attemptSeq++
+		m.sess = sess
+		m.tlsConn = tlsConn
+		m.outerWS = outerWS
+		m.connCancel = connCancel
+		m.sessionEpoch++
+		m.lastState = "running"
+		m.terminalErr = ""
+		m.lastErr = ""
+		m.broadcastStateLocked()
+		m.mu.Unlock()
+
+		rttMs := 0
+		if rtt, perr := sess.Ping(); perr == nil {
+			rttMs = int(rtt.Milliseconds())
+		}
+		m.notifyStatus(func(s *statusSnapshot) {
+			s.State = "running"
+			s.LastError = ""
+			s.RTTMs = rttMs
+			s.LastLog = fmt.Sprintf("E2EE 加密隧道已就绪 (RTT %dms)", rttMs)
+		})
+		appendDiagLog("relay", fmt.Sprintf("mTLS+yamux session established (rtt=%dms)", rttMs))
+		backoff = 1 * time.Second
+
+		// Wait until session closes or manager stops.
+		select {
+		case <-m.ctx.Done():
+			m.dropSession(sess)
+			return
+		case <-sess.CloseChan():
+			m.dropSession(sess)
+			if m.transport != nil {
+				m.transport.CloseIdleConnections()
+			}
+			if m.ctx.Err() != nil {
+				return
+			}
+			m.notifyStatus(func(s *statusSnapshot) {
+				if s.State == "running" {
+					s.State = "starting"
+					s.LastLog = "中转隧道断开，正在自动重连..."
+				}
+			})
+			appendDiagLog("relay", "session closed; reconnecting")
+		}
+	}
+}
+
+func (m *relayTunnelManager) dialMuxSession() (*yamux.Session, *tls.Conn, *websocket.Conn, context.CancelFunc, string, error) {
+	ws, rawConn, connCancel, errCode, err := dialRelayDataSocket(m.ctx, m.cfg.RelayURL, m.cfg.RelayToken, m.cfg.NodeID, "mux", m.cfg.OuterTLS)
+	if err != nil {
+		return nil, nil, nil, nil, errCode, err
+	}
+
+	tlsConn := tls.Client(rawConn, &tls.Config{
+		MinVersion:         tls.VersionTLS13,
+		MaxVersion:         tls.VersionTLS13,
+		InsecureSkipVerify: true,
+		ClientSessionCache: nil,
+		Certificates:       []tls.Certificate{m.id.Cert},
+		NextProtos:         []string{relayALPNMux},
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			return relayVerifyPeerSPKI(cs, relayALPNMux, m.cfg.PCFP)
+		},
+	})
+	hsCtx, hsCancel := context.WithTimeout(m.ctx, 10*time.Second)
+	err = tlsConn.HandshakeContext(hsCtx)
+	hsCancel()
+	if err != nil {
+		connCancel()
+		_ = tlsConn.Close()
+		_ = ws.CloseNow()
+		// Distinguish PC certificate rejection (revoked/unauthorized) from generic network failure.
+		low := strings.ToLower(err.Error())
+		if strings.Contains(low, "bad certificate") || strings.Contains(low, "certificate required") || strings.Contains(low, "access denied") || strings.Contains(low, "handshake failure") {
+			return nil, nil, nil, nil, "revoked", errors.New("此设备未授权或已被电脑吊销，请重新配对")
+		}
+		return nil, nil, nil, nil, "tls_error", err
+	}
+
+	trackedConn := &errTrackConn{Conn: tlsConn}
+	sess, err := yamux.Client(trackedConn, relayDefaultYamuxConfig())
+	if err != nil {
+		connCancel()
+		_ = tlsConn.Close()
+		_ = ws.CloseNow()
+		return nil, nil, nil, nil, "yamux_error", err
+	}
+	// TLS 1.3 client Handshake() returns before reading server's post-client-cert Alert.
+	// Confirm PC accepted our client certificate via immediate yamux Ping (5s timeout),
+	// inspecting the underlying TLS Read error so plain network EOF is NEVER misclassified as revoked.
+	pingDone := make(chan error, 1)
+	go func() {
+		_, perr := sess.Ping()
+		pingDone <- perr
+	}()
+	select {
+	case perr := <-pingDone:
+		if perr != nil {
+			connCancel()
+			_ = sess.Close()
+			_ = tlsConn.Close()
+			_ = ws.CloseNow()
+			underlying := trackedConn.firstReadErr()
+			if isTLSRevokeError(underlying) || isTLSRevokeError(perr) {
+				return nil, nil, nil, nil, "revoked", errors.New("此设备未授权或已被电脑吊销，请重新配对")
+			}
+			if underlying != nil {
+				return nil, nil, nil, nil, "ping_error", underlying
+			}
+			return nil, nil, nil, nil, "ping_error", perr
+		}
+	case <-time.After(5 * time.Second):
+		connCancel()
+		_ = sess.Close()
+		_ = tlsConn.Close()
+		_ = ws.CloseNow()
+		return nil, nil, nil, nil, "ping_timeout", errors.New("等待电脑端确认加密隧道超时")
+	case <-m.ctx.Done():
+		connCancel()
+		_ = sess.Close()
+		_ = tlsConn.Close()
+		_ = ws.CloseNow()
+		return nil, nil, nil, nil, "canceled", m.ctx.Err()
+	}
+	return sess, tlsConn, ws, connCancel, "", nil
+}
+
+// errTrackConn wraps tls.Conn to preserve the real underlying TLS Alert error before yamux collapses it into ErrSessionShutdown.
+type errTrackConn struct {
+	net.Conn
+	readErr atomic.Value // stores errorBox
+}
+
+type errorBox struct {
+	err error
+}
+
+func (c *errTrackConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if err != nil {
+		c.readErr.CompareAndSwap(nil, errorBox{err: err})
+	}
+	return n, err
+}
+
+func (c *errTrackConn) firstReadErr() error {
+	if v := c.readErr.Load(); v != nil {
+		return v.(errorBox).err
+	}
+	return nil
+}
+
+func isTLSRevokeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var alertErr tls.AlertError
+	if errors.As(err, &alertErr) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "bad certificate") ||
+		strings.Contains(low, "certificate required") ||
+		strings.Contains(low, "access denied") ||
+		strings.Contains(low, "handshake failure")
+}
+
+func dialRelayDataSocket(parentCtx context.Context, relayURL, relayToken, nodeID, purpose string, outerTLS *tls.Config) (*websocket.Conn, net.Conn, context.CancelFunc, string, error) {
+	wsURL, urlPath, err := relayBuildConnectURL(relayURL, purpose)
+	if err != nil {
+		return nil, nil, nil, "bad_url", err
+	}
+	hdr := make(http.Header)
+	if err := relaySignEdgeHeaders(hdr, relayToken, http.MethodGet, urlPath, nodeID, "", time.Now()); err != nil {
+		return nil, nil, nil, "sign_err", err
+	}
+	opts := &websocket.DialOptions{
+		HTTPHeader:      hdr,
+		CompressionMode: websocket.CompressionDisabled,
+	}
+	if outerTLS != nil {
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.TLSClientConfig = outerTLS.Clone()
+		opts.HTTPClient = &http.Client{Transport: tr}
+	}
+
+	dialCtx, dialCancel := context.WithTimeout(parentCtx, 10*time.Second)
+	ws, resp, err := websocket.Dial(dialCtx, wsURL, opts)
+	dialCancel()
+	if err != nil {
+		if resp != nil && resp.StatusCode == http.StatusNotFound {
+			return nil, nil, nil, "edge_auth", errors.New("中转服务器拒绝连接（请检查中转地址或访问令牌）")
+		}
+		return nil, nil, nil, "dial_error", err
+	}
+
+	ws.SetReadLimit(relayMaxControlRead)
+	rctx, rcancel := context.WithTimeout(parentCtx, 10*time.Second)
+	_, raw, rerr := ws.Read(rctx)
+	rcancel()
+	if rerr != nil {
+		_ = ws.CloseNow()
+		if websocket.CloseStatus(rerr) == 4004 {
+			return nil, nil, nil, "pc_offline", errors.New("目标电脑当前离线")
+		}
+		return nil, nil, nil, "wait_ready", rerr
+	}
+	var msg relayControlMsg
+	if json.Unmarshal(raw, &msg) != nil {
+		_ = ws.CloseNow()
+		return nil, nil, nil, "bad_ctrl", errors.New("中转协议响应异常")
+	}
+	if msg.Type == "error" {
+		_ = ws.CloseNow()
+		if msg.Code == "pc_offline" || msg.Code == "pc_timeout" {
+			return nil, nil, nil, "pc_offline", errors.New("目标电脑当前离线，请确认电脑已启动 wt-mirror")
+		}
+		if msg.Code == "busy" {
+			return nil, nil, nil, "busy", errors.New("中转服务器当前会话数已满，请稍后重试")
+		}
+		return nil, nil, nil, msg.Code, fmt.Errorf("中转返回错误: %s", msg.Code)
+	}
+	if msg.Type != "ready" {
+		_ = ws.CloseNow()
+		return nil, nil, nil, "bad_ctrl", fmt.Errorf("未收到 ready 帧: %s", msg.Type)
+	}
+
+	ws.SetReadLimit(relayMaxDataRead)
+	// Long-lived session context (NEVER dialCtx!).
+	connCtx, connCancel := context.WithCancel(parentCtx)
+	rawConn := newRelayChunkedConn(websocket.NetConn(connCtx, ws, websocket.MessageBinary), relayWriteChunkSize)
+	return ws, rawConn, connCancel, "", nil
+}
+
+// performRelayPair executes one-time E2EE public-key pairing over ALPN tailterm-pair/1 without holding bridgeMu.
+func performRelayPair(ctx context.Context, stateDir, relayURL, relayToken, nodeID, expectedPCFP, pairCode, devName, devModel, appVer string, outerTLS *tls.Config) (relayPairResp, error) {
+	id, err := loadOrCreateDeviceIdentity(stateDir)
+	if err != nil {
+		return relayPairResp{}, fmt.Errorf("加载设备身份失败: %w", err)
+	}
+	ws, rawConn, connCancel, _, err := dialRelayDataSocket(ctx, relayURL, relayToken, nodeID, "pair", outerTLS)
+	if err != nil {
+		return relayPairResp{}, err
+	}
+	defer func() {
+		connCancel()
+		_ = ws.CloseNow()
+	}()
+
+	tlsConn := tls.Client(rawConn, &tls.Config{
+		MinVersion:         tls.VersionTLS13,
+		MaxVersion:         tls.VersionTLS13,
+		InsecureSkipVerify: true,
+		ClientSessionCache: nil,
+		Certificates:       []tls.Certificate{id.Cert},
+		NextProtos:         []string{relayALPNPair},
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			return relayVerifyPeerSPKI(cs, relayALPNPair, expectedPCFP)
+		},
+	})
+	defer tlsConn.Close()
+
+	_ = tlsConn.SetDeadline(time.Now().Add(12 * time.Second))
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		return relayPairResp{}, fmt.Errorf("安全握手失败: %w", err)
+	}
+	cs := tlsConn.ConnectionState()
+	cb, err := cs.ExportKeyingMaterial(relayPairCBLabel, nil, 32)
+	if err != nil {
+		return relayPairResp{}, fmt.Errorf("导出信道绑定密钥失败: %w", err)
+	}
+	proof, err := relayComputePairProof(pairCode, cb, expectedPCFP, id.SPKIFP)
+	if err != nil {
+		return relayPairResp{}, fmt.Errorf("计算配对证明失败: %w", err)
+	}
+
+	req := relayPairReq{
+		Version:     1,
+		Proof:       proof,
+		DeviceName:  relaySanitizeMeta(devName, 64),
+		DeviceModel: relaySanitizeMeta(devModel, 64),
+		AppVersion:  relaySanitizeMeta(appVer, 32),
+	}
+	if err := relayWriteLenJSON(tlsConn, req, relayMaxPairFrame); err != nil {
+		return relayPairResp{}, fmt.Errorf("发送配对请求失败: %w", err)
+	}
+	var resp relayPairResp
+	if err := relayReadLenJSON(tlsConn, &resp, relayMaxPairFrame); err != nil {
+		return relayPairResp{}, fmt.Errorf("读取配对响应失败: %w", err)
+	}
+	resp.PCName = relaySanitizeMeta(resp.PCName, 64)
+	if !resp.OK {
+		msg := resp.Message
+		if msg == "" {
+			msg = resp.ErrorCode
+		}
+		return resp, fmt.Errorf("配对被电脑拒绝: %s", msg)
+	}
+	return resp, nil
+}

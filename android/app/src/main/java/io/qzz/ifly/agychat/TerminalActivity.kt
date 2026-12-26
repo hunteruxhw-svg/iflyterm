@@ -1,0 +1,308 @@
+package io.qzz.ifly.agychat
+
+import android.annotation.SuppressLint
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.Rect
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.view.View
+import android.view.ViewTreeObserver
+import android.webkit.CookieManager
+import android.webkit.JsResult
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsAnimationCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import io.qzz.ifly.agychat.databinding.ActivityTerminalBinding
+
+/**
+ * In-app raw Windows Terminal WebView powered by the embedded tsnet local proxy
+ * (no external system Tailscale VPN required).
+ */
+class TerminalActivity : AppCompatActivity() {
+    companion object {
+        const val EXTRA_WT_PID = "wt_pid"
+        const val EXTRA_TITLE = "title"
+    }
+
+    private lateinit var binding: ActivityTerminalBinding
+    private var wtPid: Long = 0L
+    private var targetBaseUrl: String = ""
+    private var lastNavBottom = 0
+    private var lastImeBottom = 0
+    private var lastAppliedBottom = 0
+    private var globalLayoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        ThemeHelper.applySystemBars(this)
+        binding = ActivityTerminalBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+
+        setupInsetsAndImeLifting()
+
+        wtPid = intent.getLongExtra(EXTRA_WT_PID, 0L)
+        val title = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "原始终端视图" }
+        binding.tvTermTitle.text = title
+        binding.btnTermBack.setOnClickListener { finish() }
+        binding.btnTermReload.setOnClickListener {
+            AgyChatApp.instance.pokeNetworkAsync()
+            loadTerminalPage()
+        }
+
+        configureWebView()
+        loadTerminalPage()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        AgyChatApp.instance.pokeNetworkAsync()
+        binding.webViewTerminal.onResume()
+    }
+
+    override fun onPause() {
+        binding.webViewTerminal.onPause()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        globalLayoutListener?.let {
+            binding.rootTerminal.viewTreeObserver.removeOnGlobalLayoutListener(it)
+        }
+        try {
+            binding.webViewTerminal.evaluateJavascript(
+                "window.wtMirrorRelease && window.wtMirrorRelease();",
+                null
+            )
+        } catch (_: Throwable) {
+        }
+        binding.webViewTerminal.stopLoading()
+        binding.webViewTerminal.removeAllViews()
+        binding.webViewTerminal.destroy()
+        super.onDestroy()
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun configureWebView() {
+        val wv = binding.webViewTerminal
+        wv.setBackgroundColor(Color.parseColor("#0C0C0C"))
+        wv.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            allowFileAccess = false
+            allowContentAccess = false
+            @Suppress("DEPRECATION")
+            allowFileAccessFromFileURLs = false
+            @Suppress("DEPRECATION")
+            allowUniversalAccessFromFileURLs = false
+            cacheMode = WebSettings.LOAD_DEFAULT
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            setSupportZoom(false)
+            builtInZoomControls = false
+            displayZoomControls = false
+            useWideViewPort = true
+            loadWithOverviewMode = true
+        }
+
+        wv.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                binding.pbTermLoading.progress = newProgress
+                binding.pbTermLoading.visibility = if (newProgress in 1..99) View.VISIBLE else View.GONE
+            }
+
+            override fun onJsConfirm(
+                view: WebView?,
+                url: String?,
+                message: String?,
+                result: JsResult?
+            ): Boolean {
+                if (isFinishing || isDestroyed) {
+                    result?.cancel()
+                    return true
+                }
+                AlertDialog.Builder(this@TerminalActivity)
+                    .setTitle("确认操作")
+                    .setMessage(message.orEmpty())
+                    .setPositiveButton("确定") { _, _ -> result?.confirm() }
+                    .setNegativeButton("取消") { _, _ -> result?.cancel() }
+                    .setOnCancelListener { result?.cancel() }
+                    .show()
+                return true
+            }
+        }
+
+        wv.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val url = request?.url?.toString().orEmpty()
+                if (url.isBlank()) return false
+                val reqU = request?.url ?: return true
+                val scheme = reqU.scheme?.lowercase().orEmpty()
+                if (scheme != "http" && scheme != "https") {
+                    return true
+                }
+                if (targetBaseUrl.isNotBlank()) {
+                    val baseU = runCatching { Uri.parse(targetBaseUrl) }.getOrNull()
+                    if (baseU != null &&
+                        baseU.scheme.equals(reqU.scheme, ignoreCase = true) &&
+                        baseU.host.equals(reqU.host, ignoreCase = true) &&
+                        baseU.port == reqU.port
+                    ) {
+                        return false
+                    }
+                }
+                runCatching {
+                    startActivity(Intent(Intent.ACTION_VIEW, reqU))
+                }
+                return true
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                val app = AgyChatApp.instance
+                val modeLabel = when (app.getConnectionMode()) {
+                    ConnectionMode.RELAY -> "公网 E2EE 中转"
+                    ConnectionMode.TSNET -> "内置 Tailscale"
+                    ConnectionMode.DIRECT -> "直连"
+                }
+                binding.tvTermSubtitle.text = if (wtPid > 0L) {
+                    "PID $wtPid · $modeLabel · 返回即切回对话"
+                } else {
+                    "全部实时终端标签 · $modeLabel"
+                }
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?
+            ) {
+                if (request?.isForMainFrame == true) {
+                    AgyChatApp.instance.pokeNetworkAsync()
+                    val desc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        error?.description?.toString().orEmpty()
+                    } else ""
+                    binding.tvTermSubtitle.text = "连接异常${if (desc.isNotBlank()) "：$desc" else ""}（点右上角刷新重试）"
+                }
+            }
+        }
+    }
+
+    private fun loadTerminalPage() {
+        val app = AgyChatApp.instance
+        val base = app.resolveBaseUrl().trim().trimEnd('/')
+        if (base.isBlank() || !AgyChatApp.isValidHttpOrHttpsUrl(base)) {
+            binding.tvTermSubtitle.text = "隧道尚未就绪或地址无效，请先在首页检查连接设置"
+            Toast.makeText(this, "加密隧道尚未就绪，请稍候或检查连接设置", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val parsed = runCatching { Uri.parse(base) }.getOrNull()
+        if (parsed?.scheme.equals("http", ignoreCase = true) &&
+            !AgyChatApp.isPrivateCleartextHost(parsed?.host.orEmpty())
+        ) {
+            binding.tvTermSubtitle.text = "安全策略禁止通过明文 HTTP 加载公网终端"
+            Toast.makeText(this, "请改用 HTTPS 或公网加密中转连接", Toast.LENGTH_LONG).show()
+            return
+        }
+        targetBaseUrl = base
+        val activePort = app.currentActiveProxyPort()
+        val tok = app.getLocalProxyToken()
+        val isLocalProxy = app.usesLocalTunnel() &&
+            activePort > 0 &&
+            tok.isNotEmpty() &&
+            parsed?.host == "127.0.0.1" &&
+            parsed.port == activePort
+        if (isLocalProxy) {
+            runCatching {
+                val cm = CookieManager.getInstance()
+                cm.setAcceptCookie(true)
+                cm.setCookie(base, "tt_local_token=$tok; Path=/; HttpOnly; SameSite=Strict")
+                cm.flush()
+            }
+        }
+        val url = buildString {
+            append(base)
+            append("/?embed=1")
+            if (wtPid > 0L) {
+                append("&pid=")
+                append(wtPid)
+            }
+        }
+        binding.tvTermSubtitle.text = "正在加载实时终端..."
+        binding.webViewTerminal.loadUrl(url)
+    }
+
+    private fun setupInsetsAndImeLifting() {
+        val baseTop = binding.appBarTerminal.paddingTop
+        ViewCompat.setOnApplyWindowInsetsListener(binding.rootTerminal) { _, insets ->
+            val topBars = insets.getInsets(
+                WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val navBars = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
+            val imeBars = insets.getInsets(WindowInsetsCompat.Type.ime())
+            lastNavBottom = navBars.bottom
+            lastImeBottom = imeBars.bottom
+
+            binding.appBarTerminal.setPadding(
+                binding.appBarTerminal.paddingLeft,
+                baseTop + topBars.top,
+                binding.appBarTerminal.paddingRight,
+                binding.appBarTerminal.paddingBottom
+            )
+            applyBottomPadding(maxOf(navBars.bottom, imeBars.bottom))
+            WindowInsetsCompat.CONSUMED
+        }
+
+        ViewCompat.setWindowInsetsAnimationCallback(
+            binding.rootTerminal,
+            object : WindowInsetsAnimationCompat.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                override fun onProgress(
+                    insets: WindowInsetsCompat,
+                    runningAnimations: MutableList<WindowInsetsAnimationCompat>
+                ): WindowInsetsCompat {
+                    val navBottom = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
+                    val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+                    lastNavBottom = navBottom
+                    lastImeBottom = imeBottom
+                    applyBottomPadding(maxOf(navBottom, imeBottom))
+                    return insets
+                }
+            }
+        )
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            globalLayoutListener = ViewTreeObserver.OnGlobalLayoutListener {
+                val r = Rect()
+                binding.rootTerminal.getWindowVisibleDisplayFrame(r)
+                val screenH = binding.rootTerminal.rootView.height
+                val kbH = screenH - r.bottom
+                val effective = if (kbH > screenH * 0.15f) maxOf(kbH, lastNavBottom) else maxOf(lastNavBottom, lastImeBottom)
+                applyBottomPadding(effective)
+            }
+            binding.rootTerminal.viewTreeObserver.addOnGlobalLayoutListener(globalLayoutListener)
+        }
+        ViewCompat.requestApplyInsets(binding.rootTerminal)
+    }
+
+    private fun applyBottomPadding(bottomPx: Int) {
+        if (bottomPx == lastAppliedBottom) return
+        lastAppliedBottom = bottomPx
+        binding.rootTerminal.setPadding(
+            binding.rootTerminal.paddingLeft,
+            binding.rootTerminal.paddingTop,
+            binding.rootTerminal.paddingRight,
+            bottomPx
+        )
+    }
+}

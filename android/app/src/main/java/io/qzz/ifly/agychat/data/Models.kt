@@ -1,0 +1,323 @@
+package io.qzz.ifly.agychat.data
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+data class AgyTabSummary(
+    val wtPid: Long,
+    val agyPid: Long,
+    val hasAgy: Boolean,
+    val provider: String = "",
+    val title: String,
+    val cwd: String,
+    val conversationId: String,
+    val bindSource: String,
+    val runState: String,
+    val preview: String,
+    val updatedAt: String
+)
+
+data class AgyConversationSummary(
+    val conversationId: String,
+    val provider: String = "",
+    val title: String,
+    val preview: String,
+    val updatedAt: String,
+    val messageCount: Int,
+    val boundPid: Long,
+    val runState: String
+)
+
+data class ConversationsPayload(
+    val tabs: List<AgyTabSummary>,
+    val conversations: List<AgyConversationSummary>
+)
+
+data class AgyChatTool(
+    val name: String,
+    val summary: String,
+    val argsPreview: String,
+    val outputPreview: String,
+    val exitCode: Int?,
+    val status: String
+)
+
+data class AgyChatItem(
+    val seq: Int,
+    val id: String,
+    val role: String, // user | assistant | tool | system
+    val content: String,
+    val thinking: String,
+    val status: String,
+    val createdAt: String,
+    val model: String,
+    val tools: List<AgyChatTool>
+)
+
+data class AgyQuestion(
+    val question: String,
+    val isMultiSelect: Boolean,
+    val options: List<String>
+)
+
+data class AgyPendingQuestion(
+    val seq: Int,
+    val id: String,
+    val questions: List<AgyQuestion>
+)
+
+data class AgyAnswerItem(
+    val selectedIndices: List<Int>,
+    val useOther: Boolean,
+    val otherText: String
+)
+
+data class AgyContextStats(
+    val model: String = "",
+    val inputTokens: Int = 0,
+    val cacheReadTokens: Int = 0,
+    val outputTokens: Int = 0,
+    val contextUsed: Int = 0,
+    val contextLimit: Int = 1_000_000,
+    val contextPercent: Double = 0.0,
+    val cacheHitPercent: Double = 0.0,
+    val userTurns: Int = 0,
+    val compactCount: Int = 0,
+    val totalSteps: Int = 0
+)
+
+data class AgyBgTask(
+    val taskId: String,
+    val description: String,
+    val status: String, // running | done | failed
+    val exitCode: Int?,
+    val duration: String,
+    val logPath: String,
+    val logBytes: Long,
+    val startedAt: String,
+    val updatedAt: String
+)
+
+data class LocalBuildProc(
+    val pid: Long,
+    val name: String,
+    val kind: String
+)
+
+data class MonitorPayload(
+    val conversationId: String,
+    val boundPid: Long,
+    val context: AgyContextStats,
+    val tasks: List<AgyBgTask>,
+    val localBuilds: List<LocalBuildProc>,
+    val rbuildStatus: String,
+    val serverTime: String
+)
+
+data class ChatSnapshot(
+    val type: String, // snapshot | tail | page
+    val conversationId: String,
+    val provider: String = "",
+    val title: String,
+    val boundPid: Long,
+    val runState: String,
+    val lastSeq: Int,
+    val totalCount: Int,
+    val hasMore: Boolean,
+    val items: List<AgyChatItem>,
+    val pendingQuestion: AgyPendingQuestion? = null,
+    val context: AgyContextStats? = null,
+    val runningTasksCount: Int = 0
+)
+
+object AgyJsonParser {
+    fun parseConversations(raw: String): ConversationsPayload {
+        val root = JSONObject(raw)
+        val tabs = mutableListOf<AgyTabSummary>()
+        val tArr = root.optJSONArray("tabs") ?: JSONArray()
+        for (i in 0 until tArr.length()) {
+            val o = tArr.getJSONObject(i)
+            tabs.add(
+                AgyTabSummary(
+                    wtPid = o.optLong("wt_pid", 0),
+                    agyPid = o.optLong("agy_pid", 0),
+                    hasAgy = o.optBoolean("has_agy", false),
+                    provider = o.optString("provider", ""),
+                    title = o.optString("title", ""),
+                    cwd = o.optString("cwd", ""),
+                    conversationId = o.optString("conversation_id", ""),
+                    bindSource = o.optString("bind_source", ""),
+                    runState = o.optString("run_state", "idle"),
+                    preview = o.optString("preview", ""),
+                    updatedAt = o.optString("updated_at", "")
+                )
+            )
+        }
+        val convs = mutableListOf<AgyConversationSummary>()
+        val cArr = root.optJSONArray("conversations") ?: JSONArray()
+        for (i in 0 until cArr.length()) {
+            val o = cArr.getJSONObject(i)
+            convs.add(
+                AgyConversationSummary(
+                    conversationId = o.optString("conversation_id", ""),
+                    provider = o.optString("provider", ""),
+                    title = o.optString("title", ""),
+                    preview = o.optString("preview", ""),
+                    updatedAt = o.optString("updated_at", ""),
+                    messageCount = o.optInt("message_count", 0),
+                    boundPid = o.optLong("bound_pid", 0),
+                    runState = o.optString("run_state", "idle")
+                )
+            )
+        }
+        return ConversationsPayload(tabs, convs)
+    }
+
+    fun parseChatSnapshot(raw: String): ChatSnapshot {
+        val root = JSONObject(raw)
+        val items = mutableListOf<AgyChatItem>()
+        val arr = root.optJSONArray("items") ?: JSONArray()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            val tools = mutableListOf<AgyChatTool>()
+            val toolArr = o.optJSONArray("tools")
+            if (toolArr != null) {
+                for (j in 0 until toolArr.length()) {
+                    val t = toolArr.getJSONObject(j)
+                    tools.add(
+                        AgyChatTool(
+                            name = t.optString("name", ""),
+                            summary = t.optString("summary", ""),
+                            argsPreview = t.optString("args_preview", ""),
+                            outputPreview = t.optString("output_preview", ""),
+                            exitCode = if (t.has("exit_code") && !t.isNull("exit_code")) t.optInt("exit_code") else null,
+                            status = t.optString("status", "done")
+                        )
+                    )
+                }
+            }
+            items.add(
+                AgyChatItem(
+                    seq = o.optInt("seq", 0),
+                    id = o.optString("id", "seq-$i"),
+                    role = o.optString("role", "assistant"),
+                    content = o.optString("content", ""),
+                    thinking = o.optString("thinking", ""),
+                    status = o.optString("status", "done"),
+                    createdAt = o.optString("created_at", ""),
+                    model = o.optString("model", ""),
+                    tools = tools
+                )
+            )
+        }
+        val pendingObj = root.optJSONObject("pending_question")
+        val pendingQuestion = if (pendingObj != null) {
+            val qList = mutableListOf<AgyQuestion>()
+            val qArr = pendingObj.optJSONArray("questions") ?: JSONArray()
+            for (k in 0 until qArr.length()) {
+                val qo = qArr.getJSONObject(k)
+                val opts = mutableListOf<String>()
+                val oArr = qo.optJSONArray("options") ?: JSONArray()
+                for (m in 0 until oArr.length()) {
+                    opts.add(oArr.optString(m, ""))
+                }
+                qList.add(
+                    AgyQuestion(
+                        question = qo.optString("question", ""),
+                        isMultiSelect = qo.optBoolean("is_multi_select", false),
+                        options = opts
+                    )
+                )
+            }
+            if (qList.isNotEmpty()) {
+                AgyPendingQuestion(
+                    seq = pendingObj.optInt("seq", 0),
+                    id = pendingObj.optString("id", ""),
+                    questions = qList
+                )
+            } else null
+        } else null
+
+        val contextObj = root.optJSONObject("context")
+        val contextStats = contextObj?.let { parseContextStats(it) }
+
+        return ChatSnapshot(
+            type = root.optString("type", "snapshot"),
+            conversationId = root.optString("conversation_id", ""),
+            provider = root.optString("provider", ""),
+            title = root.optString("title", ""),
+            boundPid = root.optLong("bound_pid", 0),
+            runState = root.optString("run_state", "idle"),
+            lastSeq = root.optInt("last_seq", 0),
+            totalCount = root.optInt("total_count", items.size),
+            hasMore = root.optBoolean("has_more", false),
+            items = items,
+            pendingQuestion = pendingQuestion,
+            context = contextStats,
+            runningTasksCount = root.optInt("running_tasks_count", 0)
+        )
+    }
+
+    private fun parseContextStats(o: JSONObject): AgyContextStats {
+        return AgyContextStats(
+            model = o.optString("model", ""),
+            inputTokens = o.optInt("input_tokens", 0),
+            cacheReadTokens = o.optInt("cache_read_tokens", 0),
+            outputTokens = o.optInt("output_tokens", 0),
+            contextUsed = o.optInt("context_used", 0),
+            contextLimit = o.optInt("context_limit", 1_000_000),
+            contextPercent = o.optDouble("context_percent", 0.0),
+            cacheHitPercent = o.optDouble("cache_hit_percent", 0.0),
+            userTurns = o.optInt("user_turns", 0),
+            compactCount = o.optInt("compact_count", 0),
+            totalSteps = o.optInt("total_steps", 0)
+        )
+    }
+
+    fun parseMonitorPayload(raw: String): MonitorPayload {
+        val root = JSONObject(raw)
+        val ctx = root.optJSONObject("context")?.let { parseContextStats(it) } ?: AgyContextStats()
+
+        val tasks = mutableListOf<AgyBgTask>()
+        val tArr = root.optJSONArray("tasks") ?: JSONArray()
+        for (i in 0 until tArr.length()) {
+            val o = tArr.getJSONObject(i)
+            tasks.add(
+                AgyBgTask(
+                    taskId = o.optString("task_id", ""),
+                    description = o.optString("description", ""),
+                    status = o.optString("status", "done"),
+                    exitCode = if (o.has("exit_code") && !o.isNull("exit_code")) o.optInt("exit_code") else null,
+                    duration = o.optString("duration", ""),
+                    logPath = o.optString("log_path", ""),
+                    logBytes = o.optLong("log_bytes", 0L),
+                    startedAt = o.optString("started_at", ""),
+                    updatedAt = o.optString("updated_at", "")
+                )
+            )
+        }
+
+        val builds = mutableListOf<LocalBuildProc>()
+        val bArr = root.optJSONArray("local_builds") ?: JSONArray()
+        for (i in 0 until bArr.length()) {
+            val o = bArr.getJSONObject(i)
+            builds.add(
+                LocalBuildProc(
+                    pid = o.optLong("pid", 0L),
+                    name = o.optString("name", ""),
+                    kind = o.optString("kind", "")
+                )
+            )
+        }
+
+        return MonitorPayload(
+            conversationId = root.optString("conversation_id", ""),
+            boundPid = root.optLong("bound_pid", 0L),
+            context = ctx,
+            tasks = tasks,
+            localBuilds = builds,
+            rbuildStatus = root.optString("rbuild_status", ""),
+            serverTime = root.optString("server_time", "")
+        )
+    }
+}

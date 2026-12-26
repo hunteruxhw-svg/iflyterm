@@ -1,0 +1,185 @@
+﻿<#
+.SYNOPSIS
+    wt-mirror Windows 一键无痕卸载脚本。
+.DESCRIPTION
+    干净回滚 install.ps1 所做的全部改动，不破坏用户的终端主题/快捷键或其它 CLI Hook：
+    1. 停止并删除计划任务 wt-mirror-web
+    2. 撤回 tailscale serve 端口映射
+    3. 精准还原 Windows Terminal settings.json 默认 Profile 的原始 commandline
+    4. 移除 hooks.json 中本工具注入的 agy-wt-bridge.ps1 Hook 条目
+    5. 从用户 PATH 移除安装目录并清理程序文件（可选 -PurgeState 一并清理 ~/.wt-mirror）
+.EXAMPLE
+    .\scripts\uninstall.ps1
+    .\scripts\uninstall.ps1 -PurgeState
+    .\scripts\uninstall.ps1 -DryRun
+#>
+[CmdletBinding()]
+param(
+    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'TailTerm'),
+    [int]$Port = 0,
+    [switch]$PurgeState,
+    [switch]$DryRun
+)
+
+$ErrorActionPreference = 'Stop'
+$taskNames = @('TailTerm-Web', 'wt-mirror-web')
+$manifestPath = Join-Path $InstallDir 'install-manifest.json'
+$manifest = $null
+if (Test-Path $manifestPath) {
+    try { $manifest = (Get-Content $manifestPath -Raw -Encoding UTF8) | ConvertFrom-Json } catch {}
+}
+if ($Port -le 0) {
+    $Port = if ($manifest -and $manifest.port) { [int]$manifest.port } else { 7681 }
+}
+
+function Write-Step([string]$msg) { Write-Host "`n==> $msg" -ForegroundColor Cyan }
+function Write-Ok([string]$msg)   { Write-Host "  [OK] $msg" -ForegroundColor Green }
+function Write-Warn([string]$msg) { Write-Host "  [WARN] $msg" -ForegroundColor Yellow }
+
+Write-Host "TailTerm Windows 一键卸载程序" -ForegroundColor White
+if ($DryRun) { Write-Warn "当前处于 -DryRun 演练模式，不会执行实际删除。" }
+
+# 1. Stop & unregister Scheduled Task
+Write-Step "1/5 停止并移除计划任务"
+foreach ($tn in $taskNames) {
+    $existingTask = Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue
+    if ($existingTask) {
+        if (-not $DryRun) {
+            Stop-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue
+            Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue
+        }
+        Write-Ok "已移除计划任务 $tn"
+    }
+}
+if (-not $DryRun) {
+    $webProcs = Get-CimInstance Win32_Process -Filter "Name='tailterm.exe' OR Name='wt-mirror.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -match '\sweb(\s|$)' }
+    foreach ($p in $webProcs) {
+        Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# 2. Remove tailscale serve entry (both --http and --https)
+Write-Step "2/5 撤回 Tailscale Serve 端口 :$Port"
+if (Get-Command tailscale -ErrorAction SilentlyContinue) {
+    if (-not $DryRun) {
+        & tailscale serve --http=$Port off 2>$null | Out-Null
+        & tailscale serve --https=$Port off 2>$null | Out-Null
+    }
+    Write-Ok "已撤回 tailscale serve :$Port (http/https)"
+} else {
+    Write-Ok "未检测到 Tailscale，跳过"
+}
+
+# 3. Restore Windows Terminal settings.json
+Write-Step "3/5 还原 Windows Terminal 配置"
+$wtSettings = if ($manifest -and $manifest.wt_settings -and (Test-Path $manifest.wt_settings)) {
+    [string]$manifest.wt_settings
+} else {
+    @(
+        (Join-Path $env:LOCALAPPDATA 'Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json'),
+        (Join-Path $env:LOCALAPPDATA 'Packages\Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe\LocalState\settings.json'),
+        (Join-Path $env:LOCALAPPDATA 'Microsoft\Windows Terminal\settings.json')
+    ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+}
+
+if ($wtSettings) {
+    try {
+        $rawJson = Get-Content $wtSettings -Raw -Encoding UTF8
+        $cleanJson = [regex]::Replace($rawJson, '(?m)^\s*//.*$', '')
+        $cfg = $cleanJson | ConvertFrom-Json
+        $changed = $false
+        foreach ($prof in $cfg.profiles.list) {
+            if ($prof.PSObject.Properties['commandline'] -and ([string]$prof.commandline -match '(tailterm|wt-mirror)\.exe"?\s+run\s+--\s*(.+)$')) {
+                $inner = $Matches[2].Trim()
+                if ($manifest -and $manifest.wt_profile_guid -eq $prof.guid) {
+                    if ($manifest.wt_had_cmdline) {
+                        $prof.commandline = [string]$manifest.wt_orig_cmdline
+                    } else {
+                        $prof.PSObject.Properties.Remove('commandline')
+                    }
+                } else {
+                    $prof.commandline = $inner
+                }
+                $changed = $true
+            }
+        }
+        if ($changed) {
+            if (-not $DryRun) {
+                $bakPath = "$wtSettings.before-uninstall.$(Get-Date -Format 'yyyyMMddHHmmss')"
+                Copy-Item $wtSettings $bakPath -Force
+                ($cfg | ConvertTo-Json -Depth 20) | Set-Content -Path $wtSettings -Encoding UTF8
+            }
+            Write-Ok "已精准还原 $wtSettings 中的默认 Shell 命令"
+        } else {
+            Write-Ok "Windows Terminal 配置中未包含 wt-mirror 包装，无需修改"
+        }
+    } catch {
+        Write-Warn "还原 settings.json 失败：$($_.Exception.Message)"
+    }
+}
+
+# 4. Remove injected Antigravity hook entries
+Write-Step "4/5 清理 Antigravity Hook 条目"
+$hooksJson = if ($manifest -and $manifest.hooks_json) { [string]$manifest.hooks_json } else { Join-Path $env:USERPROFILE '.gemini\antigravity-cli\hooks.json' }
+if (Test-Path $hooksJson) {
+    try {
+        $hooksObj = (Get-Content $hooksJson -Raw -Encoding UTF8) | ConvertFrom-Json
+        $hookChanged = $false
+        if ($hooksObj.PSObject.Properties['hooks']) {
+            foreach ($prop in @($hooksObj.hooks.PSObject.Properties)) {
+                $kept = @($prop.Value | Where-Object {
+                    -not ($_.hooks | Where-Object { $_.command -match 'agy-wt-bridge\.ps1' })
+                })
+                if ($kept.Count -ne @($prop.Value).Count) {
+                    $hooksObj.hooks.($prop.Name) = $kept
+                    $hookChanged = $true
+                }
+            }
+        }
+        if ($hookChanged) {
+            if (-not $DryRun) {
+                ($hooksObj | ConvertTo-Json -Depth 15) | Set-Content -Path $hooksJson -Encoding UTF8
+            }
+            Write-Ok "已从 $hooksJson 移除 wt-mirror Hook（保留了其它已有 Hook）"
+        } else {
+            Write-Ok "未在 hooks.json 中发现残留条目"
+        }
+    } catch {
+        Write-Warn "清理 hooks.json 失败：$($_.Exception.Message)"
+    }
+}
+
+# 5. Clean PATH & install directory
+Write-Step "5/5 清理 PATH 与安装目录"
+if (-not $DryRun) {
+    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $keptPath = @($userPath -split ';' | Where-Object { $_ -ne '' -and ($_.TrimEnd('\') -ine $InstallDir.TrimEnd('\')) })
+    [Environment]::SetEnvironmentVariable('Path', ($keptPath -join ';'), 'User')
+    [Environment]::SetEnvironmentVariable('WT_MIRROR_DEFAULT_CWD', $null, 'User')
+
+    if (Test-Path $InstallDir) {
+        try {
+            Remove-Item $InstallDir -Recurse -Force -ErrorAction Stop
+            Write-Ok "已删除安装目录 $InstallDir"
+        } catch {
+            Write-Warn "部分文件正被活跃终端占用，请关闭所有旧终端标签后手动删除 $InstallDir"
+        }
+    }
+    if ($PurgeState) {
+        $stateDirs = @(
+            (Join-Path $env:LOCALAPPDATA 'wt-mirror'),
+            (Join-Path $env:USERPROFILE '.wt-mirror')
+        )
+        foreach ($sd in $stateDirs) {
+            if (Test-Path $sd) {
+                Remove-Item $sd -Recurse -Force -ErrorAction SilentlyContinue
+                Write-Ok "已清理状态目录 $sd"
+            }
+        }
+    }
+} else {
+    Write-Ok "[DryRun] 将清理 PATH 与 $InstallDir"
+}
+
+Write-Host "`n卸载完成！" -ForegroundColor Green

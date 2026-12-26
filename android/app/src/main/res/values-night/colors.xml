@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Dark Theme Palette -->
+    <color name="bg_root">#0E1117</color>
+    <color name="bg_surface">#161B22</color>
+    <color name="bg_card">#1C2330</color>
+    <color name="bg_card_tool">#151D2A</color>
+    <color name="bg_user_bubble">#263B59</color>
+    <color name="border_user_bubble">#344F75</color>
+    <color name="text_user_bubble">#F1F5F9</color>
+    <color name="bg_input">#1F2736</color>
+    <color name="border_subtle">#2A3446</color>
+
+    <color name="bg_badge">#1E293B</color>
+    <color name="bg_option_selected">#1E3A5F</color>
+    <color name="bg_queue">#182030</color>
+    <color name="border_queue">#2C3A52</color>
+    <color name="bg_thinking">#121822</color>
+    <color name="border_thinking">#243044</color>
+    <color name="bg_code_block">#0B1018</color>
+    <color name="bg_code_header">#121926</color>
+    <color name="text_code_block">#E2E8F0</color>
+    <color name="bg_code_inline">#55334155</color>
+    <color name="text_highlight">#773B82F6</color>
+
+    <color name="text_primary">#F0F4F8</color>
+    <color name="text_secondary">#94A3B8</color>
+    <color name="text_muted">#64748B</color>
+    <color name="icon_primary">#E8EEF5</color>
+    <color name="icon_secondary">#94A3B8</color>
+
+    <color name="accent_blue">#3B82F6</color>
+    <color name="bg_send_active">#E2E8F0</color>
+    <color name="icon_send_active">#0F172A</color>
+    <color name="bg_send_disabled">#273142</color>
+    <color name="icon_send_disabled">#64748B</color>
+    <color name="icon_stop">#F0F4F8</color>
+    <color name="status_green">#22C55E</color>
+    <color name="status_amber">#F59E0B</color>
+    <color name="status_red">#EF4444</color>
+</resources>

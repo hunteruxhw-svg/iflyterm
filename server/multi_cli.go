@@ -1,0 +1,1565 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+const (
+	providerAgy    = "agy"
+	providerClaude = "claude"
+	providerCodex  = "codex"
+	providerPi     = "pi"
+)
+
+type discoveredSession struct {
+	ConvID   string
+	Provider string
+	Path     string
+	Cwd      string
+	Info     os.FileInfo
+}
+
+var (
+	sessionPathMu      sync.RWMutex
+	sessionPathIndex   = make(map[string]string) // convID -> abs file path
+	sessionCwdIndex    = make(map[string]string) // convID -> cwd (if known)
+	discoverCacheMu    sync.Mutex
+	discoverCacheItems []discoveredSession
+	discoverCacheAt    time.Time
+
+	ntdllDLL                    = windows.NewLazySystemDLL("ntdll.dll")
+	procNtQueryInformationProc  = ntdllDLL.NewProc("NtQueryInformationProcess")
+)
+
+const processCommandLineInformation = 60
+
+// queryProcessCommandLineNative reads a process's command line via ntdll!NtQueryInformationProcess
+// in <0.5ms with zero child processes (replacing slow pwsh.exe + Get-CimInstance calls).
+func queryProcessCommandLineNative(pid uint32) string {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return ""
+	}
+	defer windows.CloseHandle(h)
+
+	bufSize := uint32(4096)
+	for attempt := 0; attempt < 2; attempt++ {
+		buf := make([]byte, bufSize)
+		var retLen uint32
+		r0, _, _ := procNtQueryInformationProc.Call(
+			uintptr(h),
+			uintptr(processCommandLineInformation),
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(len(buf)),
+			uintptr(unsafe.Pointer(&retLen)),
+		)
+		if r0 == 0 {
+			if len(buf) < int(unsafe.Sizeof(windows.NTUnicodeString{})) {
+				return ""
+			}
+			us := (*windows.NTUnicodeString)(unsafe.Pointer(&buf[0]))
+			if us.Buffer == nil || us.Length == 0 {
+				return ""
+			}
+			return us.String()
+		}
+		// STATUS_INFO_LENGTH_MISMATCH (0xC0000004) or STATUS_BUFFER_TOO_SMALL (0xC0000023)
+		if (r0 == 0xC0000004 || r0 == 0xC0000023) && retLen > bufSize && retLen <= 256*1024 {
+			bufSize = retLen
+			continue
+		}
+		return ""
+	}
+	return ""
+}
+
+func splitConvID(convID string) (provider, rawID string) {
+	s := strings.TrimSpace(convID)
+	for _, p := range []string{providerClaude, providerCodex, providerPi} {
+		prefix := p + ":"
+		if strings.HasPrefix(s, prefix) {
+			return p, strings.TrimPrefix(s, prefix)
+		}
+	}
+	return providerAgy, s
+}
+
+func isValidMultiConvID(id string) bool {
+	if id == "" || len(id) > 120 {
+		return false
+	}
+	_, raw := splitConvID(id)
+	if len(raw) < 6 || len(raw) > 96 {
+		return false
+	}
+	for _, c := range raw {
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func registerSessionPath(convID, absPath, cwd string) {
+	sessionPathMu.Lock()
+	sessionPathIndex[convID] = absPath
+	if cwd != "" {
+		sessionCwdIndex[convID] = cwd
+	}
+	sessionPathMu.Unlock()
+}
+
+func resolveSessionPath(convID string) (provider, absPath string) {
+	provider, rawID := splitConvID(convID)
+	if provider == providerAgy {
+		return providerAgy, agyTranscriptPath(rawID)
+	}
+	sessionPathMu.RLock()
+	p := sessionPathIndex[convID]
+	sessionPathMu.RUnlock()
+	if p != "" {
+		if _, err := os.Stat(p); err == nil {
+			return provider, p
+		}
+	}
+	// Rescan that provider's directory if cache miss.
+	for _, ds := range discoverProviderSessions(provider, 80) {
+		if ds.ConvID == convID {
+			return provider, ds.Path
+		}
+	}
+	return provider, ""
+}
+
+func homeDirSafe() string {
+	h, _ := os.UserHomeDir()
+	return h
+}
+
+func claudeProjectsDir() string {
+	if d := strings.TrimSpace(os.Getenv("CLAUDE_PROJECTS_DIR")); d != "" {
+		return d
+	}
+	return filepath.Join(homeDirSafe(), ".claude", "projects")
+}
+
+func codexSessionsDir() string {
+	if d := strings.TrimSpace(os.Getenv("CODEX_SESSIONS_DIR")); d != "" {
+		return d
+	}
+	return filepath.Join(homeDirSafe(), ".codex", "sessions")
+}
+
+func piSessionsDir() string {
+	if d := strings.TrimSpace(os.Getenv("PI_SESSIONS_DIR")); d != "" {
+		return d
+	}
+	return filepath.Join(homeDirSafe(), ".pi", "agent", "sessions")
+}
+
+var uuidInNameRe = regexp.MustCompile(`([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})`)
+
+func discoverProviderSessions(provider string, limit int) []discoveredSession {
+	var out []discoveredSession
+	switch provider {
+	case providerAgy:
+		if entries, err := os.ReadDir(agyBrainDir()); err == nil {
+			for _, e := range entries {
+				if !e.IsDir() || !isValidMultiConvID(e.Name()) {
+					continue
+				}
+				tp := agyTranscriptPath(e.Name())
+				if fi, err := os.Stat(tp); err == nil {
+					out = append(out, discoveredSession{
+						ConvID:   e.Name(),
+						Provider: providerAgy,
+						Path:     tp,
+						Info:     fi,
+					})
+				}
+			}
+		}
+
+	case providerClaude:
+		root := claudeProjectsDir()
+		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() {
+				if strings.EqualFold(d.Name(), "subagents") {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !strings.HasSuffix(strings.ToLower(d.Name()), ".jsonl") {
+				return nil
+			}
+			base := strings.TrimSuffix(d.Name(), filepath.Ext(d.Name()))
+			if !isValidMultiConvID(providerClaude + ":" + base) {
+				return nil
+			}
+			fi, err := d.Info()
+			if err != nil || fi.Size() == 0 {
+				return nil
+			}
+			cid := providerClaude + ":" + base
+			registerSessionPath(cid, p, "")
+			out = append(out, discoveredSession{
+				ConvID:   cid,
+				Provider: providerClaude,
+				Path:     p,
+				Info:     fi,
+			})
+			return nil
+		})
+
+	case providerCodex:
+		root := codexSessionsDir()
+		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			if !strings.HasSuffix(strings.ToLower(d.Name()), ".jsonl") {
+				return nil
+			}
+			m := uuidInNameRe.FindStringSubmatch(d.Name())
+			if len(m) < 2 {
+				return nil
+			}
+			fi, err := d.Info()
+			if err != nil || fi.Size() == 0 {
+				return nil
+			}
+			cid := providerCodex + ":" + m[1]
+			registerSessionPath(cid, p, "")
+			out = append(out, discoveredSession{
+				ConvID:   cid,
+				Provider: providerCodex,
+				Path:     p,
+				Info:     fi,
+			})
+			return nil
+		})
+
+	case providerPi:
+		root := piSessionsDir()
+		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			if !strings.HasSuffix(strings.ToLower(d.Name()), ".jsonl") {
+				return nil
+			}
+			m := uuidInNameRe.FindStringSubmatch(d.Name())
+			if len(m) < 2 {
+				return nil
+			}
+			fi, err := d.Info()
+			if err != nil || fi.Size() == 0 {
+				return nil
+			}
+			cid := providerPi + ":" + m[1]
+			registerSessionPath(cid, p, "")
+			out = append(out, discoveredSession{
+				ConvID:   cid,
+				Provider: providerPi,
+				Path:     p,
+				Info:     fi,
+			})
+			return nil
+		})
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Info.ModTime().After(out[j].Info.ModTime())
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
+func discoverAllSessions(maxTotal int) []discoveredSession {
+	discoverCacheMu.Lock()
+	if len(discoverCacheItems) > 0 && time.Since(discoverCacheAt) < 4*time.Second {
+		cached := discoverCacheItems
+		discoverCacheMu.Unlock()
+		if maxTotal > 0 && len(cached) > maxTotal {
+			out := make([]discoveredSession, maxTotal)
+			copy(out, cached[:maxTotal])
+			return out
+		}
+		out := make([]discoveredSession, len(cached))
+		copy(out, cached)
+		return out
+	}
+	discoverCacheMu.Unlock()
+
+	sessionPathMu.Lock()
+	if len(sessionPathIndex) > 1000 {
+		sessionPathIndex = make(map[string]string)
+		sessionCwdIndex = make(map[string]string)
+	}
+	sessionPathMu.Unlock()
+
+	var all []discoveredSession
+	all = append(all, discoverProviderSessions(providerAgy, 30)...)
+	all = append(all, discoverProviderSessions(providerClaude, 20)...)
+	all = append(all, discoverProviderSessions(providerCodex, 15)...)
+	all = append(all, discoverProviderSessions(providerPi, 15)...)
+	sort.Slice(all, func(i, j int) bool {
+		return all[i].Info.ModTime().After(all[j].Info.ModTime())
+	})
+
+	discoverCacheMu.Lock()
+	discoverCacheItems = all
+	discoverCacheAt = time.Now()
+	discoverCacheMu.Unlock()
+
+	if maxTotal > 0 && len(all) > maxTotal {
+		out := make([]discoveredSession, maxTotal)
+		copy(out, all[:maxTotal])
+		return out
+	}
+	out := make([]discoveredSession, len(all))
+	copy(out, all)
+	return out
+}
+
+// detectedAgentProc describes an active AI CLI process found inside a live wt-mirror tab.
+type detectedAgentProc struct {
+	PID      uint32
+	Provider string
+	CmdLine  string
+}
+
+func classifyAgentFromCmd(procName, cmdLine string) string {
+	lowerName := strings.ToLower(procName)
+	lowerCmd := strings.ToLower(cmdLine)
+	if lowerName == "agy.exe" {
+		return providerAgy
+	}
+	if lowerName == "claude.exe" {
+		return providerClaude
+	}
+	if lowerName == "codex.exe" {
+		return providerCodex
+	}
+	// Node / Bun / PowerShell wrapper scripts for Claude Code, Codex, and pi.
+	if strings.Contains(lowerCmd, "claude-code") ||
+		strings.Contains(lowerCmd, "claude.ps1") ||
+		strings.Contains(lowerCmd, `\claude\`) ||
+		strings.Contains(lowerCmd, "/claude/") ||
+		strings.Contains(lowerCmd, "claude/cli") {
+		return providerClaude
+	}
+	if strings.Contains(lowerCmd, "@openai/codex") ||
+		strings.Contains(lowerCmd, `\codex\`) ||
+		strings.Contains(lowerCmd, "codex.ps1") ||
+		strings.Contains(lowerCmd, "codex.js") {
+		return providerCodex
+	}
+	if strings.Contains(lowerCmd, `\.pi\agent`) ||
+		strings.Contains(lowerCmd, "pi-coding-agent") ||
+		strings.Contains(lowerCmd, `\pi.ps1`) ||
+		strings.Contains(lowerCmd, `\pi.js`) ||
+		strings.Contains(lowerCmd, "/pi-coding-agent") {
+		return providerPi
+	}
+	return ""
+}
+
+// mapAgentPIDsToWT detects agy / claude / codex / pi child processes under live wt-mirror tabs.
+func (m *agyManager) mapAgentPIDsToWT(liveSessions []liveSession) map[uint32]detectedAgentProc {
+	procs := snapshotProcesses()
+	wtSet := make(map[uint32]bool, len(liveSessions))
+	for _, s := range liveSessions {
+		wtSet[s.Info.PID] = true
+	}
+
+	type cand struct {
+		wtPID uint32
+		proc  procEntry
+	}
+	var cands []cand
+	var needCmdPIDs []uint32
+
+	for _, p := range procs {
+		switch p.Name {
+		case "agy.exe", "claude.exe", "codex.exe", "node.exe", "bun.exe":
+		default:
+			continue
+		}
+		cur := p.PPID
+		for i := 0; i < 12 && cur != 0; i++ {
+			if wtSet[cur] {
+				cands = append(cands, cand{wtPID: cur, proc: p})
+				needCmdPIDs = append(needCmdPIDs, p.PID)
+				break
+			}
+			parent, ok := procs[cur]
+			if !ok || parent.PPID == cur {
+				break
+			}
+			cur = parent.PPID
+		}
+	}
+
+	cmdMap := m.getProcCmdLinesCached(needCmdPIDs)
+	res := make(map[uint32]detectedAgentProc)
+	for _, c := range cands {
+		cl := cmdMap[c.proc.PID]
+		prov := classifyAgentFromCmd(c.proc.Name, cl)
+		if prov == "" {
+			continue
+		}
+		// Prefer direct binary over generic wrapper if multiple match.
+		if prev, exists := res[c.wtPID]; !exists || prev.Provider == "" || c.proc.Name == "agy.exe" {
+			res[c.wtPID] = detectedAgentProc{
+				PID:      c.proc.PID,
+				Provider: prov,
+				CmdLine:  cl,
+			}
+		}
+	}
+	return res
+}
+
+func (m *agyManager) getProcCmdLinesCached(pids []uint32) map[uint32]string {
+	if len(pids) == 0 {
+		return nil
+	}
+	result := make(map[uint32]string, len(pids))
+	var missing []uint32
+
+	m.mu.RLock()
+	expired := time.Since(m.cmdCacheAt) >= 30*time.Second
+	if !expired {
+		for _, pid := range pids {
+			if cl, ok := m.cmdCache[pid]; ok {
+				result[pid] = cl
+			} else {
+				missing = append(missing, pid)
+			}
+		}
+	} else {
+		missing = append(missing, pids...)
+	}
+	m.mu.RUnlock()
+
+	if len(missing) == 0 {
+		return result
+	}
+
+	queried := make(map[uint32]string, len(missing))
+	for _, pid := range missing {
+		// Always store entry (including empty string for exited/inaccessible PIDs) to avoid hot re-queries.
+		queried[pid] = queryProcessCommandLineNative(pid)
+		result[pid] = queried[pid]
+	}
+
+	m.mu.Lock()
+	if expired || len(m.cmdCache) > 256 {
+		m.cmdCache = make(map[uint32]string, len(queried))
+		m.cmdCacheAt = time.Now()
+	}
+	for pid, cl := range queried {
+		m.cmdCache[pid] = cl
+	}
+	m.mu.Unlock()
+	return result
+}
+
+var sessionFlagRe = regexp.MustCompile(`(?:--conversation|--resume|--session|-r)(?:=|\s+)([^\s"']+)`)
+
+func extractProviderConvIDFromCmdLine(provider, cmdLine string) string {
+	m := sessionFlagRe.FindStringSubmatch(cmdLine)
+	if len(m) < 2 {
+		return ""
+	}
+	val := strings.Trim(m[1], "\"'")
+	if um := uuidInNameRe.FindStringSubmatch(val); len(um) >= 2 {
+		if provider == providerAgy {
+			return um[1]
+		}
+		return provider + ":" + um[1]
+	}
+	if provider == providerAgy && isValidMultiConvID(val) {
+		return val
+	}
+	return ""
+}
+
+// ============================================================================
+// Unified Transcript & Telemetry Dispatchers
+// ============================================================================
+
+func parseTranscriptByConvID(convID string, limit int) ([]AgyChatItem, string, int, error) {
+	prov, path := resolveSessionPath(convID)
+	if path == "" {
+		return nil, "idle", 0, os.ErrNotExist
+	}
+	switch prov {
+	case providerClaude:
+		items, rs, lastSeq, _, err := parseClaudeJSONL(path, limit)
+		return items, rs, lastSeq, err
+	case providerCodex:
+		items, rs, lastSeq, _, err := parseCodexJSONL(path, limit)
+		return items, rs, lastSeq, err
+	case providerPi:
+		items, rs, lastSeq, _, err := parsePiJSONL(path, limit)
+		return items, rs, lastSeq, err
+	default:
+		return parseAgyTranscript(convID, limit)
+	}
+}
+
+func parseTelemetryByConvID(convID string) (AgyContextStats, []AgyBgTask) {
+	prov, path := resolveSessionPath(convID)
+	if path == "" {
+		return AgyContextStats{}, []AgyBgTask{}
+	}
+	switch prov {
+	case providerClaude:
+		_, _, _, stats, _ := parseClaudeJSONL(path, 0)
+		return stats, []AgyBgTask{}
+	case providerCodex:
+		_, _, _, stats, _ := parseCodexJSONL(path, 0)
+		return stats, []AgyBgTask{}
+	case providerPi:
+		_, _, _, stats, _ := parsePiJSONL(path, 0)
+		return stats, []AgyBgTask{}
+	default:
+		return parseTelemetryFromTranscript(convID, path)
+	}
+}
+
+func summarizeGenericToolInput(name string, input map[string]any) (summary, preview string) {
+	if len(input) == 0 {
+		return "", ""
+	}
+	for _, key := range []string{"description", "command", "file_path", "path", "pattern", "query", "url"} {
+		if v, ok := input[key]; ok {
+			s := strings.TrimSpace(fmt.Sprintf("%v", v))
+			if s != "" && s != "<nil>" {
+				if key == "file_path" || key == "path" {
+					s = filepath.Base(s)
+				}
+				summary = truncateRunes(s, 90)
+				break
+			}
+		}
+	}
+	var parts []string
+	for k, v := range input {
+		s := strings.TrimSpace(fmt.Sprintf("%v", v))
+		if s == "" || s == "<nil>" {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s: %s", k, truncateRunes(s, 180)))
+	}
+	sort.Strings(parts)
+	preview = truncateRunes(strings.Join(parts, "\n"), 600)
+	return summary, preview
+}
+
+// ============================================================================
+// Claude Code JSONL Parser (~/.claude/projects/<slug>/<uuid>.jsonl)
+// ============================================================================
+
+func parseClaudeJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyContextStats, error) {
+	var stats AgyContextStats
+	stats.ContextLimit = 200_000
+
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, "idle", 0, stats, err
+	}
+	defer f.Close()
+
+	var items []AgyChatItem
+	toolCardByUseID := make(map[string]struct{ itemIdx, toolIdx int })
+	runState := "idle"
+	seq := 0
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 64*1024), 12*1024*1024)
+
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var rec struct {
+			Type        string `json:"type"`
+			IsSidechain bool   `json:"isSidechain"`
+			Timestamp   string `json:"timestamp"`
+			Message     *struct {
+				Role    string          `json:"role"`
+				Model   string          `json:"model"`
+				Content json.RawMessage `json:"content"`
+				Usage   *struct {
+					InputTokens              int `json:"input_tokens"`
+					CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+					CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+					OutputTokens             int `json:"output_tokens"`
+				} `json:"usage"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(line, &rec) != nil || rec.IsSidechain || rec.Message == nil {
+			continue
+		}
+		seq++
+		stats.TotalSteps++
+
+		switch rec.Type {
+		case "user":
+			rawContent := bytes.TrimSpace(rec.Message.Content)
+			if len(rawContent) == 0 {
+				continue
+			}
+			if rawContent[0] == '"' {
+				var text string
+				if json.Unmarshal(rawContent, &text) == nil {
+					text = strings.TrimSpace(text)
+					if text != "" && !strings.HasPrefix(text, "<local-command") && !strings.HasPrefix(text, "<command-name>") {
+						items = append(items, AgyChatItem{
+							Seq:       seq,
+							ID:        fmt.Sprintf("cl-%d", seq),
+							Role:      "user",
+							Content:   text,
+							Status:    "done",
+							CreatedAt: rec.Timestamp,
+						})
+						stats.UserTurns++
+						runState = "running"
+					}
+				}
+			} else if rawContent[0] == '[' {
+				var blocks []struct {
+					Type      string          `json:"type"`
+					Text      string          `json:"text"`
+					ToolUseID string          `json:"tool_use_id"`
+					Content   json.RawMessage `json:"content"`
+					IsError   bool            `json:"is_error"`
+				}
+				if json.Unmarshal(rawContent, &blocks) == nil {
+					var userTexts []string
+					for _, b := range blocks {
+						if b.Type == "tool_result" {
+							outText := extractFlexContentText(b.Content)
+							if loc, ok := toolCardByUseID[b.ToolUseID]; ok && loc.itemIdx < len(items) {
+								card := &items[loc.itemIdx]
+								if loc.toolIdx < len(card.Tools) {
+									card.Tools[loc.toolIdx].OutputPreview = truncateRunes(outText, 1800)
+									if b.IsError {
+										card.Tools[loc.toolIdx].Status = "error"
+									} else {
+										card.Tools[loc.toolIdx].Status = "done"
+									}
+									recomputeToolCardStatus(card)
+								}
+							}
+							runState = "running"
+						} else if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
+							userTexts = append(userTexts, strings.TrimSpace(b.Text))
+						}
+					}
+					if len(userTexts) > 0 {
+						items = append(items, AgyChatItem{
+							Seq:       seq,
+							ID:        fmt.Sprintf("cl-%d", seq),
+							Role:      "user",
+							Content:   strings.Join(userTexts, "\n"),
+							Status:    "done",
+							CreatedAt: rec.Timestamp,
+						})
+						stats.UserTurns++
+						runState = "running"
+					}
+				}
+			}
+
+		case "assistant":
+			if rec.Message.Model != "" {
+				stats.Model = rec.Message.Model
+			}
+			if u := rec.Message.Usage; u != nil && (u.InputTokens > 0 || u.CacheReadInputTokens > 0 || u.CacheCreationInputTokens > 0) {
+				stats.InputTokens = u.InputTokens + u.CacheCreationInputTokens
+				stats.CacheReadTokens = u.CacheReadInputTokens
+				stats.OutputTokens = u.OutputTokens
+				stats.ContextUsed = stats.InputTokens + stats.CacheReadTokens
+			}
+			var blocks []struct {
+				Type     string         `json:"type"`
+				Text     string         `json:"text"`
+				Thinking string         `json:"thinking"`
+				ID       string         `json:"id"`
+				Name     string         `json:"name"`
+				Input    map[string]any `json:"input"`
+			}
+			if json.Unmarshal(rec.Message.Content, &blocks) != nil {
+				continue
+			}
+			var thinkParts, textParts []string
+			var tools []AgyChatTool
+			var toolIDs []string
+			for _, b := range blocks {
+				switch b.Type {
+				case "thinking":
+					if s := strings.TrimSpace(b.Thinking); s != "" {
+						thinkParts = append(thinkParts, s)
+					}
+				case "text":
+					if s := strings.TrimSpace(b.Text); s != "" {
+						textParts = append(textParts, s)
+					}
+				case "tool_use":
+					sum, prev := summarizeGenericToolInput(b.Name, b.Input)
+					tools = append(tools, AgyChatTool{
+						Name:        b.Name,
+						Summary:     sum,
+						ArgsPreview: prev,
+						Status:      "running",
+					})
+					toolIDs = append(toolIDs, b.ID)
+				}
+			}
+			thinking := truncateRunes(strings.Join(thinkParts, "\n"), 1200)
+			if len(tools) > 0 {
+				items = append(items, AgyChatItem{
+					Seq:       seq,
+					ID:        fmt.Sprintf("cl-%d", seq),
+					Role:      "tool",
+					Content:   strings.Join(textParts, "\n"),
+					Thinking:  thinking,
+					Status:    "running",
+					CreatedAt: rec.Timestamp,
+					Model:     rec.Message.Model,
+					Tools:     tools,
+				})
+				itemIdx := len(items) - 1
+				for ti, tid := range toolIDs {
+					if tid != "" {
+						toolCardByUseID[tid] = struct{ itemIdx, toolIdx int }{itemIdx, ti}
+					}
+				}
+				runState = "running"
+			} else if len(textParts) > 0 {
+				items = append(items, AgyChatItem{
+					Seq:       seq,
+					ID:        fmt.Sprintf("cl-%d", seq),
+					Role:      "assistant",
+					Content:   strings.Join(textParts, "\n\n"),
+					Thinking:  thinking,
+					Status:    "done",
+					CreatedAt: rec.Timestamp,
+					Model:     rec.Message.Model,
+				})
+				runState = "idle"
+			}
+		}
+	}
+
+	finalizeProviderRunStateAndStats(path, &runState, &stats)
+	if limit > 0 && len(items) > limit {
+		items = items[len(items)-limit:]
+	}
+	return items, runState, seq, stats, nil
+}
+
+// ============================================================================
+// pi Agent JSONL Parser (~/.pi/agent/sessions/<slug>/<ts>_<uuid>.jsonl)
+// ============================================================================
+
+func parsePiJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyContextStats, error) {
+	var stats AgyContextStats
+	stats.ContextLimit = 200_000
+
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, "idle", 0, stats, err
+	}
+	defer f.Close()
+
+	var items []AgyChatItem
+	toolCardByCallID := make(map[string]struct{ itemIdx, toolIdx int })
+	runState := "idle"
+	seq := 0
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 64*1024), 12*1024*1024)
+
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var rec struct {
+			Type      string `json:"type"`
+			Timestamp string `json:"timestamp"`
+			ModelID   string `json:"modelId"`
+			Message   *struct {
+				Role       string          `json:"role"`
+				Model      string          `json:"model"`
+				ToolCallID string          `json:"toolCallId"`
+				ToolName   string          `json:"toolName"`
+				IsError    bool            `json:"isError"`
+				Content    json.RawMessage `json:"content"`
+				Usage      *struct {
+					Input       int `json:"input"`
+					Output      int `json:"output"`
+					CacheRead   int `json:"cacheRead"`
+					CacheWrite  int `json:"cacheWrite"`
+					TotalTokens int `json:"totalTokens"`
+				} `json:"usage"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(line, &rec) != nil {
+			continue
+		}
+		seq++
+		stats.TotalSteps++
+
+		if rec.Type == "model_change" && rec.ModelID != "" {
+			stats.Model = rec.ModelID
+			continue
+		}
+		if rec.Type != "message" || rec.Message == nil {
+			continue
+		}
+
+		switch rec.Message.Role {
+		case "user":
+			text := strings.TrimSpace(extractFlexContentText(rec.Message.Content))
+			if text != "" {
+				items = append(items, AgyChatItem{
+					Seq:       seq,
+					ID:        fmt.Sprintf("pi-%d", seq),
+					Role:      "user",
+					Content:   text,
+					Status:    "done",
+					CreatedAt: rec.Timestamp,
+				})
+				stats.UserTurns++
+				runState = "running"
+			}
+
+		case "assistant":
+			if rec.Message.Model != "" {
+				stats.Model = rec.Message.Model
+			}
+			if u := rec.Message.Usage; u != nil && (u.Input > 0 || u.CacheRead > 0 || u.TotalTokens > 0) {
+				stats.InputTokens = u.Input + u.CacheWrite
+				stats.CacheReadTokens = u.CacheRead
+				stats.OutputTokens = u.Output
+				used := stats.InputTokens + stats.CacheReadTokens
+				if used == 0 && u.TotalTokens > 0 {
+					used = u.TotalTokens
+				}
+				stats.ContextUsed = used
+			}
+			var blocks []struct {
+				Type      string         `json:"type"`
+				Text      string         `json:"text"`
+				Thinking  string         `json:"thinking"`
+				ID        string         `json:"id"`
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			}
+			if json.Unmarshal(rec.Message.Content, &blocks) != nil {
+				continue
+			}
+			var thinkParts, textParts []string
+			var tools []AgyChatTool
+			var callIDs []string
+			for _, b := range blocks {
+				switch b.Type {
+				case "thinking":
+					if s := strings.TrimSpace(b.Thinking); s != "" {
+						thinkParts = append(thinkParts, s)
+					}
+				case "text":
+					if s := strings.TrimSpace(b.Text); s != "" {
+						textParts = append(textParts, s)
+					}
+				case "toolCall", "tool_use":
+					sum, prev := summarizeGenericToolInput(b.Name, b.Arguments)
+					tools = append(tools, AgyChatTool{
+						Name:        b.Name,
+						Summary:     sum,
+						ArgsPreview: prev,
+						Status:      "running",
+					})
+					callIDs = append(callIDs, b.ID)
+				}
+			}
+			thinking := truncateRunes(strings.Join(thinkParts, "\n"), 1200)
+			if len(tools) > 0 {
+				items = append(items, AgyChatItem{
+					Seq:       seq,
+					ID:        fmt.Sprintf("pi-%d", seq),
+					Role:      "tool",
+					Content:   strings.Join(textParts, "\n"),
+					Thinking:  thinking,
+					Status:    "running",
+					CreatedAt: rec.Timestamp,
+					Model:     stats.Model,
+					Tools:     tools,
+				})
+				itemIdx := len(items) - 1
+				for ti, cid := range callIDs {
+					if cid != "" {
+						toolCardByCallID[cid] = struct{ itemIdx, toolIdx int }{itemIdx, ti}
+					}
+				}
+				runState = "running"
+			} else if len(textParts) > 0 {
+				items = append(items, AgyChatItem{
+					Seq:       seq,
+					ID:        fmt.Sprintf("pi-%d", seq),
+					Role:      "assistant",
+					Content:   strings.Join(textParts, "\n\n"),
+					Thinking:  thinking,
+					Status:    "done",
+					CreatedAt: rec.Timestamp,
+					Model:     stats.Model,
+				})
+				runState = "idle"
+			}
+
+		case "toolResult":
+			outText := extractFlexContentText(rec.Message.Content)
+			if loc, ok := toolCardByCallID[rec.Message.ToolCallID]; ok && loc.itemIdx < len(items) {
+				card := &items[loc.itemIdx]
+				if loc.toolIdx < len(card.Tools) {
+					card.Tools[loc.toolIdx].OutputPreview = truncateRunes(outText, 1800)
+					if rec.Message.IsError {
+						card.Tools[loc.toolIdx].Status = "error"
+					} else {
+						card.Tools[loc.toolIdx].Status = "done"
+					}
+					recomputeToolCardStatus(card)
+				}
+			}
+			runState = "running"
+		}
+	}
+
+	finalizeProviderRunStateAndStats(path, &runState, &stats)
+	if limit > 0 && len(items) > limit {
+		items = items[len(items)-limit:]
+	}
+	return items, runState, seq, stats, nil
+}
+
+// ============================================================================
+// Codex CLI JSONL Parser (~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl)
+// ============================================================================
+
+func parseCodexJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyContextStats, error) {
+	var stats AgyContextStats
+	stats.ContextLimit = 200_000
+
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, "idle", 0, stats, err
+	}
+	defer f.Close()
+
+	var items []AgyChatItem
+	toolCardByCallID := make(map[string]struct{ itemIdx, toolIdx int })
+	runState := "idle"
+	seq := 0
+	lastUserText := ""
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 64*1024), 12*1024*1024)
+
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var rec struct {
+			Timestamp string          `json:"timestamp"`
+			Type      string          `json:"type"`
+			Payload   json.RawMessage `json:"payload"`
+		}
+		if json.Unmarshal(line, &rec) != nil {
+			continue
+		}
+		seq++
+		stats.TotalSteps++
+
+		switch rec.Type {
+		case "event_msg":
+			var ev struct {
+				Type           string `json:"type"`
+				Message        string `json:"message"`
+				ThreadSettings *struct {
+					Model string `json:"model"`
+				} `json:"thread_settings"`
+				Info *struct {
+					LastTokenUsage *struct {
+						InputTokens       int `json:"input_tokens"`
+						CachedInputTokens int `json:"cached_input_tokens"`
+						OutputTokens      int `json:"output_tokens"`
+						TotalTokens       int `json:"total_tokens"`
+					} `json:"last_token_usage"`
+					ModelContextWindow int `json:"model_context_window"`
+				} `json:"info"`
+				Item *struct {
+					Type    string          `json:"type"`
+					Content json.RawMessage `json:"content"`
+					Text    string          `json:"text"`
+				} `json:"item"`
+			}
+			if json.Unmarshal(rec.Payload, &ev) != nil {
+				continue
+			}
+			switch ev.Type {
+			case "thread_settings_applied":
+				if ev.ThreadSettings != nil && ev.ThreadSettings.Model != "" {
+					stats.Model = ev.ThreadSettings.Model
+				}
+			case "token_count":
+				if ev.Info != nil {
+					if ev.Info.ModelContextWindow > 0 {
+						stats.ContextLimit = ev.Info.ModelContextWindow
+					}
+					if u := ev.Info.LastTokenUsage; u != nil && (u.InputTokens > 0 || u.TotalTokens > 0) {
+						stats.InputTokens = u.InputTokens - u.CachedInputTokens
+						if stats.InputTokens < 0 {
+							stats.InputTokens = u.InputTokens
+						}
+						stats.CacheReadTokens = u.CachedInputTokens
+						stats.OutputTokens = u.OutputTokens
+						stats.ContextUsed = u.InputTokens
+					}
+				}
+			case "user_message":
+				txt := strings.TrimSpace(ev.Message)
+				if txt != "" && txt != lastUserText {
+					lastUserText = txt
+					items = append(items, AgyChatItem{
+						Seq: seq, ID: fmt.Sprintf("cx-%d", seq), Role: "user",
+						Content: txt, Status: "done", CreatedAt: rec.Timestamp,
+					})
+					stats.UserTurns++
+					runState = "running"
+				}
+			case "agent_message":
+				txt := strings.TrimSpace(ev.Message)
+				if txt != "" {
+					items = append(items, AgyChatItem{
+						Seq: seq, ID: fmt.Sprintf("cx-%d", seq), Role: "assistant",
+						Content: txt, Status: "done", CreatedAt: rec.Timestamp, Model: stats.Model,
+					})
+					runState = "idle"
+				}
+			case "item_completed":
+				if ev.Item != nil && ev.Item.Type == "UserMessage" {
+					txt := strings.TrimSpace(extractFlexContentText(ev.Item.Content))
+					if txt != "" && txt != lastUserText {
+						lastUserText = txt
+						items = append(items, AgyChatItem{
+							Seq: seq, ID: fmt.Sprintf("cx-%d", seq), Role: "user",
+							Content: txt, Status: "done", CreatedAt: rec.Timestamp,
+						})
+						stats.UserTurns++
+						runState = "running"
+					}
+				} else if ev.Item != nil && ev.Item.Type == "AgentMessage" {
+					txt := strings.TrimSpace(ev.Item.Text)
+					if txt == "" {
+						txt = strings.TrimSpace(extractFlexContentText(ev.Item.Content))
+					}
+					if txt != "" {
+						items = append(items, AgyChatItem{
+							Seq: seq, ID: fmt.Sprintf("cx-%d", seq), Role: "assistant",
+							Content: txt, Status: "done", CreatedAt: rec.Timestamp, Model: stats.Model,
+						})
+						runState = "idle"
+					}
+				}
+			case "task_complete":
+				runState = "idle"
+			}
+
+		case "response_item":
+			var ri struct {
+				Type      string          `json:"type"`
+				Role      string          `json:"role"`
+				Name      string          `json:"name"`
+				CallID    string          `json:"call_id"`
+				Arguments string          `json:"arguments"`
+				Input     string          `json:"input"`
+				Output    string          `json:"output"`
+				Content   json.RawMessage `json:"content"`
+			}
+			if json.Unmarshal(rec.Payload, &ri) != nil {
+				continue
+			}
+			switch ri.Type {
+			case "message":
+				if ri.Role == "assistant" {
+					txt := strings.TrimSpace(extractFlexContentText(ri.Content))
+					if txt != "" {
+						items = append(items, AgyChatItem{
+							Seq: seq, ID: fmt.Sprintf("cx-%d", seq), Role: "assistant",
+							Content: txt, Status: "done", CreatedAt: rec.Timestamp, Model: stats.Model,
+						})
+						runState = "idle"
+					}
+				}
+			case "function_call", "custom_tool_call":
+				rawArgs := ri.Arguments
+				if rawArgs == "" {
+					rawArgs = ri.Input
+				}
+				var argMap map[string]any
+				_ = json.Unmarshal([]byte(rawArgs), &argMap)
+				sum, prev := summarizeGenericToolInput(ri.Name, argMap)
+				if prev == "" {
+					prev = truncateRunes(rawArgs, 500)
+				}
+				items = append(items, AgyChatItem{
+					Seq: seq, ID: fmt.Sprintf("cx-%d", seq), Role: "tool", Status: "running",
+					CreatedAt: rec.Timestamp, Model: stats.Model,
+					Tools: []AgyChatTool{{Name: ri.Name, Summary: sum, ArgsPreview: prev, Status: "running"}},
+				})
+				if ri.CallID != "" {
+					toolCardByCallID[ri.CallID] = struct{ itemIdx, toolIdx int }{len(items) - 1, 0}
+				}
+				runState = "running"
+			case "function_call_output", "custom_tool_call_output":
+				if loc, ok := toolCardByCallID[ri.CallID]; ok && loc.itemIdx < len(items) {
+					card := &items[loc.itemIdx]
+					if loc.toolIdx < len(card.Tools) {
+						card.Tools[loc.toolIdx].OutputPreview = truncateRunes(ri.Output, 1800)
+						card.Tools[loc.toolIdx].Status = "done"
+						recomputeToolCardStatus(card)
+					}
+				}
+				runState = "running"
+			}
+		}
+	}
+
+	finalizeProviderRunStateAndStats(path, &runState, &stats)
+	if limit > 0 && len(items) > limit {
+		items = items[len(items)-limit:]
+	}
+	return items, runState, seq, stats, nil
+}
+
+func extractFlexContentText(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if json.Unmarshal(trimmed, &s) == nil {
+			return s
+		}
+		return ""
+	}
+	if trimmed[0] == '[' {
+		var parts []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if json.Unmarshal(trimmed, &parts) == nil {
+			var out []string
+			for _, p := range parts {
+				if (p.Type == "" || p.Type == "text" || p.Type == "input_text" || p.Type == "output_text") && strings.TrimSpace(p.Text) != "" {
+					out = append(out, p.Text)
+				}
+			}
+			return strings.Join(out, "\n")
+		}
+	}
+	return ""
+}
+
+func recomputeToolCardStatus(card *AgyChatItem) {
+	anyRunning, anyError := false, false
+	for _, t := range card.Tools {
+		if t.Status == "running" {
+			anyRunning = true
+		}
+		if t.Status == "error" {
+			anyError = true
+		}
+	}
+	switch {
+	case anyRunning:
+		card.Status = "running"
+	case anyError:
+		card.Status = "error"
+	default:
+		card.Status = "done"
+	}
+}
+
+func finalizeProviderRunStateAndStats(path string, runState *string, stats *AgyContextStats) {
+	if fi, err := os.Stat(path); err == nil && time.Since(fi.ModTime()) > 2*time.Minute {
+		if *runState == "running" {
+			*runState = "idle"
+		}
+	}
+	if stats.ContextLimit <= 0 {
+		stats.ContextLimit = estimateModelContextLimit(stats.Model)
+	}
+	if stats.ContextLimit > 0 && stats.ContextUsed > 0 {
+		stats.ContextPercent = float64(stats.ContextUsed) * 100.0 / float64(stats.ContextLimit)
+		stats.CacheHitPercent = float64(stats.CacheReadTokens) * 100.0 / float64(stats.ContextUsed)
+	}
+}
+
+// summarizeConversationMetaFast builds list-view metadata in <1ms even for multi-MB JSONL logs
+// by reading only head+tail windows when file size exceeds 512 KiB.
+func summarizeConversationMetaFast(convID string, fi os.FileInfo) AgyConversationSummary {
+	prov, rawID := splitConvID(convID)
+	s := AgyConversationSummary{
+		ConversationID: convID,
+		Provider:       prov,
+		Title:          rawID[:minInt(8, len(rawID))],
+		UpdatedAt:      fi.ModTime().UTC().Format(time.RFC3339),
+		RunState:       "idle",
+	}
+	_, path := resolveSessionPath(convID)
+	if path == "" {
+		return s
+	}
+	if fi.Size() <= 512*1024 {
+		items, runState, _, err := parseTranscriptByConvID(convID, 0)
+		if err != nil {
+			return s
+		}
+		s.RunState = deriveRichRunState(items, runState, fi.ModTime())
+		s.MessageCount = len(items)
+		s.Title, s.Preview = deriveTitleAndPreview(convID, items)
+		return s
+	}
+
+	// Fast head + tail scan for large JSONL transcripts (>512 KiB).
+	f, err := os.Open(path)
+	if err != nil {
+		return s
+	}
+	defer f.Close()
+
+	headBuf := make([]byte, 96*1024)
+	nHead, _ := f.Read(headBuf)
+	headBuf = headBuf[:nHead]
+	if idx := bytes.LastIndexByte(headBuf, '\n'); idx > 0 {
+		headBuf = headBuf[:idx]
+	}
+	if title := quickExtractFirstUserText(prov, headBuf); title != "" {
+		s.Title = truncateRunes(strings.ReplaceAll(title, "\n", " "), 44)
+	}
+
+	tailOff := fi.Size() - 96*1024
+	if tailOff < 0 {
+		tailOff = 0
+	}
+	_, _ = f.Seek(tailOff, 0)
+	tailBuf := make([]byte, 96*1024)
+	nTail, _ := f.Read(tailBuf)
+	tailBuf = tailBuf[:nTail]
+	if tailOff > 0 {
+		if idx := bytes.IndexByte(tailBuf, '\n'); idx >= 0 && idx+1 < len(tailBuf) {
+			tailBuf = tailBuf[idx+1:]
+		}
+	}
+	preview, tailState := quickExtractTailPreview(prov, tailBuf)
+	if preview != "" {
+		s.Preview = preview
+	}
+	switch tailState {
+	case "needs_review":
+		if time.Since(fi.ModTime()) <= 30*time.Minute {
+			s.RunState = "needs_review"
+		}
+	case "error":
+		if time.Since(fi.ModTime()) <= 30*time.Minute {
+			s.RunState = "error"
+		}
+	case "running":
+		if time.Since(fi.ModTime()) <= 8*time.Minute {
+			s.RunState = "running"
+		}
+	default:
+		s.RunState = "idle"
+	}
+	// Estimate message count roughly from file size so UI shows a sensible non-zero count.
+	est := int(fi.Size() / 4096)
+	if est < 10 {
+		est = 10
+	}
+	s.MessageCount = est
+	return s
+}
+
+func quickExtractFirstUserText(prov string, chunk []byte) string {
+	sc := bufio.NewScanner(bytes.NewReader(chunk))
+	sc.Buffer(make([]byte, 32*1024), 2*1024*1024)
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		switch prov {
+		case providerAgy:
+			var st rawAgyStep
+			if json.Unmarshal(line, &st) == nil && st.Type == "USER_INPUT" && st.Source == "USER_EXPLICIT" {
+				if txt, isSum := cleanUserInputContent(st.Content); !isSum && txt != "" {
+					return txt
+				}
+			}
+		case providerClaude:
+			var rec struct {
+				Type    string `json:"type"`
+				Message *struct {
+					Content json.RawMessage `json:"content"`
+				} `json:"message"`
+			}
+			if json.Unmarshal(line, &rec) == nil && rec.Type == "user" && rec.Message != nil {
+				txt := strings.TrimSpace(extractFlexContentText(rec.Message.Content))
+				if txt != "" && !strings.HasPrefix(txt, "<local-command") && !strings.HasPrefix(txt, "<command-name>") {
+					return txt
+				}
+			}
+		case providerPi:
+			var rec struct {
+				Type    string `json:"type"`
+				Message *struct {
+					Role    string          `json:"role"`
+					Content json.RawMessage `json:"content"`
+				} `json:"message"`
+			}
+			if json.Unmarshal(line, &rec) == nil && rec.Type == "message" && rec.Message != nil && rec.Message.Role == "user" {
+				if txt := strings.TrimSpace(extractFlexContentText(rec.Message.Content)); txt != "" {
+					return txt
+				}
+			}
+		case providerCodex:
+			var rec struct {
+				Type    string          `json:"type"`
+				Payload json.RawMessage `json:"payload"`
+			}
+			if json.Unmarshal(line, &rec) == nil && rec.Type == "event_msg" {
+				var ev struct {
+					Type    string `json:"type"`
+					Message string `json:"message"`
+					Item    *struct {
+						Type    string          `json:"type"`
+						Content json.RawMessage `json:"content"`
+					} `json:"item"`
+				}
+				if json.Unmarshal(rec.Payload, &ev) == nil {
+					if ev.Type == "user_message" && strings.TrimSpace(ev.Message) != "" {
+						return strings.TrimSpace(ev.Message)
+					}
+					if ev.Type == "item_completed" && ev.Item != nil && ev.Item.Type == "UserMessage" {
+						if txt := strings.TrimSpace(extractFlexContentText(ev.Item.Content)); txt != "" {
+							return txt
+						}
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func isReviewToolName(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	return low == "ask_question" || low == "askuserquestion" || low == "exitplanmode" || low == "request_user_input"
+}
+
+func deriveRichRunState(items []AgyChatItem, baseState string, modTime time.Time) string {
+	if len(items) == 0 {
+		return "idle"
+	}
+	if findPendingQuestion(items) != nil && time.Since(modTime) <= 30*time.Minute {
+		return "needs_review"
+	}
+	last := items[len(items)-1]
+	if last.Role == "tool" {
+		for _, t := range last.Tools {
+			if isReviewToolName(t.Name) && (last.Status == "running" || baseState == "running") && time.Since(modTime) <= 30*time.Minute {
+				return "needs_review"
+			}
+		}
+		if last.Status == "error" && baseState != "running" && time.Since(modTime) <= 30*time.Minute {
+			return "error"
+		}
+	}
+	if baseState == "running" && time.Since(modTime) <= 8*time.Minute {
+		return "running"
+	}
+	return "idle"
+}
+
+func quickExtractTailPreview(prov string, chunk []byte) (preview string, state string) {
+	state = "idle"
+	sc := bufio.NewScanner(bytes.NewReader(chunk))
+	sc.Buffer(make([]byte, 32*1024), 2*1024*1024)
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		switch prov {
+		case providerAgy:
+			var st rawAgyStep
+			if json.Unmarshal(line, &st) == nil {
+				stUp := strings.ToUpper(strings.TrimSpace(st.Status))
+				if stUp == "ERROR" || stUp == "FAILED" {
+					state = "error"
+					if strings.TrimSpace(st.Content) != "" {
+						preview = "出错: " + truncateRunes(strings.ReplaceAll(strings.TrimSpace(st.Content), "\n", " "), 64)
+					}
+					continue
+				}
+				if st.Type == "PLANNER_RESPONSE" && strings.TrimSpace(st.Content) != "" && len(st.ToolCalls) == 0 {
+					preview = truncateRunes(strings.ReplaceAll(strings.TrimSpace(st.Content), "\n", " "), 72)
+					if stUp == "RUNNING" {
+						state = "running"
+					} else {
+						state = "idle"
+					}
+				} else if st.Type == "USER_INPUT" && st.Source == "USER_EXPLICIT" {
+					if txt, isSum := cleanUserInputContent(st.Content); !isSum && txt != "" {
+						preview = truncateRunes("我: "+strings.ReplaceAll(txt, "\n", " "), 72)
+						state = "running"
+					}
+				} else if st.Type == "PLANNER_RESPONSE" && len(st.ToolCalls) > 0 {
+					lastTool := st.ToolCalls[len(st.ToolCalls)-1].Name
+					if isReviewToolName(lastTool) {
+						preview = "等待确认: " + lastTool
+						state = "needs_review"
+					} else {
+						preview = "正在执行: " + lastTool
+						state = "running"
+					}
+				} else if st.Type == "PLANNER_RESPONSE" && (stUp == "RUNNING" || strings.TrimSpace(st.Thinking) != "") {
+					state = "running"
+				} else if st.Type == "SYSTEM_MESSAGE" || st.Type == "GENERIC" {
+					// Tool output returned or background/subagent wakeup arrived -> model is actively thinking next step.
+					state = "running"
+				}
+			}
+		case providerClaude:
+			var rec struct {
+				Type    string `json:"type"`
+				IsError bool   `json:"isError"`
+				Message *struct {
+					Content json.RawMessage `json:"content"`
+				} `json:"message"`
+			}
+			if json.Unmarshal(line, &rec) == nil && rec.Message != nil {
+				rawStr := string(rec.Message.Content)
+				if rec.Type == "assistant" {
+					if strings.Contains(rawStr, `"ExitPlanMode"`) || strings.Contains(rawStr, `"AskUserQuestion"`) {
+						state = "needs_review"
+						preview = "等待确认/审核..."
+					} else if strings.Contains(rawStr, `"tool_use"`) {
+						state = "running"
+						if txt := strings.TrimSpace(extractFlexContentText(rec.Message.Content)); txt != "" {
+							preview = truncateRunes(strings.ReplaceAll(txt, "\n", " "), 72)
+						} else {
+							preview = "正在调用工具..."
+						}
+					} else if txt := strings.TrimSpace(extractFlexContentText(rec.Message.Content)); txt != "" {
+						preview = truncateRunes(strings.ReplaceAll(txt, "\n", " "), 72)
+						state = "idle"
+					}
+				} else if rec.Type == "user" {
+					if strings.Contains(rawStr, `"tool_result"`) {
+						state = "running"
+					} else if txt := strings.TrimSpace(extractFlexContentText(rec.Message.Content)); txt != "" {
+						preview = truncateRunes("我: "+strings.ReplaceAll(txt, "\n", " "), 72)
+						state = "running"
+					}
+				}
+				if rec.IsError {
+					state = "error"
+				}
+			}
+		case providerPi:
+			var rec struct {
+				Type    string `json:"type"`
+				Message *struct {
+					Role    string          `json:"role"`
+					Content json.RawMessage `json:"content"`
+				} `json:"message"`
+			}
+			if json.Unmarshal(line, &rec) == nil && rec.Type == "message" && rec.Message != nil {
+				rawStr := string(rec.Message.Content)
+				if rec.Message.Role == "assistant" {
+					if strings.Contains(rawStr, `"toolCall"`) {
+						state = "running"
+						if txt := strings.TrimSpace(extractFlexContentText(rec.Message.Content)); txt != "" {
+							preview = truncateRunes(strings.ReplaceAll(txt, "\n", " "), 72)
+						} else {
+							preview = "正在调用工具..."
+						}
+					} else if txt := strings.TrimSpace(extractFlexContentText(rec.Message.Content)); txt != "" {
+						preview = truncateRunes(strings.ReplaceAll(txt, "\n", " "), 72)
+						state = "idle"
+					}
+				} else if rec.Message.Role == "toolResult" {
+					state = "running"
+				} else if rec.Message.Role == "user" {
+					if txt := strings.TrimSpace(extractFlexContentText(rec.Message.Content)); txt != "" {
+						preview = truncateRunes("我: "+strings.ReplaceAll(txt, "\n", " "), 72)
+						state = "running"
+					}
+				}
+			}
+		case providerCodex:
+			var rec struct {
+				Type    string          `json:"type"`
+				Payload json.RawMessage `json:"payload"`
+			}
+			if json.Unmarshal(line, &rec) == nil && rec.Type == "event_msg" {
+				var ev struct {
+					Type    string `json:"type"`
+					Message string `json:"message"`
+				}
+				if json.Unmarshal(rec.Payload, &ev) == nil {
+					if ev.Type == "agent_message" && strings.TrimSpace(ev.Message) != "" {
+						preview = truncateRunes(strings.ReplaceAll(ev.Message, "\n", " "), 72)
+						state = "idle"
+					} else if ev.Type == "user_message" && strings.TrimSpace(ev.Message) != "" {
+						preview = truncateRunes("我: "+strings.ReplaceAll(ev.Message, "\n", " "), 72)
+						state = "running"
+					} else if ev.Type == "error" || ev.Type == "task_failed" {
+						state = "error"
+					}
+				}
+			}
+		}
+	}
+	return preview, state
+}

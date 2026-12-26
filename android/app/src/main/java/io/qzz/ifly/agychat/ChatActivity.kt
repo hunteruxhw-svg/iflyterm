@@ -1,0 +1,2025 @@
+package io.qzz.ifly.agychat
+
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Rect
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.text.Editable
+import android.text.TextWatcher
+import android.view.HapticFeedbackConstants
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.view.ViewTreeObserver
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
+import android.widget.ImageButton
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsAnimationCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
+import com.google.android.material.snackbar.Snackbar
+import io.noties.markwon.AbstractMarkwonPlugin
+import io.noties.markwon.Markwon
+import io.noties.markwon.MarkwonConfiguration
+import io.noties.markwon.core.MarkwonTheme
+import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
+import io.noties.markwon.ext.tables.TablePlugin
+import io.qzz.ifly.agychat.data.AgyAnswerItem
+import io.qzz.ifly.agychat.data.AgyChatItem
+import io.qzz.ifly.agychat.data.AgyPendingQuestion
+import io.qzz.ifly.agychat.data.ChatSessionStore
+import io.qzz.ifly.agychat.data.DownloadTaskStore
+import io.qzz.ifly.agychat.data.OptimisticPrompt
+import io.qzz.ifly.agychat.data.SessionNotifier
+import io.qzz.ifly.agychat.databinding.ActivityChatBinding
+import io.qzz.ifly.agychat.databinding.ItemChatAssistantBinding
+import io.qzz.ifly.agychat.databinding.ItemChatToolBinding
+import io.qzz.ifly.agychat.databinding.ItemChatUserBinding
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.net.URLDecoder
+import java.util.Locale
+
+class ChatActivity : AppCompatActivity() {
+    companion object {
+        const val EXTRA_CONV_ID = "conv_id"
+        const val EXTRA_WT_PID = "wt_pid"
+        const val EXTRA_TITLE = "title"
+        const val EXTRA_CWD = "cwd"
+    }
+
+    private lateinit var binding: ActivityChatBinding
+    private lateinit var markwon: Markwon
+    private lateinit var adapter: ChatMessageAdapter
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    private lateinit var warmSession: ChatSessionStore.WarmSession
+    private var conversationId: String = ""
+    private var boundPid: Long = 0L
+    private var cwd: String = ""
+    private var runState: String = "idle"
+    private var userScrolledUp = false
+    private var firstLoadDone = false
+    private var isSending = false
+    private var hasMoreHistory = false
+    private var isLoadingMore = false
+    private var suppressDraftSave = false
+    private val pageSize = 25
+
+    private val sessionListener = object : ChatSessionStore.WarmSession.Listener {
+        override fun onSessionUpdated(session: ChatSessionStore.WarmSession, isIncremental: Boolean) {
+            if (isFinishing || isDestroyed) return
+            syncFromWarmSession(isIncremental)
+        }
+
+        override fun onConnectionStatus(text: String) {
+            if (isFinishing || isDestroyed) return
+            if (!firstLoadDone) {
+                binding.tvChatSubtitle.text = text
+            }
+        }
+    }
+
+    private var activeQuestionKey: String = ""
+    private var currentPendingQuestion: AgyPendingQuestion? = null
+    private val questionStates = mutableListOf<QuestionDraftState>()
+
+    private data class QuestionDraftState(
+        val selectedIndices: MutableSet<Int> = linkedSetOf(),
+        var useOther: Boolean = false,
+        var otherText: String = ""
+    )
+
+    private var lastNavBottom = 0
+    private var lastImeBottom = 0
+    private var lastAppliedBottom = 0
+    private var globalLayoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        ThemeHelper.applySystemBars(this)
+        binding = ActivityChatBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+
+        setupInsetsAndImeLifting()
+
+        conversationId = intent.getStringExtra(EXTRA_CONV_ID).orEmpty()
+        boundPid = intent.getLongExtra(EXTRA_WT_PID, 0L)
+        cwd = intent.getStringExtra(EXTRA_CWD).orEmpty().ifBlank { AgyChatApp.instance.getLaunchCwd() }
+        val initTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "终端对话" }
+        binding.tvChatTitle.text = initTitle
+        warmSession = ChatSessionStore.getOrCreate(conversationId, boundPid, initTitle)
+
+        markwon = Markwon.builder(this)
+            .usePlugin(StrikethroughPlugin.create())
+            .usePlugin(TablePlugin.create(this))
+            .usePlugin(object : AbstractMarkwonPlugin() {
+                override fun configureTheme(builder: MarkwonTheme.Builder) {
+                    val dp = resources.displayMetrics.density
+                    builder
+                        .linkColor(ContextCompat.getColor(this@ChatActivity, R.color.accent_blue))
+                        .codeBackgroundColor(ContextCompat.getColor(this@ChatActivity, R.color.bg_code_inline))
+                        .codeBlockBackgroundColor(ContextCompat.getColor(this@ChatActivity, R.color.bg_code_block))
+                        .codeTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_code_block))
+                        .codeBlockTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_code_block))
+                        .codeBlockMargin((10 * dp).toInt())
+                        .blockQuoteColor(ContextCompat.getColor(this@ChatActivity, R.color.accent_blue))
+                        .blockQuoteWidth((3 * dp).toInt())
+                        .thematicBreakColor(ContextCompat.getColor(this@ChatActivity, R.color.border_subtle))
+                }
+
+                override fun configureConfiguration(builder: MarkwonConfiguration.Builder) {
+                    builder.linkResolver { view, link ->
+                        handleMarkdownLink(view.context, link)
+                    }
+                }
+            })
+            .build()
+
+        adapter = ChatMessageAdapter(
+            markwon = markwon,
+            expandedToolIds = warmSession.expandedToolIds,
+            expandedThinkingIds = warmSession.expandedThinkingIds,
+            onDownloadFile = { remotePath -> confirmAndDownloadFile(remotePath) },
+            onOpenUrl = { url -> handleMarkdownLink(this, url) },
+            onCopyText = { text -> copyToClipboard(text) },
+            onFreeSelectText = { title, text -> showFreeSelectDialog(title, text) },
+            onUserLongPress = { item -> showUserMessageMenu(item) },
+            onOptimisticClick = { opt -> handleOptimisticTap(opt) },
+            onLoadMoreClick = { loadOlderMessages() }
+        )
+        val lm = LinearLayoutManager(this).apply { stackFromEnd = true }
+        binding.rvMessages.layoutManager = lm
+        binding.rvMessages.adapter = adapter
+        binding.rvMessages.itemAnimator = null
+
+        binding.rvMessages.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrollStateChanged(rv: RecyclerView, newState: Int) {
+                if (newState == RecyclerView.SCROLL_STATE_DRAGGING && lastAppliedBottom > lastNavBottom + 40) {
+                    hideKeyboard()
+                }
+            }
+
+            override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
+                val canScrollDown = rv.canScrollVertically(1)
+                userScrolledUp = canScrollDown
+                binding.btnScrollBottom.visibility = if (canScrollDown) View.VISIBLE else View.GONE
+
+                if (dy < 0 && hasMoreHistory && !isLoadingMore && firstLoadDone) {
+                    val firstVisible = lm.findFirstVisibleItemPosition()
+                    if (firstVisible in 0..3) {
+                        loadOlderMessages()
+                    }
+                }
+            }
+        })
+
+        binding.btnBack.setOnClickListener { finish() }
+        binding.btnScrollBottom.setOnClickListener { scrollToBottom() }
+        binding.btnSend.setOnClickListener { onPrimaryActionClicked() }
+        binding.btnSteerSend.setOnClickListener { onSteerSendClicked() }
+        binding.btnSend.setOnLongClickListener {
+            val txt = binding.etMessage.text.toString().trim()
+            if (txt.isNotEmpty() && boundPid > 0L) {
+                showSendOptionsDialog(txt)
+                true
+            } else false
+        }
+        binding.btnResumeConv.setOnClickListener {
+            val app = AgyChatApp.instance
+            val defaultCmd = when {
+                conversationId.startsWith("claude:") -> "claude"
+                conversationId.startsWith("codex:") -> "codex"
+                conversationId.startsWith("pi:") -> "pi"
+                else -> app.getLaunchCommand()
+            }
+            val defaultArgs = if (conversationId.contains(':')) "" else app.getLaunchArgs()
+            resumeConversation(defaultCmd, defaultArgs, cwd)
+        }
+        binding.btnResumeConv.setOnLongClickListener {
+            showCustomResumeDialog()
+            true
+        }
+        binding.llChatHeader.setOnClickListener { openMonitorSheet() }
+        binding.btnChatTerminal.setOnClickListener { openEmbeddedTerminal() }
+        binding.btnChatMonitor.setOnClickListener { openMonitorSheet() }
+        binding.btnChatDownloads.setOnClickListener {
+            startActivity(Intent(this, DownloadManagerActivity::class.java))
+        }
+        binding.btnMoreActions.setOnClickListener { showControlsMenu() }
+        binding.btnQuestionCancel.setOnClickListener {
+            sendControl("esc", "已发送跳过 (Esc)")
+            binding.cardPendingQuestion.visibility = View.GONE
+            activeQuestionKey = ""
+            currentPendingQuestion = null
+        }
+        binding.btnQuestionSubmit.setOnClickListener { submitPendingQuestion() }
+
+        // Restore per-session unsent draft text before attaching TextWatcher.
+        if (warmSession.draftText.isNotEmpty()) {
+            suppressDraftSave = true
+            binding.etMessage.setText(warmSession.draftText)
+            binding.etMessage.setSelection(warmSession.draftText.length)
+            suppressDraftSave = false
+        }
+
+        binding.etMessage.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                if (!suppressDraftSave) {
+                    ChatSessionStore.saveDraft(warmSession, s?.toString().orEmpty())
+                }
+                updateActionButton()
+            }
+        })
+
+        // 0ms instant restore from warm in-memory cache if this conversation was opened before.
+        if (warmSession.initialized) {
+            syncFromWarmSession(isIncremental = false, restoringFromCache = true)
+        } else {
+            updateModeBars()
+            renderQueuePanel()
+        }
+    }
+
+    private fun hideKeyboard() {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
+        imm.hideSoftInputFromWindow(binding.rootChat.windowToken, 0)
+    }
+
+    private fun copyToClipboard(text: String) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("agy_msg", text))
+        binding.rootChat.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+        Toast.makeText(this, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun showFreeSelectDialog(title: String, text: String) {
+        val dp = resources.displayMetrics.density
+        val scroll = android.widget.ScrollView(this).apply {
+            setBackgroundColor(ContextCompat.getColor(this@ChatActivity, R.color.bg_root))
+        }
+        val tv = TextView(this).apply {
+            this.text = text
+            textSize = 13f
+            typeface = android.graphics.Typeface.MONOSPACE
+            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_primary))
+            setLineSpacing(0f, 1.3f)
+            setPadding((14 * dp).toInt(), (12 * dp).toInt(), (14 * dp).toInt(), (12 * dp).toInt())
+            setTextIsSelectable(true)
+        }
+        scroll.addView(tv)
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(scroll)
+            .setPositiveButton("复制全部") { _, _ -> copyToClipboard(text) }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
+    private fun showUserMessageMenu(item: AgyChatItem) {
+        val actions = arrayOf("复制内容", "放回输入框重新编辑")
+        AlertDialog.Builder(this)
+            .setItems(actions) { _, which ->
+                when (which) {
+                    0 -> copyToClipboard(item.content)
+                    1 -> putTextIntoInput(item.content)
+                }
+            }
+            .show()
+    }
+
+    private fun handleOptimisticTap(opt: OptimisticPrompt) {
+        if (opt.status == "failed") {
+            AlertDialog.Builder(this)
+                .setTitle("消息发送失败")
+                .setMessage(opt.errorMsg.ifBlank { "网络超时" })
+                .setPositiveButton("立即重试") { _, _ ->
+                    ChatSessionStore.retryOptimistic(warmSession, opt.id)
+                }
+                .setNeutralButton("放回编辑") { _, _ ->
+                    ChatSessionStore.removeOptimistic(warmSession, opt.id)
+                    putTextIntoInput(opt.text)
+                }
+                .setNegativeButton("删除") { _, _ ->
+                    ChatSessionStore.removeOptimistic(warmSession, opt.id)
+                }
+                .show()
+        }
+    }
+
+    private fun putTextIntoInput(text: String) {
+        val cur = binding.etMessage.text.toString()
+        val combined = if (cur.isBlank()) text else "$cur\n$text"
+        binding.etMessage.setText(combined)
+        binding.etMessage.setSelection(combined.length)
+        binding.etMessage.requestFocus()
+    }
+
+    private fun showSendOptionsDialog(text: String) {
+        val actions = arrayOf(
+            "⚡ 立即引导发送 (Alt+M)",
+            "加入待发送队列（本轮结束后自动发）",
+            "直接发送 (Enter)"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("选择发送方式")
+            .setItems(actions) { _, which ->
+                when (which) {
+                    0 -> dispatchTextNow(text, steer = true)
+                    1 -> enqueueText(text)
+                    2 -> dispatchTextNow(text, steer = false)
+                }
+            }
+            .show()
+    }
+
+    private fun setupInsetsAndImeLifting() {
+        val baseTop = binding.appBarChat.paddingTop
+        val minKeyboardPx = (120 * resources.displayMetrics.density).toInt()
+
+        fun applyRootBottom(newBottom: Int) {
+            if (newBottom == lastAppliedBottom) return
+            val wasKeyboardOpen = lastAppliedBottom > lastNavBottom + 20
+            val isKeyboardOpen = newBottom > lastNavBottom + 20
+            lastAppliedBottom = newBottom
+            binding.rootChat.setPadding(
+                binding.rootChat.paddingLeft,
+                binding.rootChat.paddingTop,
+                binding.rootChat.paddingRight,
+                newBottom
+            )
+            if (!wasKeyboardOpen && isKeyboardOpen && !userScrolledUp) {
+                binding.rvMessages.post { scrollToBottom() }
+            }
+        }
+
+        ViewCompat.setOnApplyWindowInsetsListener(binding.rootChat) { _, insets ->
+            val topBars = insets.getInsets(
+                WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val navBars = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
+            val imeBars = insets.getInsets(WindowInsetsCompat.Type.ime())
+
+            binding.appBarChat.setPadding(
+                binding.appBarChat.paddingLeft,
+                baseTop + topBars.top,
+                binding.appBarChat.paddingRight,
+                binding.appBarChat.paddingBottom
+            )
+            lastNavBottom = navBars.bottom
+            lastImeBottom = imeBars.bottom
+            applyRootBottom(maxOf(lastNavBottom, lastImeBottom))
+            WindowInsetsCompat.CONSUMED
+        }
+
+        ViewCompat.setWindowInsetsAnimationCallback(
+            binding.rootChat,
+            object : WindowInsetsAnimationCompat.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                override fun onProgress(
+                    insets: WindowInsetsCompat,
+                    runningAnimations: MutableList<WindowInsetsAnimationCompat>
+                ): WindowInsetsCompat {
+                    val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+                    val navBottom = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
+                    lastNavBottom = navBottom
+                    lastImeBottom = imeBottom
+                    applyRootBottom(maxOf(navBottom, imeBottom))
+                    return insets
+                }
+            }
+        )
+
+        // Fallback for Android 10 (API 29) and OEM ROMs where edge-to-edge reports ime.bottom == 0.
+        val listener = ViewTreeObserver.OnGlobalLayoutListener {
+            if (lastImeBottom > 0) return@OnGlobalLayoutListener
+            val rect = Rect()
+            window.decorView.getWindowVisibleDisplayFrame(rect)
+            val decorH = window.decorView.height
+            if (decorH <= 0) return@OnGlobalLayoutListener
+            val diff = (decorH - rect.bottom).coerceAtLeast(0)
+            val effective = if (diff >= minKeyboardPx) diff else lastNavBottom
+            applyRootBottom(maxOf(lastNavBottom, effective))
+        }
+        globalLayoutListener = listener
+        window.decorView.viewTreeObserver.addOnGlobalLayoutListener(listener)
+        ViewCompat.requestApplyInsets(binding.rootChat)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        SessionNotifier.setActiveChat(conversationId, boundPid)
+        AgyChatApp.instance.pokeNetworkAsync()
+        ChatSessionStore.attach(warmSession, pageSize, sessionListener)
+        if (!warmSession.initialized) {
+            scope.launch {
+                try {
+                    val snap = withContext(Dispatchers.IO) {
+                        AgyChatApp.instance.api.fetchChat(conversationId, boundPid, limit = pageSize)
+                    }
+                    ChatSessionStore.applySnapshot(warmSession, snap)
+                } catch (_: Throwable) {
+                }
+            }
+        } else {
+            syncFromWarmSession(isIncremental = true)
+        }
+    }
+
+    override fun onStop() {
+        SessionNotifier.clearActiveChat()
+        // Persist draft unconditionally on exit.
+        ChatSessionStore.saveDraft(warmSession, binding.etMessage.text.toString())
+        val lm = binding.rvMessages.layoutManager as? LinearLayoutManager
+        if (lm != null && firstLoadDone) {
+            val firstPos = lm.findFirstVisibleItemPosition()
+            warmSession.savedFirstPos = firstPos
+            warmSession.savedTopOffset = lm.findViewByPosition(firstPos)?.top ?: 0
+            warmSession.savedAtBottom = !userScrolledUp
+        }
+        ChatSessionStore.detach(warmSession, sessionListener)
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        globalLayoutListener?.let {
+            window.decorView.viewTreeObserver.removeOnGlobalLayoutListener(it)
+        }
+        super.onDestroy()
+        scope.cancel()
+    }
+
+    private fun handleMarkdownLink(ctx: Context, link: String) {
+        val trimmed = link.trim()
+        if (trimmed.startsWith("file://", ignoreCase = true) ||
+            Regex("^[A-Za-z]:[/\\\\].+").matches(trimmed)
+        ) {
+            confirmAndDownloadFile(trimmed)
+            return
+        }
+        val parsed = runCatching { Uri.parse(trimmed) }.getOrNull()
+        val scheme = parsed?.scheme?.lowercase().orEmpty()
+        if (scheme != "http" && scheme != "https" && scheme != "mailto") {
+            Toast.makeText(ctx, "已拦截不支持的链接协议: $scheme", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            ctx.startActivity(Intent(Intent.ACTION_VIEW, parsed))
+        } catch (t: Throwable) {
+            Toast.makeText(ctx, "无法打开链接: ${t.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun openInAppPreviewRemote(remotePath: String, fileName: String) {
+        startActivity(Intent(this, FilePreviewActivity::class.java).apply {
+            putExtra(FilePreviewActivity.EXTRA_REMOTE_PATH, remotePath)
+            putExtra(FilePreviewActivity.EXTRA_FILE_NAME, fileName)
+        })
+    }
+
+    private fun openInAppPreviewLocal(uri: Uri, fileName: String) {
+        startActivity(Intent(this, FilePreviewActivity::class.java).apply {
+            putExtra(FilePreviewActivity.EXTRA_LOCAL_URI, uri.toString())
+            putExtra(FilePreviewActivity.EXTRA_FILE_NAME, fileName)
+        })
+    }
+
+    private fun confirmAndDownloadFile(remotePath: String) {
+        val displayPath = formatDisplayPath(remotePath)
+        val fileName = displayPath.substringAfterLast('\\').substringAfterLast('/').ifBlank { displayPath }
+        val canPreview = CodeHighlighter.isPreviewableText(fileName) || CodeHighlighter.isImage(fileName)
+
+        if (canPreview) {
+            AlertDialog.Builder(this)
+                .setTitle(fileName)
+                .setMessage("电脑路径：$displayPath\n\n支持应用内直接预览（Markdown 渲染 / 语法高亮），也可下载保存到 Download/iFlyTerm/。")
+                .setPositiveButton("应用内预览") { _, _ ->
+                    openInAppPreviewRemote(remotePath, fileName)
+                }
+                .setNeutralButton("下载保存") { _, _ ->
+                    startDownloadFile(remotePath, fileName)
+                }
+                .setNegativeButton("取消", null)
+                .show()
+            return
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("下载会话文件")
+            .setMessage("文件名：$fileName\n电脑路径：$displayPath\n\n将保存到手机 Download/iFlyTerm/ 目录。")
+            .setPositiveButton("立即下载") { _, _ ->
+                startDownloadFile(remotePath, fileName)
+            }
+            .setNeutralButton("复制路径") { _, _ ->
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("path", displayPath))
+                Toast.makeText(this, "已复制路径", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun ensureNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                ActivityCompat.requestPermissions(
+                    this,
+                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                    1001
+                )
+            }
+        }
+    }
+
+    private fun startDownloadFile(remotePath: String, fallbackName: String) {
+        ensureNotificationPermissionIfNeeded()
+        val task = DownloadTaskStore.enqueue(this, remotePath, fallbackName)
+        Snackbar.make(binding.rootChat, "已开始后台下载：${task.fileName}", Snackbar.LENGTH_LONG)
+            .setAction("下载管理") {
+                startActivity(Intent(this, DownloadManagerActivity::class.java))
+            }
+            .show()
+    }
+
+    private fun showManualDownloadDialog() {
+        val input = EditText(this).apply {
+            hint = "例如 C:\\workspace\\demo\\report.pdf"
+            setPadding(40, 28, 40, 28)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("下载电脑上的文件")
+            .setMessage("输入电脑上的完整文件路径或 file:/// 链接")
+            .setView(input)
+            .setPositiveButton("下载") { _, _ ->
+                val p = input.text.toString().trim()
+                if (p.isNotEmpty()) {
+                    val name = formatDisplayPath(p).substringAfterLast('\\').substringAfterLast('/')
+                    startDownloadFile(p, name.ifBlank { "file" })
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun formatDisplayPath(raw: String): String {
+        var s = raw.trim().substringBefore('#')
+        if (s.startsWith("file://", ignoreCase = true)) {
+            s = s.removePrefix("file://").removePrefix("FILE://")
+            s = runCatching { URLDecoder.decode(s, "UTF-8") }.getOrDefault(s)
+            if (s.length >= 3 && s[0] == '/' && s[2] == ':') {
+                s = s.substring(1)
+            }
+            s = s.replace('/', '\\')
+        }
+        return s
+    }
+
+    private fun formatBytes(bytes: Long): String {
+        return when {
+            bytes >= 1024L * 1024L -> String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0))
+            bytes >= 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+            else -> "$bytes B"
+        }
+    }
+
+    private fun loadOlderMessages() {
+        val oldestSeq = adapter.oldestSeq() ?: return
+        if (conversationId.isBlank() || isLoadingMore || !hasMoreHistory) return
+        isLoadingMore = true
+        adapter.setLoadMoreState(hasMoreHistory, true)
+
+        scope.launch {
+            try {
+                val page = withContext(Dispatchers.IO) {
+                    AgyChatApp.instance.api.fetchChat(
+                        conversationId = conversationId,
+                        wtPid = boundPid,
+                        limit = pageSize,
+                        beforeSeq = oldestSeq
+                    )
+                }
+                hasMoreHistory = page.hasMore
+                ChatSessionStore.prependOlder(warmSession, page.items, page.hasMore)
+                val lm = binding.rvMessages.layoutManager as LinearLayoutManager
+                val firstPos = lm.findFirstVisibleItemPosition()
+                val topOffset = lm.findViewByPosition(firstPos)?.top ?: 0
+
+                val added = adapter.prependOlder(page.items, hasMoreHistory)
+                if (added > 0 && firstPos >= 0) {
+                    lm.scrollToPositionWithOffset(firstPos + added, topOffset)
+                }
+            } catch (_: Throwable) {
+                adapter.setLoadMoreState(hasMoreHistory, false)
+            } finally {
+                isLoadingMore = false
+            }
+        }
+    }
+
+    private fun syncFromWarmSession(isIncremental: Boolean, restoringFromCache: Boolean = false) {
+        if (warmSession.conversationId.isNotBlank()) {
+            conversationId = warmSession.conversationId
+        }
+        if (warmSession.boundPid > 0) {
+            boundPid = warmSession.boundPid
+        }
+        if (warmSession.title.isNotBlank()) {
+            binding.tvChatTitle.text = warmSession.title
+        }
+        runState = warmSession.runState
+        hasMoreHistory = warmSession.hasMore
+
+        val shouldAutoScroll = !firstLoadDone || !userScrolledUp
+        val showTyping = boundPid > 0L && runState == "running" && warmSession.pendingQuestion == null
+        if (!firstLoadDone || !isIncremental) {
+            adapter.replaceAll(warmSession.items, warmSession.optimisticPrompts, hasMoreHistory, showTyping)
+            firstLoadDone = true
+            if (restoringFromCache && !warmSession.savedAtBottom && warmSession.savedFirstPos >= 0) {
+                val lm = binding.rvMessages.layoutManager as LinearLayoutManager
+                lm.scrollToPositionWithOffset(warmSession.savedFirstPos, warmSession.savedTopOffset)
+                userScrolledUp = true
+                binding.btnScrollBottom.visibility = View.VISIBLE
+            } else if (shouldAutoScroll) {
+                scrollToBottom()
+            }
+        } else {
+            adapter.mergeTail(warmSession.items, warmSession.optimisticPrompts, hasMoreHistory, showTyping)
+            if (shouldAutoScroll) {
+                scrollToBottom()
+            }
+        }
+        updateModeBars()
+        renderQueuePanel()
+        updatePendingQuestionUi(warmSession.pendingQuestion)
+    }
+
+    private fun renderQueuePanel() {
+        val queued = warmSession.queuedPrompts
+        if (queued.isEmpty() || boundPid <= 0L) {
+            binding.panelQueue.visibility = View.GONE
+            return
+        }
+        binding.panelQueue.visibility = View.VISIBLE
+        binding.tvQueueHeader.text = "待发送队列 (${queued.size}) · 本轮结束后自动发，点 ⚡ 可立即引导"
+        val container = binding.llQueueItems
+        container.removeAllViews()
+        val dp = resources.displayMetrics.density
+
+        for (q in queued) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                setBackgroundResource(R.drawable.bg_option_normal)
+                setPadding((10 * dp).toInt(), (6 * dp).toInt(), (4 * dp).toInt(), (6 * dp).toInt())
+            }
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = (5 * dp).toInt() }
+
+            val tvText = TextView(this).apply {
+                text = q.text.replace('\n', ' ')
+                maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                textSize = 13f
+                setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_primary))
+            }
+            val btnSteer = ImageButton(this).apply {
+                setImageResource(R.drawable.ic_bolt)
+                setBackgroundResource(android.R.color.transparent)
+                contentDescription = "立即引导发送 (Alt+M)"
+                setPadding((6 * dp).toInt(), (6 * dp).toInt(), (6 * dp).toInt(), (6 * dp).toInt())
+                setOnClickListener {
+                    it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    val removed = ChatSessionStore.removeQueuedPrompt(warmSession, q.id)
+                    if (removed != null) {
+                        dispatchTextNow(removed.text, steer = true)
+                    }
+                }
+            }
+            val btnEdit = ImageButton(this).apply {
+                setImageResource(R.drawable.ic_edit)
+                setBackgroundResource(android.R.color.transparent)
+                contentDescription = "编辑"
+                setPadding((6 * dp).toInt(), (6 * dp).toInt(), (6 * dp).toInt(), (6 * dp).toInt())
+                setOnClickListener {
+                    val removed = ChatSessionStore.removeQueuedPrompt(warmSession, q.id)
+                    if (removed != null) {
+                        putTextIntoInput(removed.text)
+                    }
+                }
+            }
+            val btnDel = ImageButton(this).apply {
+                setImageResource(R.drawable.ic_delete)
+                setBackgroundResource(android.R.color.transparent)
+                contentDescription = "删除"
+                setPadding((6 * dp).toInt(), (6 * dp).toInt(), (6 * dp).toInt(), (6 * dp).toInt())
+                setOnClickListener {
+                    ChatSessionStore.removeQueuedPrompt(warmSession, q.id)
+                }
+            }
+            row.addView(tvText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            val iconSize = (34 * dp).toInt()
+            row.addView(btnSteer, LinearLayout.LayoutParams(iconSize, iconSize))
+            row.addView(btnEdit, LinearLayout.LayoutParams(iconSize, iconSize))
+            row.addView(btnDel, LinearLayout.LayoutParams(iconSize, iconSize))
+            container.addView(row, lp)
+        }
+    }
+
+    private fun updatePendingQuestionUi(pq: AgyPendingQuestion?) {
+        val online = boundPid > 0L
+        if (!online || pq == null || pq.questions.isEmpty()) {
+            binding.cardPendingQuestion.visibility = View.GONE
+            activeQuestionKey = ""
+            currentPendingQuestion = null
+            questionStates.clear()
+            return
+        }
+        val key = "${pq.id}:${pq.seq}:${pq.questions.size}"
+        if (key == activeQuestionKey && binding.cardPendingQuestion.visibility == View.VISIBLE) {
+            return
+        }
+        activeQuestionKey = key
+        currentPendingQuestion = pq
+        questionStates.clear()
+        repeat(pq.questions.size) { questionStates.add(QuestionDraftState()) }
+
+        // Cap interactive question scroll area to ~42% of screen height so chat stays visible above it.
+        val maxScrollH = (resources.displayMetrics.heightPixels * 0.42f).toInt()
+        binding.scrollQuestionBody.layoutParams = binding.scrollQuestionBody.layoutParams.apply {
+            height = ViewGroup.LayoutParams.WRAP_CONTENT
+        }
+        binding.cardPendingQuestion.visibility = View.VISIBLE
+        binding.tvQuestionCardTitle.text =
+            if (pq.questions.size == 1) "需要你确认选择" else "需要你回答 ${pq.questions.size} 个问题"
+
+        rebuildQuestionViews(pq)
+        binding.scrollQuestionBody.post {
+            if (binding.scrollQuestionBody.height > maxScrollH) {
+                binding.scrollQuestionBody.layoutParams = binding.scrollQuestionBody.layoutParams.apply {
+                    height = maxScrollH
+                }
+            }
+        }
+    }
+
+    private fun rebuildQuestionViews(pq: AgyPendingQuestion) {
+        val container = binding.llQuestionContainer
+        container.removeAllViews()
+        val dp = resources.displayMetrics.density
+
+        pq.questions.forEachIndexed { qIdx, q ->
+            val state = questionStates[qIdx]
+
+            val headerRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                setPadding(0, if (qIdx == 0) 0 else (12 * dp).toInt(), 0, (6 * dp).toInt())
+            }
+            val tvMode = TextView(this).apply {
+                text = if (q.isMultiSelect) "多选" else "单选"
+                textSize = 11f
+                setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.accent_blue))
+                setBackgroundResource(R.drawable.bg_badge_version)
+                setPadding((6 * dp).toInt(), (2 * dp).toInt(), (6 * dp).toInt(), (2 * dp).toInt())
+            }
+            val tvQ = TextView(this).apply {
+                text = if (pq.questions.size > 1) "${qIdx + 1}. ${q.question}" else q.question
+                textSize = 14f
+                setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_primary))
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setPadding((8 * dp).toInt(), 0, 0, 0)
+            }
+            headerRow.addView(tvMode)
+            headerRow.addView(tvQ, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            container.addView(headerRow)
+
+            // Standard options
+            q.options.forEachIndexed { optIdx, rawOpt ->
+                val isRec = rawOpt.startsWith("(Recommended)", ignoreCase = true)
+                val cleanOpt = rawOpt.removePrefix("(Recommended)").removePrefix("(recommended)").trim()
+                val selected = state.selectedIndices.contains(optIdx)
+
+                val optCard = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = android.view.Gravity.CENTER_VERTICAL
+                    setBackgroundResource(if (selected) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
+                    setPadding((12 * dp).toInt(), (9 * dp).toInt(), (12 * dp).toInt(), (9 * dp).toInt())
+                    isClickable = true
+                    isFocusable = true
+                }
+                val lp = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = (6 * dp).toInt() }
+
+                val tvIndicator = TextView(this).apply {
+                    text = when {
+                        q.isMultiSelect && selected -> "☑"
+                        q.isMultiSelect -> "☐"
+                        selected -> "●"
+                        else -> "○"
+                    }
+                    textSize = 16f
+                    setTextColor(
+                        ContextCompat.getColor(
+                            this@ChatActivity,
+                            if (selected) R.color.accent_blue else R.color.text_muted
+                        )
+                    )
+                    setPadding(0, 0, (10 * dp).toInt(), 0)
+                }
+
+                val textCol = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                }
+                val tvOptText = TextView(this).apply {
+                    text = if (isRec) "推荐 · $cleanOpt" else cleanOpt
+                    textSize = 13.5f
+                    setTextColor(
+                        ContextCompat.getColor(
+                            this@ChatActivity,
+                            if (selected) R.color.text_primary else R.color.text_secondary
+                        )
+                    )
+                }
+                textCol.addView(tvOptText)
+
+                optCard.addView(tvIndicator)
+                optCard.addView(textCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                optCard.setOnClickListener {
+                    if (q.isMultiSelect) {
+                        if (!state.selectedIndices.remove(optIdx)) {
+                            state.selectedIndices.add(optIdx)
+                        }
+                    } else {
+                        state.selectedIndices.clear()
+                        state.selectedIndices.add(optIdx)
+                        state.useOther = false
+                    }
+                    rebuildQuestionViews(pq)
+                }
+                container.addView(optCard, lp)
+            }
+
+            // "Other" custom text input option
+            val otherCard = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundResource(if (state.useOther) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
+                setPadding((12 * dp).toInt(), (9 * dp).toInt(), (12 * dp).toInt(), (9 * dp).toInt())
+                isClickable = true
+                isFocusable = true
+            }
+            val otherLp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = (6 * dp).toInt() }
+
+            val otherHeader = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+            }
+            val tvOtherInd = TextView(this).apply {
+                text = when {
+                    q.isMultiSelect && state.useOther -> "☑"
+                    q.isMultiSelect -> "☐"
+                    state.useOther -> "●"
+                    else -> "○"
+                }
+                textSize = 16f
+                setTextColor(
+                    ContextCompat.getColor(
+                        this@ChatActivity,
+                        if (state.useOther) R.color.accent_blue else R.color.text_muted
+                    )
+                )
+                setPadding(0, 0, (10 * dp).toInt(), 0)
+            }
+            val tvOtherLabel = TextView(this).apply {
+                text = "其他（自定义输入内容）"
+                textSize = 13.5f
+                setTextColor(
+                    ContextCompat.getColor(
+                        this@ChatActivity,
+                        if (state.useOther) R.color.text_primary else R.color.text_secondary
+                    )
+                )
+            }
+            otherHeader.addView(tvOtherInd)
+            otherHeader.addView(tvOtherLabel)
+            otherCard.addView(otherHeader)
+
+            if (state.useOther) {
+                val etOther = EditText(this).apply {
+                    hint = "在此输入自定义说明或补充选项..."
+                    setText(state.otherText)
+                    setSelection(state.otherText.length)
+                    setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_primary))
+                    setHintTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_muted))
+                    textSize = 13.5f
+                    setBackgroundResource(R.drawable.bg_pill)
+                    setPadding((12 * dp).toInt(), (8 * dp).toInt(), (12 * dp).toInt(), (8 * dp).toInt())
+                    maxLines = 3
+                    addTextChangedListener(object : TextWatcher {
+                        override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                        override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                        override fun afterTextChanged(s: Editable?) {
+                            state.otherText = s?.toString().orEmpty()
+                            updateQuestionSubmitButton()
+                        }
+                    })
+                }
+                val etLp = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = (8 * dp).toInt() }
+                otherCard.addView(etOther, etLp)
+            }
+
+            otherCard.setOnClickListener {
+                if (q.isMultiSelect) {
+                    state.useOther = !state.useOther
+                } else {
+                    state.selectedIndices.clear()
+                    state.useOther = true
+                }
+                rebuildQuestionViews(pq)
+            }
+            container.addView(otherCard, otherLp)
+        }
+
+        updateQuestionSubmitButton()
+    }
+
+    private fun updateQuestionSubmitButton() {
+        val ready = questionStates.isNotEmpty() && questionStates.all { st ->
+            st.selectedIndices.isNotEmpty() || (st.useOther && st.otherText.trim().isNotEmpty())
+        }
+        binding.btnQuestionSubmit.isEnabled = ready
+    }
+
+    private fun submitPendingQuestion() {
+        val pq = currentPendingQuestion ?: return
+        if (boundPid <= 0L) return
+        val answers = questionStates.map { st ->
+            AgyAnswerItem(
+                selectedIndices = st.selectedIndices.sorted(),
+                useOther = st.useOther,
+                otherText = st.otherText.trim()
+            )
+        }
+        binding.btnQuestionSubmit.isEnabled = false
+        binding.btnQuestionSubmit.text = "正在提交..."
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    AgyChatApp.instance.api.submitQuestionAnswers(boundPid, conversationId, answers)
+                }
+                Toast.makeText(this@ChatActivity, "已提交选择", Toast.LENGTH_SHORT).show()
+                binding.cardPendingQuestion.visibility = View.GONE
+            } catch (t: Throwable) {
+                Toast.makeText(this@ChatActivity, "提交失败: ${t.message}", Toast.LENGTH_LONG).show()
+                updateQuestionSubmitButton()
+            } finally {
+                binding.btnQuestionSubmit.text = "提交回答"
+            }
+        }
+    }
+
+    private fun openEmbeddedTerminal() {
+        startActivity(
+            Intent(this, TerminalActivity::class.java).apply {
+                putExtra(TerminalActivity.EXTRA_WT_PID, boundPid)
+                putExtra(TerminalActivity.EXTRA_TITLE, binding.tvChatTitle.text?.toString().orEmpty())
+            }
+        )
+    }
+
+    private fun openMonitorSheet() {
+        MonitorSheetHelper.show(
+            context = this,
+            scope = scope,
+            conversationId = conversationId,
+            wtPid = boundPid,
+            initialContext = warmSession.contextStats
+        )
+    }
+
+    private fun updateModeBars() {
+        val online = boundPid > 0L
+        binding.barInput.visibility = if (online) View.VISIBLE else View.GONE
+        binding.barResume.visibility = if (!online && conversationId.isNotBlank()) View.VISIBLE else View.GONE
+
+        val telemetry = MonitorSheetHelper.formatCompactSubtitleTelemetry(
+            warmSession.contextStats,
+            warmSession.runningTasksCount
+        )
+        val baseStatus = when {
+            !online -> "历史对话"
+            runState == "running" -> "● 思考/执行中"
+            else -> "在线"
+        }
+        binding.tvChatSubtitle.text = if (telemetry.isNotBlank()) {
+            "$baseStatus · $telemetry"
+        } else {
+            when {
+                !online -> "历史对话（只读）· 点击下方可恢复到终端"
+                runState == "running" -> "● 思考/执行中..."
+                else -> "在线 · 实时双向同步"
+            }
+        }
+        binding.tvChatSubtitle.setTextColor(
+            ContextCompat.getColor(
+                this,
+                if (online && runState == "running") R.color.accent_blue else R.color.text_secondary
+            )
+        )
+        updateActionButton()
+    }
+
+    private fun updateActionButton() {
+        val hasText = binding.etMessage.text.toString().trim().isNotEmpty()
+        val isRunning = runState == "running"
+        val isStopMode = isRunning && !hasText && !isSending
+
+        // Show direct Alt+M steer button right next to Send when Agent is busy and user typed text.
+        binding.btnSteerSend.visibility = if (isRunning && hasText && boundPid > 0L) View.VISIBLE else View.GONE
+        binding.etMessage.hint = if (isRunning) "输入追加消息（将进入队列，⚡可立即引导）" else "输入消息..."
+
+        when {
+            isSending -> {
+                binding.btnSend.isEnabled = false
+                binding.btnSend.setImageResource(R.drawable.ic_send_up)
+                binding.btnSend.imageTintList = android.content.res.ColorStateList.valueOf(
+                    ContextCompat.getColor(this, R.color.icon_send_disabled)
+                )
+                binding.btnSend.alpha = 1f
+                binding.btnSend.setBackgroundResource(R.drawable.bg_circle_disabled)
+                binding.btnSend.contentDescription = "发送中"
+            }
+            isStopMode -> {
+                binding.btnSend.isEnabled = true
+                binding.btnSend.setImageResource(R.drawable.ic_stop_square)
+                binding.btnSend.imageTintList = android.content.res.ColorStateList.valueOf(
+                    ContextCompat.getColor(this, R.color.icon_stop)
+                )
+                binding.btnSend.alpha = 1f
+                binding.btnSend.setBackgroundResource(R.drawable.bg_circle_stop)
+                binding.btnSend.contentDescription = "停止生成"
+            }
+            hasText -> {
+                binding.btnSend.isEnabled = true
+                binding.btnSend.setImageResource(R.drawable.ic_send_up)
+                binding.btnSend.imageTintList = android.content.res.ColorStateList.valueOf(
+                    ContextCompat.getColor(this, R.color.icon_send_active)
+                )
+                binding.btnSend.alpha = 1f
+                binding.btnSend.setBackgroundResource(R.drawable.bg_circle_send)
+                binding.btnSend.contentDescription = if (isRunning) "加入待发送队列" else "发送消息"
+            }
+            else -> {
+                binding.btnSend.isEnabled = false
+                binding.btnSend.setImageResource(R.drawable.ic_send_up)
+                binding.btnSend.imageTintList = android.content.res.ColorStateList.valueOf(
+                    ContextCompat.getColor(this, R.color.icon_send_disabled)
+                )
+                binding.btnSend.alpha = 1f
+                binding.btnSend.setBackgroundResource(R.drawable.bg_circle_disabled)
+                binding.btnSend.contentDescription = "发送消息"
+            }
+        }
+    }
+
+    private fun onPrimaryActionClicked() {
+        val text = binding.etMessage.text.toString().trim()
+        if (runState == "running" && text.isEmpty()) {
+            binding.btnSend.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+            sendControl("ctrl_c", "已停止当前任务")
+            return
+        }
+        if (text.isEmpty()) return
+        if (boundPid <= 0L) {
+            Toast.makeText(this, "当前对话未绑定活跃终端，请先恢复到终端", Toast.LENGTH_SHORT).show()
+            return
+        }
+        binding.btnSend.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+        if (runState == "running") {
+            enqueueText(text)
+        } else {
+            dispatchTextNow(text, steer = false)
+        }
+    }
+
+    private fun onSteerSendClicked() {
+        val text = binding.etMessage.text.toString().trim()
+        if (text.isEmpty() || boundPid <= 0L) return
+        binding.btnSteerSend.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+        dispatchTextNow(text, steer = true)
+    }
+
+    private fun clearInputAndDraft() {
+        suppressDraftSave = true
+        binding.etMessage.setText("")
+        suppressDraftSave = false
+        ChatSessionStore.saveDraft(warmSession, "")
+        updateActionButton()
+    }
+
+    private fun enqueueText(text: String) {
+        clearInputAndDraft()
+        ChatSessionStore.enqueuePrompt(warmSession, text)
+        renderQueuePanel()
+        Toast.makeText(this, "已加入待发送队列（可编辑/删除或点 ⚡ 立即引导）", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun dispatchTextNow(text: String, steer: Boolean) {
+        clearInputAndDraft()
+        userScrolledUp = false
+        ChatSessionStore.dispatchNow(warmSession, text, steer = steer) { err ->
+            Toast.makeText(this@ChatActivity, "发送失败: $err", Toast.LENGTH_LONG).show()
+        }
+        if (steer) {
+            Toast.makeText(this, "⚡ 已引导发送 (Alt+M)", Toast.LENGTH_SHORT).show()
+        }
+        scrollToBottom()
+    }
+
+    private fun scrollToBottom() {
+        val count = adapter.itemCount
+        if (count > 0) {
+            binding.rvMessages.scrollToPosition(count - 1)
+            userScrolledUp = false
+            binding.btnScrollBottom.visibility = View.GONE
+        }
+    }
+
+    private fun sendControl(control: String, okHint: String) {
+        if (boundPid <= 0L) {
+            Toast.makeText(this, "未绑定活跃终端", Toast.LENGTH_SHORT).show()
+            return
+        }
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    AgyChatApp.instance.api.sendControl(boundPid, conversationId, control)
+                }
+                Toast.makeText(this@ChatActivity, okHint, Toast.LENGTH_SHORT).show()
+            } catch (t: Throwable) {
+                Toast.makeText(this@ChatActivity, "发送失败: ${t.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun showCustomResumeDialog() {
+        val app = AgyChatApp.instance
+        val dp = resources.displayMetrics.density
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((18 * dp).toInt(), (10 * dp).toInt(), (18 * dp).toInt(), (6 * dp).toInt())
+        }
+        val etCmd = EditText(this).apply {
+            hint = "启动命令，例如 claude / codex / pi / agy"
+            setText(app.getLaunchCommand())
+            isSingleLine = true
+        }
+        val etArgs = EditText(this).apply {
+            hint = "附加参数（可选）"
+            setText(app.getLaunchArgs())
+            isSingleLine = true
+        }
+        val etCwd = EditText(this).apply {
+            hint = "工作目录"
+            setText(cwd)
+            isSingleLine = true
+        }
+        box.addView(etCmd)
+        box.addView(etArgs)
+        box.addView(etCwd)
+        AlertDialog.Builder(this)
+            .setTitle("自定义命令恢复对话")
+            .setView(box)
+            .setPositiveButton("恢复") { _, _ ->
+                val cmd = etCmd.text.toString().trim().ifEmpty { AgyChatApp.DEFAULT_LAUNCH_CMD }
+                val args = etArgs.text.toString().trim()
+                val targetCwd = etCwd.text.toString().trim().ifEmpty { cwd }
+                app.saveLaunchDefaults(cmd, args, targetCwd)
+                cwd = targetCwd
+                resumeConversation(cmd, args, targetCwd)
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun resumeConversation(command: String, args: String, targetCwd: String) {
+        if (conversationId.isBlank()) return
+        binding.btnResumeConv.isEnabled = false
+        binding.btnResumeConv.text = "正在电脑终端恢复 ($command)..."
+        scope.launch {
+            try {
+                val pid = withContext(Dispatchers.IO) {
+                    AgyChatApp.instance.api.resumeConversation(conversationId, targetCwd, command, args)
+                }
+                boundPid = pid
+                warmSession.boundPid = pid
+                Toast.makeText(this@ChatActivity, "已在电脑终端恢复 (PID $pid)", Toast.LENGTH_SHORT).show()
+                updateModeBars()
+                ChatSessionStore.forceReconnect(warmSession, pageSize)
+            } catch (t: Throwable) {
+                Toast.makeText(this@ChatActivity, "恢复失败: ${t.message}", Toast.LENGTH_LONG).show()
+            } finally {
+                binding.btnResumeConv.isEnabled = true
+                binding.btnResumeConv.text = "在电脑终端恢复并继续对话"
+            }
+        }
+    }
+
+    private fun showControlsMenu() {
+        val dp = resources.displayMetrics.density
+        val (sheet, root) = ThemeHelper.createStyledSheet(this)
+        root.addView(ThemeHelper.createSheetHeader(this, "更多", "视图、外观与终端控制"))
+
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        // Theme selector
+        box.addView(ThemeHelper.createFieldLabel(this, "外观主题"))
+        box.addView(ThemeHelper.createThemeSelectorRow(this, AgyChatApp.instance.prefs) {
+            sheet.dismiss()
+        })
+
+        // Helper to build a sleek sheet action row
+        fun addRow(title: String, subtitle: String = "", onClick: () -> Unit) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundResource(R.drawable.bg_option_normal)
+                setPadding((14 * dp).toInt(), (11 * dp).toInt(), (14 * dp).toInt(), (11 * dp).toInt())
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    sheet.dismiss()
+                    onClick()
+                }
+            }
+            row.addView(TextView(this).apply {
+                text = title
+                textSize = 14f
+                setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_primary))
+            })
+            if (subtitle.isNotBlank()) {
+                row.addView(TextView(this).apply {
+                    text = subtitle
+                    textSize = 11.5f
+                    setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_muted))
+                    setPadding(0, (2 * dp).toInt(), 0, 0)
+                })
+            }
+            box.addView(
+                row,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = (7 * dp).toInt()
+                }
+            )
+        }
+
+        box.addView(ThemeHelper.createFieldLabel(this, "常用功能"))
+        addRow("切换应用内终端视图", "直达实时 ConPTY 原始终端") { openEmbeddedTerminal() }
+        addRow("会话监控", "查看 Context Token、后台任务与远端构建") { openMonitorSheet() }
+        addRow("下载管理", "查看断点下载进度与本地文件") {
+            startActivity(Intent(this, DownloadManagerActivity::class.java))
+        }
+        addRow("下载电脑文件", "输入绝对路径从电脑拉取文件") { showManualDownloadDialog() }
+        addRow("连接诊断日志", "查看、复制或上传当前连接日志") {
+            startActivity(Intent(this, DiagLogActivity::class.java))
+        }
+
+        // Terminal quick keys row
+        box.addView(ThemeHelper.createFieldLabel(this, "终端快捷键"))
+        val keyRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, (4 * dp).toInt(), 0, (6 * dp).toInt())
+        }
+        val keys = listOf(
+            "Ctrl+C" to ("ctrl_c" to "已发送 Ctrl+C"),
+            "允许 y" to ("yes" to "已发送 y"),
+            "拒绝 n" to ("no" to "已发送 n"),
+            "回车" to ("enter" to "已发送回车"),
+            "Esc" to ("esc" to "已发送 Esc")
+        )
+        keys.forEachIndexed { idx, (label, pair) ->
+            val chip = TextView(this).apply {
+                text = label
+                textSize = 12f
+                gravity = android.view.Gravity.CENTER
+                setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_primary))
+                setBackgroundResource(R.drawable.bg_pill)
+                setPadding((8 * dp).toInt(), (8 * dp).toInt(), (8 * dp).toInt(), (8 * dp).toInt())
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    sheet.dismiss()
+                    sendControl(pair.first, pair.second)
+                }
+            }
+            keyRow.addView(
+                chip,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx > 0) marginStart = (6 * dp).toInt()
+                }
+            )
+        }
+        box.addView(keyRow)
+
+        val directUrl = AgyChatApp.instance.getDirectBaseUrl()
+        if (directUrl.isNotBlank()) {
+            addRow("在外部浏览器打开终端", directUrl) {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(directUrl)))
+            }
+        }
+
+        val scroll = android.widget.ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(box)
+        }
+        root.addView(scroll)
+        sheet.setContentView(root)
+        sheet.show()
+    }
+}
+
+object ChatFileExtractor {
+    private val fileUriRe = Regex("""file:///[^\s)\]"'<>]+""", RegexOption.IGNORE_CASE)
+    private val winPathRe = Regex("""(?<![A-Za-z0-9/\\])([A-Za-z]:\\[^\s"'<>|`*?\r\n]+?\.[A-Za-z0-9]{1,8})(?![A-Za-z0-9])""")
+
+    private val highPriorityExts = setOf(
+        "apk", "aab", "zip", "tar", "gz", "tgz", "7z", "rar",
+        "pdf", "png", "jpg", "jpeg", "webp", "gif", "bmp", "svg",
+        "mp4", "mov", "mp3", "wav",
+        "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv",
+        "exe", "msi", "deb", "dmg", "pkg"
+    )
+    private val mediumPriorityExts = setOf(
+        "md", "txt", "log", "html", "htm", "json", "yaml", "yml", "ps1", "sh", "bat"
+    )
+
+    data class FileRef(val label: String, val remotePath: String, val tier: Int = 2)
+
+    fun extract(markdown: String): List<FileRef> {
+        if (markdown.isBlank()) return emptyList()
+        val seen = LinkedHashSet<String>()
+        val all = mutableListOf<FileRef>()
+
+        fun addCandidate(raw: String) {
+            val cleaned = raw.trim().trimEnd('.', ',', ';', ')', ']', '`', '。', '，')
+            val noFrag = cleaned.substringBefore('#')
+            val normKey = noFrag
+                .removePrefix("file:///")
+                .removePrefix("FILE:///")
+                .replace('/', '\\')
+                .lowercase(Locale.ROOT)
+            if (normKey.isBlank() || !seen.add(normKey)) return
+            val label = noFrag.substringAfterLast('/').substringAfterLast('\\')
+            if (label.isBlank() || !label.contains('.')) return
+            val ext = label.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            val tier = when {
+                ext in highPriorityExts -> 0
+                ext in mediumPriorityExts -> 1
+                else -> 2
+            }
+            all.add(FileRef(label = label, remotePath = noFrag, tier = tier))
+        }
+
+        for (m in fileUriRe.findAll(markdown)) {
+            addCandidate(m.value)
+        }
+        for (m in winPathRe.findAll(markdown)) {
+            addCandidate(m.groupValues[1])
+        }
+        if (all.isEmpty()) return emptyList()
+
+        // If downloadable deliverables (APK/archive/image/doc) are present, show them first
+        // and omit low-priority source/icon XML files so they never clutter or crowd out APKs.
+        val hasHigh = all.any { it.tier == 0 }
+        val filtered = if (hasHigh) {
+            all.filter { it.tier <= 1 }
+        } else {
+            all
+        }
+        return filtered
+            .sortedBy { it.tier }
+            .take(8)
+    }
+}
+
+object MarkdownCodeExtractor {
+    data class CodeBlock(val lang: String, val code: String)
+
+    sealed class Segment {
+        data class Prose(val markdown: String) : Segment()
+        data class Code(val lang: String, val code: String) : Segment()
+    }
+
+    private val fencedRe = Regex("""```([A-Za-z0-9_+#.-]*)[ \t]*\r?\n([\s\S]*?)```""")
+
+    fun splitSegments(markdown: String): List<Segment> {
+        if (!markdown.contains("```")) {
+            return listOf(Segment.Prose(markdown))
+        }
+        val out = mutableListOf<Segment>()
+        var cursor = 0
+        for (m in fencedRe.findAll(markdown)) {
+            if (m.range.first > cursor) {
+                val prose = markdown.substring(cursor, m.range.first).trim()
+                if (prose.isNotEmpty()) {
+                    out.add(Segment.Prose(prose))
+                }
+            }
+            val lang = m.groupValues[1].trim()
+            val code = m.groupValues[2].trimEnd('\r', '\n')
+            if (code.isNotBlank()) {
+                out.add(Segment.Code(lang, code))
+            }
+            cursor = m.range.last + 1
+        }
+        if (cursor < markdown.length) {
+            val tail = markdown.substring(cursor).trim()
+            if (tail.isNotEmpty()) {
+                out.add(Segment.Prose(tail))
+            }
+        }
+        return if (out.isEmpty()) listOf(Segment.Prose(markdown)) else out
+    }
+
+    fun extract(markdown: String): List<CodeBlock> {
+        if (!markdown.contains("```")) return emptyList()
+        val out = mutableListOf<CodeBlock>()
+        for (m in fencedRe.findAll(markdown)) {
+            val lang = m.groupValues[1].trim()
+            val code = m.groupValues[2].trimEnd('\r', '\n')
+            if (code.isNotBlank()) {
+                out.add(CodeBlock(lang, code))
+            }
+            if (out.size >= 6) break
+        }
+        return out
+    }
+}
+
+class ChatMessageAdapter(
+    private val markwon: Markwon,
+    private val expandedToolIds: MutableSet<String>,
+    private val expandedThinkingIds: MutableSet<String>,
+    private val onDownloadFile: (String) -> Unit,
+    private val onOpenUrl: (String) -> Unit,
+    private val onCopyText: (String) -> Unit,
+    private val onFreeSelectText: (String, String) -> Unit,
+    private val onUserLongPress: (AgyChatItem) -> Unit,
+    private val onOptimisticClick: (OptimisticPrompt) -> Unit,
+    private val onLoadMoreClick: () -> Unit
+) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+
+    private val items = mutableListOf<AgyChatItem>()
+    private val optimistic = mutableListOf<OptimisticPrompt>()
+    private var showHeader = false
+    private var loadingMore = false
+    private var showTypingFooter = false
+
+    fun oldestSeq(): Int? = items.firstOrNull()?.seq
+
+    fun setLoadMoreState(hasMore: Boolean, loading: Boolean) {
+        val hadHeader = showHeader
+        showHeader = hasMore || loading
+        loadingMore = loading
+        when {
+            !hadHeader && showHeader -> notifyItemInserted(0)
+            hadHeader && !showHeader -> notifyItemRemoved(0)
+            hadHeader && showHeader -> notifyItemChanged(0)
+        }
+    }
+
+    fun replaceAll(
+        newItems: List<AgyChatItem>,
+        newOptimistic: List<OptimisticPrompt>,
+        hasMore: Boolean,
+        typing: Boolean
+    ) {
+        items.clear()
+        items.addAll(newItems)
+        optimistic.clear()
+        optimistic.addAll(newOptimistic)
+        showHeader = hasMore
+        loadingMore = false
+        showTypingFooter = typing
+        notifyDataSetChanged()
+    }
+
+    fun prependOlder(older: List<AgyChatItem>, hasMore: Boolean): Int {
+        val existingIds = items.map { it.id }.toHashSet()
+        val toInsert = older.filter { existingIds.add(it.id) }
+        val hadHeader = showHeader
+        val willHaveHeader = hasMore
+        loadingMore = false
+
+        if (toInsert.isEmpty()) {
+            setLoadMoreState(hasMore, false)
+            return 0
+        }
+
+        items.addAll(0, toInsert)
+        showHeader = willHaveHeader
+        val offset = if (hadHeader) 1 else 0
+        notifyItemRangeInserted(offset, toInsert.size)
+        when {
+            hadHeader && !willHaveHeader -> notifyItemRemoved(0)
+            !hadHeader && willHaveHeader -> notifyItemInserted(0)
+            hadHeader && willHaveHeader -> notifyItemChanged(0)
+        }
+        return toInsert.size
+    }
+
+    fun mergeTail(
+        tail: List<AgyChatItem>,
+        newOptimistic: List<OptimisticPrompt>,
+        hasMore: Boolean,
+        typing: Boolean
+    ) {
+        val headerOffset = if (showHeader) 1 else 0
+        val idxById = HashMap<String, Int>(items.size)
+        for (i in items.indices) {
+            idxById[items[i].id] = i
+        }
+        val toAppend = mutableListOf<AgyChatItem>()
+        for (incoming in tail) {
+            val idx = idxById[incoming.id]
+            if (idx != null) {
+                if (items[idx] != incoming) {
+                    items[idx] = incoming
+                    notifyItemChanged(headerOffset + idx)
+                }
+            } else {
+                toAppend.add(incoming)
+            }
+        }
+        if (toAppend.isNotEmpty()) {
+            val start = items.size
+            items.addAll(toAppend)
+            notifyItemRangeInserted(headerOffset + start, toAppend.size)
+        }
+        if (!hasMore && showHeader) {
+            setLoadMoreState(false, false)
+        }
+
+        val optChanged = optimistic.size != newOptimistic.size ||
+            optimistic.zip(newOptimistic).any { (a, b) -> a.id != b.id || a.status != b.status }
+        val typingChanged = showTypingFooter != typing
+        if (optChanged || typingChanged) {
+            val tailStart = (if (showHeader) 1 else 0) + items.size
+            val oldTailCount = optimistic.size + (if (showTypingFooter) 1 else 0)
+            optimistic.clear()
+            optimistic.addAll(newOptimistic)
+            showTypingFooter = typing
+            val newTailCount = optimistic.size + (if (showTypingFooter) 1 else 0)
+            val common = minOf(oldTailCount, newTailCount)
+            if (common > 0) notifyItemRangeChanged(tailStart, common)
+            if (newTailCount > oldTailCount) {
+                notifyItemRangeInserted(tailStart + oldTailCount, newTailCount - oldTailCount)
+            } else if (oldTailCount > newTailCount) {
+                notifyItemRangeRemoved(tailStart + newTailCount, oldTailCount - newTailCount)
+            }
+        }
+    }
+
+    override fun getItemCount(): Int {
+        var c = items.size + optimistic.size
+        if (showHeader) c++
+        if (showTypingFooter) c++
+        return c
+    }
+
+    override fun getItemViewType(position: Int): Int {
+        var p = position
+        if (showHeader) {
+            if (p == 0) return 3
+            p--
+        }
+        if (p < items.size) {
+            return when (items[p].role) {
+                "user" -> 0
+                "tool" -> 2
+                else -> 1
+            }
+        }
+        p -= items.size
+        if (p < optimistic.size) {
+            return 5
+        }
+        return 4
+    }
+
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
+        val inf = LayoutInflater.from(parent.context)
+        return when (viewType) {
+            3 -> {
+                val tv = TextView(parent.context).apply {
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                    gravity = android.view.Gravity.CENTER
+                    setPadding(24, 24, 24, 24)
+                    textSize = 12f
+                    setTextColor(ContextCompat.getColor(parent.context, R.color.text_muted))
+                }
+                LoadMoreVH(tv)
+            }
+            4 -> {
+                val dp = parent.context.resources.displayMetrics.density
+                val row = LinearLayout(parent.context).apply {
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = android.view.Gravity.CENTER_VERTICAL
+                    setPadding((14 * dp).toInt(), (8 * dp).toInt(), (14 * dp).toInt(), (10 * dp).toInt())
+                }
+                val pb = ProgressBar(parent.context).apply {
+                    isIndeterminate = true
+                }
+                val tv = TextView(parent.context).apply {
+                    text = "思考 / 处理中..."
+                    textSize = 12.5f
+                    setTextColor(ContextCompat.getColor(parent.context, R.color.text_secondary))
+                    setPadding((10 * dp).toInt(), 0, 0, 0)
+                }
+                row.addView(pb, LinearLayout.LayoutParams((16 * dp).toInt(), (16 * dp).toInt()))
+                row.addView(tv)
+                TypingVH(row)
+            }
+            0, 5 -> UserVH(ItemChatUserBinding.inflate(inf, parent, false))
+            2 -> ToolVH(ItemChatToolBinding.inflate(inf, parent, false))
+            else -> AssistantVH(ItemChatAssistantBinding.inflate(inf, parent, false))
+        }
+    }
+
+    override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
+        var p = position
+        if (showHeader) {
+            if (p == 0) {
+                val tv = (holder as LoadMoreVH).tv
+                tv.text = if (loadingMore) "正在加载更早消息..." else "↑ 上滑或点击加载更早消息"
+                tv.setOnClickListener { if (!loadingMore) onLoadMoreClick() }
+                return
+            }
+            p--
+        }
+        if (p < items.size) {
+            val item = items[p]
+            when (holder) {
+                is UserVH -> holder.bindReal(item, onOpenUrl, onUserLongPress)
+                is AssistantVH -> holder.bind(item, markwon, expandedThinkingIds, onDownloadFile, onOpenUrl, onCopyText, onFreeSelectText)
+                is ToolVH -> holder.bind(item, expandedToolIds, onCopyText, onFreeSelectText)
+            }
+            return
+        }
+        p -= items.size
+        if (p < optimistic.size) {
+            (holder as UserVH).bindOptimistic(optimistic[p], onOptimisticClick)
+        }
+    }
+
+    class LoadMoreVH(val tv: TextView) : RecyclerView.ViewHolder(tv)
+    class TypingVH(view: View) : RecyclerView.ViewHolder(view)
+
+    class UserVH(private val b: ItemChatUserBinding) : RecyclerView.ViewHolder(b.root) {
+        fun bindReal(
+            item: AgyChatItem,
+            onOpenUrl: (String) -> Unit,
+            onUserLongPress: (AgyChatItem) -> Unit
+        ) {
+            b.tvUserContent.alpha = 1f
+            b.tvUserContent.text = item.content
+            b.tvUserStatus.visibility = View.GONE
+            SelectableLinkMovementMethod.applyTo(b.tvUserContent, onOpenUrl)
+            b.tvUserContent.setOnLongClickListener {
+                onUserLongPress(item)
+                true
+            }
+            b.tvUserStatus.setOnClickListener(null)
+        }
+
+        fun bindOptimistic(opt: OptimisticPrompt, onOptimisticClick: (OptimisticPrompt) -> Unit) {
+            b.tvUserContent.alpha = if (opt.status == "failed") 0.65f else 0.85f
+            b.tvUserContent.text = opt.text
+            b.tvUserStatus.visibility = View.VISIBLE
+            when (opt.status) {
+                "sending" -> {
+                    b.tvUserStatus.text = if (opt.isSteer) "⚡ 正在引导发送..." else "发送中..."
+                    b.tvUserStatus.setTextColor(ContextCompat.getColor(b.root.context, R.color.text_muted))
+                }
+                "sent" -> {
+                    b.tvUserStatus.text = if (opt.isSteer) "⚡ 已引导发送 · 等待响应" else "已发出 · 等待响应"
+                    b.tvUserStatus.setTextColor(ContextCompat.getColor(b.root.context, R.color.accent_blue))
+                }
+                else -> {
+                    b.tvUserStatus.text = "发送失败 · 点此重试或编辑"
+                    b.tvUserStatus.setTextColor(ContextCompat.getColor(b.root.context, R.color.status_red))
+                }
+            }
+            b.tvUserContent.setOnLongClickListener(null)
+            b.tvUserStatus.setOnClickListener { onOptimisticClick(opt) }
+            b.tvUserContent.setOnClickListener {
+                if (opt.status == "failed") onOptimisticClick(opt)
+            }
+        }
+    }
+
+    class AssistantVH(private val b: ItemChatAssistantBinding) : RecyclerView.ViewHolder(b.root) {
+        private var boundContentKey: String = ""
+
+        private fun bindThinking(
+            item: AgyChatItem,
+            expandedSet: MutableSet<String>,
+            onCopyText: (String) -> Unit
+        ) {
+            if (item.thinking.isNotBlank()) {
+                val open = expandedSet.contains(item.id)
+                b.boxThinking.visibility = View.VISIBLE
+                b.tvThinkingToggle.text = if (open) "深度思考 · 点击收起 ▾" else "深度思考 · 点击展开 ▸"
+                b.tvThinkingBody.visibility = if (open) View.VISIBLE else View.GONE
+                b.llThinkingFooter.visibility = if (open) View.VISIBLE else View.GONE
+                if (open) {
+                    b.tvThinkingBody.text = item.thinking
+                    SelectableLinkMovementMethod.ensureSelectable(b.tvThinkingBody)
+                }
+                val toggleThinking = View.OnClickListener {
+                    if (expandedSet.contains(item.id)) expandedSet.remove(item.id) else expandedSet.add(item.id)
+                    bindThinking(item, expandedSet, onCopyText)
+                }
+                b.tvThinkingToggle.setOnClickListener(toggleThinking)
+                b.llThinkingFooter.setOnClickListener(toggleThinking)
+                b.btnThinkingCollapseBottom.setOnClickListener(toggleThinking)
+                b.btnThinkingCopy.setOnClickListener { onCopyText(item.thinking) }
+            } else {
+                b.boxThinking.visibility = View.GONE
+            }
+        }
+
+        fun bind(
+            item: AgyChatItem,
+            markwon: Markwon,
+            expandedSet: MutableSet<String>,
+            onDownloadFile: (String) -> Unit,
+            onOpenUrl: (String) -> Unit,
+            onCopyText: (String) -> Unit,
+            onFreeSelectText: (String, String) -> Unit
+        ) {
+            bindThinking(item, expandedSet, onCopyText)
+            b.tvAssistantTime.text = formatRelativeTime(item.createdAt)
+            b.btnCopyReply.setOnClickListener { onCopyText(item.content) }
+            b.btnSelectReply.setOnClickListener { onFreeSelectText("自由选择复制", item.content) }
+
+            val contentKey = "${item.id}:${item.content.length}:${item.content.hashCode()}"
+            if (contentKey == boundContentKey) {
+                return
+            }
+            boundContentKey = contentKey
+
+            val ctx = b.root.context
+            val dp = ctx.resources.displayMetrics.density
+            val segments = MarkdownCodeExtractor.splitSegments(item.content)
+            b.llAssistantBlocks.removeAllViews()
+            b.scrollCodeChips.visibility = View.GONE
+
+            if (segments.size == 1 && segments[0] is MarkdownCodeExtractor.Segment.Prose) {
+                b.llAssistantBlocks.visibility = View.GONE
+                b.tvAssistantContent.visibility = View.VISIBLE
+                b.tvAssistantContent.highlightColor = ContextCompat.getColor(ctx, R.color.text_highlight)
+                markwon.setMarkdown(b.tvAssistantContent, item.content)
+                SelectableLinkMovementMethod.applyTo(b.tvAssistantContent, onOpenUrl)
+            } else {
+                b.tvAssistantContent.visibility = View.GONE
+                b.llAssistantBlocks.visibility = View.VISIBLE
+                segments.forEachIndexed { segIdx, seg ->
+                    when (seg) {
+                        is MarkdownCodeExtractor.Segment.Prose -> {
+                            val tv = TextView(ctx).apply {
+                                setTextColor(ContextCompat.getColor(ctx, R.color.text_primary))
+                                highlightColor = ContextCompat.getColor(ctx, R.color.text_highlight)
+                                textSize = 15f
+                                setLineSpacing(0f, 1.3f)
+                                setTextIsSelectable(true)
+                            }
+                            markwon.setMarkdown(tv, seg.markdown)
+                            SelectableLinkMovementMethod.applyTo(tv, onOpenUrl)
+                            val lp = LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT
+                            ).apply {
+                                if (segIdx > 0) topMargin = (8 * dp).toInt()
+                            }
+                            b.llAssistantBlocks.addView(tv, lp)
+                        }
+                        is MarkdownCodeExtractor.Segment.Code -> {
+                            val card = LinearLayout(ctx).apply {
+                                orientation = LinearLayout.VERTICAL
+                                setBackgroundResource(R.drawable.bg_code_card)
+                            }
+                            // Top language badge
+                            val langText = seg.lang.ifBlank { "CODE" }.uppercase(Locale.US)
+                            val tvLang = TextView(ctx).apply {
+                                text = langText
+                                textSize = 10.5f
+                                setTextColor(ContextCompat.getColor(ctx, R.color.text_muted))
+                                setPadding((11 * dp).toInt(), (6 * dp).toInt(), (11 * dp).toInt(), (3 * dp).toInt())
+                            }
+                            card.addView(tvLang)
+
+                            // Native selectable code TextView with clear selection highlight!
+                            val tvCode = TextView(ctx).apply {
+                                text = seg.code
+                                typeface = android.graphics.Typeface.MONOSPACE
+                                textSize = 12.5f
+                                setLineSpacing(0f, 1.25f)
+                                setTextColor(ContextCompat.getColor(ctx, R.color.text_code_block))
+                                highlightColor = ContextCompat.getColor(ctx, R.color.text_highlight)
+                                setTextIsSelectable(true)
+                                setPadding((11 * dp).toInt(), (4 * dp).toInt(), (11 * dp).toInt(), (8 * dp).toInt())
+                            }
+                            card.addView(tvCode)
+
+                            // Divider + Copy / Free Select bar directly below each code block!
+                            val div = View(ctx).apply {
+                                setBackgroundColor(ContextCompat.getColor(ctx, R.color.border_subtle))
+                            }
+                            card.addView(div, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (1 * dp).toInt().coerceAtLeast(1)))
+
+                            val footer = LinearLayout(ctx).apply {
+                                orientation = LinearLayout.HORIZONTAL
+                                gravity = android.view.Gravity.CENTER_VERTICAL
+                                setBackgroundColor(ContextCompat.getColor(ctx, R.color.bg_code_header))
+                                setPadding((10 * dp).toInt(), (5 * dp).toInt(), (10 * dp).toInt(), (5 * dp).toInt())
+                            }
+                            val btnCopyCode = TextView(ctx).apply {
+                                text = "复制代码"
+                                textSize = 11.5f
+                                setTextColor(ContextCompat.getColor(ctx, R.color.accent_blue))
+                                setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_copy, 0, 0, 0)
+                                compoundDrawablePadding = (4 * dp).toInt()
+                                setPadding((4 * dp).toInt(), (3 * dp).toInt(), (8 * dp).toInt(), (3 * dp).toInt())
+                                isClickable = true
+                                isFocusable = true
+                                setOnClickListener { onCopyText(seg.code) }
+                            }
+                            val btnSelectCode = TextView(ctx).apply {
+                                text = "自由选字"
+                                textSize = 11.5f
+                                setTextColor(ContextCompat.getColor(ctx, R.color.text_secondary))
+                                setPadding((8 * dp).toInt(), (3 * dp).toInt(), (4 * dp).toInt(), (3 * dp).toInt())
+                                isClickable = true
+                                isFocusable = true
+                                setOnClickListener { onFreeSelectText("$langText 代码", seg.code) }
+                            }
+                            footer.addView(btnCopyCode)
+                            footer.addView(View(ctx), LinearLayout.LayoutParams(0, 1, 1f))
+                            footer.addView(btnSelectCode)
+                            card.addView(footer)
+
+                            val cardLp = LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT
+                            ).apply {
+                                topMargin = if (segIdx > 0) (8 * dp).toInt() else (2 * dp).toInt()
+                                bottomMargin = (2 * dp).toInt()
+                            }
+                            b.llAssistantBlocks.addView(card, cardLp)
+                        }
+                    }
+                }
+            }
+
+            val fileRefs = ChatFileExtractor.extract(item.content)
+            b.llFileChips.removeAllViews()
+            if (fileRefs.isEmpty()) {
+                b.scrollFileChips.visibility = View.GONE
+            } else {
+                b.scrollFileChips.visibility = View.VISIBLE
+                val ctx = b.root.context
+                val dp = ctx.resources.displayMetrics.density
+                for (ref in fileRefs) {
+                    val chip = TextView(ctx).apply {
+                        text = ref.label
+                        textSize = 12f
+                        setTextColor(ContextCompat.getColor(ctx, R.color.accent_blue))
+                        setBackgroundResource(R.drawable.bg_pill)
+                        setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_download, 0, 0, 0)
+                        compoundDrawablePadding = (5 * dp).toInt()
+                        setPadding((10 * dp).toInt(), (5 * dp).toInt(), (12 * dp).toInt(), (5 * dp).toInt())
+                        isClickable = true
+                        isFocusable = true
+                        setOnClickListener { onDownloadFile(ref.remotePath) }
+                    }
+                    val lp = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        marginEnd = (8 * dp).toInt()
+                    }
+                    b.llFileChips.addView(chip, lp)
+                }
+            }
+        }
+    }
+
+    class ToolVH(private val b: ItemChatToolBinding) : RecyclerView.ViewHolder(b.root) {
+        fun bind(
+            item: AgyChatItem,
+            expandedSet: MutableSet<String>,
+            onCopyText: (String) -> Unit,
+            onFreeSelectText: (String, String) -> Unit
+        ) {
+            val icon = when (item.status) {
+                "running" -> "⏳"
+                "error" -> "✗"
+                else -> "✓"
+            }
+            val summary = if (item.tools.size == 1) {
+                val t = item.tools[0]
+                if (t.summary.isNotBlank()) "$icon ${t.name} · ${t.summary}" else "$icon ${t.name}"
+            } else {
+                val names = item.tools.joinToString(", ") { it.name }
+                "$icon 调用 ${item.tools.size} 个工具 · $names"
+            }
+            b.tvToolHeader.text = summary
+            val headerColor = when (item.status) {
+                "running" -> R.color.status_amber
+                "error" -> R.color.status_red
+                else -> R.color.text_secondary
+            }
+            b.tvToolHeader.setTextColor(ContextCompat.getColor(b.root.context, headerColor))
+
+            val open = expandedSet.contains(item.id)
+            b.tvToolExpandHint.text = if (open) "收起 ▴" else "展开 ▾"
+            b.tvToolDetails.visibility = if (open) View.VISIBLE else View.GONE
+            b.llToolFooter.visibility = if (open) View.VISIBLE else View.GONE
+
+            var detailText = ""
+            if (open) {
+                val sb = StringBuilder()
+                if (item.thinking.isNotBlank()) {
+                    sb.append("[思考] ").append(item.thinking).append("\n\n")
+                }
+                item.tools.forEachIndexed { idx, t ->
+                    if (idx > 0) sb.append("\n────────────────\n")
+                    sb.append("• ").append(t.name)
+                    if (t.exitCode != null) sb.append(" (exit=").append(t.exitCode).append(")")
+                    sb.append("\n")
+                    if (t.argsPreview.isNotBlank()) {
+                        sb.append(t.argsPreview).append("\n")
+                    }
+                    if (t.outputPreview.isNotBlank()) {
+                        sb.append("\n[输出]\n").append(t.outputPreview).append("\n")
+                    }
+                }
+                detailText = sb.toString().trim()
+                b.tvToolDetails.text = detailText
+                SelectableLinkMovementMethod.ensureSelectable(b.tvToolDetails)
+                b.btnToolCopyAll.setOnClickListener { onCopyText(detailText) }
+                b.btnToolSelectText.setOnClickListener { onFreeSelectText(summary, detailText) }
+            }
+
+            val toggleClick = View.OnClickListener {
+                if (expandedSet.contains(item.id)) expandedSet.remove(item.id) else expandedSet.add(item.id)
+                bind(item, expandedSet, onCopyText, onFreeSelectText)
+            }
+            b.llToolHeader.setOnClickListener(toggleClick)
+            b.llToolFooter.setOnClickListener(toggleClick)
+            b.btnToolCollapseBottom.setOnClickListener(toggleClick)
+        }
+    }
+}

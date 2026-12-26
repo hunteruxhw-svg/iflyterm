@@ -1,0 +1,2051 @@
+package main
+
+import (
+	"context"
+	"crypto/subtle"
+	"embed"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/windows"
+)
+
+//go:embed assets/xterm/xterm.js.gz assets/xterm/xterm.css assets/xterm/addon-fit.js
+var xtermFS embed.FS
+
+func loadOrCreateWebToken() string {
+	p := filepath.Join(stateRootDir(), "web-token")
+	if raw, err := os.ReadFile(p); err == nil {
+		tok := strings.TrimSpace(string(raw))
+		if len(tok) >= 32 {
+			return tok
+		}
+	}
+	tok := randomHexToken(24)
+	_ = os.WriteFile(p, []byte(tok+"\n"), 0600)
+	return tok
+}
+
+// detectTailscaleIPv4 returns the first Tailscale CGNAT (100.64.0.0/10) IPv4 address.
+func detectTailscaleIPv4() string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	_, cgnat, _ := net.ParseCIDR("100.64.0.0/10")
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipNet, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			v4 := ipNet.IP.To4()
+			if v4 != nil && cgnat.Contains(v4) {
+				return v4.String()
+			}
+		}
+	}
+	return ""
+}
+
+func isTrustedRemote(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() {
+		return true
+	}
+	_, cgnat, _ := net.ParseCIDR("100.64.0.0/10")
+	v4 := ip.To4()
+	return v4 != nil && cgnat.Contains(v4)
+}
+
+// isAllowedHost defends against DNS Rebinding when --no-auth is enabled by restricting
+// Host headers to loopback, private LAN/Tailscale IPs, *.ts.net, tailterm.relay.local,
+// or explicitly configured hosts (IFLYTERM_ALLOWED_HOSTS / WT_MIRROR_ALLOWED_HOSTS / --allowed-hosts).
+func isAllowedHost(hostHeader string, extraAllowed map[string]bool) bool {
+	h := strings.ToLower(strings.TrimSpace(hostHeader))
+	if h == "" {
+		return false
+	}
+	host := h
+	if parsedHost, _, err := net.SplitHostPort(h); err == nil {
+		host = parsedHost
+	}
+	host = strings.Trim(host, "[]")
+	if host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "tailterm.relay.local" {
+		return true
+	}
+	if strings.HasSuffix(host, ".ts.net") {
+		return true
+	}
+	if extraAllowed[host] {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsPrivate() {
+			return true
+		}
+		_, cgnat, _ := net.ParseCIDR("100.64.0.0/10")
+		if v4 := ip.To4(); v4 != nil && cgnat.Contains(v4) {
+			return true
+		}
+	}
+	return false
+}
+
+// isSameOrigin blocks cross-site browser requests (CSWSH/CSRF) while allowing
+// direct navigation and same-origin WebSocket connections with zero UX friction.
+func isSameOrigin(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	return strings.EqualFold(u.Host, r.Host)
+}
+
+// peekSessionTitle connects briefly to an older wt-mirror session that doesn't yet report
+// live OSC 0/2 titles in SessionInfo, reads its initial snapshot, and extracts the latest title.
+func peekSessionTitle(sf SessionFile) string {
+	conn, err := net.DialTimeout("tcp", sf.Addr, 250*time.Millisecond)
+	if err != nil {
+		return ""
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(400 * time.Millisecond))
+
+	authPayload, _ := json.Marshal(authRequest{
+		Token:    sf.Token,
+		ReadOnly: true,
+		Client:   "title-peek",
+	})
+	if err := writeFrame(conn, msgAuth, authPayload); err != nil {
+		return ""
+	}
+	typ, _, err := readFrame(conn)
+	if err != nil || typ != msgAuthOK {
+		return ""
+	}
+	typ, snap, err := readFrame(conn)
+	if err != nil || typ != msgOut {
+		return ""
+	}
+	return extractLastOSCTitle(snap)
+}
+
+func sanitizeTabCwd(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	// Reject UNC paths, Win32 device paths, control chars, and wt.exe semicolon command separators.
+	if strings.HasPrefix(s, `\\`) || strings.HasPrefix(s, "//") {
+		return ""
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || r == ';' {
+			return ""
+		}
+	}
+	cleaned := filepath.Clean(s)
+	if strings.HasPrefix(cleaned, `\\`) {
+		return ""
+	}
+	fi, err := os.Stat(cleaned)
+	if err != nil || !fi.IsDir() {
+		return ""
+	}
+	return cleaned
+}
+
+func spawnNewTab(cwd string) (*SessionInfo, error) {
+	cwd = sanitizeTabCwd(cwd)
+	if cwd == "" {
+		cwd = sanitizeTabCwd(os.Getenv("WT_MIRROR_DEFAULT_CWD"))
+	}
+	if cwd == "" {
+		if home, err := os.UserHomeDir(); err == nil {
+			cwd = sanitizeTabCwd(home)
+		}
+	}
+	if cwd == "" {
+		cwd = "."
+	}
+
+	existing := make(map[uint32]bool)
+	for _, s := range listLiveSessions() {
+		existing[s.Info.PID] = true
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		exe = "wt-mirror.exe"
+	}
+	shellCmd := defaultShellCmd()
+
+	waitForNew := func(timeout time.Duration) *SessionInfo {
+		deadline := time.Now().Add(timeout)
+		for time.Now().Before(deadline) {
+			time.Sleep(150 * time.Millisecond)
+			for _, s := range listLiveSessions() {
+				if !existing[s.Info.PID] {
+					info := s.Info
+					return &info
+				}
+			}
+		}
+		return nil
+	}
+
+	cleanEnvWithoutMirror := func() []string {
+		var out []string
+		for _, kv := range os.Environ() {
+			if strings.HasPrefix(strings.ToUpper(kv), "WT_MIRROR_ACTIVE=") {
+				continue
+			}
+			out = append(out, kv)
+		}
+		return out
+	}
+
+	// Primary: open a real visible tab inside the local Windows Terminal window (-w 0).
+	if wtExe, err := exec.LookPath("wt.exe"); err == nil {
+		wtArgs := []string{"-w", "0", "new-tab", "-d", cwd, "--", exe, "run", "--"}
+		wtArgs = append(wtArgs, shellCmd...)
+		cmd := exec.Command(wtExe, wtArgs...)
+		cmd.Env = cleanEnvWithoutMirror()
+		if err := cmd.Start(); err == nil {
+			if info := waitForNew(3200 * time.Millisecond); info != nil {
+				return info, nil
+			}
+		}
+	}
+
+	// Fallback: spawn a headless wt-mirror session so remote users can always open a new tab
+	// even if Windows Terminal is not currently running on the desktop.
+	hArgs := []string{"run", "--headless", "--cwd", cwd, "--"}
+	hArgs = append(hArgs, shellCmd...)
+	hCmd := exec.Command(exe, hArgs...)
+	hCmd.Env = cleanEnvWithoutMirror()
+	hCmd.SysProcAttr = &syscall.SysProcAttr{
+		CreationFlags: windows.CREATE_NO_WINDOW | windows.DETACHED_PROCESS,
+	}
+	if err := hCmd.Start(); err != nil {
+		return nil, fmt.Errorf("启动新标签失败: %w", err)
+	}
+	if info := waitForNew(3500 * time.Millisecond); info != nil {
+		return info, nil
+	}
+	return nil, fmt.Errorf("新标签启动超时，请稍后刷新重试")
+}
+
+func runWebServer(args []string) int {
+	port := 7681
+	explicitBind := ""
+	noAuth := false
+	cliRelayURL := ""
+	cliRelayTokenFile := ""
+	allowedHosts := make(map[string]bool)
+	addAllowedHosts := func(raw string) {
+		for _, part := range strings.Split(raw, ",") {
+			h := strings.ToLower(strings.TrimSpace(part))
+			if h != "" {
+				if parsedHost, _, err := net.SplitHostPort(h); err == nil {
+					h = parsedHost
+				}
+				allowedHosts[strings.Trim(h, "[]")] = true
+			}
+		}
+	}
+	addAllowedHosts(os.Getenv("IFLYTERM_ALLOWED_HOSTS"))
+	addAllowedHosts(os.Getenv("WT_MIRROR_ALLOWED_HOSTS"))
+
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--no-auth":
+			noAuth = true
+		case "--allowed-hosts":
+			if i+1 < len(args) {
+				addAllowedHosts(args[i+1])
+				i++
+			}
+		case "--port", "-p":
+			if i+1 < len(args) {
+				if v, err := strconv.Atoi(args[i+1]); err == nil && v > 0 && v < 65536 {
+					port = v
+				}
+				i++
+			}
+		case "--bind", "-b":
+			if i+1 < len(args) {
+				explicitBind = args[i+1]
+				i++
+			}
+		case "--relay-url":
+			if i+1 < len(args) {
+				cliRelayURL = strings.TrimSpace(args[i+1])
+				i++
+			}
+		case "--relay-token-file":
+			if i+1 < len(args) {
+				cliRelayTokenFile = strings.TrimSpace(args[i+1])
+				i++
+			}
+		}
+	}
+
+	token := ""
+	if !noAuth {
+		token = loadOrCreateWebToken()
+	}
+
+	relayMgr, relayErr := NewRelayManager(nil, nil)
+	if relayErr != nil {
+		fmt.Fprintf(os.Stderr, "[relay] 初始化中转管理器失败（仅启用本地/Tailscale 模式）: %v\n", relayErr)
+	}
+
+	legacyRetry := newLegacyRetryManager()
+	defer legacyRetry.Close()
+
+	// Cache titles observed from live WS streams or legacy session peeks.
+	var titleMu sync.Mutex
+	titleCache := make(map[uint32]string)
+	setCachedTitle := func(pid uint32, title string) {
+		title = strings.TrimSpace(title)
+		if title == "" {
+			return
+		}
+		titleMu.Lock()
+		titleCache[pid] = title
+		titleMu.Unlock()
+	}
+	getCachedTitle := func(pid uint32) string {
+		titleMu.Lock()
+		defer titleMu.Unlock()
+		return titleCache[pid]
+	}
+
+	mux := http.NewServeMux()
+
+	checkAuth := func(w http.ResponseWriter, r *http.Request) bool {
+		if ra, ok := RelayAuthFromContext(r.Context()); ok {
+			if relayMgr == nil || !relayMgr.IsDeviceAuthorized(ra.DeviceFP) {
+				http.Error(w, "Forbidden: relay device revoked", http.StatusForbidden)
+				return false
+			}
+			if !isSameOrigin(r) {
+				http.Error(w, "Forbidden: cross-origin blocked", http.StatusForbidden)
+				return false
+			}
+			return true
+		}
+		if !isTrustedRemote(r.RemoteAddr) {
+			http.Error(w, "Forbidden: Tailscale/loopback only", http.StatusForbidden)
+			return false
+		}
+		if !isSameOrigin(r) {
+			http.Error(w, "Forbidden: cross-origin blocked", http.StatusForbidden)
+			return false
+		}
+		if noAuth {
+			if !isAllowedHost(r.Host, allowedHosts) {
+				http.Error(w, "Forbidden: host not allowed in --no-auth mode (configure IFLYTERM_ALLOWED_HOSTS or enable token auth)", http.StatusForbidden)
+				return false
+			}
+			return true
+		}
+		if q := r.URL.Query().Get("token"); q != "" {
+			if subtle.ConstantTimeCompare([]byte(q), []byte(token)) == 1 {
+				isSecure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+				http.SetCookie(w, &http.Cookie{
+					Name:     "wt_mirror_token",
+					Value:    token,
+					Path:     "/",
+					HttpOnly: true,
+					Secure:   isSecure,
+					SameSite: http.SameSiteStrictMode,
+					MaxAge:   86400 * 30,
+				})
+				if r.URL.Path == "/" {
+					http.Redirect(w, r, "/", http.StatusFound)
+					return false
+				}
+				return true
+			}
+		}
+		if c, err := r.Cookie("wt_mirror_token"); err == nil {
+			if subtle.ConstantTimeCompare([]byte(c.Value), []byte(token)) == 1 {
+				return true
+			}
+		}
+		if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+			if subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(auth, "Bearer ")), []byte(token)) == 1 {
+				return true
+			}
+		}
+		http.Error(w, "Unauthorized: append ?token=<web-token> to URL", http.StatusUnauthorized)
+		return false
+	}
+
+	mux.HandleFunc("/assets/xterm/xterm.js", func(w http.ResponseWriter, r *http.Request) {
+		data, err := xtermFS.ReadFile("assets/xterm/xterm.js.gz")
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		_, _ = w.Write(data)
+	})
+	mux.HandleFunc("/assets/xterm/addon-fit.js", func(w http.ResponseWriter, r *http.Request) {
+		data, err := xtermFS.ReadFile("assets/xterm/addon-fit.js")
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		_, _ = w.Write(data)
+	})
+	mux.HandleFunc("/assets/xterm/xterm.css", func(w http.ResponseWriter, r *http.Request) {
+		data, err := xtermFS.ReadFile("assets/xterm/xterm.css")
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/css; charset=utf-8")
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		_, _ = w.Write(data)
+	})
+
+	mux.HandleFunc("/api/sessions", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		if r.Method == http.MethodDelete {
+			pidNum, _ := strconv.Atoi(r.URL.Query().Get("pid"))
+			if pidNum <= 0 {
+				http.Error(w, "missing pid", http.StatusBadRequest)
+				return
+			}
+			// Only allow closing verified wt-mirror session PIDs.
+			var target *liveSession
+			for _, s := range listLiveSessions() {
+				if int(s.Info.PID) == pidNum {
+					cp := s
+					target = &cp
+					break
+				}
+			}
+			if target == nil {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			if h, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, target.Info.PID); err == nil {
+				_ = windows.TerminateProcess(h, 0)
+				_ = windows.CloseHandle(h)
+			}
+			_ = os.Remove(filepath.Join(sessionsDir(), fmt.Sprintf("%d.json", target.Info.PID)))
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.Method == http.MethodPost {
+			r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
+			var req struct {
+				Cwd string `json:"cwd"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			info, err := spawnNewTab(req.Cwd)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(info)
+			return
+		}
+
+		sessions := listLiveSessions()
+		list := make([]SessionInfo, 0, len(sessions))
+		livePIDs := make(map[uint32]bool, len(sessions))
+		for _, s := range sessions {
+			info := s.Info
+			livePIDs[info.PID] = true
+			if info.Title == "" || strings.EqualFold(info.Title, info.Shell) {
+				if cached := getCachedTitle(info.PID); cached != "" {
+					info.Title = cached
+				} else if peeked := peekSessionTitle(s.File); peeked != "" {
+					setCachedTitle(info.PID, peeked)
+					info.Title = peeked
+				}
+			} else {
+				setCachedTitle(info.PID, info.Title)
+			}
+			if !info.AutoRetryCapable && info.AutoRetry == nil {
+				info.AutoRetry = legacyRetry.State(info.PID)
+			}
+			list = append(list, info)
+		}
+		// Prune dead PIDs from titleCache.
+		titleMu.Lock()
+		for pid := range titleCache {
+			if !livePIDs[pid] {
+				delete(titleCache, pid)
+			}
+		}
+		titleMu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(list)
+	})
+
+	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		pidNum, _ := strconv.Atoi(r.URL.Query().Get("pid"))
+		readOnly := r.URL.Query().Get("readonly") == "1"
+		noSnap := r.URL.Query().Get("nosnap") == "1"
+
+		sessions := listLiveSessions()
+		var chosen *liveSession
+		for i := range sessions {
+			if int(sessions[i].Info.PID) == pidNum {
+				chosen = &sessions[i]
+				break
+			}
+		}
+		if chosen == nil && len(sessions) > 0 && pidNum == 0 {
+			chosen = &sessions[0]
+		}
+		if chosen == nil {
+			http.Error(w, "session not found", http.StatusNotFound)
+			return
+		}
+
+		ws, err := upgradeWebSocket(w, r)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+
+		bconn, err := net.DialTimeout("tcp", chosen.File.Addr, 3*time.Second)
+		if err != nil {
+			_ = ws.WriteFrame(wsOpText, []byte(`{"type":"error","message":"failed to connect broker"}`))
+			return
+		}
+		defer bconn.Close()
+
+		authPayload, _ := json.Marshal(authRequest{
+			Token:    chosen.File.Token,
+			ReadOnly: readOnly,
+			NoSnap:   noSnap,
+			Client:   "web",
+		})
+		if err := writeFrame(bconn, msgAuth, authPayload); err != nil {
+			return
+		}
+		ftyp, fpay, err := readFrame(bconn)
+		if err != nil || ftyp != msgAuthOK {
+			return
+		}
+		var authInfo SessionInfo
+		_ = json.Unmarshal(fpay, &authInfo)
+		brokerRetryCapable := authInfo.AutoRetryCapable
+		_ = ws.WriteFrame(wsOpText, append([]byte(`{"type":"info","data":`), append(fpay, '}')...))
+
+		sendRetryStateWS := func(st AutoRetryState) {
+			msg, merr := json.Marshal(map[string]any{
+				"type": "retry_state",
+				"pid":  chosen.Info.PID,
+				"data": st,
+			})
+			if merr == nil {
+				_ = ws.WriteFrame(wsOpText, msg)
+			}
+		}
+
+		var bWriteMu sync.Mutex
+		sendBroker := func(t byte, p []byte) error {
+			bWriteMu.Lock()
+			defer bWriteMu.Unlock()
+			return writeFrame(bconn, t, p)
+		}
+
+		done := make(chan struct{})
+		var once sync.Once
+		stop := func() {
+			once.Do(func() {
+				close(done)
+				_ = bconn.Close()
+				_ = ws.Close()
+			})
+		}
+
+		if !brokerRetryCapable {
+			legacyRetry.ensureGuard(*chosen)
+			retryCh, curRetry, unsubRetry := legacyRetry.Subscribe(chosen.Info.PID)
+			if curRetry.Active() {
+				sendRetryStateWS(curRetry)
+			}
+			go func() {
+				defer unsubRetry()
+				for {
+					select {
+					case <-done:
+						return
+					case st := <-retryCh:
+						sendRetryStateWS(st)
+					}
+				}
+			}()
+		}
+
+		// Keepalive ping every 20s so Tailscale Serve / mobile NAT does not drop idle WebSockets.
+		go func() {
+			ticker := time.NewTicker(20 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-ticker.C:
+					if err := ws.WriteFrame(wsOpPing, []byte("ka")); err != nil {
+						stop()
+						return
+					}
+					if err := sendBroker(msgPing, []byte("ka")); err != nil {
+						stop()
+						return
+					}
+				}
+			}
+		}()
+
+		// Broker -> WebSocket binary output + live OSC title sync + auto-retry state + web hyperlink sanitizer.
+		go func() {
+			defer stop()
+			var osc oscStateTracker
+			var linkSan webLinkSanitizer
+			lastTitle := ""
+			for {
+				t, p, err := readFrame(bconn)
+				if err != nil {
+					return
+				}
+				if t == msgOut && len(p) > 0 {
+					osc.Feed(p)
+					if curTitle, _ := osc.State(); curTitle != "" && curTitle != lastTitle {
+						lastTitle = curTitle
+						setCachedTitle(chosen.Info.PID, curTitle)
+						msg, _ := json.Marshal(map[string]any{
+							"type":  "title",
+							"pid":   chosen.Info.PID,
+							"title": curTitle,
+						})
+						_ = ws.WriteFrame(wsOpText, msg)
+					}
+					clean := linkSan.Filter(p)
+					if len(clean) > 0 {
+						if err := ws.WriteFrame(wsOpBinary, clean); err != nil {
+							return
+						}
+					}
+				} else if t == msgRetryState && len(p) > 0 {
+					var st AutoRetryState
+					if json.Unmarshal(p, &st) == nil {
+						sendRetryStateWS(st)
+					}
+				}
+			}
+		}()
+
+		// WebSocket -> Broker input/control.
+		wsReadOnly := readOnly
+		for {
+			op, data, err := ws.ReadFrame()
+			if err != nil {
+				break
+			}
+			if op == wsOpBinary {
+				if len(data) > 0 {
+					if !wsReadOnly && !brokerRetryCapable {
+						legacyRetry.OnUserInput(chosen.Info.PID, data)
+					}
+					if err := sendBroker(msgIn, data); err != nil {
+						break
+					}
+				}
+			} else if op == wsOpText {
+				var ctrl struct {
+					Type  string `json:"type"`
+					Cols  uint16 `json:"cols"`
+					Rows  uint16 `json:"rows"`
+					Value bool   `json:"value"`
+				}
+				if json.Unmarshal(data, &ctrl) == nil {
+					switch ctrl.Type {
+					case "resize":
+						var b [4]byte
+						binary.BigEndian.PutUint16(b[0:2], ctrl.Cols)
+						binary.BigEndian.PutUint16(b[2:4], ctrl.Rows)
+						if !brokerRetryCapable {
+							legacyRetry.OnResize(chosen.Info.PID, int(ctrl.Cols), int(ctrl.Rows))
+						}
+						_ = sendBroker(msgResize, b[:])
+					case "restore_size":
+						_ = sendBroker(msgRestoreSize, nil)
+					case "readonly":
+						wsReadOnly = ctrl.Value
+						var flag byte
+						if ctrl.Value {
+							flag = 1
+						}
+						_ = sendBroker(msgSetMode, []byte{flag})
+					case "retry_cancel":
+						if !wsReadOnly {
+							if brokerRetryCapable {
+								_ = sendBroker(msgRetryCtrl, []byte("cancel"))
+							} else {
+								legacyRetry.Cancel(chosen.Info.PID)
+							}
+						}
+					case "retry_now":
+						if !wsReadOnly {
+							if brokerRetryCapable {
+								_ = sendBroker(msgRetryCtrl, []byte("retry_now"))
+							} else {
+								legacyRetry.RetryNow(chosen.Info.PID)
+							}
+						}
+					}
+				}
+			}
+		}
+		stop()
+	})
+
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		if !checkAuth(w, r) {
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+		_, _ = w.Write([]byte(webIndexHTML))
+	})
+
+	rootCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+
+	registerAgyChatRoutes(rootCtx, mux, checkAuth, getCachedTitle)
+
+	var addrs []string
+	if explicitBind != "" {
+		addrs = append(addrs, fmt.Sprintf("%s:%d", explicitBind, port))
+	} else {
+		addrs = append(addrs, fmt.Sprintf("127.0.0.1:%d", port))
+		if tsIP := detectTailscaleIPv4(); tsIP != "" {
+			addrs = append(addrs, fmt.Sprintf("%s:%d", tsIP, port))
+		}
+	}
+
+	var listeners []net.Listener
+	for _, a := range addrs {
+		ln, err := net.Listen("tcp", a)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "监听 %s 失败: %v\n", a, err)
+			continue
+		}
+		listeners = append(listeners, ln)
+	}
+	if len(listeners) == 0 {
+		fmt.Fprintln(os.Stderr, "没有任何地址监听成功，退出。")
+		return 1
+	}
+
+	// Write PID/URL info for status command.
+	webInfo := map[string]any{
+		"pid":     os.Getpid(),
+		"port":    port,
+		"addrs":   addrs,
+		"token":   token,
+		"no_auth": noAuth,
+	}
+	if b, err := json.MarshalIndent(webInfo, "", "  "); err == nil {
+		_ = os.WriteFile(filepath.Join(stateRootDir(), "web.json"), b, 0600)
+	}
+	defer os.Remove(filepath.Join(stateRootDir(), "web.json"))
+
+	fmt.Println("wt-mirror Web 终端服务已启动（仅限本机与 Tailscale 网段访问）：")
+	for _, a := range addrs {
+		if noAuth {
+			fmt.Printf("  http://%s/\n", a)
+		} else {
+			fmt.Printf("  http://%s/?token=%s\n", a, token)
+		}
+	}
+
+	srv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	var relayHTTP *http.Server
+	var adminSrv *RelayAdminServer
+	if relayMgr != nil {
+		relayHTTP = &http.Server{
+			Handler:           mux,
+			ConnContext:       InjectRelayConnContext,
+			ReadHeaderTimeout: 10 * time.Second,
+			MaxHeaderBytes:    64 * 1024,
+		}
+		go func() {
+			_ = relayHTTP.Serve(relayMgr.Listener())
+		}()
+
+		var admErr error
+		adminSrv, admErr = startRelayAdminServer(relayMgr, stopSignals)
+		if admErr != nil {
+			fmt.Fprintf(os.Stderr, "[relay] 启动本地管理面失败: %v\n", admErr)
+		} else {
+			defer adminSrv.Close()
+		}
+
+		cfg, _ := loadRelayConfig()
+		if cliRelayURL != "" {
+			cfg.Enabled = true
+			cfg.RelayURL = cliRelayURL
+		}
+		if cliRelayTokenFile != "" {
+			if tok, err := readFirstTokenFromFile(cliRelayTokenFile); err == nil && tok != "" {
+				cfg.RelayToken = tok
+			}
+		} else if envTok := strings.TrimSpace(os.Getenv("TAILTERM_RELAY_TOKEN")); envTok != "" && cfg.RelayToken == "" {
+			cfg.RelayToken = envTok
+		}
+		if cfg.Enabled && cfg.RelayURL != "" {
+			relayMgr.StartOrReload(cfg)
+			fmt.Printf("  公网加密中转(E2EE): %s (node=%s)\n", cfg.RelayURL, relayMgr.Identity().NodeID)
+		}
+		defer relayMgr.Stop()
+	}
+
+	errCh := make(chan error, len(listeners))
+	for _, ln := range listeners {
+		go func(l net.Listener) {
+			errCh <- srv.Serve(l)
+		}(ln)
+	}
+
+	select {
+	case <-rootCtx.Done():
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = srv.Shutdown(shutCtx)
+		if relayHTTP != nil {
+			_ = relayHTTP.Shutdown(shutCtx)
+		}
+		shutCancel()
+		return 0
+	case err := <-errCh:
+		if err != nil && err != http.ErrServerClosed {
+			fmt.Fprintf(os.Stderr, "Web 服务异常退出: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+}
+
+const webIndexHTML = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>wt-mirror 终端</title>
+<link rel="stylesheet" href="/assets/xterm/xterm.css">
+<style>
+  :root {
+    --bg: #0c0c0c;
+    --tabbar-bg: #191b22;
+    --tab-bg: #222631;
+    --tab-hover: #2b3040;
+    --tab-active: #0c0c0c;
+    --bar-bg: #14161c;
+    --border: #2b303d;
+    --fg: #e6edf3;
+    --muted: #8b949e;
+    --accent: #38bdf8;
+    --green: #3fb950;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: var(--bg); color: var(--fg);
+    font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", system-ui, -apple-system, sans-serif;
+    overflow: hidden;
+  }
+  body { display: flex; flex-direction: column; }
+
+  /* Sleek dark scrollbar (VS Code / Windows Terminal style) */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
+  }
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-corner { background: transparent; }
+  ::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.18);
+    border-radius: 999px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(255, 255, 255, 0.36);
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+  ::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+
+  /* Windows Terminal style Tab Bar */
+  .tabbar {
+    display: flex; align-items: flex-end; gap: 3px;
+    flex-shrink: 0;
+    background: var(--tabbar-bg);
+    padding: 5px 8px 0 8px;
+    border-bottom: 1px solid var(--border);
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    user-select: none;
+  }
+  .tabbar::-webkit-scrollbar { height: 0; width: 0; }
+  .tab {
+    display: flex; align-items: center; gap: 6px;
+    max-width: 240px; min-width: 96px;
+    padding: 7px 11px;
+    background: var(--tab-bg);
+    color: var(--muted);
+    border: 1px solid transparent;
+    border-bottom: none;
+    border-radius: 7px 7px 0 0;
+    cursor: pointer; font-size: 12.5px;
+    flex-shrink: 0;
+    transition: background 0.12s, color 0.12s;
+  }
+  .tab:hover { background: var(--tab-hover); color: var(--fg); }
+  .tab.active {
+    background: var(--tab-active);
+    color: #fff;
+    border-color: var(--border);
+    box-shadow: inset 0 2px 0 var(--accent);
+  }
+  .tab .dot {
+    width: 7px; height: 7px; border-radius: 50%;
+    background: #555e70; flex-shrink: 0;
+  }
+  .tab.active .dot { background: var(--green); box-shadow: 0 0 6px rgba(63,185,80,0.65); }
+  .tab.retry-counting .dot { background: #f0b429; box-shadow: 0 0 7px rgba(240,180,41,0.85); }
+  .tab.retry-exhausted .dot { background: #f85149; box-shadow: 0 0 6px rgba(248,81,73,0.75); }
+  .tab .title {
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1;
+  }
+  .tab .close {
+    display: flex; align-items: center; justify-content: center;
+    width: 18px; height: 18px; border-radius: 4px;
+    font-size: 13px; line-height: 1; color: var(--muted);
+    flex-shrink: 0; opacity: 0.65;
+  }
+  .tab .close:hover { background: rgba(248, 81, 73, 0.22); color: #ff7b72; opacity: 1; }
+  .tab-add {
+    display: flex; align-items: center; justify-content: center;
+    width: 30px; height: 30px; margin: 0 2px 3px 4px;
+    background: transparent; color: var(--fg);
+    border: 1px solid transparent; border-radius: 6px;
+    font-size: 18px; line-height: 1; cursor: pointer; flex-shrink: 0;
+  }
+  .tab-add:hover { background: var(--tab-hover); border-color: var(--border); }
+  .tab-add:disabled { opacity: 0.45; cursor: wait; }
+
+  /* Mobile Compact Dropdown Tab Switcher (replaces horizontal tab bar on phone screens) */
+  .mobile-tabbar {
+    display: none;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px;
+    background: var(--tabbar-bg);
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .mobile-tabbar select {
+    flex: 1;
+    min-width: 0;
+    height: 32px;
+    background: var(--tab-bg);
+    color: var(--fg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 0 8px;
+    font-size: 13px;
+    outline: none;
+  }
+  .mobile-tabbar button {
+    width: 32px;
+    height: 32px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--tab-bg);
+    color: var(--fg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font-size: 16px;
+    line-height: 1;
+  }
+  .mobile-tabbar button.close-btn:hover { background: rgba(248, 81, 73, 0.22); color: #ff7b72; }
+  body.mobile-mode .tabbar { display: none; }
+  body.mobile-mode .mobile-tabbar { display: flex; }
+  body.mobile-mode .toolbar {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    gap: 5px;
+    padding: 4px 8px;
+  }
+  body.mobile-mode .toolbar::-webkit-scrollbar { height: 0; width: 0; }
+  body.mobile-mode .toolbar .meta { display: none; }
+  body.mobile-mode .toolbar button,
+  body.mobile-mode #status { flex-shrink: 0; }
+
+  /* Compact Action Toolbar */
+  .toolbar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+    padding: 4px 8px;
+    background: var(--bar-bg);
+    border-bottom: 1px solid #1f232e;
+    font-size: 12px;
+  }
+  .toolbar .meta {
+    color: var(--muted); font-family: "Cascadia Mono", Consolas, monospace;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    max-width: 45vw;
+  }
+  .toolbar .spacer { flex: 1; }
+  .toolbar button, .mobilebar button, .mobilebar input {
+    background: #212633; color: var(--fg);
+    border: 1px solid var(--border); border-radius: 5px;
+    padding: 3px 8px; font-size: 12px;
+  }
+  button { cursor: pointer; }
+  button:hover { background: #2c3345; }
+  button.active { background: #0c4a6e; border-color: var(--accent); color: #fff; }
+  #status {
+    font-size: 12px; color: var(--muted);
+    padding: 2px 7px; border-radius: 999px;
+    background: #1d222e; cursor: pointer;
+  }
+  #status.ok { color: #3fb950; }
+  #status.warn { color: #f0b429; }
+  #status.err { color: #f85149; }
+
+  /* Auto-Retry Countdown Banner */
+  .retry-banner {
+    display: flex; align-items: center; gap: 8px;
+    padding: 5px 10px;
+    font-size: 12px;
+    background: rgba(240, 180, 41, 0.14);
+    border-bottom: 1px solid rgba(240, 180, 41, 0.4);
+    color: #f8d477;
+    flex-shrink: 0;
+  }
+  .retry-banner.hidden { display: none; }
+  .retry-banner.retrying {
+    background: rgba(56, 189, 248, 0.14);
+    border-bottom-color: rgba(56, 189, 248, 0.4);
+    color: #93ddff;
+  }
+  .retry-banner.exhausted {
+    background: rgba(248, 81, 73, 0.14);
+    border-bottom-color: rgba(248, 81, 73, 0.45);
+    color: #ffa198;
+  }
+  .retry-banner .retry-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .retry-banner button {
+    background: rgba(255, 255, 255, 0.08);
+    color: inherit;
+    border: 1px solid currentColor;
+    border-radius: 4px;
+    padding: 2px 8px;
+    font-size: 11.5px;
+    flex-shrink: 0;
+  }
+  .retry-banner button:hover { background: rgba(255, 255, 255, 0.18); }
+
+  /* Terminal Container + Crisp Underline & Font Fixes */
+  #termWrap {
+    flex: 1; min-height: 0;
+    position: relative; background: var(--bg);
+    overflow: hidden;
+  }
+  /* Use visibility:hidden instead of display:none so xterm.js keeps valid layout/scrollHeight in background tabs */
+  .term-pane {
+    position: absolute;
+    inset: 4px 6px 4px 6px;
+    overflow: hidden;
+    visibility: hidden;
+    pointer-events: none;
+    z-index: 0;
+  }
+  .term-pane.active {
+    visibility: visible;
+    pointer-events: auto;
+    z-index: 1;
+  }
+  .xterm { height: 100%; }
+  .xterm-viewport {
+    background-color: var(--bg) !important;
+    overflow-y: auto !important;
+    -webkit-overflow-scrolling: touch;
+  }
+  .xterm-rows {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    font-variant-ligatures: none;
+  }
+  /* xterm.js 5.5 hardcodes underlineStyle=5 (dashed) for all OSC 8 links; force crisp solid underline */
+  .xterm-underline-1,
+  .xterm-underline-5,
+  .xterm-rows span[style*="underline"] {
+    text-decoration-line: underline !important;
+    text-decoration-style: solid !important;
+    text-decoration-skip-ink: none !important;
+    text-underline-offset: 2px;
+    text-decoration-thickness: 1px;
+  }
+  .xterm-underline-4 { text-decoration-style: dotted !important; }
+
+  /* Mobile Quick Bar (collapsible on desktop) */
+  .mobilebar {
+    display: flex; flex-direction: column; gap: 5px;
+    padding: 6px 8px; background: var(--tabbar-bg);
+    border-top: 1px solid var(--border);
+  }
+  .mobilebar.hidden { display: none; }
+  .keyrow { display: flex; gap: 5px; overflow-x: auto; }
+  .keyrow button { flex: 0 0 auto; padding: 5px 10px; font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px; }
+  .imerow { display: flex; gap: 6px; }
+  .imerow input { flex: 1; min-width: 0; padding: 5px 8px; }
+</style>
+</head>
+<body>
+  <div class="tabbar" id="tabbar">
+    <button class="tab-add" id="btnNewTab" title="新建终端标签页（在本机 Windows Terminal 打开新标签）">+</button>
+  </div>
+  <div class="mobile-tabbar" id="mobileTabbar">
+    <select id="mobileTabSelect" aria-label="切换终端标签"></select>
+    <button id="btnMobileNewTab" title="新建终端标签">+</button>
+    <button id="btnMobileCloseTab" class="close-btn" title="关闭当前标签">×</button>
+  </div>
+  <div class="toolbar">
+    <span class="meta" id="metaInfo">加载会话中...</span>
+    <span class="spacer"></span>
+    <span id="status">未连接</span>
+    <button id="btnBottom" title="立刻滚回底部输入框">↓ 到底部</button>
+    <button id="btnRefresh" title="刷新标签列表">刷新</button>
+    <button id="btnRO" title="切换只读/交互">交互中</button>
+    <button id="btnFontDec" title="缩小字号">A-</button>
+    <button id="btnFontInc" title="放大字号">A+</button>
+    <button id="btnToggleKeys" title="显示/隐藏底部快捷按键条">键盘条</button>
+  </div>
+  <div id="retryBanner" class="retry-banner hidden">
+    <span class="retry-text" id="retryText"></span>
+    <button id="btnRetryNow">立即重试</button>
+    <button id="btnRetryCancel">取消</button>
+  </div>
+  <div id="termWrap"></div>
+  <div class="mobilebar" id="mobilebar">
+    <div class="keyrow">
+      <button data-seq="&#x1b;">Esc</button>
+      <button data-seq="&#x09;">Tab</button>
+      <button data-seq="&#x03;">Ctrl+C</button>
+      <button data-seq="&#x1b;m">Alt+M</button>
+      <button data-seq="&#x04;">Ctrl+D</button>
+      <button data-seq="&#x0c;">Ctrl+L</button>
+      <button data-seq="&#x1b;[A">↑</button>
+      <button data-seq="&#x1b;[B">↓</button>
+      <button data-seq="&#x1b;[D">←</button>
+      <button data-seq="&#x1b;[C">→</button>
+      <button data-seq="&#x0d;">Enter</button>
+    </div>
+    <div class="imerow">
+      <input id="imeInput" type="text" placeholder="手机中文/长指令输入，回车发送..." autocomplete="off">
+      <button id="btnSendText">发送</button>
+      <button id="btnSendLine">发送+回车</button>
+    </div>
+  </div>
+<script src="/assets/xterm/xterm.js"></script>
+<script src="/assets/xterm/addon-fit.js"></script>
+<script>
+const tabbar = document.getElementById('tabbar');
+const btnNewTab = document.getElementById('btnNewTab');
+const mobileTabSelect = document.getElementById('mobileTabSelect');
+const btnMobileNewTab = document.getElementById('btnMobileNewTab');
+const btnMobileCloseTab = document.getElementById('btnMobileCloseTab');
+const metaInfo = document.getElementById('metaInfo');
+const statusEl = document.getElementById('status');
+const btnRO = document.getElementById('btnRO');
+const btnBottom = document.getElementById('btnBottom');
+const btnToggleKeys = document.getElementById('btnToggleKeys');
+const mobilebar = document.getElementById('mobilebar');
+const imeInput = document.getElementById('imeInput');
+const retryBanner = document.getElementById('retryBanner');
+const retryText = document.getElementById('retryText');
+const btnRetryNow = document.getElementById('btnRetryNow');
+const btnRetryCancel = document.getElementById('btnRetryCancel');
+
+const urlParams = new URLSearchParams(location.search);
+const initialPidParam = urlParams.get('pid') || '';
+const isEmbedded = urlParams.get('embed') === '1';
+const isMobile = isEmbedded || window.innerWidth < 720;
+function syncMobileLayoutClass() {
+  document.body.classList.toggle('mobile-mode', isEmbedded || window.innerWidth < 720);
+}
+syncMobileLayoutClass();
+if (!isMobile) {
+  mobilebar.classList.add('hidden');
+} else {
+  btnToggleKeys.classList.add('active');
+}
+
+const termWrap = document.getElementById('termWrap');
+
+let fontSize = isEmbedded ? 11 : (isMobile ? 12 : 14);
+const termTheme = {
+  background: '#0c0c0c',
+  foreground: '#e6edf3',
+  cursor: '#e6edf3',
+  selectionBackground: 'rgba(56, 189, 248, 0.35)',
+  black: '#0c0c0c',
+  red: '#e74856',
+  green: '#16c60c',
+  yellow: '#f9f1a5',
+  blue: '#3b78ff',
+  magenta: '#b4009e',
+  cyan: '#61d6d6',
+  white: '#cccccc',
+  brightBlack: '#767676',
+  brightRed: '#f14c4c',
+  brightGreen: '#23d18b',
+  brightYellow: '#f5f543',
+  brightBlue: '#58a6ff',
+  brightMagenta: '#d670d6',
+  brightCyan: '#29b8db',
+  brightWhite: '#f2f2f2'
+};
+
+let sessions = [];
+let currentPid = null;
+let readOnly = false;
+const liveTitles = {};
+const retryStates = {}; // pid -> AutoRetryState
+const tabPanes = new Map(); // pid -> { pid, el, term, fitAddon, ws, reconnectTimer, reconnectAttempt, missedPolls, hasLoaded, statusText, statusKind }
+const enc = new TextEncoder();
+
+function updateRetryBanner() {
+  const pid = currentPid ? String(currentPid) : '';
+  const st = pid ? retryStates[pid] : null;
+  const wasHidden = retryBanner.classList.contains('hidden');
+  if (!st || !st.status || st.status === 'idle') {
+    retryBanner.className = 'retry-banner hidden';
+    if (!wasHidden) scheduleResize();
+    return;
+  }
+  const maxA = st.max_attempts || 5;
+  const att = st.attempt || 1;
+  if (st.status === 'counting') {
+    retryBanner.className = 'retry-banner counting';
+    retryText.textContent = '⏳ 检测到 agy 请求失败，将在 ' + (st.remaining_sec || 0) + 's 后自动重试（第 ' + att + '/' + maxA + ' 次，按键可取消）';
+    btnRetryNow.style.display = '';
+    btnRetryNow.textContent = '立即重试';
+    btnRetryCancel.textContent = '取消';
+  } else if (st.status === 'retrying') {
+    retryBanner.className = 'retry-banner retrying';
+    retryText.textContent = '↻ 已发送第 ' + att + '/' + maxA + ' 次自动重试指令，等待 agy 响应...';
+    btnRetryNow.style.display = 'none';
+    btnRetryCancel.textContent = '隐藏';
+  } else if (st.status === 'exhausted') {
+    retryBanner.className = 'retry-banner exhausted';
+    retryText.textContent = '⚠ agy 请求连续失败，自动重试 ' + att + '/' + maxA + ' 次仍未恢复，已停止自动重试';
+    btnRetryNow.style.display = '';
+    btnRetryNow.textContent = '手动再试';
+    btnRetryCancel.textContent = '关闭';
+  } else {
+    retryBanner.className = 'retry-banner hidden';
+  }
+  const isHidden = retryBanner.classList.contains('hidden');
+  if (wasHidden !== isHidden) scheduleResize();
+}
+
+function applyRetryState(pid, st) {
+  pid = String(pid);
+  if (!st || !st.status || st.status === 'idle') {
+    delete retryStates[pid];
+  } else {
+    retryStates[pid] = st;
+  }
+  if (String(currentPid) === pid) {
+    updateRetryBanner();
+  }
+  renderTabs();
+}
+
+function activePane() {
+  return currentPid ? tabPanes.get(String(currentPid)) || null : null;
+}
+
+function focusActiveTerm() {
+  const p = activePane();
+  if (p) p.term.focus();
+}
+
+function setPaneStatus(pane, text, kind = '') {
+  pane.statusText = text;
+  pane.statusKind = kind;
+  if (String(currentPid) === pane.pid) {
+    statusEl.textContent = text;
+    statusEl.className = kind;
+  }
+}
+
+function setStatus(text, kind = '') {
+  statusEl.textContent = text;
+  statusEl.className = kind;
+}
+
+function sendBytes(bytes, targetPane = null) {
+  const p = targetPane || activePane();
+  if (!p) return false;
+  if (readOnly) {
+    setPaneStatus(p, '只读中（点「只读中」恢复输入）', 'warn');
+    return false;
+  }
+  if (!p.ws || p.ws.readyState !== WebSocket.OPEN) {
+    setPaneStatus(p, '连接已断开，正在重连...', 'warn');
+    if (!p.ws || p.ws.readyState === WebSocket.CLOSED) {
+      connectPane(p, p.hasLoaded);
+    }
+    return false;
+  }
+  try {
+    p.ws.send(bytes);
+    return true;
+  } catch {
+    setPaneStatus(p, '发送失败，正在重连...', 'err');
+    connectPane(p, p.hasLoaded);
+    return false;
+  }
+}
+
+function getOrCreatePane(pid) {
+  pid = String(pid);
+  if (tabPanes.has(pid)) return tabPanes.get(pid);
+
+  const el = document.createElement('div');
+  el.className = 'term-pane';
+  termWrap.appendChild(el);
+
+  const term = new Terminal({
+    fontFamily: "'Cascadia Mono', 'Cascadia Code', 'JetBrains Mono', 'Consolas', 'Sarasa Mono SC', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans Mono CJK SC', monospace",
+    fontSize,
+    lineHeight: 1.15,
+    fontWeight: '400',
+    fontWeightBold: '600',
+    cursorBlink: true,
+    scrollback: 10000,
+    scrollOnUserInput: true,
+    scrollSensitivity: 3,
+    fastScrollSensitivity: 8,
+    theme: termTheme
+  });
+  const fitAddon = new FitAddon.FitAddon();
+  term.loadAddon(fitAddon);
+  term.open(el);
+
+  const pane = {
+    pid,
+    el,
+    term,
+    fitAddon,
+    ws: null,
+    reconnectTimer: null,
+    reconnectAttempt: 0,
+    missedPolls: 0,
+    hasLoaded: false,
+    followBottom: true,
+    statusText: '连接中...',
+    statusKind: 'warn'
+  };
+
+  const scrollPaneToBottom = () => {
+    term.scrollToBottom();
+    el.scrollTop = el.scrollHeight;
+  };
+
+  const vpEl = el.querySelector('.xterm-viewport');
+  const updateFollow = () => {
+    const buf = term.buffer && term.buffer.active;
+    if (buf) {
+      const innerAtBottom = (buf.baseY - buf.viewportY) <= 1;
+      const vpAtBottom = !vpEl || (vpEl.scrollHeight - vpEl.clientHeight - vpEl.scrollTop) <= 8;
+      const outerAtBottom = (el.scrollHeight - el.clientHeight - el.scrollTop) <= 4;
+      pane.followBottom = innerAtBottom && vpAtBottom && outerAtBottom;
+    }
+    if (String(currentPid) === pid) {
+      btnBottom.classList.toggle('active', !pane.followBottom);
+    }
+  };
+  term.onScroll(updateFollow);
+  el.addEventListener('scroll', updateFollow, { passive: true });
+  if (vpEl) {
+    // DOM scroll events do not bubble: listen directly on .xterm-viewport so scrolling up is always detected.
+    vpEl.addEventListener('scroll', updateFollow, { passive: true });
+  }
+  term.onWriteParsed(updateFollow);
+
+  // If user manually zoomed font larger than viewport, allow wheel at inner boundary to scroll outer pane too.
+  el.addEventListener('wheel', e => {
+    const vp = el.querySelector('.xterm-viewport');
+    if (!vp) return;
+    const outerOverflow = el.scrollHeight - el.clientHeight;
+    if (outerOverflow <= 2) return;
+    if (e.deltaY > 0) {
+      const innerAtBottom = (vp.scrollHeight - vp.clientHeight - vp.scrollTop) <= 2;
+      if (innerAtBottom) {
+        el.scrollTop += e.deltaY;
+      }
+    } else if (e.deltaY < 0) {
+      const innerAtTop = vp.scrollTop <= 2;
+      if (innerAtTop && el.scrollTop > 0) {
+        el.scrollTop += e.deltaY;
+      }
+    }
+  }, { passive: true });
+
+  term.onData(data => {
+    pane.followBottom = true;
+    scrollPaneToBottom();
+    sendBytes(enc.encode(data), pane);
+  });
+  term.onTitleChange(title => {
+    if (title && title.trim()) {
+      liveTitles[pid] = title.trim();
+      if (String(currentPid) === pid) {
+        document.title = title.trim() + ' - wt-mirror';
+      }
+      renderTabs();
+    }
+  });
+
+  tabPanes.set(pid, pane);
+  return pane;
+}
+
+function disposePane(pid) {
+  pid = String(pid);
+  const p = tabPanes.get(pid);
+  if (!p) return;
+  if (p.reconnectTimer) { clearTimeout(p.reconnectTimer); p.reconnectTimer = null; }
+  if (p.ws) { try { p.ws.onclose = null; p.ws.close(); } catch {} p.ws = null; }
+  try { p.term.dispose(); } catch {}
+  p.el.remove();
+  tabPanes.delete(pid);
+}
+
+// Click/tap anywhere in terminal container restores focus unless user selected text.
+termWrap.addEventListener('pointerup', () => {
+  const p = activePane();
+  if (!p) return;
+  const sel = window.getSelection ? window.getSelection().toString() : '';
+  if (!sel && !p.term.hasSelection()) {
+    p.term.focus();
+  }
+});
+window.addEventListener('focus', () => {
+  if (document.activeElement !== imeInput) {
+    focusActiveTerm();
+  }
+  const p = activePane();
+  if (p && (!p.ws || p.ws.readyState === WebSocket.CLOSED)) {
+    connectPane(p, p.hasLoaded);
+  }
+});
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    for (const p of tabPanes.values()) {
+      if (!p.ws || p.ws.readyState === WebSocket.CLOSED) {
+        connectPane(p, p.hasLoaded);
+      }
+    }
+  }
+});
+window.addEventListener('online', () => {
+  for (const p of tabPanes.values()) {
+    if (!p.ws || p.ws.readyState === WebSocket.CLOSED) {
+      connectPane(p, p.hasLoaded);
+    }
+  }
+});
+statusEl.onclick = () => {
+  const p = activePane();
+  if (p) connectPane(p, false);
+};
+
+// Client-side WebSocket heartbeat check every 25s (catches half-open mobile links).
+setInterval(() => {
+  if (!document.hidden) {
+    for (const p of tabPanes.values()) {
+      if (!p.ws || p.ws.readyState === WebSocket.CLOSED) {
+        connectPane(p, p.hasLoaded);
+      }
+    }
+  }
+}, 25000);
+
+function displayTitle(s) {
+  if (liveTitles[s.pid]) return liveTitles[s.pid];
+  if (s.title && s.title.toLowerCase() !== (s.shell || '').toLowerCase()) return s.title;
+  return s.foreground || s.shell || ('PID ' + s.pid);
+}
+
+function updateMetaBar() {
+  const s = sessions.find(x => String(x.pid) === String(currentPid));
+  if (!s) {
+    metaInfo.textContent = sessions.length ? '请选择上方标签页' : '暂无活跃终端标签页（可点 + 新建）';
+    return;
+  }
+  metaInfo.textContent = '#' + s.pid + ' · ' + s.cwd + ' · ' + s.cols + '×' + s.rows;
+}
+
+function renderTabs() {
+  tabbar.querySelectorAll('.tab').forEach(el => el.remove());
+  for (const s of sessions) {
+    const btn = document.createElement('div');
+    const rst = retryStates[String(s.pid)];
+    let extraCls = '';
+    if (rst && rst.status === 'counting') extraCls = ' retry-counting';
+    else if (rst && rst.status === 'exhausted') extraCls = ' retry-exhausted';
+    btn.className = 'tab' + (String(s.pid) === String(currentPid) ? ' active' : '') + extraCls;
+    btn.title = displayTitle(s) + '\nPID: ' + s.pid + '\n目录: ' + s.cwd + '\n尺寸: ' + s.cols + 'x' + s.rows;
+
+    const dot = document.createElement('span');
+    dot.className = 'dot';
+    const titleSpan = document.createElement('span');
+    titleSpan.className = 'title';
+    titleSpan.textContent = displayTitle(s);
+    const closeBtn = document.createElement('span');
+    closeBtn.className = 'close';
+    closeBtn.textContent = '×';
+    closeBtn.title = '关闭此标签页';
+    closeBtn.onclick = e => {
+      e.stopPropagation();
+      closeTabWithConfirm(s);
+    };
+
+    btn.appendChild(dot);
+    btn.appendChild(titleSpan);
+    btn.appendChild(closeBtn);
+    btn.onclick = () => switchTab(String(s.pid));
+    tabbar.insertBefore(btn, btnNewTab);
+  }
+  // Sync mobile dropdown tab switcher
+  if (mobileTabSelect) {
+    mobileTabSelect.innerHTML = '';
+    if (sessions.length === 0) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = '暂无活跃终端（点 + 新建）';
+      mobileTabSelect.appendChild(opt);
+    } else {
+      for (const s of sessions) {
+        const opt = document.createElement('option');
+        opt.value = String(s.pid);
+        const rst = retryStates[String(s.pid)];
+        const prefix = (rst && rst.status === 'counting') ? '⏳ ' : (rst && rst.status === 'exhausted') ? '⚠ ' : '● ';
+        opt.textContent = prefix + displayTitle(s) + ' (#' + s.pid + ')';
+        if (String(s.pid) === String(currentPid)) opt.selected = true;
+        mobileTabSelect.appendChild(opt);
+      }
+    }
+    btnMobileCloseTab.disabled = !currentPid;
+  }
+  updateMetaBar();
+}
+
+let resizeDebounce = null;
+function applyResize() {
+  const p = activePane();
+  if (!p) return;
+  p.fitAddon.fit();
+  if (p.ws && p.ws.readyState === WebSocket.OPEN) {
+    p.ws.send(JSON.stringify({ type: 'resize', cols: p.term.cols, rows: p.term.rows }));
+  }
+  if (p.followBottom) p.term.scrollToBottom();
+}
+function scheduleResize() {
+  if (resizeDebounce) clearTimeout(resizeDebounce);
+  resizeDebounce = setTimeout(() => {
+    resizeDebounce = null;
+    applyResize();
+  }, 60);
+}
+window.addEventListener('resize', () => { syncMobileLayoutClass(); scheduleResize(); });
+if (window.visualViewport) {
+  window.visualViewport.addEventListener('resize', scheduleResize);
+}
+if (typeof ResizeObserver !== 'undefined') {
+  new ResizeObserver(scheduleResize).observe(termWrap);
+}
+window.wtMirrorRelease = function() {
+  for (const p of tabPanes.values()) {
+    if (p.ws && p.ws.readyState === WebSocket.OPEN) {
+      try { p.ws.send(JSON.stringify({ type: 'restore_size' })); } catch {}
+    }
+  }
+};
+window.addEventListener('pagehide', window.wtMirrorRelease);
+
+function switchTab(pid) {
+  pid = String(pid);
+  const prevPane = activePane();
+  if (prevPane && prevPane.pid !== pid && prevPane.ws && prevPane.ws.readyState === WebSocket.OPEN) {
+    // Release resize lock on the tab we are leaving so office WT restores it immediately.
+    prevPane.ws.send(JSON.stringify({ type: 'restore_size' }));
+  }
+  currentPid = pid;
+  const pane = getOrCreatePane(pid);
+  for (const [k, p] of tabPanes.entries()) {
+    p.el.classList.toggle('active', k === pid);
+  }
+  renderTabs();
+  updateRetryBanner();
+  const s = sessions.find(x => String(x.pid) === pid);
+  if (s) {
+    document.title = displayTitle(s) + ' - wt-mirror';
+  }
+  if (!pane.ws || pane.ws.readyState === WebSocket.CLOSED) {
+    connectPane(pane, pane.hasLoaded);
+  } else {
+    setStatus(pane.statusText, pane.statusKind);
+  }
+  requestAnimationFrame(() => {
+    applyResize();
+    pane.term.refresh(0, pane.term.rows - 1);
+    if (pane.followBottom) {
+      pane.term.scrollToBottom();
+      pane.el.scrollTop = pane.el.scrollHeight;
+    }
+    btnBottom.classList.toggle('active', !pane.followBottom);
+    pane.term.focus();
+  });
+}
+
+function scheduleReconnect(pane) {
+  if (pane.reconnectTimer) { clearTimeout(pane.reconnectTimer); pane.reconnectTimer = null; }
+  if (!tabPanes.has(pane.pid)) return;
+  const delay = Math.min(1000 * Math.pow(2, pane.reconnectAttempt), 5000);
+  pane.reconnectAttempt++;
+  setPaneStatus(pane, '重连中...', 'warn');
+  pane.reconnectTimer = setTimeout(() => {
+    pane.reconnectTimer = null;
+    if (tabPanes.has(pane.pid) && (!pane.ws || pane.ws.readyState === WebSocket.CLOSED)) {
+      connectPane(pane, pane.hasLoaded);
+    }
+  }, delay);
+}
+
+function connectPane(pane, keepScrollback = false) {
+  if (pane.reconnectTimer) { clearTimeout(pane.reconnectTimer); pane.reconnectTimer = null; }
+  if (pane.ws) {
+    const oldWs = pane.ws;
+    pane.ws = null;
+    try { oldWs.onclose = null; oldWs.close(); } catch {}
+  }
+  if (!keepScrollback) {
+    pane.term.reset();
+    pane.reconnectAttempt = 0;
+  }
+  setPaneStatus(pane, keepScrollback ? '重连中...' : '连接中...', 'warn');
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const url = proto + '//' + location.host + '/ws?pid=' + encodeURIComponent(pane.pid)
+    + '&readonly=' + (readOnly ? '1' : '0')
+    + (keepScrollback ? '&nosnap=1' : '');
+  const sock = new WebSocket(url);
+  sock.binaryType = 'arraybuffer';
+  pane.ws = sock;
+
+  sock.onopen = () => {
+    if (pane.ws !== sock) return;
+    pane.reconnectAttempt = 0;
+    pane.hasLoaded = true;
+    setPaneStatus(pane, readOnly ? '● 只读中' : '● 已连接', readOnly ? 'warn' : 'ok');
+    if (String(currentPid) === pane.pid) {
+      applyResize();
+      if (document.activeElement !== imeInput) pane.term.focus();
+    }
+  };
+  sock.onmessage = ev => {
+    if (pane.ws !== sock) return;
+    if (ev.data instanceof ArrayBuffer) {
+      pane.term.write(new Uint8Array(ev.data));
+    } else if (typeof ev.data === 'string') {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'info' && msg.data) {
+          if (msg.data.title && msg.data.title.toLowerCase() !== (msg.data.shell || '').toLowerCase()) {
+            liveTitles[msg.data.pid] = msg.data.title;
+            if (String(currentPid) === pane.pid) {
+              document.title = msg.data.title + ' - wt-mirror';
+            }
+            renderTabs();
+          }
+          if (msg.data.auto_retry) {
+            applyRetryState(msg.data.pid, msg.data.auto_retry);
+          }
+        } else if (msg.type === 'title' && msg.title) {
+          liveTitles[msg.pid] = msg.title;
+          if (String(msg.pid) === String(currentPid)) {
+            document.title = msg.title + ' - wt-mirror';
+          }
+          renderTabs();
+        } else if (msg.type === 'retry_state') {
+          applyRetryState(msg.pid, msg.data);
+        }
+      } catch {}
+    }
+  };
+  sock.onerror = () => {
+    if (pane.ws !== sock) return;
+    setPaneStatus(pane, '连接异常', 'err');
+  };
+  sock.onclose = () => {
+    if (pane.ws !== sock) return;
+    pane.ws = null;
+    if (!tabPanes.has(pane.pid)) return;
+    // Quickly probe /api/sessions to distinguish normal 'exit' (tab gone -> switch neighbor) from transient disconnect.
+    setTimeout(async () => {
+      try {
+        const res = await fetch('/api/sessions');
+        if (res.ok) {
+          const latest = await res.json();
+          const stillAlive = latest.some(s => String(s.pid) === pane.pid);
+          if (!stillAlive) {
+            handleSessionGone(pane.pid, latest);
+            return;
+          }
+        }
+      } catch {}
+      if (tabPanes.has(pane.pid) && (!pane.ws || pane.ws.readyState === WebSocket.CLOSED)) {
+        scheduleReconnect(pane);
+      }
+    }, 250);
+  };
+}
+
+function pickNeighborPid(removedPid, latestList) {
+  const oldIdx = sessions.findIndex(s => String(s.pid) === String(removedPid));
+  if (!latestList || latestList.length === 0) return null;
+  if (oldIdx < 0) return String(latestList[0].pid);
+  // Prefer next tab at same index; if closing the last tab, switch to previous tab.
+  const targetIdx = Math.min(oldIdx, latestList.length - 1);
+  return String(latestList[targetIdx].pid);
+}
+
+function handleSessionGone(gonePid, latestList) {
+  gonePid = String(gonePid);
+  const wasActive = String(currentPid) === gonePid;
+  const nextPid = wasActive ? pickNeighborPid(gonePid, latestList) : currentPid;
+  disposePane(gonePid);
+  delete liveTitles[gonePid];
+  delete retryStates[gonePid];
+  sessions = latestList || sessions.filter(s => String(s.pid) !== gonePid);
+  if (wasActive) {
+    currentPid = null;
+    updateRetryBanner();
+    if (nextPid && sessions.some(s => String(s.pid) === String(nextPid))) {
+      switchTab(nextPid);
+      return;
+    }
+    document.title = 'wt-mirror 终端';
+    setStatus('无活跃标签', '');
+  }
+  renderTabs();
+}
+
+async function closeTabWithConfirm(s) {
+  const title = displayTitle(s);
+  if (!confirm('确认关闭标签「' + title + '」吗？\n\n这会结束电脑上该标签页的终端进程（PID ' + s.pid + '）。')) {
+    focusActiveTerm();
+    return;
+  }
+  const pid = String(s.pid);
+  setStatus('正在关闭标签...', 'warn');
+  try {
+    const res = await fetch('/api/sessions?pid=' + encodeURIComponent(pid), { method: 'DELETE' });
+    if (!res.ok && res.status !== 204) {
+      setStatus('关闭失败', 'err');
+      return;
+    }
+    const latestRes = await fetch('/api/sessions');
+    const latest = latestRes.ok ? await latestRes.json() : sessions.filter(x => String(x.pid) !== pid);
+    handleSessionGone(pid, latest);
+  } catch {
+    setStatus('关闭异常', 'err');
+  }
+}
+
+async function refreshSessions(autoConnect = false, selectPid = null) {
+  try {
+    const res = await fetch('/api/sessions');
+    if (!res.ok) { setStatus('鉴权失败', 'err'); return; }
+    const latest = await res.json();
+    const liveSet = new Set();
+    for (const s of latest) {
+      const spid = String(s.pid);
+      liveSet.add(spid);
+      if (s.title && s.title.toLowerCase() !== (s.shell || '').toLowerCase()) {
+        liveTitles[s.pid] = s.title;
+      }
+      if (s.auto_retry && s.auto_retry.status && s.auto_retry.status !== 'idle') {
+        if (!retryStates[spid]) retryStates[spid] = s.auto_retry;
+      } else if (!tabPanes.has(spid)) {
+        delete retryStates[spid];
+      }
+      // Pre-connect panes in background so all tabs accumulate full 10,000-line scrollback immediately!
+      if (!tabPanes.has(spid)) {
+        const p = getOrCreatePane(spid);
+        connectPane(p, false);
+      }
+    }
+    let activeNeighbor = null;
+    for (const [pid, pane] of Array.from(tabPanes.entries())) {
+      if (liveSet.has(pid)) {
+        pane.missedPolls = 0;
+      } else {
+        pane.missedPolls++;
+        if (pane.missedPolls >= 2 && (!pane.ws || pane.ws.readyState !== WebSocket.OPEN)) {
+          if (String(currentPid) === pid) {
+            activeNeighbor = pickNeighborPid(pid, latest);
+            currentPid = null;
+          }
+          disposePane(pid);
+          delete liveTitles[pid];
+          delete retryStates[pid];
+        }
+      }
+    }
+    sessions = latest;
+    if (selectPid && liveSet.has(String(selectPid))) {
+      switchTab(String(selectPid));
+      return;
+    }
+    if (activeNeighbor && liveSet.has(activeNeighbor)) {
+      switchTab(activeNeighbor);
+      return;
+    }
+    renderTabs();
+    if ((autoConnect || !currentPid) && sessions.length > 0) {
+      switchTab(String(sessions[0].pid));
+    } else if (sessions.length === 0) {
+      document.title = 'wt-mirror 终端';
+      setStatus('无活跃标签', '');
+    }
+  } catch (e) {
+    setStatus('网络波动', 'warn');
+  }
+}
+
+btnNewTab.onclick = async () => {
+  btnNewTab.blur();
+  btnNewTab.disabled = true;
+  if (btnMobileNewTab) btnMobileNewTab.disabled = true;
+  setStatus('正在新建标签...', 'warn');
+  try {
+    const cur = sessions.find(x => String(x.pid) === String(currentPid));
+    const cwd = cur ? cur.cwd : '';
+    const res = await fetch('/api/sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cwd })
+    });
+    if (!res.ok) {
+      const errText = await res.text();
+      setStatus('新建失败: ' + errText, 'err');
+      return;
+    }
+    const created = await res.json();
+    await refreshSessions(false, created.pid);
+  } catch (e) {
+    setStatus('新建异常', 'err');
+  } finally {
+    btnNewTab.disabled = false;
+    if (btnMobileNewTab) btnMobileNewTab.disabled = false;
+  }
+};
+if (mobileTabSelect) {
+  mobileTabSelect.onchange = () => {
+    const pid = mobileTabSelect.value;
+    mobileTabSelect.blur();
+    if (pid) switchTab(pid);
+  };
+}
+if (btnMobileNewTab) {
+  btnMobileNewTab.onclick = () => { btnMobileNewTab.blur(); btnNewTab.onclick(); };
+}
+if (btnMobileCloseTab) {
+  btnMobileCloseTab.onclick = () => {
+    btnMobileCloseTab.blur();
+    const cur = sessions.find(x => String(x.pid) === String(currentPid));
+    if (cur) closeTabWithConfirm(cur);
+  };
+}
+
+btnRetryNow.onclick = () => {
+  btnRetryNow.blur();
+  const p = activePane();
+  if (!p) return;
+  if (readOnly) {
+    setPaneStatus(p, '只读中（点「只读中」恢复输入）', 'warn');
+    return;
+  }
+  if (p.ws && p.ws.readyState === WebSocket.OPEN) {
+    p.ws.send(JSON.stringify({ type: 'retry_now' }));
+  }
+  focusActiveTerm();
+};
+btnRetryCancel.onclick = () => {
+  btnRetryCancel.blur();
+  const p = activePane();
+  if (!p) return;
+  const st = retryStates[p.pid];
+  if (st && st.status === 'retrying') {
+    delete retryStates[p.pid];
+    updateRetryBanner();
+    focusActiveTerm();
+    return;
+  }
+  if (!readOnly && p.ws && p.ws.readyState === WebSocket.OPEN) {
+    p.ws.send(JSON.stringify({ type: 'retry_cancel' }));
+  }
+  delete retryStates[p.pid];
+  updateRetryBanner();
+  focusActiveTerm();
+};
+
+btnBottom.onclick = () => {
+  btnBottom.blur();
+  const p = activePane();
+  if (p) {
+    p.followBottom = true;
+    p.term.scrollToBottom();
+    p.el.scrollTop = p.el.scrollHeight;
+    btnBottom.classList.remove('active');
+    p.term.focus();
+  }
+};
+document.getElementById('btnRefresh').onclick = e => { e.currentTarget.blur(); refreshSessions(false); focusActiveTerm(); };
+btnRO.onclick = () => {
+  btnRO.blur();
+  readOnly = !readOnly;
+  btnRO.textContent = readOnly ? '只读中' : '交互中';
+  btnRO.classList.toggle('active', readOnly);
+  for (const p of tabPanes.values()) {
+    if (p.ws && p.ws.readyState === WebSocket.OPEN) {
+      p.ws.send(JSON.stringify({ type: 'readonly', value: readOnly }));
+      setPaneStatus(p, readOnly ? '● 只读中' : '● 已连接', readOnly ? 'warn' : 'ok');
+    }
+  }
+  focusActiveTerm();
+};
+document.getElementById('btnFontDec').onclick = e => {
+  e.currentTarget.blur();
+  fontSize = Math.max(9, fontSize - 1);
+  for (const p of tabPanes.values()) p.term.options.fontSize = fontSize;
+  applyResize();
+  focusActiveTerm();
+};
+document.getElementById('btnFontInc').onclick = e => {
+  e.currentTarget.blur();
+  fontSize = Math.min(24, fontSize + 1);
+  for (const p of tabPanes.values()) p.term.options.fontSize = fontSize;
+  applyResize();
+  focusActiveTerm();
+};
+btnToggleKeys.onclick = () => {
+  btnToggleKeys.blur();
+  const hidden = mobilebar.classList.toggle('hidden');
+  btnToggleKeys.classList.toggle('active', !hidden);
+  applyResize();
+  focusActiveTerm();
+};
+
+document.querySelectorAll('.keyrow button').forEach(btn => {
+  btn.onclick = () => { btn.blur(); sendBytes(enc.encode(btn.dataset.seq)); focusActiveTerm(); };
+});
+document.getElementById('btnSendText').onclick = e => {
+  e.currentTarget.blur();
+  if (imeInput.value && sendBytes(enc.encode(imeInput.value))) { imeInput.value = ''; }
+};
+document.getElementById('btnSendLine').onclick = e => {
+  e.currentTarget.blur();
+  if (sendBytes(enc.encode(imeInput.value + '\r'))) { imeInput.value = ''; }
+};
+imeInput.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.isComposing) {
+    e.preventDefault();
+    if (sendBytes(enc.encode(imeInput.value + '\r'))) { imeInput.value = ''; }
+  }
+});
+
+refreshSessions(true, initialPidParam || null);
+setInterval(() => refreshSessions(false), 5000);
+</script>
+</body>
+</html>`

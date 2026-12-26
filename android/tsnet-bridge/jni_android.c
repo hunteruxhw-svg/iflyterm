@@ -1,0 +1,178 @@
+#include <jni.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern int tsnet_start(const char* stateDir, const char* hostname, const char* targetAddr, const char* targetHost, const char* authKey);
+extern int relay_start(const char* stateDir, const char* relayUrl, const char* nodeId, const char* pcFp, const char* relayToken, const char* deviceId);
+extern char* relay_pair(const char* stateDir, const char* relayUrl, const char* nodeId, const char* pcFp, const char* relayToken, const char* pairCode, const char* devName, const char* devModel, const char* appVer);
+extern void relay_reset_identity(const char* stateDir);
+extern void tsnet_stop(void);
+extern void tsnet_logout(void);
+extern char* tsnet_status_json(void);
+extern char* tsnet_local_proxy_token(void);
+extern char* tsnet_logs_text(void);
+extern void tsnet_clear_logs(void);
+extern void tsnet_update_interfaces(const char* ifacesJson);
+extern void tsnet_notify_network_change(void);
+extern void tsnet_notify_network_change_ex(const char* reason);
+
+static const char kEmptyStr[] = "";
+
+static const char* getStr(JNIEnv* env, jstring js) {
+    if (js == NULL || (*env)->ExceptionCheck(env)) return kEmptyStr;
+    const char* s = (*env)->GetStringUTFChars(env, js, NULL);
+    if (s == NULL || (*env)->ExceptionCheck(env)) {
+        return kEmptyStr;
+    }
+    return s;
+}
+
+static void relStr(JNIEnv* env, jstring js, const char* s) {
+    if (js != NULL && s != NULL && s != kEmptyStr) {
+        (*env)->ReleaseStringUTFChars(env, js, s);
+    }
+}
+
+// Convert Go UTF-8 C-string safely into a Java byte[] (avoids ART CheckJNI crash on 4-byte UTF-8 emojis).
+static jbyteArray toUtf8BytesAndFree(JNIEnv* env, char* raw, const char* fallback) {
+    const char* src = (raw != NULL) ? raw : fallback;
+    jsize len = (jsize)strlen(src);
+    jbyteArray arr = NULL;
+    if (!(*env)->ExceptionCheck(env)) {
+        arr = (*env)->NewByteArray(env, len);
+        if (arr != NULL && !(*env)->ExceptionCheck(env) && len > 0) {
+            (*env)->SetByteArrayRegion(env, arr, 0, len, (const jbyte*)src);
+        }
+    }
+    if (raw != NULL) {
+        free(raw);
+    }
+    return arr;
+}
+
+JNIEXPORT jint JNICALL
+Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeStart(
+    JNIEnv* env, jobject thiz,
+    jstring jStateDir, jstring jHostname, jstring jTargetAddr, jstring jTargetHost, jstring jAuthKey) {
+    const char* stateDir = getStr(env, jStateDir);
+    const char* hostname = getStr(env, jHostname);
+    const char* targetAddr = getStr(env, jTargetAddr);
+    const char* targetHost = getStr(env, jTargetHost);
+    const char* authKey = getStr(env, jAuthKey);
+
+    int port = tsnet_start(stateDir, hostname, targetAddr, targetHost, authKey);
+
+    relStr(env, jStateDir, stateDir);
+    relStr(env, jHostname, hostname);
+    relStr(env, jTargetAddr, targetAddr);
+    relStr(env, jTargetHost, targetHost);
+    relStr(env, jAuthKey, authKey);
+    return (jint)port;
+}
+
+JNIEXPORT jint JNICALL
+Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeStartRelay(
+    JNIEnv* env, jobject thiz,
+    jstring jStateDir, jstring jRelayUrl, jstring jNodeId, jstring jPcFp, jstring jRelayToken, jstring jDeviceId) {
+    const char* stateDir = getStr(env, jStateDir);
+    const char* relayUrl = getStr(env, jRelayUrl);
+    const char* nodeId = getStr(env, jNodeId);
+    const char* pcFp = getStr(env, jPcFp);
+    const char* relayToken = getStr(env, jRelayToken);
+    const char* deviceId = getStr(env, jDeviceId);
+
+    int port = relay_start(stateDir, relayUrl, nodeId, pcFp, relayToken, deviceId);
+
+    relStr(env, jStateDir, stateDir);
+    relStr(env, jRelayUrl, relayUrl);
+    relStr(env, jNodeId, nodeId);
+    relStr(env, jPcFp, pcFp);
+    relStr(env, jRelayToken, relayToken);
+    relStr(env, jDeviceId, deviceId);
+    return (jint)port;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativePairRelayBytes(
+    JNIEnv* env, jobject thiz,
+    jstring jStateDir, jstring jRelayUrl, jstring jNodeId, jstring jPcFp, jstring jRelayToken,
+    jstring jPairCode, jstring jDevName, jstring jDevModel, jstring jAppVer) {
+    const char* stateDir = getStr(env, jStateDir);
+    const char* relayUrl = getStr(env, jRelayUrl);
+    const char* nodeId = getStr(env, jNodeId);
+    const char* pcFp = getStr(env, jPcFp);
+    const char* relayToken = getStr(env, jRelayToken);
+    const char* pairCode = getStr(env, jPairCode);
+    const char* devName = getStr(env, jDevName);
+    const char* devModel = getStr(env, jDevModel);
+    const char* appVer = getStr(env, jAppVer);
+
+    char* raw = relay_pair(stateDir, relayUrl, nodeId, pcFp, relayToken, pairCode, devName, devModel, appVer);
+
+    relStr(env, jStateDir, stateDir);
+    relStr(env, jRelayUrl, relayUrl);
+    relStr(env, jNodeId, nodeId);
+    relStr(env, jPcFp, pcFp);
+    relStr(env, jRelayToken, relayToken);
+    relStr(env, jPairCode, pairCode);
+    relStr(env, jDevName, devName);
+    relStr(env, jDevModel, devModel);
+    relStr(env, jAppVer, appVer);
+    return toUtf8BytesAndFree(env, raw, "{\"ok\":false,\"error\":\"null response\"}");
+}
+
+JNIEXPORT void JNICALL
+Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeResetRelayIdentity(JNIEnv* env, jobject thiz, jstring jStateDir) {
+    const char* stateDir = getStr(env, jStateDir);
+    relay_reset_identity(stateDir);
+    relStr(env, jStateDir, stateDir);
+}
+
+JNIEXPORT void JNICALL
+Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeStop(JNIEnv* env, jobject thiz) {
+    tsnet_stop();
+}
+
+JNIEXPORT void JNICALL
+Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeLogout(JNIEnv* env, jobject thiz) {
+    tsnet_logout();
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeStatusJsonBytes(JNIEnv* env, jobject thiz) {
+    return toUtf8BytesAndFree(env, tsnet_status_json(), "{}");
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeLocalProxyTokenBytes(JNIEnv* env, jobject thiz) {
+    return toUtf8BytesAndFree(env, tsnet_local_proxy_token(), "");
+}
+
+JNIEXPORT void JNICALL
+Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeUpdateInterfaces(JNIEnv* env, jobject thiz, jstring jJson) {
+    const char* s = getStr(env, jJson);
+    tsnet_update_interfaces(s);
+    relStr(env, jJson, s);
+}
+
+JNIEXPORT void JNICALL
+Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeNotifyNetworkChange(JNIEnv* env, jobject thiz) {
+    tsnet_notify_network_change();
+}
+
+JNIEXPORT void JNICALL
+Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeNotifyNetworkChangeEx(JNIEnv* env, jobject thiz, jstring jReason) {
+    const char* reason = getStr(env, jReason);
+    tsnet_notify_network_change_ex(reason);
+    relStr(env, jReason, reason);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeLogsTextBytes(JNIEnv* env, jobject thiz) {
+    return toUtf8BytesAndFree(env, tsnet_logs_text(), "");
+}
+
+JNIEXPORT void JNICALL
+Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeClearLogs(JNIEnv* env, jobject thiz) {
+    tsnet_clear_logs();
+}

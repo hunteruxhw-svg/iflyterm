@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!--
+        System CAs only (rejects user-installed CAs in release builds).
+        Cleartext HTTP is permitted here only so Direct mode over Tailscale WireGuard (100.64.0.0/10),
+        private LAN (RFC1918), and the local loopback proxy (127.0.0.1) can connect.
+        Public internet HTTP is strictly blocked at the application layer in
+        AgyChatApp.localProxyAuthInterceptor and TerminalActivity.
+    -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

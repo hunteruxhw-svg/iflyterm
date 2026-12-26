@@ -1,0 +1,342 @@
+package io.qzz.ifly.agychat
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
+import android.view.View
+import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import io.noties.markwon.AbstractMarkwonPlugin
+import io.noties.markwon.Markwon
+import io.noties.markwon.MarkwonConfiguration
+import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
+import io.noties.markwon.ext.tables.TablePlugin
+import com.google.android.material.snackbar.Snackbar
+import io.qzz.ifly.agychat.data.DownloadTaskStore
+import io.qzz.ifly.agychat.databinding.ActivityFilePreviewBinding
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.nio.charset.StandardCharsets
+import java.util.Locale
+
+class FilePreviewActivity : AppCompatActivity() {
+    companion object {
+        const val EXTRA_REMOTE_PATH = "remote_path"
+        const val EXTRA_LOCAL_URI = "local_uri"
+        const val EXTRA_FILE_NAME = "file_name"
+        private const val MAX_TEXT_PREVIEW_BYTES = 1024 * 1024 // 1 MB cap for smooth mobile rendering
+        private const val MAX_IMAGE_PREVIEW_BYTES = 12 * 1024 * 1024 // 12 MB cap for safe image decoding
+        private const val MAX_IMAGE_EDGE_PX = 2048
+    }
+
+    private data class ReadResult(val bytes: ByteArray, val truncated: Boolean)
+
+    private lateinit var binding: ActivityFilePreviewBinding
+    private lateinit var markwon: Markwon
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    private var remotePath: String = ""
+    private var localUriStr: String = ""
+    private var fileName: String = "文件"
+    private var rawText: String = ""
+    private var isMarkdownFile: Boolean = false
+    private var showMarkdownRendered: Boolean = true
+    private var highlightedCache: CharSequence? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        ThemeHelper.applySystemBars(this)
+        binding = ActivityFilePreviewBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+
+        val baseTop = binding.appBarPreview.paddingTop
+        ViewCompat.setOnApplyWindowInsetsListener(binding.rootPreview) { _, insets ->
+            val topBars = insets.getInsets(
+                WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val navBars = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
+            binding.appBarPreview.setPadding(
+                binding.appBarPreview.paddingLeft,
+                baseTop + topBars.top,
+                binding.appBarPreview.paddingRight,
+                binding.appBarPreview.paddingBottom
+            )
+            binding.rootPreview.setPadding(
+                binding.rootPreview.paddingLeft,
+                binding.rootPreview.paddingTop,
+                binding.rootPreview.paddingRight,
+                navBars.bottom
+            )
+            WindowInsetsCompat.CONSUMED
+        }
+        ViewCompat.requestApplyInsets(binding.rootPreview)
+
+        remotePath = intent.getStringExtra(EXTRA_REMOTE_PATH).orEmpty()
+        localUriStr = intent.getStringExtra(EXTRA_LOCAL_URI).orEmpty()
+        fileName = intent.getStringExtra(EXTRA_FILE_NAME).orEmpty().ifBlank {
+            remotePath.substringBefore('#').substringAfterLast('/').substringAfterLast('\\').ifBlank { "文件" }
+        }
+        isMarkdownFile = CodeHighlighter.isMarkdown(fileName)
+
+        binding.tvPreviewTitle.text = fileName
+        binding.btnPreviewBack.setOnClickListener { finish() }
+        binding.btnPreviewCopy.setOnClickListener { copyFullText() }
+        binding.btnPreviewDownload.visibility = if (remotePath.isNotBlank()) View.VISIBLE else View.GONE
+        binding.btnPreviewDownload.setOnClickListener { saveRemoteFileToDownloads() }
+        binding.btnToggleMode.setOnClickListener {
+            showMarkdownRendered = !showMarkdownRendered
+            renderTextContent()
+        }
+
+        markwon = Markwon.builder(this)
+            .usePlugin(StrikethroughPlugin.create())
+            .usePlugin(TablePlugin.create(this))
+            .usePlugin(object : AbstractMarkwonPlugin() {
+                override fun configureConfiguration(builder: MarkwonConfiguration.Builder) {
+                    builder.linkResolver { view, link ->
+                        val trimmed = link.trim()
+                        if (trimmed.startsWith("file://", ignoreCase = true) ||
+                            Regex("^[A-Za-z]:[/\\\\].+").matches(trimmed)
+                        ) {
+                            val nextName = trimmed.substringBefore('#').substringAfterLast('/').substringAfterLast('\\')
+                            if (CodeHighlighter.isPreviewableText(nextName) || CodeHighlighter.isImage(nextName)) {
+                                startActivity(Intent(view.context, FilePreviewActivity::class.java).apply {
+                                    putExtra(EXTRA_REMOTE_PATH, trimmed)
+                                    putExtra(EXTRA_FILE_NAME, nextName)
+                                })
+                                return@linkResolver
+                            }
+                        }
+                        val parsed = runCatching { Uri.parse(trimmed) }.getOrNull()
+                        val scheme = parsed?.scheme?.lowercase().orEmpty()
+                        if (scheme != "http" && scheme != "https" && scheme != "mailto") {
+                            Toast.makeText(view.context, "已拦截不支持的链接协议: $scheme", Toast.LENGTH_SHORT).show()
+                            return@linkResolver
+                        }
+                        runCatching {
+                            view.context.startActivity(Intent(Intent.ACTION_VIEW, parsed))
+                        }.onFailure {
+                            Toast.makeText(view.context, "无法打开链接: ${it.message}", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            })
+            .build()
+
+        loadFileContent()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        scope.cancel()
+    }
+
+    private fun loadFileContent() {
+        binding.viewPreviewLoading.visibility = View.VISIBLE
+        scope.launch {
+            try {
+                val isImg = CodeHighlighter.isImage(fileName)
+                val maxBytes = if (isImg) MAX_IMAGE_PREVIEW_BYTES else MAX_TEXT_PREVIEW_BYTES
+                val readRes = withContext(Dispatchers.IO) { readFileBytesCapped(maxBytes) }
+                val bytes = readRes.bytes
+                binding.viewPreviewLoading.visibility = View.GONE
+
+                if (isImg) {
+                    if (readRes.truncated) {
+                        throw IOException("图片体积超过 12 MB，请点击右上角下载保存后使用系统相册查看")
+                    }
+                    val bmp = withContext(Dispatchers.Default) {
+                        decodeSampledBitmap(bytes, MAX_IMAGE_EDGE_PX)
+                    }
+                    if (bmp != null) {
+                        binding.tvPreviewMeta.text =
+                            "${bmp.width}×${bmp.height} · ${formatSize(bytes.size.toLong())}"
+                        binding.btnPreviewCopy.visibility = View.GONE
+                        binding.scrollImage.visibility = View.VISIBLE
+                        binding.ivPreviewImage.setImageBitmap(bmp)
+                        return@launch
+                    }
+                }
+
+                val truncated = readRes.truncated
+                rawText = String(bytes, StandardCharsets.UTF_8)
+                val lineCount = rawText.count { it == '\n' } + 1
+                val ext = CodeHighlighter.extOf(fileName).uppercase(Locale.ROOT).ifBlank { "TEXT" }
+                binding.tvPreviewMeta.text = buildString {
+                    append("$ext · $lineCount 行 · ${formatSize(bytes.size.toLong())}")
+                    if (truncated) append("（已截断前 1MB）")
+                }
+
+                if (isMarkdownFile) {
+                    binding.btnToggleMode.visibility = View.VISIBLE
+                    showMarkdownRendered = true
+                } else {
+                    binding.btnToggleMode.visibility = View.GONE
+                    showMarkdownRendered = false
+                }
+                renderTextContent()
+            } catch (t: Throwable) {
+                binding.viewPreviewLoading.visibility = View.VISIBLE
+                binding.tvLoadingHint.text = "加载失败：${t.message}"
+                binding.tvPreviewMeta.text = "加载失败"
+            }
+        }
+    }
+
+    private class PreviewCapReachedException : IOException("preview_cap_reached")
+
+    private fun decodeSampledBitmap(bytes: ByteArray, maxEdgePx: Int): android.graphics.Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sample = 1
+        while (bounds.outWidth / sample > maxEdgePx || bounds.outHeight / sample > maxEdgePx) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+    }
+
+    private fun readFileBytesCapped(maxBytes: Int): ReadResult {
+        if (localUriStr.isNotBlank()) {
+            val uri = Uri.parse(localUriStr)
+            contentResolver.openInputStream(uri)?.use { input ->
+                val baos = ByteArrayOutputStream()
+                val buf = ByteArray(16 * 1024)
+                var total = 0
+                var truncated = false
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    val remaining = maxBytes - total
+                    if (n > remaining) {
+                        if (remaining > 0) baos.write(buf, 0, remaining)
+                        truncated = true
+                        break
+                    }
+                    baos.write(buf, 0, n)
+                    total += n
+                }
+                return ReadResult(baos.toByteArray(), truncated)
+            } ?: throw IOException("无法读取本地文件")
+        }
+        if (remotePath.isNotBlank()) {
+            val baos = ByteArrayOutputStream()
+            var activeCall: okhttp3.Call? = null
+            var truncated = false
+            val cappedOut = object : java.io.OutputStream() {
+                private var written = 0
+                override fun write(b: Int) {
+                    if (written >= maxBytes) {
+                        truncated = true
+                        activeCall?.cancel()
+                        throw PreviewCapReachedException()
+                    }
+                    baos.write(b)
+                    written++
+                }
+                override fun write(b: ByteArray, off: Int, len: Int) {
+                    val remaining = maxBytes - written
+                    if (len > remaining) {
+                        if (remaining > 0) {
+                            baos.write(b, off, remaining)
+                            written += remaining
+                        }
+                        truncated = true
+                        activeCall?.cancel()
+                        throw PreviewCapReachedException()
+                    }
+                    baos.write(b, off, len)
+                    written += len
+                }
+            }
+            try {
+                AgyChatApp.instance.api.downloadFile(
+                    remotePath = remotePath,
+                    outputFactory = { _, _ -> cappedOut },
+                    onProgress = { _, _ -> },
+                    onCallCreated = { activeCall = it }
+                )
+            } catch (_: PreviewCapReachedException) {
+                // Intentionally stopped early once preview cap reached.
+            } catch (t: Throwable) {
+                if (!truncated) throw t
+            }
+            return ReadResult(baos.toByteArray(), truncated)
+        }
+        throw IOException("未指定文件路径")
+    }
+
+    private fun renderTextContent() {
+        if (isMarkdownFile && showMarkdownRendered) {
+            binding.btnToggleMode.text = "源码"
+            binding.scrollCodeVertical.visibility = View.GONE
+            binding.scrollMarkdown.visibility = View.VISIBLE
+            markwon.setMarkdown(binding.tvMarkdownBody, rawText)
+            SelectableLinkMovementMethod.applyTo(binding.tvMarkdownBody)
+        } else {
+            if (isMarkdownFile) {
+                binding.btnToggleMode.text = "渲染"
+            }
+            binding.scrollMarkdown.visibility = View.GONE
+            binding.scrollCodeVertical.visibility = View.VISIBLE
+            val cached = highlightedCache
+            if (cached != null) {
+                binding.tvCodeBody.text = cached
+            } else {
+                binding.tvCodeBody.text = rawText
+                val isNight = ThemeHelper.isNightMode(this)
+                scope.launch {
+                    val highlighted = withContext(Dispatchers.Default) {
+                        CodeHighlighter.highlightWithLineNumbers(rawText, fileName, isNight)
+                    }
+                    highlightedCache = highlighted
+                    binding.tvCodeBody.text = highlighted
+                }
+            }
+        }
+    }
+
+    private fun copyFullText() {
+        if (rawText.isEmpty()) return
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText(fileName, rawText))
+        Toast.makeText(this, "已复制全文到剪贴板", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun saveRemoteFileToDownloads() {
+        if (remotePath.isBlank()) return
+        val task = DownloadTaskStore.enqueue(this, remotePath, fileName)
+        Snackbar.make(binding.rootPreview, "已加入后台下载：${task.fileName}", Snackbar.LENGTH_LONG)
+            .setAction("下载管理") {
+                startActivity(Intent(this, DownloadManagerActivity::class.java))
+            }
+            .show()
+    }
+
+    private fun formatSize(bytes: Long): String = when {
+        bytes >= 1024L * 1024L -> String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0))
+        bytes >= 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+        else -> "$bytes B"
+    }
+}

@@ -1,0 +1,719 @@
+package io.qzz.ifly.agychat.data
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
+import androidx.core.app.NotificationCompat
+import androidx.core.content.FileProvider
+import io.qzz.ifly.agychat.AgyChatApp
+import io.qzz.ifly.agychat.DownloadManagerActivity
+import io.qzz.ifly.agychat.R
+import okhttp3.Call
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.IOException
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+data class DownloadTask(
+    val id: String = UUID.randomUUID().toString(),
+    var fileName: String,
+    val remotePath: String,
+    var mimeType: String = "application/octet-stream",
+    var localPath: String = "",
+    var partPath: String = "",
+    var publicUri: String = "",
+    var etag: String = "",
+    var lastModified: String = "",
+    var downloadedBytes: Long = 0L,
+    var totalBytes: Long = -1L,
+    var speedBps: Long = 0L,
+    var status: String = STATUS_DOWNLOADING, // downloading | paused | completed | failed
+    var errorMsg: String = "",
+    val createdAt: Long = System.currentTimeMillis()
+) {
+    companion object {
+        const val STATUS_DOWNLOADING = "downloading"
+        const val STATUS_PAUSED = "paused"
+        const val STATUS_COMPLETED = "completed"
+        const val STATUS_FAILED = "failed"
+    }
+}
+
+/**
+ * Chrome-style non-blocking background download engine with true HTTP Range pause/resume,
+ * persistent task history, public Download/AgyChat export, and Android progress/completion notifications.
+ */
+object DownloadTaskStore {
+    private const val CHANNEL_PROGRESS = "agy_downloads_progress"
+    private const val CHANNEL_DONE = "agy_downloads_done"
+    private const val PREF_NAME = "agy_download_manager"
+    private const val KEY_TASKS = "tasks_json"
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val pool = Executors.newFixedThreadPool(2) { r ->
+        Thread(r, "agy-bg-download").apply { isDaemon = true }
+    }
+    private val client: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .addInterceptor(AgyChatApp.instance.localProxyAuthInterceptor)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.MINUTES)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val lock = Any()
+    private val tasks = mutableListOf<DownloadTask>()
+    private val activeCalls = ConcurrentHashMap<String, Call>()
+    private val activeRunTokens = ConcurrentHashMap<String, String>()
+    private val pausedFlags = ConcurrentHashMap<String, Boolean>()
+    private val deletedFlags = ConcurrentHashMap<String, Boolean>()
+    private val listeners = CopyOnWriteArraySet<() -> Unit>()
+
+    @Volatile
+    private var initialized = false
+
+    fun init(context: Context) {
+        if (initialized) return
+        synchronized(lock) {
+            if (initialized) return
+            ensureNotificationChannels(context.applicationContext)
+            loadFromPrefs(context.applicationContext)
+            // Any task that was "downloading" before app process died becomes "paused" so user can resume cleanly.
+            var changed = false
+            for (t in tasks) {
+                if (t.status == DownloadTask.STATUS_DOWNLOADING) {
+                    t.status = DownloadTask.STATUS_PAUSED
+                    t.speedBps = 0L
+                    changed = true
+                }
+            }
+            if (changed) saveToPrefsLocked(context.applicationContext)
+            initialized = true
+        }
+    }
+
+    fun addListener(cb: () -> Unit) {
+        listeners.add(cb)
+    }
+
+    fun removeListener(cb: () -> Unit) {
+        listeners.remove(cb)
+    }
+
+    private fun notifyListeners() {
+        mainHandler.post {
+            for (cb in listeners) {
+                runCatching { cb() }
+            }
+        }
+    }
+
+    fun listTasks(): List<DownloadTask> = synchronized(lock) {
+        tasks.map { it.copy() }
+    }
+
+    fun activeDownloadCount(): Int = synchronized(lock) {
+        tasks.count { it.status == DownloadTask.STATUS_DOWNLOADING }
+    }
+
+    fun enqueue(context: Context, remotePath: String, suggestedName: String): DownloadTask {
+        val appCtx = context.applicationContext
+        init(appCtx)
+
+        val rawName = suggestedName.ifBlank {
+            remotePath.substringBefore('#').substringAfterLast('/').substringAfterLast('\\')
+        }
+        val cleanName = sanitizeFileName(rawName)
+        val dir = downloadWorkDir(appCtx)
+        val taskId = UUID.randomUUID().toString()
+        val finalFile = uniqueFile(dir, cleanName)
+        val partFile = File(dir, "${finalFile.name}.part")
+
+        val task = DownloadTask(
+            id = taskId,
+            fileName = finalFile.name,
+            remotePath = remotePath,
+            localPath = finalFile.absolutePath,
+            partPath = partFile.absolutePath,
+            status = DownloadTask.STATUS_DOWNLOADING
+        )
+        synchronized(lock) {
+            tasks.add(0, task)
+            saveToPrefsLocked(appCtx)
+        }
+        notifyListeners()
+        startWorker(appCtx, task.id)
+        return task.copy()
+    }
+
+    fun pause(context: Context, taskId: String) {
+        val appCtx = context.applicationContext
+        pausedFlags[taskId] = true
+        activeRunTokens.remove(taskId)
+        activeCalls.remove(taskId)?.cancel()
+        synchronized(lock) {
+            val t = tasks.find { it.id == taskId } ?: return
+            if (t.status == DownloadTask.STATUS_DOWNLOADING) {
+                t.status = DownloadTask.STATUS_PAUSED
+                t.speedBps = 0L
+                saveToPrefsLocked(appCtx)
+            }
+        }
+        cancelNotification(appCtx, taskId)
+        notifyListeners()
+    }
+
+    fun resume(context: Context, taskId: String) {
+        val appCtx = context.applicationContext
+        init(appCtx)
+        pausedFlags.remove(taskId)
+        deletedFlags.remove(taskId)
+        synchronized(lock) {
+            val t = tasks.find { it.id == taskId } ?: return
+            if (t.status == DownloadTask.STATUS_DOWNLOADING) return
+            t.status = DownloadTask.STATUS_DOWNLOADING
+            t.errorMsg = ""
+            t.speedBps = 0L
+            saveToPrefsLocked(appCtx)
+        }
+        notifyListeners()
+        startWorker(appCtx, taskId)
+    }
+
+    fun delete(context: Context, taskId: String, deleteFile: Boolean = true) {
+        val appCtx = context.applicationContext
+        deletedFlags[taskId] = true
+        pausedFlags[taskId] = true
+        activeCalls.remove(taskId)?.cancel()
+        var removed: DownloadTask? = null
+        synchronized(lock) {
+            val idx = tasks.indexOfFirst { it.id == taskId }
+            if (idx >= 0) {
+                removed = tasks.removeAt(idx)
+                saveToPrefsLocked(appCtx)
+            }
+        }
+        cancelNotification(appCtx, taskId)
+        if (deleteFile && removed != null) {
+            val r = removed!!
+            if (r.partPath.isNotBlank()) runCatching { File(r.partPath).delete() }
+            if (r.localPath.isNotBlank()) runCatching { File(r.localPath).delete() }
+            if (r.publicUri.isNotBlank()) {
+                runCatching { appCtx.contentResolver.delete(Uri.parse(r.publicUri), null, null) }
+            }
+        }
+        activeRunTokens.remove(taskId)
+        notifyListeners()
+    }
+
+    fun clearCompleted(context: Context) {
+        val appCtx = context.applicationContext
+        synchronized(lock) {
+            tasks.removeAll { it.status == DownloadTask.STATUS_COMPLETED }
+            saveToPrefsLocked(appCtx)
+        }
+        notifyListeners()
+    }
+
+    fun resolveOpenUri(context: Context, task: DownloadTask): Uri? {
+        if (task.localPath.isNotBlank()) {
+            val f = File(task.localPath)
+            if (f.exists()) {
+                return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f)
+            }
+        }
+        if (task.publicUri.isNotBlank()) {
+            return Uri.parse(task.publicUri)
+        }
+        return null
+    }
+
+    private fun startWorker(appCtx: Context, taskId: String) {
+        val runToken = UUID.randomUUID().toString()
+        activeRunTokens[taskId] = runToken
+        pool.execute {
+            if (activeRunTokens[taskId] != runToken || pausedFlags[taskId] == true || deletedFlags[taskId] == true) return@execute
+            val snapshot = synchronized(lock) { tasks.find { it.id == taskId }?.copy() } ?: return@execute
+            if (snapshot.status != DownloadTask.STATUS_DOWNLOADING) return@execute
+
+            val partFile = File(snapshot.partPath.ifBlank { "${snapshot.localPath}.part" })
+            partFile.parentFile?.mkdirs()
+            var existingBytes = if (partFile.exists()) partFile.length() else 0L
+            var retried416 = false
+            var currentCall: Call? = null
+
+            try {
+                val base = AgyChatApp.instance.resolveBaseUrl().trim().trimEnd('/')
+                if (base.isEmpty()) {
+                    throw IOException("尚未连接到电脑（请先等待加密隧道就绪）")
+                }
+                val encoded = URLEncoder.encode(snapshot.remotePath, "UTF-8")
+
+                while (true) {
+                    if (activeRunTokens[taskId] != runToken || pausedFlags[taskId] == true || deletedFlags[taskId] == true) {
+                        return@execute
+                    }
+                    val reqBuilder = Request.Builder()
+                        .url("$base/api/agy/file?path=$encoded")
+                        .get()
+                    if (existingBytes > 0L) {
+                        reqBuilder.header("Range", "bytes=$existingBytes-")
+                        val ifRange = snapshot.etag.ifBlank { snapshot.lastModified }
+                        if (ifRange.isNotBlank()) {
+                            reqBuilder.header("If-Range", ifRange)
+                        }
+                    }
+
+                    val call = client.newCall(reqBuilder.build())
+                    currentCall = call
+                    activeCalls[taskId] = call
+                    showProgressNotification(appCtx, snapshot)
+
+                    call.execute().use { resp ->
+                        if (resp.code == 416 && existingBytes > 0L && !retried416) {
+                            // Remote file changed or shrunk; discard stale .part and restart cleanly from byte 0.
+                            retried416 = true
+                            runCatching { partFile.delete() }
+                            existingBytes = 0L
+                            return@use
+                        }
+                        if (!resp.isSuccessful && resp.code != 206) {
+                            val errBody = resp.body?.string().orEmpty().take(160)
+                            throw IOException("HTTP ${resp.code}: $errBody")
+                        }
+
+                        val body = resp.body ?: throw IOException("空响应体")
+                        val isPartial = resp.code == 206
+                        val appendMode = isPartial && existingBytes > 0L
+                        val startOffset = if (appendMode) existingBytes else 0L
+                        val contentLen = body.contentLength()
+                        val totalBytes = parseTotalFromRange(resp.header("Content-Range"))
+                            ?: if (contentLen > 0) startOffset + contentLen else -1L
+                        val mimeType = resp.header("Content-Type")?.substringBefore(';')?.trim()
+                            ?.ifBlank { "application/octet-stream" } ?: "application/octet-stream"
+                        val respEtag = resp.header("ETag").orEmpty().trim()
+                        val respLastMod = resp.header("Last-Modified").orEmpty().trim()
+                        val serverName = sanitizeFileName(parseFileName(resp.header("Content-Disposition"), snapshot.fileName))
+
+                        synchronized(lock) {
+                            tasks.find { it.id == taskId }?.let { t ->
+                                t.totalBytes = totalBytes
+                                t.downloadedBytes = startOffset
+                                t.mimeType = mimeType
+                                if (respEtag.isNotBlank()) t.etag = respEtag
+                                if (respLastMod.isNotBlank()) t.lastModified = respLastMod
+                                if (t.fileName.isBlank()) t.fileName = serverName
+                            }
+                        }
+
+                        var written = startOffset
+                        var windowBytes = 0L
+                        var windowStart = System.currentTimeMillis()
+                        var lastUiEmit = 0L
+                        var lastNotifEmit = 0L
+
+                        FileOutputStream(partFile, appendMode).use { out ->
+                            body.byteStream().use { input ->
+                                val buf = ByteArray(32 * 1024)
+                                while (true) {
+                                    if (activeRunTokens[taskId] != runToken || pausedFlags[taskId] == true || deletedFlags[taskId] == true) {
+                                        out.flush()
+                                        return@execute
+                                    }
+                                    val n = input.read(buf)
+                                    if (n <= 0) break
+                                    out.write(buf, 0, n)
+                                    written += n
+                                    windowBytes += n
+
+                                    val now = System.currentTimeMillis()
+                                    val elapsed = (now - windowStart).coerceAtLeast(1L)
+                                    val bps = if (elapsed >= 350L) {
+                                        val rate = (windowBytes * 1000L) / elapsed
+                                        windowBytes = 0L
+                                        windowStart = now
+                                        rate
+                                    } else -1L
+
+                                    if (now - lastUiEmit >= 200L) {
+                                        lastUiEmit = now
+                                        var updatedSnap: DownloadTask? = null
+                                        synchronized(lock) {
+                                            tasks.find { it.id == taskId }?.let { t ->
+                                                t.downloadedBytes = written
+                                                if (totalBytes > 0) t.totalBytes = totalBytes
+                                                if (bps >= 0) t.speedBps = bps
+                                                updatedSnap = t.copy()
+                                            }
+                                        }
+                                        notifyListeners()
+                                        if (updatedSnap != null && now - lastNotifEmit >= 650L) {
+                                            lastNotifEmit = now
+                                            showProgressNotification(appCtx, updatedSnap!!)
+                                        }
+                                    }
+                                }
+                                out.flush()
+                            }
+                        }
+
+                        if (activeRunTokens[taskId] != runToken || pausedFlags[taskId] == true || deletedFlags[taskId] == true) {
+                            return@execute
+                        }
+                        finalizeDownload(appCtx, taskId, partFile, snapshot.fileName, mimeType, written)
+                        return@execute
+                    }
+                }
+            } catch (t: Throwable) {
+                currentCall?.let { activeCalls.remove(taskId, it) }
+                if (activeRunTokens[taskId] != runToken) return@execute
+                if (deletedFlags[taskId] == true) {
+                    deletedFlags.remove(taskId)
+                    pausedFlags.remove(taskId)
+                    return@execute
+                }
+                if (pausedFlags[taskId] == true) {
+                    synchronized(lock) {
+                        tasks.find { it.id == taskId }?.let { item ->
+                            item.status = DownloadTask.STATUS_PAUSED
+                            item.speedBps = 0L
+                            if (partFile.exists()) item.downloadedBytes = partFile.length()
+                            saveToPrefsLocked(appCtx)
+                        }
+                    }
+                    cancelNotification(appCtx, taskId)
+                    notifyListeners()
+                    return@execute
+                }
+                val errMsg = t.message ?: "下载失败"
+                var failedSnap: DownloadTask? = null
+                synchronized(lock) {
+                    tasks.find { it.id == taskId }?.let { item ->
+                        item.status = DownloadTask.STATUS_FAILED
+                        item.errorMsg = errMsg
+                        item.speedBps = 0L
+                        if (partFile.exists()) item.downloadedBytes = partFile.length()
+                        saveToPrefsLocked(appCtx)
+                        failedSnap = item.copy()
+                    }
+                }
+                failedSnap?.let { showFailedNotification(appCtx, it) }
+                notifyListeners()
+            } finally {
+                currentCall?.let { activeCalls.remove(taskId, it) }
+                activeRunTokens.remove(taskId, runToken)
+            }
+        }
+    }
+
+    private fun finalizeDownload(
+        appCtx: Context,
+        taskId: String,
+        partFile: File,
+        fileName: String,
+        mimeType: String,
+        totalWritten: Long
+    ) {
+        val finalFile = File(synchronized(lock) { tasks.find { it.id == taskId }?.localPath } ?: return)
+        if (finalFile.exists()) finalFile.delete()
+        if (!partFile.renameTo(finalFile)) {
+            partFile.copyTo(finalFile, overwrite = true)
+            partFile.delete()
+        }
+
+        // Also publish a copy into public Download/iFlyTerm/ via MediaStore on Android 10+ so it appears in system Files app.
+        var publicUriStr = ""
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, finalFile.name)
+                    put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/iFlyTerm")
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val uri = appCtx.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                if (uri != null) {
+                    appCtx.contentResolver.openOutputStream(uri)?.use { out ->
+                        FileInputStream(finalFile).use { input ->
+                            input.copyTo(out, 32 * 1024)
+                        }
+                    }
+                    appCtx.contentResolver.update(
+                        uri,
+                        ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) },
+                        null,
+                        null
+                    )
+                    publicUriStr = uri.toString()
+                }
+            }
+        }
+
+        var doneSnap: DownloadTask? = null
+        synchronized(lock) {
+            tasks.find { it.id == taskId }?.let { item ->
+                item.status = DownloadTask.STATUS_COMPLETED
+                item.downloadedBytes = totalWritten
+                item.totalBytes = totalWritten
+                item.speedBps = 0L
+                item.errorMsg = ""
+                item.publicUri = publicUriStr
+                saveToPrefsLocked(appCtx)
+                doneSnap = item.copy()
+            }
+        }
+        cancelNotification(appCtx, taskId)
+        doneSnap?.let { showCompletedNotification(appCtx, it) }
+        notifyListeners()
+    }
+
+    private fun downloadWorkDir(ctx: Context): File {
+        val base = ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: ctx.filesDir
+        return File(base, "iFlyTerm").apply { mkdirs() }
+    }
+
+    /** Strips directory traversal components and OS-illegal filename characters. */
+    fun sanitizeFileName(raw: String): String {
+        var name = raw.trim().substringAfterLast('/').substringAfterLast('\\')
+        name = name.replace(Regex("[\\x00-\\x1F\\x7F/:*?\"<>|\\\\]"), "_")
+        name = name.trim().trimStart('.')
+        if (name.isBlank() || name == "." || name == "..") {
+            return "download.bin"
+        }
+        return name.take(180)
+    }
+
+    private fun uniqueFile(dir: File, rawName: String): File {
+        val name = sanitizeFileName(rawName)
+        val dirCanon = dir.canonicalFile
+        fun safeChild(n: String): File {
+            val f = File(dir, n)
+            if (f.canonicalFile.parentFile != dirCanon) {
+                return File(dir, "${System.currentTimeMillis()}_download.bin")
+            }
+            return f
+        }
+        var candidate = safeChild(name)
+        if (!candidate.exists() && !File(dir, "${candidate.name}.part").exists()) return candidate
+        val dot = name.lastIndexOf('.')
+        val stem = if (dot > 0) name.substring(0, dot) else name
+        val ext = if (dot > 0) name.substring(dot) else ""
+        for (i in 1..99) {
+            candidate = safeChild("$stem ($i)$ext")
+            if (!candidate.exists() && !File(dir, "${candidate.name}.part").exists()) {
+                return candidate
+            }
+        }
+        return safeChild("${System.currentTimeMillis()}_$name")
+    }
+
+    private fun parseTotalFromRange(contentRange: String?): Long? {
+        if (contentRange.isNullOrBlank()) return null
+        val slash = contentRange.lastIndexOf('/')
+        if (slash < 0) return null
+        return contentRange.substring(slash + 1).trim().toLongOrNull()
+    }
+
+    private fun parseFileName(disposition: String?, fallback: String): String {
+        if (!disposition.isNullOrBlank()) {
+            val utf8Match = Regex("filename\\*=UTF-8''([^;]+)", RegexOption.IGNORE_CASE).find(disposition)
+            if (utf8Match != null) {
+                val decoded = runCatching { URLDecoder.decode(utf8Match.groupValues[1], "UTF-8") }.getOrNull()
+                if (!decoded.isNullOrBlank()) return sanitizeFileName(decoded)
+            }
+        }
+        return sanitizeFileName(fallback)
+    }
+
+    private fun ensureNotificationChannels(ctx: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val progressCh = NotificationChannel(
+            CHANNEL_PROGRESS,
+            "后台下载进度",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = "显示文件后台下载实时进度"
+        }
+        val doneCh = NotificationChannel(
+            CHANNEL_DONE,
+            "下载完成通知",
+            NotificationManager.IMPORTANCE_DEFAULT
+        ).apply {
+            description = "文件下载完成或失败提醒"
+        }
+        nm.createNotificationChannel(progressCh)
+        nm.createNotificationChannel(doneCh)
+    }
+
+    private fun notifId(taskId: String): Int = 30000 + (taskId.hashCode() and 0x7FFF)
+
+    private fun openManagerPendingIntent(ctx: Context, taskId: String): PendingIntent {
+        val intent = Intent(ctx, DownloadManagerActivity::class.java).apply {
+            putExtra(DownloadManagerActivity.EXTRA_HIGHLIGHT_TASK_ID, taskId)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+        return PendingIntent.getActivity(ctx, notifId(taskId), intent, flags)
+    }
+
+    private fun showProgressNotification(ctx: Context, task: DownloadTask) {
+        runCatching {
+            val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            val pct = if (task.totalBytes > 0) ((task.downloadedBytes * 100L) / task.totalBytes).toInt().coerceIn(0, 100) else 0
+            val text = buildString {
+                if (task.totalBytes > 0) {
+                    append("$pct% · ${formatBytes(task.downloadedBytes)} / ${formatBytes(task.totalBytes)}")
+                } else {
+                    append("已下载 ${formatBytes(task.downloadedBytes)}")
+                }
+                if (task.speedBps > 0) {
+                    append(" · ${formatBytes(task.speedBps)}/s")
+                }
+            }
+            val builder = NotificationCompat.Builder(ctx, CHANNEL_PROGRESS)
+                .setSmallIcon(R.drawable.ic_downloads_toolbar)
+                .setContentTitle("正在下载 ${task.fileName}")
+                .setContentText(text)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(openManagerPendingIntent(ctx, task.id))
+            if (task.totalBytes > 0) {
+                builder.setProgress(100, pct, false)
+            } else {
+                builder.setProgress(0, 0, true)
+            }
+            nm.notify(notifId(task.id), builder.build())
+        }
+    }
+
+    private fun showCompletedNotification(ctx: Context, task: DownloadTask) {
+        runCatching {
+            val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            val actionHint = if (task.fileName.endsWith(".apk", ignoreCase = true)) {
+                "点击进入下载管理安装 (${formatBytes(task.totalBytes)})"
+            } else {
+                "点击进入下载管理预览或打开 (${formatBytes(task.totalBytes)})"
+            }
+            val n = NotificationCompat.Builder(ctx, CHANNEL_DONE)
+                .setSmallIcon(R.drawable.ic_downloads_toolbar)
+                .setContentTitle("下载完成：${task.fileName}")
+                .setContentText(actionHint)
+                .setAutoCancel(true)
+                .setContentIntent(openManagerPendingIntent(ctx, task.id))
+                .build()
+            nm.notify(notifId(task.id) + 100000, n)
+        }
+    }
+
+    private fun showFailedNotification(ctx: Context, task: DownloadTask) {
+        runCatching {
+            val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            val n = NotificationCompat.Builder(ctx, CHANNEL_DONE)
+                .setSmallIcon(R.drawable.ic_downloads_toolbar)
+                .setContentTitle("下载失败：${task.fileName}")
+                .setContentText(task.errorMsg.ifBlank { "点击进入下载管理重试" })
+                .setAutoCancel(true)
+                .setContentIntent(openManagerPendingIntent(ctx, task.id))
+                .build()
+            nm.notify(notifId(task.id) + 100000, n)
+        }
+    }
+
+    private fun cancelNotification(ctx: Context, taskId: String) {
+        runCatching {
+            val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            nm.cancel(notifId(taskId))
+        }
+    }
+
+    private fun prefs(ctx: Context): SharedPreferences =
+        ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+
+    private fun loadFromPrefs(ctx: Context) {
+        val raw = prefs(ctx).getString(KEY_TASKS, null) ?: return
+        runCatching {
+            val arr = JSONArray(raw)
+            tasks.clear()
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                tasks.add(
+                    DownloadTask(
+                        id = o.optString("id", UUID.randomUUID().toString()),
+                        fileName = o.optString("fileName", "download.bin"),
+                        remotePath = o.optString("remotePath", ""),
+                        mimeType = o.optString("mimeType", "application/octet-stream"),
+                        localPath = o.optString("localPath", ""),
+                        partPath = o.optString("partPath", ""),
+                        publicUri = o.optString("publicUri", ""),
+                        etag = o.optString("etag", ""),
+                        lastModified = o.optString("lastModified", ""),
+                        downloadedBytes = o.optLong("downloadedBytes", 0L),
+                        totalBytes = o.optLong("totalBytes", -1L),
+                        status = o.optString("status", DownloadTask.STATUS_PAUSED),
+                        errorMsg = o.optString("errorMsg", ""),
+                        createdAt = o.optLong("createdAt", System.currentTimeMillis())
+                    )
+                )
+            }
+        }
+    }
+
+    private fun saveToPrefsLocked(ctx: Context) {
+        val arr = JSONArray()
+        for (t in tasks.take(80)) {
+            arr.put(
+                JSONObject().apply {
+                    put("id", t.id)
+                    put("fileName", t.fileName)
+                    put("remotePath", t.remotePath)
+                    put("mimeType", t.mimeType)
+                    put("localPath", t.localPath)
+                    put("partPath", t.partPath)
+                    put("publicUri", t.publicUri)
+                    put("etag", t.etag)
+                    put("lastModified", t.lastModified)
+                    put("downloadedBytes", t.downloadedBytes)
+                    put("totalBytes", t.totalBytes)
+                    put("status", t.status)
+                    put("errorMsg", t.errorMsg)
+                    put("createdAt", t.createdAt)
+                }
+            )
+        }
+        prefs(ctx).edit().putString(KEY_TASKS, arr.toString()).apply()
+    }
+
+    fun formatBytes(bytes: Long): String {
+        if (bytes < 0) return "--"
+        return when {
+            bytes >= 1024L * 1024L -> String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0))
+            bytes >= 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+            else -> "$bytes B"
+        }
+    }
+}
