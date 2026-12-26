@@ -1671,7 +1671,8 @@ func isBlockedDownloadFile(absPath string) bool {
 
 	// Allowlist check runs strictly on canonicalPath (after EvalSymlinks) so symlink escapes
 	// are blocked while legitimate symlinks (including macOS /var -> /private/var) are allowed.
-	if len(allowedRoots) > 0 {
+	// Uploaded chat images inside uploadsRootDir() are also permitted for thumbnail preview.
+	if len(allowedRoots) > 0 && !isUploadedImageFile(canonicalPath) {
 		okRoot := false
 		for _, ar := range allowedRoots {
 			if pathWithinDir(canonicalPath, ar) {
@@ -1933,6 +1934,14 @@ func registerAgyChatRoutes(
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename*=UTF-8''%s", url.PathEscape(baseName)))
 		http.ServeContent(w, r, baseName, fi.ModTime(), f)
+	})
+
+	// Upload a mobile chat image (PNG/JPEG/WEBP/GIF) to the host's isolated uploads directory.
+	mux.HandleFunc("/api/agy/upload", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		handleAgyUpload(w, r)
 	})
 
 	// Loopback-only hook receiver called by local CLI hooks (SessionStart / PreToolUse / Stop).
