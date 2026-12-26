@@ -12,8 +12,10 @@ import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
 import android.view.View
+import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -26,6 +28,7 @@ import io.noties.markwon.ext.tables.TablePlugin
 import com.google.android.material.snackbar.Snackbar
 import io.qzz.ifly.agychat.data.DownloadTaskStore
 import io.qzz.ifly.agychat.databinding.ActivityFilePreviewBinding
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -59,6 +62,9 @@ class FilePreviewActivity : AppCompatActivity() {
     private var localUriStr: String = ""
     private var fileName: String = "文件"
     private var rawText: String = ""
+    private var loadedBytes: ByteArray? = null
+    private var loadedTruncated: Boolean = false
+    private var isSharing: Boolean = false
     private var isMarkdownFile: Boolean = false
     private var showMarkdownRendered: Boolean = true
     private var highlightedCache: CharSequence? = null
@@ -102,6 +108,7 @@ class FilePreviewActivity : AppCompatActivity() {
         binding.tvPreviewTitle.text = fileName
         binding.btnPreviewBack.setOnClickListener { finish() }
         binding.btnPreviewCopy.setOnClickListener { copyFullText() }
+        binding.btnPreviewShare.setOnClickListener { shareCurrentFile() }
         binding.btnPreviewDownload.visibility = if (remotePath.isNotBlank()) View.VISIBLE else View.GONE
         binding.btnPreviewDownload.setOnClickListener { saveRemoteFileToDownloads() }
         binding.btnToggleMode.setOnClickListener {
@@ -160,6 +167,8 @@ class FilePreviewActivity : AppCompatActivity() {
                 val maxBytes = if (isImg) MAX_IMAGE_PREVIEW_BYTES else MAX_TEXT_PREVIEW_BYTES
                 val readRes = withContext(Dispatchers.IO) { readFileBytesCapped(maxBytes) }
                 val bytes = readRes.bytes
+                loadedBytes = bytes
+                loadedTruncated = readRes.truncated
                 binding.viewPreviewLoading.visibility = View.GONE
 
                 if (isImg) {
@@ -322,6 +331,97 @@ class FilePreviewActivity : AppCompatActivity() {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText(fileName, rawText))
         Toast.makeText(this, "已复制全文到剪贴板", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun shareCurrentFile() {
+        if (isSharing) return
+        if (loadedBytes == null && localUriStr.isBlank() && remotePath.isBlank()) {
+            Toast.makeText(this, "文件尚未加载完成", Toast.LENGTH_SHORT).show()
+            return
+        }
+        isSharing = true
+        binding.btnPreviewShare.isEnabled = false
+        val needFullDownload = loadedTruncated || loadedBytes == null
+        if (needFullDownload) {
+            Toast.makeText(this, "正在准备完整文件用于分享...", Toast.LENGTH_SHORT).show()
+        }
+        scope.launch {
+            try {
+                val outFile = withContext(Dispatchers.IO) { prepareShareFile(needFullDownload) }
+                val ext = CodeHighlighter.extOf(outFile.name).lowercase(Locale.ROOT)
+                val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: when {
+                    CodeHighlighter.isImage(outFile.name) -> "image/*"
+                    CodeHighlighter.isPreviewableText(outFile.name) -> "text/plain"
+                    else -> "application/octet-stream"
+                }
+                val contentUri = FileProvider.getUriForFile(
+                    this@FilePreviewActivity,
+                    "${packageName}.fileprovider",
+                    outFile
+                )
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = mime
+                    putExtra(Intent.EXTRA_STREAM, contentUri)
+                    putExtra(Intent.EXTRA_SUBJECT, outFile.name)
+                    clipData = ClipData.newRawUri(outFile.name, contentUri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(Intent.createChooser(shareIntent, "分享 ${outFile.name}"))
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Toast.makeText(this@FilePreviewActivity, "分享失败：${t.message}", Toast.LENGTH_LONG).show()
+            } finally {
+                isSharing = false
+                binding.btnPreviewShare.isEnabled = true
+            }
+        }
+    }
+
+    private fun prepareShareFile(needFullDownload: Boolean): File {
+        val sharedDir = File(cacheDir, "shared").apply { mkdirs() }
+        // Evict stale temporary shared files older than 2 hours.
+        val cutoff = System.currentTimeMillis() - 2L * 3600L * 1000L
+        sharedDir.listFiles()?.forEach { f ->
+            if (f.isFile && f.lastModified() < cutoff) {
+                runCatching { f.delete() }
+            }
+        }
+        val safeName = fileName
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .replace(Regex("""[<>:"/\\|?*\x00-\x1F]"""), "_")
+            .trim()
+            .let { if (it.isBlank() || it == "." || it == "..") "shared_file.txt" else it }
+        val outFile = File(sharedDir, safeName)
+        if (!outFile.canonicalPath.startsWith(sharedDir.canonicalPath + File.separator)) {
+            throw IOException("非法文件名")
+        }
+        val cached = loadedBytes
+        if (!needFullDownload && cached != null) {
+            FileOutputStream(outFile).use { it.write(cached) }
+            return outFile
+        }
+        if (localUriStr.isNotBlank()) {
+            contentResolver.openInputStream(Uri.parse(localUriStr))?.use { input ->
+                FileOutputStream(outFile).use { output -> input.copyTo(output) }
+            } ?: throw IOException("无法读取本地文件")
+            return outFile
+        }
+        if (remotePath.isNotBlank()) {
+            try {
+                AgyChatApp.instance.api.downloadFile(
+                    remotePath = remotePath,
+                    outputFactory = { _, _ -> FileOutputStream(outFile) },
+                    onProgress = { _, _ -> }
+                )
+            } catch (t: Throwable) {
+                runCatching { outFile.delete() }
+                throw t
+            }
+            return outFile
+        }
+        throw IOException("无可用文件源")
     }
 
     private fun saveRemoteFileToDownloads() {

@@ -14,6 +14,8 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import io.qzz.ifly.agychat.data.AgyBgTask
@@ -129,7 +131,8 @@ object MonitorSheetHelper {
                             if (task.logPath.isBlank()) {
                                 Toast.makeText(context, "该任务暂无日志文件", Toast.LENGTH_SHORT).show()
                             } else {
-                                dialog.dismiss()
+                                // Keep the monitor BottomSheet open so Back from FilePreviewActivity
+                                // returns directly to the task list for viewing multiple logs.
                                 context.startActivity(
                                     Intent(context, FilePreviewActivity::class.java).apply {
                                         putExtra(FilePreviewActivity.EXTRA_REMOTE_PATH, task.logPath)
@@ -158,6 +161,18 @@ object MonitorSheetHelper {
         dialog.setContentView(root)
         dialog.behavior.state = BottomSheetBehavior.STATE_EXPANDED
         dialog.behavior.skipCollapsed = true
+        val owner = context as? LifecycleOwner
+        if (owner != null) {
+            val observer = object : DefaultLifecycleObserver {
+                override fun onDestroy(owner: LifecycleOwner) {
+                    if (dialog.isShowing) {
+                        runCatching { dialog.dismiss() }
+                    }
+                }
+            }
+            owner.lifecycle.addObserver(observer)
+            dialog.setOnDismissListener { owner.lifecycle.removeObserver(observer) }
+        }
         dialog.show()
 
         loadData(includeRbuild = false)

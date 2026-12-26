@@ -83,6 +83,16 @@
             android:src="@drawable/ic_copy" />
 
         <ImageButton
+            android:id="@+id/btnPreviewShare"
+            android:layout_width="40dp"
+            android:layout_height="40dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="分享文件"
+            android:padding="9dp"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_share" />
+
+        <ImageButton
             android:id="@+id/btnPreviewDownload"
             android:layout_width="40dp"
             android:layout_height="40dp"
