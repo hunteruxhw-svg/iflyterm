@@ -41,6 +41,7 @@ type androidIfaceDTO struct {
 // statusSnapshot is serialized to Kotlin TsnetStatus.
 // SECURITY: local_proxy_token is intentionally NEVER included here.
 type statusSnapshot struct {
+	Epoch       int64  `json:"epoch"`        // active host switch epoch from Android
 	Mode        string `json:"mode"`         // tsnet | relay | ""
 	State       string `json:"state"`        // stopped | starting | pairing | needs_login | running | pc_offline | revoked | error
 	AuthURL     string `json:"auth_url"`     // non-empty when interactive TS login is required
@@ -78,10 +79,13 @@ var (
 	bridgeMu         sync.Mutex
 	bridgeGen        uint64
 	bridgeServer     *tsnet.Server
+	bridgeTsStateDir string
+	bridgeTsHostname string
+	bridgeTsCancel   context.CancelFunc // cancels tsnet WatchIPNBus goroutine only when srv is closed
 	bridgeRelay      *relayTunnelManager
 	bridgeProxy      *http.Server
 	bridgeTransport  *http.Transport
-	bridgeCancel     context.CancelFunc
+	bridgeCancel     context.CancelFunc // cancels per-proxy dial contexts
 	bridgeLocalToken string
 	bridgeLastPoke   time.Time
 	bridgeStatus     = statusSnapshot{State: "stopped"}
@@ -182,6 +186,24 @@ func updateStatusForGen(gen uint64, fn func(*statusSnapshot)) {
 		fn(&bridgeStatus)
 	}
 	bridgeMu.Unlock()
+}
+
+// updateStatusForTsnetServer updates only Tailnet-level fields (State/TailscaleIP/AuthURL/LastLog)
+// while srv remains the active tsnet.Server, preserving host-specific proxyPort/epoch/targetAddr
+// across TSNET A -> TSNET B hot-swaps.
+func updateStatusForTsnetServer(srv *tsnet.Server, fn func(*statusSnapshot)) {
+	bridgeMu.Lock()
+	if bridgeServer == srv && bridgeStatus.Mode == "tsnet" {
+		fn(&bridgeStatus)
+	}
+	bridgeMu.Unlock()
+}
+
+func isCurrentGen(gen uint64) bool {
+	bridgeMu.Lock()
+	ok := bridgeGen == gen
+	bridgeMu.Unlock()
+	return ok
 }
 
 func isVirtualTunnelIface(name string) bool {
@@ -298,6 +320,7 @@ func tsnet_update_interfaces(cJson *C.char) {
 
 type engineHandles struct {
 	cancel    context.CancelFunc
+	tsCancel  context.CancelFunc
 	transport *http.Transport
 	proxy     *http.Server
 	server    *tsnet.Server
@@ -307,6 +330,9 @@ type engineHandles struct {
 func (h engineHandles) closeAll() {
 	if h.cancel != nil {
 		h.cancel()
+	}
+	if h.tsCancel != nil {
+		h.tsCancel()
 	}
 	if h.proxy != nil {
 		// Force-close active client connections immediately so no in-flight dial lingers past tsnet.Close().
@@ -333,15 +359,19 @@ func detachEngineLocked() engineHandles {
 	bridgeGen++
 	h := engineHandles{
 		cancel:    bridgeCancel,
+		tsCancel:  bridgeTsCancel,
 		transport: bridgeTransport,
 		proxy:     bridgeProxy,
 		server:    bridgeServer,
 		relay:     bridgeRelay,
 	}
 	bridgeCancel = nil
+	bridgeTsCancel = nil
 	bridgeTransport = nil
 	bridgeProxy = nil
 	bridgeServer = nil
+	bridgeTsStateDir = ""
+	bridgeTsHostname = ""
 	bridgeRelay = nil
 	bridgeLocalToken = ""
 	bridgeStatus.State = "stopped"
@@ -410,9 +440,15 @@ func tsnet_notify_network_change_ex(cReason *C.char) {
 	pokeNetworkInternal(1500*time.Millisecond, reason)
 }
 
+//export relay_cancel_pair
+func relay_cancel_pair() {
+	cancelActivePair()
+}
+
 //export tsnet_stop
 func tsnet_stop() {
-	cancelActivePair()
+	// Intentionally do NOT call cancelActivePair() here so switching hosts never
+	// aborts an independent background pairing flow.
 	bridgeMu.Lock()
 	h := detachEngineLocked()
 	bridgeMu.Unlock()
@@ -536,18 +572,20 @@ func relay_pair(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cPairCode, cD
 }
 
 //export relay_start
-func relay_start(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cDeviceID *C.char) C.int {
+func relay_start(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cDeviceID *C.char, cEpoch C.longlong) C.int {
 	stateDir := strings.TrimSpace(C.GoString(cStateDir))
 	relayURL := strings.TrimSpace(C.GoString(cRelayURL))
 	nodeID := strings.ToLower(strings.TrimSpace(C.GoString(cNodeID)))
 	pcFP := strings.ToLower(strings.TrimSpace(C.GoString(cPCFP)))
 	relayToken := strings.TrimSpace(C.GoString(cRelayToken))
 	deviceID := strings.TrimSpace(C.GoString(cDeviceID))
+	epoch := int64(cEpoch)
 
 	if stateDir == "" || relayURL == "" || !relayIsLowerHex(nodeID, 32) || !relayIsLowerHex(pcFP, 64) {
 		bridgeMu.Lock()
 		old := detachEngineLocked()
 		bridgeStatus = statusSnapshot{
+			Epoch:     epoch,
 			Mode:      "relay",
 			State:     "error",
 			LastError: "公网中转参数不完整，请在连接设置中粘贴有效的配对链接",
@@ -563,6 +601,7 @@ func relay_start(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cDeviceID *C
 		bridgeMu.Lock()
 		old := detachEngineLocked()
 		bridgeStatus = statusSnapshot{
+			Epoch:     epoch,
 			Mode:      "relay",
 			State:     "error",
 			LastError: "加载手机加密身份失败: " + err.Error(),
@@ -581,6 +620,7 @@ func relay_start(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cDeviceID *C
 		bridgeMu.Lock()
 		old := detachEngineLocked()
 		bridgeStatus = statusSnapshot{
+			Epoch:     epoch,
 			Mode:      "relay",
 			State:     "error",
 			LastError: "listen loopback failed: " + err.Error(),
@@ -637,12 +677,14 @@ func relay_start(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cDeviceID *C
 				return
 			}
 			appendDiagLog("proxy", fmt.Sprintf("RELAY ERROR %s %s: %v", r.Method, r.URL.Path, e))
-			updateStatusForGen(gen, func(s *statusSnapshot) {
-				if s.State != "revoked" && s.State != "pc_offline" {
-					s.LastError = e.Error()
-				}
-			})
-			go mgr.PokeNetwork("proxy_error")
+			if isCurrentGen(gen) {
+				updateStatusForGen(gen, func(s *statusSnapshot) {
+					if s.State != "revoked" && s.State != "pc_offline" {
+						s.LastError = e.Error()
+					}
+				})
+				go mgr.PokeNetwork("proxy_error")
+			}
 			http.Error(w, "relay proxy error: "+e.Error(), http.StatusBadGateway)
 		},
 	}
@@ -665,6 +707,7 @@ func relay_start(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cDeviceID *C
 	bridgeTransport = transport
 	bridgeLocalToken = localTok
 	bridgeStatus = statusSnapshot{
+		Epoch:     epoch,
 		Mode:      "relay",
 		State:     "starting",
 		ProxyPort: proxyPort,
@@ -678,7 +721,7 @@ func relay_start(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cDeviceID *C
 	}
 	bridgeMu.Unlock()
 
-	appendDiagLog("bridge", fmt.Sprintf("relay_start node=%s proxyPort=%d devFP=%s...", nodeID, proxyPort, id.SPKIFP[:12]))
+	appendDiagLog("bridge", fmt.Sprintf("relay_start epoch=%d node=%s proxyPort=%d devFP=%s...", epoch, nodeID, proxyPort, id.SPKIFP[:12]))
 	go func() {
 		_ = httpSrv.Serve(ln)
 	}()
@@ -687,12 +730,13 @@ func relay_start(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cDeviceID *C
 }
 
 //export tsnet_start
-func tsnet_start(cStateDir, cHostname, cTargetAddr, cTargetHost, cAuthKey *C.char) C.int {
+func tsnet_start(cStateDir, cHostname, cTargetAddr, cTargetHost, cAuthKey *C.char, cEpoch C.longlong) C.int {
 	stateDir := strings.TrimSpace(C.GoString(cStateDir))
 	hostname := strings.TrimSpace(C.GoString(cHostname))
 	targetAddr := strings.TrimSpace(C.GoString(cTargetAddr))
 	targetHost := strings.TrimSpace(C.GoString(cTargetHost))
 	authKey := strings.TrimSpace(C.GoString(cAuthKey))
+	epoch := int64(cEpoch)
 
 	if hostname == "" {
 		hostname = "iflyterm-android"
@@ -701,6 +745,7 @@ func tsnet_start(cStateDir, cHostname, cTargetAddr, cTargetHost, cAuthKey *C.cha
 		bridgeMu.Lock()
 		old := detachEngineLocked()
 		bridgeStatus = statusSnapshot{
+			Epoch:     epoch,
 			Mode:      "tsnet",
 			State:     "error",
 			LastError: "未配置目标电脑地址，请在连接设置中填写或粘贴配对链接",
@@ -767,6 +812,7 @@ func tsnet_start(cStateDir, cHostname, cTargetAddr, cTargetHost, cAuthKey *C.cha
 		bridgeMu.Lock()
 		old := detachEngineLocked()
 		bridgeStatus = statusSnapshot{
+			Epoch:     epoch,
 			Mode:      "tsnet",
 			State:     "error",
 			LastError: "listen loopback failed: " + err.Error(),
@@ -777,24 +823,63 @@ func tsnet_start(cStateDir, cHostname, cTargetAddr, cTargetHost, cAuthKey *C.cha
 	}
 	proxyPort := ln.Addr().(*net.TCPAddr).Port
 
+	// Hot-swap path for TSNET A -> TSNET B: keep the live healthy tsnet.Server when
+	// stateDir/hostname match and no new authKey was supplied, replacing only proxy/transport/port/token.
+	var (
+		reusedSrv *tsnet.Server
+		old       engineHandles
+		gen       uint64
+	)
 	bridgeMu.Lock()
-	old := detachEngineLocked()
-	gen := bridgeGen
+	healthyTsnet := bridgeStatus.State == "running" ||
+		bridgeStatus.State == "starting" ||
+		bridgeStatus.State == "needs_login"
+	if bridgeServer != nil &&
+		bridgeRelay == nil &&
+		bridgeStatus.Mode == "tsnet" &&
+		healthyTsnet &&
+		bridgeTsStateDir == stateDir &&
+		bridgeTsHostname == hostname &&
+		authKey == "" {
+		reusedSrv = bridgeServer
+		bridgeGen++
+		gen = bridgeGen
+		old = engineHandles{
+			cancel:    bridgeCancel,
+			transport: bridgeTransport,
+			proxy:     bridgeProxy,
+		}
+		bridgeCancel = nil
+		bridgeTransport = nil
+		bridgeProxy = nil
+		bridgeLocalToken = ""
+	} else {
+		old = detachEngineLocked()
+		gen = bridgeGen
+	}
 	bridgeMu.Unlock()
 	old.closeAll()
 
-	srv := &tsnet.Server{
-		Hostname: hostname,
-		Dir:      stateDir,
-		AuthKey:  authKey,
-		Logf: func(format string, args ...any) {
-			msg := fmt.Sprintf(format, args...)
-			appendDiagLog("tsnet", msg)
-			safe := truncateUTF8Runes(redactTsnetText(strings.TrimSpace(msg)), 220)
-			updateStatusForGen(gen, func(s *statusSnapshot) {
-				s.LastLog = safe
-			})
-		},
+	var srv *tsnet.Server
+	var tsCtx context.Context
+	var tsCancel context.CancelFunc
+	if reusedSrv != nil {
+		srv = reusedSrv
+	} else {
+		tsCtx, tsCancel = context.WithCancel(context.Background())
+		srv = &tsnet.Server{
+			Hostname: hostname,
+			Dir:      stateDir,
+			AuthKey:  authKey,
+			Logf: func(format string, args ...any) {
+				msg := fmt.Sprintf(format, args...)
+				appendDiagLog("tsnet", msg)
+				safe := truncateUTF8Runes(redactTsnetText(strings.TrimSpace(msg)), 220)
+				updateStatusForTsnetServer(srv, func(s *statusSnapshot) {
+					s.LastLog = safe
+				})
+			},
+		}
 	}
 
 	targetURLHost := dialAddr
@@ -849,10 +934,12 @@ func tsnet_start(cStateDir, cHostname, cTargetAddr, cTargetHost, cAuthKey *C.cha
 				return
 			}
 			appendDiagLog("proxy", fmt.Sprintf("ERROR %s %s -> %s (%s): %v", r.Method, r.URL.Path, dialAddr, scheme, e))
-			updateStatusForGen(gen, func(s *statusSnapshot) {
-				s.LastError = e.Error()
-			})
-			go pokeNetworkInternal(4*time.Second, "proxy_error")
+			if isCurrentGen(gen) {
+				updateStatusForGen(gen, func(s *statusSnapshot) {
+					s.LastError = e.Error()
+				})
+				go pokeNetworkInternal(4*time.Second, "proxy_error")
+			}
 			http.Error(w, "tsnet proxy error: "+e.Error(), http.StatusBadGateway)
 		},
 	}
@@ -867,34 +954,71 @@ func tsnet_start(cStateDir, cHostname, cTargetAddr, cTargetHost, cAuthKey *C.cha
 		bridgeMu.Unlock()
 		cancel()
 		_ = ln.Close()
-		_ = srv.Close()
+		if reusedSrv == nil {
+			if tsCancel != nil {
+				tsCancel()
+			}
+			_ = srv.Close()
+		}
 		return -1
 	}
 	bridgeServer = srv
+	bridgeTsStateDir = stateDir
+	bridgeTsHostname = hostname
+	if reusedSrv == nil {
+		bridgeTsCancel = tsCancel
+	}
 	bridgeProxy = httpSrv
 	bridgeTransport = transport
 	bridgeCancel = cancel
 	bridgeLocalToken = localTok
+	initState := "starting"
+	initIP := ""
+	initAuthURL := ""
+	initLastLog := ""
+	initLastErr := ""
+	if reusedSrv != nil {
+		// Read latest WatchIPNBus fields under bridgeMu so any update during unlock window is preserved.
+		initState = bridgeStatus.State
+		if initState == "" {
+			initState = "starting"
+		}
+		initIP = bridgeStatus.TailscaleIP
+		initAuthURL = bridgeStatus.AuthURL
+		initLastLog = bridgeStatus.LastLog
+		if initState == "error" {
+			initLastErr = bridgeStatus.LastError
+		}
+	}
 	bridgeStatus = statusSnapshot{
-		Mode:       "tsnet",
-		State:      "starting",
-		Hostname:   hostname,
-		ProxyPort:  proxyPort,
-		TargetAddr: targetAddr,
-		TargetHost: targetHost,
-		Scheme:     scheme,
-		DialAddr:   dialAddr,
+		Epoch:       epoch,
+		Mode:        "tsnet",
+		State:       initState,
+		AuthURL:     initAuthURL,
+		TailscaleIP: initIP,
+		Hostname:    hostname,
+		ProxyPort:   proxyPort,
+		TargetAddr:  targetAddr,
+		TargetHost:  targetHost,
+		Scheme:      scheme,
+		DialAddr:    dialAddr,
+		LastError:   initLastErr,
+		LastLog:     initLastLog,
 	}
 	bridgeMu.Unlock()
-	appendDiagLog("bridge", fmt.Sprintf("tsnet_start hostname=%s scheme=%s dial=%s host=%s proxyPort=%d", hostname, scheme, dialAddr, targetHost, proxyPort))
+	appendDiagLog("bridge", fmt.Sprintf("tsnet_start epoch=%d reused=%v hostname=%s scheme=%s dial=%s host=%s proxyPort=%d", epoch, reusedSrv != nil, hostname, scheme, dialAddr, targetHost, proxyPort))
 
 	go func() {
 		_ = httpSrv.Serve(ln)
 	}()
 
+	if reusedSrv != nil {
+		return C.int(proxyPort)
+	}
+
 	go func() {
 		if err := srv.Start(); err != nil {
-			updateStatusForGen(gen, func(s *statusSnapshot) {
+			updateStatusForTsnetServer(srv, func(s *statusSnapshot) {
 				s.State = "error"
 				s.LastError = "tsnet.Start: " + err.Error()
 			})
@@ -902,15 +1026,15 @@ func tsnet_start(cStateDir, cHostname, cTargetAddr, cTargetHost, cAuthKey *C.cha
 		}
 		lc, err := srv.LocalClient()
 		if err != nil {
-			updateStatusForGen(gen, func(s *statusSnapshot) {
+			updateStatusForTsnetServer(srv, func(s *statusSnapshot) {
 				s.State = "error"
 				s.LastError = "LocalClient: " + err.Error()
 			})
 			return
 		}
-		watcher, err := lc.WatchIPNBus(ctx, ipn.NotifyInitialState)
+		watcher, err := lc.WatchIPNBus(tsCtx, ipn.NotifyInitialState)
 		if err != nil {
-			updateStatusForGen(gen, func(s *statusSnapshot) {
+			updateStatusForTsnetServer(srv, func(s *statusSnapshot) {
 				s.State = "error"
 				s.LastError = "WatchIPNBus: " + err.Error()
 			})
@@ -922,12 +1046,12 @@ func tsnet_start(cStateDir, cHostname, cTargetAddr, cTargetHost, cAuthKey *C.cha
 		for {
 			n, err := watcher.Next()
 			if err != nil {
-				if ctx.Err() != nil {
+				if tsCtx.Err() != nil {
 					return
 				}
 				consecutiveErrs++
 				safeErr := redactTsnetText(err.Error())
-				updateStatusForGen(gen, func(s *statusSnapshot) {
+				updateStatusForTsnetServer(srv, func(s *statusSnapshot) {
 					s.LastError = "WatchIPNBus next: " + safeErr
 					if consecutiveErrs >= 10 {
 						s.State = "error"
@@ -940,7 +1064,7 @@ func tsnet_start(cStateDir, cHostname, cTargetAddr, cTargetHost, cAuthKey *C.cha
 				continue
 			}
 			consecutiveErrs = 0
-			updateStatusForGen(gen, func(s *statusSnapshot) {
+			updateStatusForTsnetServer(srv, func(s *statusSnapshot) {
 				if n.BrowseToURL != nil && *n.BrowseToURL != "" {
 					s.AuthURL = *n.BrowseToURL
 					s.State = "needs_login"

@@ -2,9 +2,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-extern int tsnet_start(const char* stateDir, const char* hostname, const char* targetAddr, const char* targetHost, const char* authKey);
-extern int relay_start(const char* stateDir, const char* relayUrl, const char* nodeId, const char* pcFp, const char* relayToken, const char* deviceId);
+extern int tsnet_start(const char* stateDir, const char* hostname, const char* targetAddr, const char* targetHost, const char* authKey, long long epoch);
+extern int relay_start(const char* stateDir, const char* relayUrl, const char* nodeId, const char* pcFp, const char* relayToken, const char* deviceId, long long epoch);
 extern char* relay_pair(const char* stateDir, const char* relayUrl, const char* nodeId, const char* pcFp, const char* relayToken, const char* pairCode, const char* devName, const char* devModel, const char* appVer);
+extern void relay_cancel_pair(void);
 extern void relay_reset_identity(const char* stateDir);
 extern void tsnet_stop(void);
 extern void tsnet_logout(void);
@@ -53,14 +54,14 @@ static jbyteArray toUtf8BytesAndFree(JNIEnv* env, char* raw, const char* fallbac
 JNIEXPORT jint JNICALL
 Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeStart(
     JNIEnv* env, jobject thiz,
-    jstring jStateDir, jstring jHostname, jstring jTargetAddr, jstring jTargetHost, jstring jAuthKey) {
+    jstring jStateDir, jstring jHostname, jstring jTargetAddr, jstring jTargetHost, jstring jAuthKey, jlong jEpoch) {
     const char* stateDir = getStr(env, jStateDir);
     const char* hostname = getStr(env, jHostname);
     const char* targetAddr = getStr(env, jTargetAddr);
     const char* targetHost = getStr(env, jTargetHost);
     const char* authKey = getStr(env, jAuthKey);
 
-    int port = tsnet_start(stateDir, hostname, targetAddr, targetHost, authKey);
+    int port = tsnet_start(stateDir, hostname, targetAddr, targetHost, authKey, (long long)jEpoch);
 
     relStr(env, jStateDir, stateDir);
     relStr(env, jHostname, hostname);
@@ -73,7 +74,7 @@ Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeStart(
 JNIEXPORT jint JNICALL
 Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeStartRelay(
     JNIEnv* env, jobject thiz,
-    jstring jStateDir, jstring jRelayUrl, jstring jNodeId, jstring jPcFp, jstring jRelayToken, jstring jDeviceId) {
+    jstring jStateDir, jstring jRelayUrl, jstring jNodeId, jstring jPcFp, jstring jRelayToken, jstring jDeviceId, jlong jEpoch) {
     const char* stateDir = getStr(env, jStateDir);
     const char* relayUrl = getStr(env, jRelayUrl);
     const char* nodeId = getStr(env, jNodeId);
@@ -81,7 +82,7 @@ Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeStartRelay(
     const char* relayToken = getStr(env, jRelayToken);
     const char* deviceId = getStr(env, jDeviceId);
 
-    int port = relay_start(stateDir, relayUrl, nodeId, pcFp, relayToken, deviceId);
+    int port = relay_start(stateDir, relayUrl, nodeId, pcFp, relayToken, deviceId, (long long)jEpoch);
 
     relStr(env, jStateDir, stateDir);
     relStr(env, jRelayUrl, relayUrl);
@@ -119,6 +120,11 @@ Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativePairRelayBytes(
     relStr(env, jDevModel, devModel);
     relStr(env, jAppVer, appVer);
     return toUtf8BytesAndFree(env, raw, "{\"ok\":false,\"error\":\"null response\"}");
+}
+
+JNIEXPORT void JNICALL
+Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeCancelPair(JNIEnv* env, jobject thiz) {
+    relay_cancel_pair();
 }
 
 JNIEXPORT void JNICALL
