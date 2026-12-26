@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -36,7 +37,11 @@ func startRealRelayBinary(t *testing.T, token string) (baseURL string, tlsCfg *t
 	tmpDir := t.TempDir()
 
 	// Build real tailterm-relay binary into tmpDir
-	binPath := filepath.Join(tmpDir, "tailterm-relay.exe")
+	binName := "tailterm-relay"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(tmpDir, binName)
 	buildCmd := exec.Command("go", "build", "-o", binPath, "./cmd/tailterm-relay")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("build tailterm-relay failed: %v\n%s", err, string(out))
@@ -279,11 +284,10 @@ func openPhoneMuxSession(ctx context.Context, relayURL, relayToken, nodeID, expe
 }
 
 func TestRelayEndToEndSecurityAndDataPlane(t *testing.T) {
-	// Isolate PC stateRootDir to temp directory so test never touches user's live %LOCALAPPDATA%\wt-mirror!
-	origLocalAppData := os.Getenv("LOCALAPPDATA")
+	// Isolate PC stateRootDir to temp directory so test never touches user's live state dir!
 	tmpState := t.TempDir()
+	t.Setenv("IFLYTERM_STATE_DIR", tmpState)
 	t.Setenv("LOCALAPPDATA", tmpState)
-	defer func() { _ = os.Setenv("LOCALAPPDATA", origLocalAppData) }()
 
 	relayToken := "0123456789abcdef0123456789abcdef0123456789abcdef"
 	relayURL, outerTLS, stopRelay := startRealRelayBinary(t, relayToken)

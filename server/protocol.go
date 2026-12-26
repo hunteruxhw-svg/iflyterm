@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -77,18 +79,6 @@ func randomHexToken(nBytes int) string {
 		panic(err)
 	}
 	return hex.EncodeToString(b)
-}
-
-func stateRootDir() string {
-	base := os.Getenv("LOCALAPPDATA")
-	if base == "" {
-		home, _ := os.UserHomeDir()
-		base = filepath.Join(home, ".wt-mirror")
-	} else {
-		base = filepath.Join(base, "wt-mirror")
-	}
-	_ = os.MkdirAll(base, 0700)
-	return base
 }
 
 func sessionsDir() string {
@@ -384,6 +374,18 @@ func (t *oscStateTracker) handleOSC(body []byte) {
 		cwd := strings.TrimSpace(s[4:])
 		if cwd != "" {
 			t.cwd = cwd
+		}
+	} else if strings.HasPrefix(s, "7;") {
+		// Standard Unix/macOS/Linux OSC 7: file://hostname/path/to/dir
+		rawURI := strings.TrimSpace(s[2:])
+		if u, err := url.Parse(rawURI); err == nil && strings.EqualFold(u.Scheme, "file") && u.Path != "" {
+			p := u.Path
+			if runtime.GOOS == "windows" && len(p) >= 3 && p[0] == '/' && p[2] == ':' {
+				p = filepath.FromSlash(p[1:])
+			}
+			if p != "" {
+				t.cwd = p
+			}
 		}
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -136,7 +137,14 @@ func runPairInfo(args []string) int {
 	fmt.Println("  TailTerm 手机端配对信息")
 	fmt.Println("==========================================")
 	if !info.TailscaleInstalled {
-		fmt.Println("Tailscale 状态 : 未安装（请先安装：winget install Tailscale.Tailscale）")
+		switch runtime.GOOS {
+		case "darwin":
+			fmt.Println("Tailscale 状态 : 未安装（请先安装：brew install --cask tailscale 或从 App Store 安装）")
+		case "linux":
+			fmt.Println("Tailscale 状态 : 未安装（请先安装：curl -fsSL https://tailscale.com/install.sh | sh）")
+		default:
+			fmt.Println("Tailscale 状态 : 未安装（请先安装：winget install Tailscale.Tailscale）")
+		}
 		return 1
 	}
 	fmt.Printf("Tailscale 状态 : %s\n", info.TailscaleState)

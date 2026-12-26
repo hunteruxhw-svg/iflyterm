@@ -154,7 +154,7 @@ func (m *legacyRetryManager) ensureGuard(s liveSession) {
 		int(s.Info.Cols), int(s.Info.Rows),
 		defaultAutoRetryConfig(),
 		func() bool {
-			return hasProcessInTree(g.childPID, "agy.exe")
+			return hasProcessInTree(g.childPID, "agy")
 		},
 		func(data []byte) error {
 			g.writeMu.Lock()

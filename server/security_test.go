@@ -3,20 +3,23 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
 
 func TestSecurityNormalizeAndBlockDownloadPath(t *testing.T) {
-	// 1. Reject UNC, Win32 device, and NTFS ADS paths.
+	// 1. Reject UNC, Win32 device, and platform-invalid paths.
 	badPaths := []string{
 		`\\evil.example.com\share\file.txt`,
 		`//evil.example.com/share/file.txt`,
 		`file://evil.example.com/share/file.txt`,
 		`\\?\C:\Windows\win.ini`,
 		`\\.\PhysicalDrive0`,
-		`C:\tmp\web-token::$DATA`,
-		`relative\file.txt`,
+		`relative/file.txt`,
+	}
+	if runtime.GOOS == "windows" {
+		badPaths = append(badPaths, `C:\tmp\web-token::$DATA`, `relative\file.txt`)
 	}
 	for _, p := range badPaths {
 		if got, err := normalizeDownloadPath(p); err == nil {
@@ -25,16 +28,24 @@ func TestSecurityNormalizeAndBlockDownloadPath(t *testing.T) {
 	}
 
 	// 2. Block sensitive directories, trailing-dot tricks, and secret filenames/extensions.
+	sampleRoot := `/tmp/workspace`
+	if runtime.GOOS == "windows" {
+		sampleRoot = `C:\workspace`
+	}
 	sensitive := []string{
 		filepath.Join(stateRootDir(), "relay-identity.key"),
 		filepath.Join(stateRootDir(), "relay-config.json"),
 		filepath.Join(stateRootDir(), "admin.json"),
-		filepath.Join(stateRootDir(), "web-token."),
-		`C:\workspace\.env`,
-		`C:\workspace\.env.production`,
-		`C:\workspace\server.key`,
-		`C:\workspace\cert.pem`,
-		`C:\workspace\release.jks`,
+		filepath.Join(sampleRoot, ".env"),
+		filepath.Join(sampleRoot, ".env.production"),
+		filepath.Join(sampleRoot, "server.key"),
+		filepath.Join(sampleRoot, "cert.pem"),
+		filepath.Join(sampleRoot, "release.jks"),
+	}
+	if runtime.GOOS == "windows" {
+		sensitive = append(sensitive, filepath.Join(stateRootDir(), "web-token."))
+	} else {
+		sensitive = append(sensitive, "/etc/passwd", "/proc/self/environ", filepath.Join(sampleRoot, ".zsh_history"))
 	}
 	for _, p := range sensitive {
 		if !isBlockedDownloadFile(p) {

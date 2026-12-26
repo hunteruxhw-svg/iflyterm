@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -79,18 +80,35 @@ func TestParseAgyTranscript(t *testing.T) {
 }
 
 func TestNormalizeDownloadPath(t *testing.T) {
-	cases := []struct {
-		in   string
-		want string
-	}{
-		{"file:///C:/workspace/app/demo-v0.1.1.apk", `C:\workspace\app\demo-v0.1.1.apk`},
-		{"file:///C:/workspace/wt-mirror/web.go#L10-L20", `C:\workspace\wt-mirror\web.go`},
-		{`C:\workspace\wt-mirror\README.md`, `C:\workspace\wt-mirror\README.md`},
-	}
-	for _, tc := range cases {
-		got, err := normalizeDownloadPath(tc.in)
-		if err != nil || got != tc.want {
-			t.Fatalf("normalizeDownloadPath(%q) = (%q, %v), want %q", tc.in, got, err, tc.want)
+	if runtime.GOOS == "windows" {
+		cases := []struct {
+			in   string
+			want string
+		}{
+			{"file:///C:/workspace/app/demo-v0.1.1.apk", `C:\workspace\app\demo-v0.1.1.apk`},
+			{"file:///C:/workspace/wt-mirror/web.go#L10-L20", `C:\workspace\wt-mirror\web.go`},
+			{`C:\workspace\wt-mirror\README.md`, `C:\workspace\wt-mirror\README.md`},
+		}
+		for _, tc := range cases {
+			got, err := normalizeDownloadPath(tc.in)
+			if err != nil || got != tc.want {
+				t.Fatalf("normalizeDownloadPath(%q) = (%q, %v), want %q", tc.in, got, err, tc.want)
+			}
+		}
+	} else {
+		cases := []struct {
+			in   string
+			want string
+		}{
+			{"file:///home/dev/demo%20app/a.apk", "/home/dev/demo app/a.apk"},
+			{"file:///Users/dev/project/web.go#L10-L20", "/Users/dev/project/web.go"},
+			{"/tmp/2026-04-12T10:00:00.log", "/tmp/2026-04-12T10:00:00.log"},
+		}
+		for _, tc := range cases {
+			got, err := normalizeDownloadPath(tc.in)
+			if err != nil || got != tc.want {
+				t.Fatalf("normalizeDownloadPath(%q) = (%q, %v), want %q", tc.in, got, err, tc.want)
+			}
 		}
 	}
 	if _, err := normalizeDownloadPath("relative/path.txt"); err == nil {

@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# iFlyTerm (tailterm) macOS / Linux Installer
+# Usage:
+#   ./scripts/install.sh [--bin-dir ~/.local/bin] [--port 7681] [--with-auth] [--no-hooks] [--no-service]
+
+BIN_DIR="${HOME}/.local/bin"
+PORT="7681"
+NO_AUTH="1"
+INSTALL_HOOKS="1"
+INSTALL_SERVICE="1"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --bin-dir)
+      if [[ $# -lt 2 ]]; then echo "错误：--bin-dir 缺少参数" >&2; exit 1; fi
+      BIN_DIR="$2"; shift 2 ;;
+    --port|-p)
+      if [[ $# -lt 2 ]]; then echo "错误：--port 缺少参数" >&2; exit 1; fi
+      PORT="$2"; shift 2 ;;
+    --with-auth)
+      NO_AUTH="0"; shift ;;
+    --no-auth)
+      NO_AUTH="1"; shift ;;
+    --no-hooks)
+      INSTALL_HOOKS="0"; shift ;;
+    --no-service)
+      INSTALL_SERVICE="0"; shift ;;
+    -h|--help)
+      echo "Usage: $0 [--bin-dir DIR] [--port 7681] [--with-auth] [--no-hooks] [--no-service]"
+      exit 0 ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 1 ;;
+  esac
+done
+
+if ! [[ "${PORT}" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
+  echo "错误：--port 必须为 1..65535 之间的数字（当前值: ${PORT}）" >&2
+  exit 1
+fi
+
+xml_escape() {
+  local s="$1"
+  s="${s//&/&amp;}"
+  s="${s//</&lt;}"
+  s="${s//>/&gt;}"
+  s="${s//\"/&quot;}"
+  s="${s//\'/&apos;}"
+  printf '%s' "$s"
+}
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BUNDLE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+OS="$(uname -s)"
+ARCH="$(uname -m)"
+
+echo "=========================================="
+echo "  iFlyTerm (tailterm) 安装向导 (${OS}/${ARCH})"
+echo "=========================================="
+
+SRC_BIN=""
+if [[ -f "${BUNDLE_DIR}/tailterm" ]]; then
+  SRC_BIN="${BUNDLE_DIR}/tailterm"
+elif [[ -f "${SCRIPT_DIR}/tailterm" ]]; then
+  SRC_BIN="${SCRIPT_DIR}/tailterm"
+elif command -v tailterm >/dev/null 2>&1; then
+  SRC_BIN="$(command -v tailterm)"
+else
+  echo "错误：未在 ${BUNDLE_DIR} 找到 tailterm 可执行文件。" >&2
+  exit 1
+fi
+
+mkdir -p "${BIN_DIR}"
+BIN_DIR="$(cd "${BIN_DIR}" && pwd)"
+TARGET_BIN="${BIN_DIR}/tailterm"
+SRC_REAL="$(cd "$(dirname "${SRC_BIN}")" && pwd)/$(basename "${SRC_BIN}")"
+if [[ "${SRC_REAL}" != "${TARGET_BIN}" ]]; then
+  cp "${SRC_BIN}" "${TARGET_BIN}.tmp.$$"
+  chmod 755 "${TARGET_BIN}.tmp.$$"
+  mv -f "${TARGET_BIN}.tmp.$$" "${TARGET_BIN}"
+else
+  chmod 755 "${TARGET_BIN}"
+fi
+echo "[1/4] 已安装可执行文件: ${TARGET_BIN}"
+
+# Strictly match Go server/fs_unix.go stateRootDir()
+if [[ -n "${IFLYTERM_STATE_DIR:-}" ]]; then
+  STATE_DIR="${IFLYTERM_STATE_DIR}"
+elif [[ -n "${WT_MIRROR_STATE_DIR:-}" ]]; then
+  STATE_DIR="${WT_MIRROR_STATE_DIR}"
+elif [[ "${OS}" == "Darwin" ]]; then
+  STATE_DIR="${HOME}/Library/Application Support/iFlyTerm"
+else
+  if [[ -n "${XDG_STATE_HOME:-}" && "${XDG_STATE_HOME}" == /* ]]; then
+    STATE_DIR="${XDG_STATE_HOME}/iflyterm"
+  else
+    STATE_DIR="${HOME}/.local/state/iflyterm"
+  fi
+fi
+mkdir -p "${STATE_DIR}"
+chmod 700 "${STATE_DIR}"
+
+# PATH check
+case ":${PATH}:" in
+  *":${BIN_DIR}:"*) ;;
+  *)
+    echo "[提示] ${BIN_DIR} 尚未在当前 PATH 中，建议加入您的 shell 配置："
+    echo "       export PATH=\"${BIN_DIR}:\$PATH\""
+    ;;
+esac
+
+# Optional hook installation (passing configured --port)
+if [[ "${INSTALL_HOOKS}" == "1" ]]; then
+  echo "[2/4] 配置 AI CLI 会话感知 Hook (port=${PORT})..."
+  "${TARGET_BIN}" hook install --port "${PORT}" || echo "[警告] Hook 安装跳过或部分失败，可稍后手动运行: ${TARGET_BIN} hook install --port ${PORT}"
+else
+  echo "[2/4] 跳过 Hook 安装 (--no-hooks)"
+fi
+
+if [[ "${INSTALL_SERVICE}" == "1" ]]; then
+  if [[ "${OS}" == "Darwin" ]]; then
+    echo "[3/4] 注册 macOS LaunchAgent 后台服务..."
+    PLIST_DIR="${HOME}/Library/LaunchAgents"
+    PLIST_PATH="${PLIST_DIR}/io.qzz.ifly.term.plist"
+    mkdir -p "${PLIST_DIR}"
+    UID_NUM="$(id -u)"
+
+    XML_BIN="$(xml_escape "${TARGET_BIN}")"
+    XML_BIN_DIR="$(xml_escape "${BIN_DIR}")"
+    XML_LOG="$(xml_escape "${STATE_DIR}/web-daemon.log")"
+    AUTH_ARG_XML=""
+    if [[ "${NO_AUTH}" == "1" ]]; then
+      AUTH_ARG_XML="    <string>--no-auth</string>"
+    fi
+
+    cat > "${PLIST_PATH}" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>io.qzz.ifly.term</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${XML_BIN}</string>
+    <string>web</string>
+    <string>--port</string>
+    <string>${PORT}</string>
+${AUTH_ARG_XML}
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>${XML_BIN_DIR}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>LANG</key>
+    <string>en_US.UTF-8</string>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>${XML_LOG}</string>
+  <key>StandardErrorPath</key>
+  <string>${XML_LOG}</string>
+</dict>
+</plist>
+EOF
+    launchctl bootout "gui/${UID_NUM}/io.qzz.ifly.term" 2>/dev/null || true
+    launchctl bootstrap "gui/${UID_NUM}" "${PLIST_PATH}"
+    launchctl kickstart -k "gui/${UID_NUM}/io.qzz.ifly.term" 2>/dev/null || true
+    echo "      已启动 LaunchAgent: ${PLIST_PATH}"
+
+  elif [[ "${OS}" == "Linux" ]]; then
+    if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+      echo "[3/4] 注册 Linux systemd --user 后台服务..."
+      UNIT_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user"
+      UNIT_PATH="${UNIT_DIR}/iflyterm.service"
+      mkdir -p "${UNIT_DIR}"
+
+      SD_BIN="${TARGET_BIN//\\/\\\\}"
+      SD_BIN="${SD_BIN//\"/\\\"}"
+      EXEC_LINE="\"${SD_BIN}\" web --port ${PORT}"
+      if [[ "${NO_AUTH}" == "1" ]]; then
+        EXEC_LINE="${EXEC_LINE} --no-auth"
+      fi
+
+      cat > "${UNIT_PATH}" <<EOF
+[Unit]
+Description=iFlyTerm Remote Terminal & AI Chat Daemon
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${EXEC_LINE}
+Restart=on-failure
+RestartSec=3
+KillMode=process
+Environment="PATH=${BIN_DIR}:/usr/local/bin:/usr/bin:/bin"
+Environment="LANG=C.UTF-8"
+
+[Install]
+WantedBy=default.target
+EOF
+      systemctl --user daemon-reload
+      systemctl --user enable --now iflyterm.service
+      CUR_USER="${USER:-$(id -un)}"
+      if command -v loginctl >/dev/null 2>&1; then
+        loginctl enable-linger "${CUR_USER}" 2>/dev/null || \
+          echo "      [提示] 未开启 linger（无权或未配置）。如需 SSH 注销后仍保持在线，可由管理员执行: sudo loginctl enable-linger ${CUR_USER}"
+      fi
+      echo "      已启动 systemd 用户服务: ${UNIT_PATH}"
+    else
+      echo "[3/4] 未检测到活跃的 systemd --user，改用内建后台守护模式启动..."
+      DAEMON_ARGS=("web-daemon" "start" "--port" "${PORT}")
+      if [[ "${NO_AUTH}" == "1" ]]; then
+        DAEMON_ARGS+=("--no-auth")
+      fi
+      "${TARGET_BIN}" "${DAEMON_ARGS[@]}"
+    fi
+  else
+    echo "[3/4] 未知系统 ${OS}，尝试内建后台守护模式启动..."
+    DAEMON_ARGS=("web-daemon" "start" "--port" "${PORT}")
+    if [[ "${NO_AUTH}" == "1" ]]; then
+      DAEMON_ARGS+=("--no-auth")
+    fi
+    "${TARGET_BIN}" "${DAEMON_ARGS[@]}"
+  fi
+else
+  echo "[3/4] 跳过后台服务注册 (--no-service)"
+fi
+
+echo "[4/4] 安装完成！"
+echo
+echo "下一步（手机配对）："
+echo "  1) 公网端到端加密中转（无需 Tailscale，推荐）："
+echo "     ${TARGET_BIN} pair --relay --relay-url wss://<your-relay>/v1 --wait"
+echo "  2) Tailscale 组网直连："
+echo "     ${TARGET_BIN} pair"
+echo
+echo "日常在终端中启动可镜像的会话："
+echo "  ${TARGET_BIN} run                  # 启动并镜像当前终端"
+echo "  ${TARGET_BIN} run --headless       # 后台无头终端，手机可直接接管"
+echo "  ${TARGET_BIN} attach               # 随时从本机/SSH 接管手机打开的会话"
+echo "=========================================="

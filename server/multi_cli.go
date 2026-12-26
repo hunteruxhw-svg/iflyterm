@@ -13,9 +13,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unsafe"
-
-	"golang.org/x/sys/windows"
 )
 
 const (
@@ -40,52 +37,7 @@ var (
 	discoverCacheMu    sync.Mutex
 	discoverCacheItems []discoveredSession
 	discoverCacheAt    time.Time
-
-	ntdllDLL                    = windows.NewLazySystemDLL("ntdll.dll")
-	procNtQueryInformationProc  = ntdllDLL.NewProc("NtQueryInformationProcess")
 )
-
-const processCommandLineInformation = 60
-
-// queryProcessCommandLineNative reads a process's command line via ntdll!NtQueryInformationProcess
-// in <0.5ms with zero child processes (replacing slow pwsh.exe + Get-CimInstance calls).
-func queryProcessCommandLineNative(pid uint32) string {
-	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-	if err != nil {
-		return ""
-	}
-	defer windows.CloseHandle(h)
-
-	bufSize := uint32(4096)
-	for attempt := 0; attempt < 2; attempt++ {
-		buf := make([]byte, bufSize)
-		var retLen uint32
-		r0, _, _ := procNtQueryInformationProc.Call(
-			uintptr(h),
-			uintptr(processCommandLineInformation),
-			uintptr(unsafe.Pointer(&buf[0])),
-			uintptr(len(buf)),
-			uintptr(unsafe.Pointer(&retLen)),
-		)
-		if r0 == 0 {
-			if len(buf) < int(unsafe.Sizeof(windows.NTUnicodeString{})) {
-				return ""
-			}
-			us := (*windows.NTUnicodeString)(unsafe.Pointer(&buf[0]))
-			if us.Buffer == nil || us.Length == 0 {
-				return ""
-			}
-			return us.String()
-		}
-		// STATUS_INFO_LENGTH_MISMATCH (0xC0000004) or STATUS_BUFFER_TOO_SMALL (0xC0000023)
-		if (r0 == 0xC0000004 || r0 == 0xC0000023) && retLen > bufSize && retLen <= 256*1024 {
-			bufSize = retLen
-			continue
-		}
-		return ""
-	}
-	return ""
-}
 
 func splitConvID(convID string) (provider, rawID string) {
 	s := strings.TrimSpace(convID)
@@ -364,47 +316,82 @@ type detectedAgentProc struct {
 }
 
 func classifyAgentFromCmd(procName, cmdLine string) string {
-	lowerName := strings.ToLower(procName)
-	lowerCmd := strings.ToLower(cmdLine)
-	if lowerName == "agy.exe" {
+	base := stripExeSuffix(procName)
+	lowerCmd := strings.ReplaceAll(strings.ToLower(cmdLine), "\\", "/")
+	switch base {
+	case "agy":
 		return providerAgy
-	}
-	if lowerName == "claude.exe" {
+	case "claude":
 		return providerClaude
-	}
-	if lowerName == "codex.exe" {
+	case "codex":
 		return providerCodex
+	case "pi":
+		return providerPi
 	}
-	// Node / Bun / PowerShell wrapper scripts for Claude Code, Codex, and pi.
+	// Node / Bun / Python / Shell wrapper scripts for Claude Code, Codex, pi, and agy.
 	if strings.Contains(lowerCmd, "claude-code") ||
 		strings.Contains(lowerCmd, "claude.ps1") ||
-		strings.Contains(lowerCmd, `\claude\`) ||
 		strings.Contains(lowerCmd, "/claude/") ||
-		strings.Contains(lowerCmd, "claude/cli") {
+		strings.Contains(lowerCmd, "claude/cli") ||
+		strings.Contains(lowerCmd, "/bin/claude") {
 		return providerClaude
 	}
 	if strings.Contains(lowerCmd, "@openai/codex") ||
-		strings.Contains(lowerCmd, `\codex\`) ||
+		strings.Contains(lowerCmd, "/codex/") ||
 		strings.Contains(lowerCmd, "codex.ps1") ||
-		strings.Contains(lowerCmd, "codex.js") {
+		strings.Contains(lowerCmd, "codex.js") ||
+		strings.Contains(lowerCmd, "/bin/codex") {
 		return providerCodex
 	}
-	if strings.Contains(lowerCmd, `\.pi\agent`) ||
+	if strings.Contains(lowerCmd, "/.pi/agent") ||
 		strings.Contains(lowerCmd, "pi-coding-agent") ||
-		strings.Contains(lowerCmd, `\pi.ps1`) ||
-		strings.Contains(lowerCmd, `\pi.js`) ||
-		strings.Contains(lowerCmd, "/pi-coding-agent") {
+		strings.Contains(lowerCmd, "/pi.ps1") ||
+		strings.Contains(lowerCmd, "/pi.js") ||
+		strings.Contains(lowerCmd, "/bin/pi") {
 		return providerPi
+	}
+	if strings.Contains(lowerCmd, "/antigravity-cli/") ||
+		strings.Contains(lowerCmd, "/bin/agy") {
+		return providerAgy
 	}
 	return ""
 }
 
-// mapAgentPIDsToWT detects agy / claude / codex / pi child processes under live wt-mirror tabs.
+func isDirectAgentBinary(procName string) bool {
+	switch stripExeSuffix(procName) {
+	case "agy", "claude", "codex", "pi":
+		return true
+	}
+	return false
+}
+
+func isAgentCandidateProc(procName string) bool {
+	switch stripExeSuffix(procName) {
+	case "agy", "claude", "codex", "pi",
+		"node", "bun", "deno", "python", "python3":
+		return true
+	}
+	return false
+}
+
+// mapAgentPIDsToWT detects agy / claude / codex / pi child processes under live tailterm/wt-mirror tabs.
 func (m *agyManager) mapAgentPIDsToWT(liveSessions []liveSession) map[uint32]detectedAgentProc {
+	if len(liveSessions) == 0 {
+		return make(map[uint32]detectedAgentProc)
+	}
 	procs := snapshotProcesses()
 	wtSet := make(map[uint32]bool, len(liveSessions))
 	for _, s := range liveSessions {
 		wtSet[s.Info.PID] = true
+	}
+
+	// Build parent -> children adjacency list and BFS only from live session roots so
+	// we never inspect unrelated system processes.
+	children := make(map[uint32][]procEntry, len(procs)/2)
+	for _, p := range procs {
+		if p.PPID != 0 && p.PPID != p.PID {
+			children[p.PPID] = append(children[p.PPID], p)
+		}
 	}
 
 	type cand struct {
@@ -414,42 +401,51 @@ func (m *agyManager) mapAgentPIDsToWT(liveSessions []liveSession) map[uint32]det
 	var cands []cand
 	var needCmdPIDs []uint32
 
-	for _, p := range procs {
-		switch p.Name {
-		case "agy.exe", "claude.exe", "codex.exe", "node.exe", "bun.exe":
-		default:
-			continue
+	for wtPID := range wtSet {
+		type node struct {
+			pid   uint32
+			depth int
 		}
-		cur := p.PPID
-		for i := 0; i < 12 && cur != 0; i++ {
-			if wtSet[cur] {
-				cands = append(cands, cand{wtPID: cur, proc: p})
-				needCmdPIDs = append(needCmdPIDs, p.PID)
-				break
+		queue := []node{{pid: wtPID, depth: 0}}
+		visited := map[uint32]bool{wtPID: true}
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			if cur.depth >= 12 {
+				continue
 			}
-			parent, ok := procs[cur]
-			if !ok || parent.PPID == cur {
-				break
+			for _, ch := range children[cur.pid] {
+				if visited[ch.PID] {
+					continue
+				}
+				visited[ch.PID] = true
+				if isAgentCandidateProc(ch.Name) {
+					cands = append(cands, cand{wtPID: wtPID, proc: ch})
+					needCmdPIDs = append(needCmdPIDs, ch.PID)
+				}
+				queue = append(queue, node{pid: ch.PID, depth: cur.depth + 1})
 			}
-			cur = parent.PPID
 		}
 	}
 
 	cmdMap := m.getProcCmdLinesCached(needCmdPIDs)
 	res := make(map[uint32]detectedAgentProc)
+	bestDirect := make(map[uint32]bool)
 	for _, c := range cands {
 		cl := cmdMap[c.proc.PID]
 		prov := classifyAgentFromCmd(c.proc.Name, cl)
 		if prov == "" {
 			continue
 		}
-		// Prefer direct binary over generic wrapper if multiple match.
-		if prev, exists := res[c.wtPID]; !exists || prev.Provider == "" || c.proc.Name == "agy.exe" {
+		direct := isDirectAgentBinary(c.proc.Name)
+		// Prefer direct binary over generic wrapper (node/bun/python) if multiple match.
+		if prev, exists := res[c.wtPID]; !exists || prev.Provider == "" || (direct && !bestDirect[c.wtPID]) || stripExeSuffix(c.proc.Name) == "agy" {
 			res[c.wtPID] = detectedAgentProc{
 				PID:      c.proc.PID,
 				Provider: prov,
 				CmdLine:  cl,
 			}
+			bestDirect[c.wtPID] = direct
 		}
 	}
 	return res
@@ -573,7 +569,7 @@ func summarizeGenericToolInput(name string, input map[string]any) (summary, prev
 			s := strings.TrimSpace(fmt.Sprintf("%v", v))
 			if s != "" && s != "<nil>" {
 				if key == "file_path" || key == "path" {
-					s = filepath.Base(s)
+					s = baseNameAnyOS(s)
 				}
 				summary = truncateRunes(s, 90)
 				break

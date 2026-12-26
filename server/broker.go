@@ -45,7 +45,7 @@ type sessionBroker struct {
 
 	ring       *vtRingBuffer
 	oscTracker oscStateTracker
-	pty        *conPTY
+	pty        terminalPTY
 	autoRetry  *autoRetryWatcher
 
 	onLocalTitle func(title string)
@@ -59,7 +59,7 @@ type sessionBroker struct {
 	closed       bool
 }
 
-func newSessionBroker(p *conPTY, title, shell, cwd string, localCols, localRows uint16) (*sessionBroker, error) {
+func newSessionBroker(p terminalPTY, title, shell, cwd string, localCols, localRows uint16) (*sessionBroker, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, fmt.Errorf("listen local broker: %w", err)
@@ -70,7 +70,7 @@ func newSessionBroker(p *conPTY, title, shell, cwd string, localCols, localRows 
 		ln:           ln,
 		token:        tok,
 		pid:          uint32(os.Getpid()),
-		childPID:     p.pid,
+		childPID:     p.ChildPID(),
 		title:        title,
 		shell:        shell,
 		cwd:          cwd,
@@ -102,7 +102,7 @@ func newSessionBroker(p *conPTY, title, shell, cwd string, localCols, localRows 
 		int(localCols), int(localRows),
 		defaultAutoRetryConfig(),
 		func() bool {
-			return hasProcessInTree(b.childPID, "agy.exe")
+			return hasProcessInTree(b.childPID, "agy")
 		},
 		func(data []byte) error {
 			b.TouchActivity()
@@ -243,6 +243,9 @@ func (b *sessionBroker) SnapshotInfo() SessionInfo {
 		title = b.title
 	}
 	cwd := dynCwd
+	if cwd == "" {
+		cwd = queryProcessCwd(b.childPID)
+	}
 	if cwd == "" {
 		cwd = b.cwd
 	}

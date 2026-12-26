@@ -73,7 +73,7 @@ func startRelayAdminServer(mgr *RelayManager, onShutdown func()) (*RelayAdminSer
 		Token: as.token,
 	}
 	if b, err := json.MarshalIndent(info, "", "  "); err == nil {
-		_ = atomicWriteFileWindows(relayAdminInfoPath(), append(b, '\n'))
+		_ = atomicWriteFile(relayAdminInfoPath(), append(b, '\n'))
 	}
 
 	go func() {

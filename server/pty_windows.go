@@ -6,14 +6,39 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
-	"strings"
+	"os/exec"
+	"os/signal"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
+
+func defaultShellCmd() []string {
+	if p, err := exec.LookPath("pwsh.exe"); err == nil {
+		return []string{p}
+	}
+	candidates := []string{
+		`C:\Program Files\PowerShell\7\pwsh.exe`,
+		`D:\Program Files\PowerShell\7\pwsh.exe`,
+	}
+	for _, c := range candidates {
+		if _, err := os.Stat(c); err == nil {
+			return []string{c}
+		}
+	}
+	return []string{"powershell.exe"}
+}
+
+func startTerminalPTY(argv []string, cwd string, cols, rows uint16) (terminalPTY, error) {
+	if len(argv) == 0 {
+		argv = defaultShellCmd()
+	}
+	cmdline := windows.ComposeCommandLine(argv)
+	return startConPTY(cmdline, cwd, cols, rows)
+}
 
 const (
 	enableVirtualTerminalInput      = 0x0200
@@ -234,6 +259,14 @@ func (p *conPTY) Size() (uint16, uint16) {
 	return p.cols, p.rows
 }
 
+func (p *conPTY) ChildPID() uint32 {
+	return p.pid
+}
+
+func (p *conPTY) WaitExit() int {
+	return p.Wait()
+}
+
 func (p *conPTY) Wait() int {
 	_, _ = windows.WaitForSingleObject(p.process, windows.INFINITE)
 	var code uint32
@@ -241,7 +274,7 @@ func (p *conPTY) Wait() int {
 	return int(code)
 }
 
-func (p *conPTY) Close() {
+func (p *conPTY) Close() error {
 	p.closeOnce.Do(func() {
 		p.mu.Lock()
 		p.closed = true
@@ -255,6 +288,7 @@ func (p *conPTY) Close() {
 		}
 		windows.CloseHandle(p.process)
 	})
+	return nil
 }
 
 // enterRawConsole configures the current console for transparent 1:1 VT passthrough
@@ -313,160 +347,24 @@ func getConsoleSize() (cols, rows uint16, ok bool) {
 	return uint16(w), uint16(h), true
 }
 
-func isProcessAlive(pid uint32) bool {
-	if pid == 0 {
-		return false
+func watchLocalResize(done <-chan struct{}, initialCols, initialRows uint16, onResize func(cols, rows uint16)) {
+	lastCols, lastRows := initialCols, initialRows
+	ticker := time.NewTicker(150 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-ticker.C:
+			c, r, ok := getConsoleSize()
+			if ok && (c != lastCols || r != lastRows) {
+				lastCols, lastRows = c, r
+				onResize(c, r)
+			}
+		}
 	}
-	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-	if err != nil {
-		return false
-	}
-	defer windows.CloseHandle(h)
-	var code uint32
-	if err := windows.GetExitCodeProcess(h, &code); err != nil {
-		return false
-	}
-	const stillActive = 259
-	return code == stillActive
 }
 
-// findForegroundProcess walks the descendant tree of rootPID and returns the
-// deepest active non-infrastructure executable name (e.g. "claude.exe", "agy.exe", "pwsh.exe").
-func findForegroundProcess(rootPID uint32, fallback string) string {
-	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
-	if err != nil {
-		return fallback
-	}
-	defer windows.CloseHandle(snap)
-
-	type procNode struct {
-		pid  uint32
-		ppid uint32
-		name string
-	}
-	children := make(map[uint32][]procNode)
-	var rootName string
-
-	var entry windows.ProcessEntry32
-	entry.Size = uint32(unsafe.Sizeof(entry))
-	for err := windows.Process32First(snap, &entry); err == nil; err = windows.Process32Next(snap, &entry) {
-		name := syscall.UTF16ToString(entry.ExeFile[:])
-		if entry.ProcessID == rootPID {
-			rootName = name
-		}
-		children[entry.ParentProcessID] = append(children[entry.ParentProcessID], procNode{
-			pid:  entry.ProcessID,
-			ppid: entry.ParentProcessID,
-			name: name,
-		})
-	}
-
-	ignored := map[string]bool{
-		"conhost.exe":     true,
-		"openconsole.exe": true,
-		"git.exe":         true,
-		"esbuild.exe":     true,
-		"rg.exe":          true,
-	}
-	isHelperProc := func(lower string) bool {
-		if ignored[lower] {
-			return true
-		}
-		return strings.HasPrefix(lower, "wt-mirror") ||
-			strings.HasPrefix(lower, "iflyterm") ||
-			strings.HasPrefix(lower, "tailterm") ||
-			strings.Contains(lower, "mcp")
-	}
-
-	bestName := rootName
-	if bestName == "" {
-		bestName = fallback
-	}
-	bestDepth := 0
-
-	type qItem struct {
-		pid   uint32
-		depth int
-	}
-	queue := []qItem{{pid: rootPID, depth: 0}}
-	visited := map[uint32]bool{rootPID: true}
-
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		for _, ch := range children[cur.pid] {
-			if visited[ch.pid] {
-				continue
-			}
-			visited[ch.pid] = true
-			lower := strings.ToLower(ch.name)
-			if isHelperProc(lower) {
-				continue
-			}
-			d := cur.depth + 1
-			if d >= bestDepth {
-				bestDepth = d
-				bestName = ch.name
-			}
-			queue = append(queue, qItem{pid: ch.pid, depth: d})
-		}
-	}
-	return filepath.Base(bestName)
-}
-
-// hasProcessInTree reports whether rootPID or any of its live descendant processes
-// matches one of targetNames (case-insensitive executable basename, e.g. "agy.exe").
-func hasProcessInTree(rootPID uint32, targetNames ...string) bool {
-	if rootPID == 0 || len(targetNames) == 0 {
-		return false
-	}
-	want := make(map[string]bool, len(targetNames))
-	for _, n := range targetNames {
-		want[strings.ToLower(strings.TrimSpace(n))] = true
-	}
-
-	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
-	if err != nil {
-		return false
-	}
-	defer windows.CloseHandle(snap)
-
-	type procNode struct {
-		pid  uint32
-		name string
-	}
-	children := make(map[uint32][]procNode)
-	names := make(map[uint32]string)
-
-	var entry windows.ProcessEntry32
-	entry.Size = uint32(unsafe.Sizeof(entry))
-	for err := windows.Process32First(snap, &entry); err == nil; err = windows.Process32Next(snap, &entry) {
-		name := strings.ToLower(filepath.Base(syscall.UTF16ToString(entry.ExeFile[:])))
-		names[entry.ProcessID] = name
-		children[entry.ParentProcessID] = append(children[entry.ParentProcessID], procNode{
-			pid:  entry.ProcessID,
-			name: name,
-		})
-	}
-
-	queue := []uint32{rootPID}
-	visited := map[uint32]bool{rootPID: true}
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		if want[names[cur]] {
-			return true
-		}
-		for _, ch := range children[cur] {
-			if visited[ch.pid] {
-				continue
-			}
-			visited[ch.pid] = true
-			if want[ch.name] {
-				return true
-			}
-			queue = append(queue, ch.pid)
-		}
-	}
-	return false
+func notifyTerminateSignals(ch chan<- os.Signal) {
+	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
 }

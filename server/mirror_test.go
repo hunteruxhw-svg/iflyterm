@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"net"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -54,6 +55,12 @@ func TestOSCStateTracker(t *testing.T) {
 	if title != "Second Title" || cwd != `C:\workspace\demo` {
 		t.Fatalf("unexpected state 2: title=%q cwd=%q", title, cwd)
 	}
+	// OSC 7 standard POSIX CWD notification (macOS Terminal.app / iTerm2 / zsh / bash)
+	tr.Feed([]byte("\x1b]7;file://macbook.local/Users/dev/my%20project\x07"))
+	_, cwd = tr.State()
+	if cwd != "/Users/dev/my project" {
+		t.Fatalf("unexpected OSC 7 cwd: %q", cwd)
+	}
 }
 
 func TestWebLinkSanitizer(t *testing.T) {
@@ -79,13 +86,25 @@ func TestWebLinkSanitizer(t *testing.T) {
 }
 
 func TestEndToEndConPTYBrokerMirror(t *testing.T) {
-	pty, err := startConPTY(`cmd.exe /Q /K "prompt $G"`, "", 100, 30)
+	var cmdArgs []string
+	var shellName string
+	var echoLine []byte
+	if runtime.GOOS == "windows" {
+		cmdArgs = []string{"cmd.exe", "/Q", "/K", "prompt $G"}
+		shellName = "cmd.exe"
+		echoLine = []byte("echo WT_MIRROR_E2E_OK\r\n")
+	} else {
+		cmdArgs = []string{"/bin/sh"}
+		shellName = "sh"
+		echoLine = []byte("echo WT_MIRROR_E2E_OK\n")
+	}
+	pty, err := startTerminalPTY(cmdArgs, "", 100, 30)
 	if err != nil {
-		t.Fatalf("startConPTY failed: %v", err)
+		t.Fatalf("startTerminalPTY failed: %v", err)
 	}
 	defer pty.Close()
 
-	broker, err := newSessionBroker(pty, "test", "cmd.exe", ".", 100, 30)
+	broker, err := newSessionBroker(pty, "test", shellName, ".", 100, 30)
 	if err != nil {
 		t.Fatalf("newSessionBroker failed: %v", err)
 	}
@@ -127,7 +146,7 @@ func TestEndToEndConPTYBrokerMirror(t *testing.T) {
 	if err := writeFrame(conn, msgResize, sz[:]); err != nil {
 		t.Fatalf("write resize: %v", err)
 	}
-	if err := writeFrame(conn, msgIn, []byte("echo WT_MIRROR_E2E_OK\r\n")); err != nil {
+	if err := writeFrame(conn, msgIn, echoLine); err != nil {
 		t.Fatalf("write input: %v", err)
 	}
 

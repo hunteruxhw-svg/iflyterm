@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -96,8 +97,12 @@ func runRelayPairCLI(args []string) int {
 	}
 
 	if _, alive := readLiveAdminInfo(); !alive {
-		fmt.Fprintln(os.Stderr, "错误：wt-mirror web 守护进程未运行。")
-		fmt.Fprintln(os.Stderr, "请先启动服务（例如计划任务 wt-mirror-web 或 wt-mirror web-daemon start --no-auth），再执行 pair --relay。")
+		fmt.Fprintln(os.Stderr, "错误：iFlyTerm (tailterm) web 守护进程未运行。")
+		if runtime.GOOS == "windows" {
+			fmt.Fprintln(os.Stderr, "请先启动服务（例如计划任务 wt-mirror-web 或 tailterm web-daemon start --no-auth），再执行 pair --relay。")
+		} else {
+			fmt.Fprintln(os.Stderr, "请先启动服务（例如 tailterm web-daemon start --no-auth 或 systemd/launchd 服务），再执行 pair --relay。")
+		}
 		return 1
 	}
 

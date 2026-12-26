@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -486,21 +487,36 @@ func findADBPath() string {
 			return envADB
 		}
 	}
-	if p, err := exec.LookPath("adb.exe"); err == nil {
+	adbName := "adb"
+	if runtime.GOOS == "windows" {
+		adbName = "adb.exe"
+	}
+	if p, err := exec.LookPath(adbName); err == nil {
 		return p
 	}
-	if p, err := exec.LookPath("adb"); err == nil {
-		return p
+	if adbName != "adb" {
+		if p, err := exec.LookPath("adb"); err == nil {
+			return p
+		}
 	}
 	var candidates []string
 	if sdk := strings.TrimSpace(os.Getenv("ANDROID_HOME")); sdk != "" {
-		candidates = append(candidates, filepath.Join(sdk, "platform-tools", "adb.exe"))
+		candidates = append(candidates, filepath.Join(sdk, "platform-tools", adbName))
 	}
 	if sdk := strings.TrimSpace(os.Getenv("ANDROID_SDK_ROOT")); sdk != "" {
-		candidates = append(candidates, filepath.Join(sdk, "platform-tools", "adb.exe"))
+		candidates = append(candidates, filepath.Join(sdk, "platform-tools", adbName))
 	}
-	if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localApp != "" {
-		candidates = append(candidates, filepath.Join(localApp, `Android\Sdk\platform-tools\adb.exe`))
+	if runtime.GOOS == "windows" {
+		if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localApp != "" {
+			candidates = append(candidates, filepath.Join(localApp, "Android", "Sdk", "platform-tools", "adb.exe"))
+		}
+	} else if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append(candidates,
+			filepath.Join(home, "Library", "Android", "sdk", "platform-tools", "adb"),
+			filepath.Join(home, "Android", "Sdk", "platform-tools", "adb"),
+			"/opt/homebrew/bin/adb",
+			"/usr/local/bin/adb",
+		)
 	}
 	for _, c := range candidates {
 		if c != "" {
@@ -515,7 +531,7 @@ func findADBPath() string {
 func toolDiagADBPull(serial string, tailLines int) (string, bool) {
 	adb := findADBPath()
 	if adb == "" {
-		return "未找到 adb.exe（请确认已安装 Android platform-tools 或配置 IFLYTERM_ADB_PATH）", true
+		return "未找到 adb（请确认已安装 Android platform-tools 或配置 IFLYTERM_ADB_PATH）", true
 	}
 	devsOut, err := runCmdQuick(4*time.Second, adb, "devices")
 	if err != nil {

@@ -6,14 +6,13 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
-
-	"golang.org/x/sys/windows"
 )
 
 func main() {
@@ -38,6 +37,8 @@ func main() {
 		os.Exit(runDevicesCLI(os.Args[2:]))
 	case "relay":
 		os.Exit(runRelayCLI(os.Args[2:]))
+	case "hook":
+		os.Exit(runHookCLI(os.Args[2:]))
 	case "mcp", "mcp-diag":
 		os.Exit(runMCPServer(os.Args[2:]))
 	case "help", "-h", "--help":
@@ -50,34 +51,24 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Println(`wt-mirror - 零入侵 Windows Terminal 透明镜像工具（支持 PC SSH & 手机 Tailscale 远程交互）
+	shellHint := "pwsh.exe"
+	if runtime.GOOS != "windows" {
+		shellHint = "$SHELL"
+	}
+	fmt.Printf(`iFlyTerm (tailterm) - 跨平台零入侵终端镜像服务端（支持 Windows / macOS / Linux）
 
 用法:
-  wt-mirror run [--title <名>] [--] [命令 参数...]   以透明镜像模式启动 Shell（默认 pwsh.exe）
-  wt-mirror list                                     列出当前所有正在镜像的终端会话及前台进程
-  wt-mirror attach [编号|PID|关键字] [-r] [-s]       附着到指定会话并实时交互（Ctrl+] 后按 d 断开）
-  wt-mirror web [--port 7681] [--bind <ip>] [--no-auth]  前台启动 Web 终端服务（支持 Tailscale 与公网 E2EE 中转）
-  wt-mirror web-daemon start|stop|status [--no-auth]     后台无黑窗启停 Web 终端服务
-  wt-mirror pair [--port 7681] [--json]                  输出 Tailscale 一键配对链接
-  wt-mirror pair --relay [--relay-url wss://...] [--wait] 生成零信任 E2EE 公网中转一次性配对链接
-  wt-mirror devices list|revoke <id>                     查看或吊销已配对的公网中转手机设备
-  wt-mirror relay status|config                          查看或配置公网中转服务端`)
-}
-
-func defaultShellCmd() []string {
-	if p, err := exec.LookPath("pwsh.exe"); err == nil {
-		return []string{p}
-	}
-	candidates := []string{
-		`C:\Program Files\PowerShell\7\pwsh.exe`,
-		`D:\Program Files\PowerShell\7\pwsh.exe`,
-	}
-	for _, c := range candidates {
-		if _, err := os.Stat(c); err == nil {
-			return []string{c}
-		}
-	}
-	return []string{"powershell.exe"}
+  tailterm run [--headless] [--title <名>] [--cwd <目录>] [--] [命令...]  启动镜像 Shell（默认 %s）
+  tailterm list                                                           列出当前活跃终端会话
+  tailterm attach [编号|PID|关键字] [-r] [-s]                             附着到指定会话实时交互（Ctrl+] 后按 d 断开）
+  tailterm web [--port 7681] [--bind <ip>] [--no-auth]                    前台启动 Web 与移动端服务
+  tailterm web-daemon start|stop|status [--no-auth]                       后台启停 Web 与移动端守护服务
+  tailterm pair [--port 7681] [--json]                                    输出 Tailscale / 直连配对链接
+  tailterm pair --relay [--relay-url wss://...] [--wait]                  生成零信任 E2EE 公网中转一次性配对链接
+  tailterm devices list|revoke <id>                                       查看或吊销已配对手机设备
+  tailterm relay status|config                                            查看或配置公网中转服务端
+  tailterm hook install|uninstall [--port 7681]                           安装或移除 CLI 生命周期 Hook
+`, shellHint)
 }
 
 func runMirror(args []string) int {
@@ -145,24 +136,35 @@ func runMirror(args []string) int {
 		defer restoreConsole()
 	}
 
-	cmdline := windows.ComposeCommandLine(cmdArgs)
-	pty, err := startConPTY(cmdline, cwd, cols, rows)
+	pty, err := startTerminalPTY(cmdArgs, cwd, cols, rows)
 	if err != nil {
 		restoreConsole()
-		fmt.Fprintf(os.Stderr, "[wt-mirror] 启动 ConPTY 失败: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[iFlyTerm] 启动终端 PTY 失败: %v\n", err)
 		return 1
 	}
-	defer pty.Close()
+	defer func() { _ = pty.Close() }()
 
 	broker, err := newSessionBroker(pty, title, shellName, cwd, cols, rows)
 	if err != nil {
 		restoreConsole()
-		fmt.Fprintf(os.Stderr, "[wt-mirror] 启动镜像服务失败: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[iFlyTerm] 启动镜像服务失败: %v\n", err)
 		return 1
 	}
 	defer broker.Close()
 
 	done := make(chan struct{})
+	sigCh := make(chan os.Signal, 2)
+	notifyTerminateSignals(sigCh)
+	defer signal.Stop(sigCh)
+	go func() {
+		select {
+		case <-done:
+			return
+		case <-sigCh:
+			broker.Close()
+			_ = pty.Close()
+		}
+	}()
 	var stdoutMu sync.Mutex
 	if !headless {
 		broker.SetLocalTitleHook(func(t string) {
@@ -219,30 +221,16 @@ func runMirror(args []string) int {
 		}()
 	}
 
-	// 3. Local WT viewport resize watcher.
+	// 3. Local terminal viewport resize watcher (SIGWINCH on Unix, polling on Windows).
 	if isConsole {
-		go func() {
-			lastCols, lastRows := cols, rows
-			ticker := time.NewTicker(150 * time.Millisecond)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-done:
-					return
-				case <-ticker.C:
-					c, r, ok := getConsoleSize()
-					if ok && (c != lastCols || r != lastRows) {
-						lastCols, lastRows = c, r
-						broker.OnLocalResize(c, r)
-					}
-				}
-			}
-		}()
+		go watchLocalResize(done, cols, rows, func(c, r uint16) {
+			broker.OnLocalResize(c, r)
+		})
 	}
 
-	exitCode := pty.Wait()
+	exitCode := pty.WaitExit()
 	close(done)
-	pty.Close()
+	_ = pty.Close()
 	// Give output drainer a brief window to flush final bytes cleanly.
 	select {
 	case <-outDone:
@@ -317,16 +305,13 @@ func runWebDaemon(args []string) int {
 				time.Sleep(100 * time.Millisecond)
 			}
 		}
-		h, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, pid)
-		if err != nil {
+		if err := terminateSessionProcess(pid); err != nil {
 			fmt.Fprintf(os.Stderr, "无法结束进程 %d: %v\n", pid, err)
 			return 1
 		}
-		defer windows.CloseHandle(h)
-		_ = windows.TerminateProcess(h, 0)
 		_ = os.Remove(webJSONPath)
 		_ = os.Remove(relayAdminInfoPath())
-		fmt.Printf("已停止 wt-mirror web 守护进程 (PID=%d)。\n", pid)
+		fmt.Printf("已停止 web 守护进程 (PID=%d)。\n", pid)
 		return 0
 
 	case "start":
@@ -342,9 +327,7 @@ func runWebDaemon(args []string) int {
 		}
 		subArgs := append([]string{"web"}, args[1:]...)
 		cmd := exec.Command(exe, subArgs...)
-		cmd.SysProcAttr = &syscall.SysProcAttr{
-			CreationFlags: windows.CREATE_NO_WINDOW | windows.DETACHED_PROCESS,
-		}
+		configureDetachedDaemonCmd(cmd)
 		logFile, err := os.OpenFile(filepath.Join(stateRootDir(), "web.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 		if err == nil {
 			cmd.Stdout = logFile

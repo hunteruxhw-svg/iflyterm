@@ -7,16 +7,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	"golang.org/x/sys/windows"
 )
 
 // AgyContextStats summarizes the latest model & token context usage of an agy conversation.
@@ -256,7 +254,11 @@ func parseTelemetryFromTranscript(convID, path string) (AgyContextStats, []AgyBg
 				desc := extractTaskDescription(st.Content, fallbackSum, tid)
 				logPath := filepath.Join(agyBrainDir(), convID, ".system_generated", "tasks", tid+".log")
 				if lm := bgTaskLogRe.FindStringSubmatch(st.Content); len(lm) >= 2 {
-					logPath = filepath.FromSlash(lm[1])
+					rawLog := lm[1]
+					if runtime.GOOS != "windows" && !strings.HasPrefix(rawLog, "/") {
+						rawLog = "/" + rawLog
+					}
+					logPath = filepath.FromSlash(rawLog)
 				}
 				if _, exists := tasksByID[tid]; !exists {
 					taskOrder = append(taskOrder, tid)
@@ -380,20 +382,22 @@ func detectLocalBuildProcs() []LocalBuildProc {
 	out := make([]LocalBuildProc, 0)
 	for _, p := range procs {
 		kind := ""
-		switch p.Name {
-		case "msbuild.exe", "cl.exe", "link.exe", "cmake.exe", "ninja.exe":
+		switch stripExeSuffix(p.Name) {
+		case "msbuild", "cl", "link", "cmake", "ninja":
 			kind = "MSBuild / C++"
-		case "go.exe":
+		case "clang", "clang++", "gcc", "g++", "cc", "c++", "make", "xcodebuild", "swiftc":
+			kind = "C/C++ / Xcode 编译"
+		case "go":
 			kind = "Go 编译"
-		case "cargo.exe", "rustc.exe":
+		case "cargo", "rustc":
 			kind = "Rust / Cargo"
-		case "dart.exe", "flutter.exe":
+		case "dart", "flutter":
 			kind = "Flutter / Dart"
-		case "gradle.exe":
+		case "gradle":
 			kind = "Gradle 构建"
-		case "javac.exe", "aapt2.exe":
+		case "javac", "aapt2":
 			kind = "Android / Java 编译"
-		case "java.exe":
+		case "java":
 			kind = "JVM / Gradle"
 		}
 		if kind != "" {
@@ -435,13 +439,7 @@ func (ts *telemetryStore) getRbuildStatus() string {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	psExe := "pwsh.exe"
-	if _, err := exec.LookPath(psExe); err != nil {
-		psExe = "powershell.exe"
-	}
-	cmd := exec.CommandContext(ctx, psExe, "-NoProfile", "-NonInteractive", "-File", scriptPath, "status")
-	cmd.SysProcAttr = &windows.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
-	raw, err := cmd.CombinedOutput()
+	raw, err := runBuildStatusScript(ctx, scriptPath)
 	res := strings.TrimSpace(string(raw))
 	if err != nil && res == "" {
 		res = fmt.Sprintf("查询构建状态超时或不可达: %v", err)

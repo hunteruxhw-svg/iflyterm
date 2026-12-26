@@ -5,12 +5,13 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -224,13 +225,19 @@ func runAttach(args []string) int {
 		chosen.Info.PID, chosen.Info.Foreground, modeText)
 
 	restoreConsole, _ := enterRawConsole()
-	defer func() {
-		if syncSize {
-			_ = sendFrame(msgRestoreSize, nil)
-		}
-		restoreConsole()
-		fmt.Print("\x1b[0m\r\n[wt-mirror] 已断开连接（本机终端会话保持运行）。\r\n")
-	}()
+	var syncSizeAtomic atomic.Bool
+	syncSizeAtomic.Store(syncSize)
+	var restoreOnce sync.Once
+	cleanup := func() {
+		restoreOnce.Do(func() {
+			if syncSizeAtomic.Load() {
+				_ = sendFrame(msgRestoreSize, nil)
+			}
+			restoreConsole()
+			fmt.Print("\x1b[0m\r\n[iFlyTerm] 已断开连接（远端终端会话保持运行）。\r\n")
+		})
+	}
+	defer cleanup()
 
 	sendCurrentSize := func() {
 		cols, rows, ok := getConsoleSize()
@@ -243,7 +250,7 @@ func runAttach(args []string) int {
 		_ = sendFrame(msgResize, b[:])
 	}
 
-	if syncSize {
+	if syncSizeAtomic.Load() {
 		sendCurrentSize()
 	}
 
@@ -256,27 +263,28 @@ func runAttach(args []string) int {
 		})
 	}
 
-	// Watch local SSH terminal resize when syncSize is active.
+	sigCh := make(chan os.Signal, 2)
+	notifyTerminateSignals(sigCh)
+	defer signal.Stop(sigCh)
 	go func() {
-		var lastCols, lastRows uint16
-		ticker := time.NewTicker(200 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-done:
-				return
-			case <-ticker.C:
-				if !syncSize {
-					continue
-				}
-				c, r, ok := getConsoleSize()
-				if ok && (c != lastCols || r != lastRows) {
-					lastCols, lastRows = c, r
-					sendCurrentSize()
-				}
-			}
+		select {
+		case <-done:
+		case <-sigCh:
+			finish()
 		}
 	}()
+
+	// Watch local terminal resize when syncSize is active.
+	initCols, initRows, _ := getConsoleSize()
+	go watchLocalResize(done, initCols, initRows, func(c, r uint16) {
+		if !syncSizeAtomic.Load() {
+			return
+		}
+		var b [4]byte
+		binary.BigEndian.PutUint16(b[0:2], c)
+		binary.BigEndian.PutUint16(b[2:4], r)
+		_ = sendFrame(msgResize, b[:])
+	})
 
 	// Reader: broker -> local stdout.
 	go func() {
@@ -293,83 +301,103 @@ func runAttach(args []string) int {
 				if json.Unmarshal(payload, &st) == nil {
 					switch st.Status {
 					case "counting":
-						_, _ = fmt.Fprintf(os.Stdout, "\x1b]0;⏳ %ds后重试(%d/%d) - wt-mirror\x07", st.RemainingSec, st.Attempt, st.MaxAttempts)
+						_, _ = fmt.Fprintf(os.Stdout, "\x1b]0;⏳ %ds后重试(%d/%d) - iFlyTerm\x07", st.RemainingSec, st.Attempt, st.MaxAttempts)
 					case "retrying":
-						_, _ = fmt.Fprintf(os.Stdout, "\x1b]0;↻ 重试中(%d/%d) - wt-mirror\x07", st.Attempt, st.MaxAttempts)
+						_, _ = fmt.Fprintf(os.Stdout, "\x1b]0;↻ 重试中(%d/%d) - iFlyTerm\x07", st.Attempt, st.MaxAttempts)
 					default:
-						_, _ = fmt.Fprintf(os.Stdout, "\x1b]0;%s - wt-mirror\x07", chosen.Info.Title)
+						_, _ = fmt.Fprintf(os.Stdout, "\x1b]0;%s - iFlyTerm\x07", chosen.Info.Title)
 					}
 				}
 			}
 		}
 	}()
 
+	// Non-blocking stdin reader goroutine so remote session close exits immediately without waiting for a keypress.
+	type stdinChunk struct {
+		data []byte
+		err  error
+	}
+	stdinCh := make(chan stdinChunk, 4)
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, err := os.Stdin.Read(buf)
+			var cp []byte
+			if n > 0 {
+				cp = make([]byte, n)
+				copy(cp, buf[:n])
+			}
+			select {
+			case stdinCh <- stdinChunk{data: cp, err: err}:
+			case <-done:
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
 	// Writer: local stdin -> broker (with Ctrl+] remote-only escape prefix).
-	buf := make([]byte, 4096)
 	escPending := false
 	for {
-		n, err := os.Stdin.Read(buf)
-		if n > 0 {
-			var toSend []byte
-			for i := 0; i < n; i++ {
-				ch := buf[i]
-				if escPending {
-					escPending = false
-					switch ch {
-					case 'd', 'D':
-						finish()
-						return 0
-					case 'r', 'R':
-						readOnly = !readOnly
-						var flag byte
-						if readOnly {
-							flag = 1
-							fmt.Print("\r\n\x1b[93m[wt-mirror] 已切换为只读模式\x1b[0m\r\n")
-						} else {
-							fmt.Print("\r\n\x1b[92m[wt-mirror] 已切换为交互模式\x1b[0m\r\n")
-						}
-						_ = sendFrame(msgSetMode, []byte{flag})
-					case 's', 'S':
-						syncSize = !syncSize
-						if syncSize {
-							sendCurrentSize()
-							fmt.Print("\r\n\x1b[96m[wt-mirror] 已接管终端尺寸（断开自动恢复）\x1b[0m\r\n")
-						} else {
-							_ = sendFrame(msgRestoreSize, nil)
-							fmt.Print("\r\n\x1b[96m[wt-mirror] 已恢复本机终端原尺寸\x1b[0m\r\n")
-						}
-					case 0x1d:
-						toSend = append(toSend, 0x1d)
-					default:
-						// Unknown escape combo: forward literal Ctrl+] and char.
-						toSend = append(toSend, 0x1d, ch)
-					}
-					continue
-				}
-				if ch == 0x1d {
-					escPending = true
-					continue
-				}
-				toSend = append(toSend, ch)
-			}
-			if len(toSend) > 0 && !readOnly {
-				if werr := sendFrame(msgIn, toSend); werr != nil {
-					break
-				}
-			}
-		}
-		if err != nil {
-			if err != io.EOF {
-				break
-			}
-			break
-		}
 		select {
 		case <-done:
 			return 0
-		default:
+		case chMsg := <-stdinCh:
+			if len(chMsg.data) > 0 {
+				var toSend []byte
+				for _, ch := range chMsg.data {
+					if escPending {
+						escPending = false
+						switch ch {
+						case 'd', 'D':
+							finish()
+							return 0
+						case 'r', 'R':
+							readOnly = !readOnly
+							var flag byte
+							if readOnly {
+								flag = 1
+								fmt.Print("\r\n\x1b[93m[iFlyTerm] 已切换为只读模式\x1b[0m\r\n")
+							} else {
+								fmt.Print("\r\n\x1b[92m[iFlyTerm] 已切换为交互模式\x1b[0m\r\n")
+							}
+							_ = sendFrame(msgSetMode, []byte{flag})
+						case 's', 'S':
+							nextSync := !syncSizeAtomic.Load()
+							syncSizeAtomic.Store(nextSync)
+							if nextSync {
+								sendCurrentSize()
+								fmt.Print("\r\n\x1b[96m[iFlyTerm] 已接管终端尺寸（断开自动恢复）\x1b[0m\r\n")
+							} else {
+								_ = sendFrame(msgRestoreSize, nil)
+								fmt.Print("\r\n\x1b[96m[iFlyTerm] 已恢复远端终端原尺寸\x1b[0m\r\n")
+							}
+						case 0x1d:
+							toSend = append(toSend, 0x1d)
+						default:
+							toSend = append(toSend, 0x1d, ch)
+						}
+						continue
+					}
+					if ch == 0x1d {
+						escPending = true
+						continue
+					}
+					toSend = append(toSend, ch)
+				}
+				if len(toSend) > 0 && !readOnly {
+					if werr := sendFrame(msgIn, toSend); werr != nil {
+						finish()
+						return 0
+					}
+				}
+			}
+			if chMsg.err != nil {
+				finish()
+				return 0
+			}
 		}
 	}
-	finish()
-	return 0
 }

@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strconv"
@@ -19,8 +18,6 @@ import (
 	"sync"
 	"syscall"
 	"time"
-
-	"golang.org/x/sys/windows"
 )
 
 //go:embed assets/xterm/xterm.js.gz assets/xterm/xterm.css assets/xterm/addon-fit.js
@@ -180,7 +177,7 @@ func sanitizeTabCwd(raw string) string {
 		}
 	}
 	cleaned := filepath.Clean(s)
-	if strings.HasPrefix(cleaned, `\\`) {
+	if strings.HasPrefix(cleaned, `\\`) || !filepath.IsAbs(cleaned) {
 		return ""
 	}
 	fi, err := os.Stat(cleaned)
@@ -190,85 +187,27 @@ func sanitizeTabCwd(raw string) string {
 	return cleaned
 }
 
-func spawnNewTab(cwd string) (*SessionInfo, error) {
-	cwd = sanitizeTabCwd(cwd)
-	if cwd == "" {
-		cwd = sanitizeTabCwd(os.Getenv("WT_MIRROR_DEFAULT_CWD"))
-	}
-	if cwd == "" {
-		if home, err := os.UserHomeDir(); err == nil {
-			cwd = sanitizeTabCwd(home)
+func resolveSpawnCwd(cwd string) string {
+	for _, cand := range []string{
+		cwd,
+		os.Getenv("IFLYTERM_DEFAULT_CWD"),
+		os.Getenv("WT_MIRROR_DEFAULT_CWD"),
+	} {
+		if c := sanitizeTabCwd(cand); c != "" {
+			return c
 		}
 	}
-	if cwd == "" {
-		cwd = "."
-	}
-
-	existing := make(map[uint32]bool)
-	for _, s := range listLiveSessions() {
-		existing[s.Info.PID] = true
-	}
-
-	exe, err := os.Executable()
-	if err != nil {
-		exe = "wt-mirror.exe"
-	}
-	shellCmd := defaultShellCmd()
-
-	waitForNew := func(timeout time.Duration) *SessionInfo {
-		deadline := time.Now().Add(timeout)
-		for time.Now().Before(deadline) {
-			time.Sleep(150 * time.Millisecond)
-			for _, s := range listLiveSessions() {
-				if !existing[s.Info.PID] {
-					info := s.Info
-					return &info
-				}
-			}
-		}
-		return nil
-	}
-
-	cleanEnvWithoutMirror := func() []string {
-		var out []string
-		for _, kv := range os.Environ() {
-			if strings.HasPrefix(strings.ToUpper(kv), "WT_MIRROR_ACTIVE=") {
-				continue
-			}
-			out = append(out, kv)
-		}
-		return out
-	}
-
-	// Primary: open a real visible tab inside the local Windows Terminal window (-w 0).
-	if wtExe, err := exec.LookPath("wt.exe"); err == nil {
-		wtArgs := []string{"-w", "0", "new-tab", "-d", cwd, "--", exe, "run", "--"}
-		wtArgs = append(wtArgs, shellCmd...)
-		cmd := exec.Command(wtExe, wtArgs...)
-		cmd.Env = cleanEnvWithoutMirror()
-		if err := cmd.Start(); err == nil {
-			if info := waitForNew(3200 * time.Millisecond); info != nil {
-				return info, nil
-			}
+	if home, err := os.UserHomeDir(); err == nil {
+		if c := sanitizeTabCwd(home); c != "" {
+			return c
 		}
 	}
-
-	// Fallback: spawn a headless wt-mirror session so remote users can always open a new tab
-	// even if Windows Terminal is not currently running on the desktop.
-	hArgs := []string{"run", "--headless", "--cwd", cwd, "--"}
-	hArgs = append(hArgs, shellCmd...)
-	hCmd := exec.Command(exe, hArgs...)
-	hCmd.Env = cleanEnvWithoutMirror()
-	hCmd.SysProcAttr = &syscall.SysProcAttr{
-		CreationFlags: windows.CREATE_NO_WINDOW | windows.DETACHED_PROCESS,
+	if wd, err := os.Getwd(); err == nil {
+		if c := sanitizeTabCwd(wd); c != "" {
+			return c
+		}
 	}
-	if err := hCmd.Start(); err != nil {
-		return nil, fmt.Errorf("启动新标签失败: %w", err)
-	}
-	if info := waitForNew(3500 * time.Millisecond); info != nil {
-		return info, nil
-	}
-	return nil, fmt.Errorf("新标签启动超时，请稍后刷新重试")
+	return "."
 }
 
 func runWebServer(args []string) int {
@@ -474,10 +413,7 @@ func runWebServer(args []string) int {
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
-			if h, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, target.Info.PID); err == nil {
-				_ = windows.TerminateProcess(h, 0)
-				_ = windows.CloseHandle(h)
-			}
+			_ = terminateSessionProcess(target.Info.PID)
 			_ = os.Remove(filepath.Join(sessionsDir(), fmt.Sprintf("%d.json", target.Info.PID)))
 			w.WriteHeader(http.StatusNoContent)
 			return

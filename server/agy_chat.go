@@ -15,17 +15,14 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-	"unsafe"
-
-	"golang.org/x/sys/windows"
 )
 
 // AgyChatTool represents one tool call and its folded result inside a chat item.
@@ -418,38 +415,6 @@ func (m *agyManager) updateHookState(wtPID, agyPID uint32, convID, event string)
 	}
 }
 
-type procEntry struct {
-	PID  uint32
-	PPID uint32
-	Name string
-}
-
-func snapshotProcesses() map[uint32]procEntry {
-	out := make(map[uint32]procEntry)
-	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
-	if err != nil {
-		return out
-	}
-	defer windows.CloseHandle(snap)
-
-	var pe windows.ProcessEntry32
-	pe.Size = uint32(unsafe.Sizeof(pe))
-	if err := windows.Process32First(snap, &pe); err != nil {
-		return out
-	}
-	for {
-		out[pe.ProcessID] = procEntry{
-			PID:  pe.ProcessID,
-			PPID: pe.ParentProcessID,
-			Name: strings.ToLower(windows.UTF16ToString(pe.ExeFile[:])),
-		}
-		if err := windows.Process32Next(snap, &pe); err != nil {
-			break
-		}
-	}
-	return out
-}
-
 func findAncestorWTAndAgentPID(startPID uint32) (uint32, uint32) {
 	if startPID == 0 {
 		return 0, 0
@@ -471,9 +436,9 @@ func findAncestorWTAndAgentPID(startPID uint32) (uint32, uint32) {
 			break
 		}
 		if agentPID == 0 {
-			if p.Name == "agy.exe" || p.Name == "claude.exe" || p.Name == "codex.exe" {
+			if isDirectAgentBinary(p.Name) {
 				agentPID = cur
-			} else if p.Name == "node.exe" || p.Name == "bun.exe" {
+			} else if isAgentCandidateProc(p.Name) {
 				if classifyAgentFromCmd(p.Name, queryProcessCommandLineNative(cur)) != "" {
 					agentPID = cur
 				}
@@ -489,34 +454,6 @@ func findAncestorWTPID(startPID uint32) uint32 {
 	return wtPID
 }
 
-// mapAgyPIDsToWT returns wt_pid -> agy_pid for all currently running agy.exe processes.
-func mapAgyPIDsToWT(liveSessions []liveSession) map[uint32]uint32 {
-	procs := snapshotProcesses()
-	wtSet := make(map[uint32]bool, len(liveSessions))
-	for _, s := range liveSessions {
-		wtSet[s.Info.PID] = true
-	}
-	res := make(map[uint32]uint32)
-	for _, p := range procs {
-		if p.Name != "agy.exe" {
-			continue
-		}
-		cur := p.PPID
-		for i := 0; i < 12 && cur != 0; i++ {
-			if wtSet[cur] {
-				res[cur] = p.PID
-				break
-			}
-			parent, ok := procs[cur]
-			if !ok || parent.PPID == cur {
-				break
-			}
-			cur = parent.PPID
-		}
-	}
-	return res
-}
-
 var convFlagRe = regexp.MustCompile(`(?:--conversation|--resume|-r)(?:=|\s+)([a-fA-F0-9-]{8,64})`)
 
 func extractConvIDFromCmdLine(cmdLine string) string {
@@ -525,78 +462,6 @@ func extractConvIDFromCmdLine(cmdLine string) string {
 		return m[1]
 	}
 	return ""
-}
-
-func (m *agyManager) getAgyCmdLines(agyPIDs []uint32) map[uint32]string {
-	if len(agyPIDs) == 0 {
-		return nil
-	}
-	m.mu.RLock()
-	allCached := true
-	for _, pid := range agyPIDs {
-		if _, ok := m.cmdCache[pid]; !ok {
-			allCached = false
-			break
-		}
-	}
-	if allCached && time.Since(m.cmdCacheAt) < 30*time.Second {
-		cp := make(map[uint32]string, len(agyPIDs))
-		for _, pid := range agyPIDs {
-			cp[pid] = m.cmdCache[pid]
-		}
-		m.mu.RUnlock()
-		return cp
-	}
-	m.mu.RUnlock()
-
-	// Refresh via a single lightweight pwsh CIM query only when new agy PIDs appear.
-	psExe := "pwsh.exe"
-	if _, err := exec.LookPath(psExe); err != nil {
-		psExe = "powershell.exe"
-	}
-	cmd := exec.Command(psExe, "-NoProfile", "-NonInteractive", "-Command",
-		`Get-CimInstance Win32_Process -Filter "Name='agy.exe'" | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress`)
-	cmd.SysProcAttr = &windows.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
-	out, err := cmd.Output()
-	fresh := make(map[uint32]string)
-	if err == nil && len(bytes.TrimSpace(out)) > 0 {
-		trimmed := bytes.TrimSpace(out)
-		type row struct {
-			ProcessID   uint32 `json:"ProcessId"`
-			CommandLine string `json:"CommandLine"`
-		}
-		if trimmed[0] == '[' {
-			var rows []row
-			if json.Unmarshal(trimmed, &rows) == nil {
-				for _, r := range rows {
-					fresh[r.ProcessID] = r.CommandLine
-				}
-			}
-		} else if trimmed[0] == '{' {
-			var r row
-			if json.Unmarshal(trimmed, &r) == nil {
-				fresh[r.ProcessID] = r.CommandLine
-			}
-		}
-	}
-
-	m.mu.Lock()
-	for pid, cl := range fresh {
-		m.cmdCache[pid] = cl
-	}
-	// Also record empty string for PIDs we queried but didn't get back, to avoid thrashing.
-	for _, pid := range agyPIDs {
-		if _, ok := m.cmdCache[pid]; !ok {
-			m.cmdCache[pid] = ""
-		}
-	}
-	m.cmdCacheAt = time.Now()
-	cp := make(map[uint32]string, len(agyPIDs))
-	for _, pid := range agyPIDs {
-		cp[pid] = m.cmdCache[pid]
-	}
-	m.mu.Unlock()
-	return cp
 }
 
 // Raw JSONL line format written by Antigravity CLI into transcript.jsonl.
@@ -741,7 +606,7 @@ func summarizeToolCall(tc rawAgyToolReq) AgyChatTool {
 				s := cleanArgString(v)
 				if s != "" {
 					if key == "Path" {
-						s = filepath.Base(s)
+						s = baseNameAnyOS(s)
 					}
 					t.Summary = truncateRunes(s, 90)
 					break
@@ -1409,7 +1274,7 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 				}
 				tabs[i].Preview = c.Preview
 				tabs[i].UpdatedAt = c.UpdatedAt
-				if tabs[i].Title == "" || strings.EqualFold(tabs[i].Title, "pwsh.exe") || strings.EqualFold(tabs[i].Title, "Windows PowerShell") {
+				if isGenericShellTitle(tabs[i].Title) {
 					tabs[i].Title = c.Title
 				}
 			}
@@ -1602,6 +1467,36 @@ func sendAgyControl(wtPID uint32, control string) error {
 	}
 }
 
+func isGenericShellTitle(title string) bool {
+	t := strings.ToLower(strings.TrimSpace(title))
+	if t == "" {
+		return true
+	}
+	t = strings.TrimPrefix(t, "-")
+	t = baseNameAnyOS(t)
+	switch t {
+	case "pwsh", "pwsh.exe", "powershell", "powershell.exe", "windows powershell",
+		"cmd", "cmd.exe", "zsh", "bash", "sh", "fish", "dash", "ksh", "tcsh":
+		return true
+	}
+	return false
+}
+
+func sanitizedHostName() string {
+	h, err := os.Hostname()
+	if err != nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(h) {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return truncateRunes(b.String(), 64)
+}
+
 func normalizeDownloadPath(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -1619,12 +1514,10 @@ func normalizeDownloadPath(raw string) (string, error) {
 		if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
 			return "", fmt.Errorf("禁止访问网络共享 (UNC) 路径")
 		}
+		// url.Parse already percent-unescaped u.Path once; do NOT unescape a second time.
 		p := u.Path
-		if unesc, err := url.PathUnescape(p); err == nil {
-			p = unesc
-		}
-		// file:///D:/foo/bar -> /D:/foo/bar -> D:/foo/bar
-		if len(p) >= 3 && p[0] == '/' && p[2] == ':' {
+		// Windows: file:///D:/foo/bar -> /D:/foo/bar -> D:/foo/bar
+		if runtime.GOOS == "windows" && len(p) >= 3 && p[0] == '/' && p[2] == ':' {
 			p = p[1:]
 		}
 		s = p
@@ -1640,15 +1533,18 @@ func normalizeDownloadPath(raw string) (string, error) {
 	if strings.ContainsRune(s, 0) {
 		return "", fmt.Errorf("路径包含非法字符")
 	}
-	// Reject NTFS Alternate Data Streams (any ':' other than drive letter C:).
-	if len(s) >= 2 && s[1] == ':' {
-		if strings.ContainsRune(s[2:], ':') {
-			return "", fmt.Errorf("禁止访问 NTFS 备用数据流")
+	if runtime.GOOS == "windows" {
+		// Reject NTFS Alternate Data Streams (any ':' other than drive letter C:).
+		if len(s) >= 2 && s[1] == ':' {
+			if strings.ContainsRune(s[2:], ':') {
+				return "", fmt.Errorf("禁止访问 NTFS 备用数据流")
+			}
+		} else if strings.ContainsRune(s, ':') {
+			return "", fmt.Errorf("路径包含非法冒号")
 		}
-	} else if strings.ContainsRune(s, ':') {
-		return "", fmt.Errorf("路径包含非法冒号")
+		s = filepath.FromSlash(s)
 	}
-	cleaned := filepath.Clean(filepath.FromSlash(s))
+	cleaned := filepath.Clean(s)
 	if strings.HasPrefix(cleaned, `\\`) || !filepath.IsAbs(cleaned) {
 		return "", fmt.Errorf("仅支持本地磁盘绝对路径")
 	}
@@ -1659,8 +1555,12 @@ func pathWithinDir(target, dir string) bool {
 	if dir == "" {
 		return false
 	}
-	t := strings.ToLower(filepath.Clean(target))
-	d := strings.ToLower(filepath.Clean(dir))
+	t := filepath.Clean(target)
+	d := filepath.Clean(dir)
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		t = strings.ToLower(t)
+		d = strings.ToLower(d)
+	}
 	if t == d {
 		return true
 	}
@@ -1670,21 +1570,45 @@ func pathWithinDir(target, dir string) bool {
 	return strings.HasPrefix(t, d)
 }
 
+func expandPathWithSymlinks(paths []string) []string {
+	seen := make(map[string]bool, len(paths)*2)
+	out := make([]string, 0, len(paths)*2)
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		cleaned := filepath.Clean(p)
+		if !seen[cleaned] {
+			seen[cleaned] = true
+			out = append(out, cleaned)
+		}
+	}
+	for _, p := range paths {
+		add(p)
+		if resolved, err := filepath.EvalSymlinks(p); err == nil && resolved != "" {
+			add(resolved)
+		}
+	}
+	return out
+}
+
 func isBlockedDownloadFile(absPath string) bool {
 	// Resolve symlinks / junctions / 8.3 short paths when the file exists.
-	candidates := []string{absPath}
+	candidates := expandPathWithSymlinks([]string{absPath})
+	canonicalPath := filepath.Clean(absPath)
 	if resolved, err := filepath.EvalSymlinks(absPath); err == nil && resolved != "" {
-		candidates = append(candidates, resolved)
+		canonicalPath = filepath.Clean(resolved)
 	}
 
 	home, _ := os.UserHomeDir()
 	appData := os.Getenv("APPDATA")
 	localAppData := os.Getenv("LOCALAPPDATA")
-	blockedDirs := []string{
+	rawBlockedDirs := []string{
 		stateRootDir(),
 	}
 	if home != "" {
-		blockedDirs = append(blockedDirs,
+		rawBlockedDirs = append(rawBlockedDirs,
 			filepath.Join(home, ".wt-mirror"),
 			filepath.Join(home, ".iflyterm"),
 			filepath.Join(home, ".ssh"),
@@ -1693,32 +1617,74 @@ func isBlockedDownloadFile(absPath string) bool {
 			filepath.Join(home, ".gnupg"),
 			filepath.Join(home, ".docker"),
 			filepath.Join(home, ".azure"),
+			filepath.Join(home, ".config", "gcloud"),
+			filepath.Join(home, ".config", "gh"),
+			filepath.Join(home, ".config", "tailscale"),
+			filepath.Join(home, ".config", "iflyterm"),
+			filepath.Join(home, ".local", "state", "iflyterm"),
+			filepath.Join(home, ".local", "share", "iflyterm"),
+			filepath.Join(home, "Library", "Application Support", "iFlyTerm"),
+			filepath.Join(home, "Library", "Application Support", "iflyterm"),
+			filepath.Join(home, "Library", "Keychains"),
 		)
 	}
+	if xdgState := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdgState != "" {
+		rawBlockedDirs = append(rawBlockedDirs, filepath.Join(xdgState, "iflyterm"))
+	}
 	if appData != "" {
-		blockedDirs = append(blockedDirs, filepath.Join(appData, "gcloud"))
+		rawBlockedDirs = append(rawBlockedDirs, filepath.Join(appData, "gcloud"))
 	}
 	if localAppData != "" {
-		blockedDirs = append(blockedDirs,
+		rawBlockedDirs = append(rawBlockedDirs,
 			filepath.Join(localAppData, "wt-mirror"),
 			filepath.Join(localAppData, "iFlyTerm"),
 		)
 	}
+	if runtime.GOOS != "windows" {
+		rawBlockedDirs = append(rawBlockedDirs,
+			"/etc",
+			"/proc",
+			"/sys",
+			"/dev",
+			"/private/etc",
+			"/private/var/db",
+			"/var/run",
+			"/run",
+		)
+	}
+	blockedDirs := expandPathWithSymlinks(rawBlockedDirs)
 
-	// Optional strict directory allowlist configured by user via env var (semicolon-separated on Windows).
+	// Optional strict directory allowlist configured by user via env var.
 	allowedRootsRaw := strings.TrimSpace(os.Getenv("IFLYTERM_ALLOWED_FILE_ROOTS"))
 	if allowedRootsRaw == "" {
 		allowedRootsRaw = strings.TrimSpace(os.Getenv("WT_MIRROR_ALLOWED_FILE_ROOTS"))
 	}
-	var allowedRoots []string
+	var rawAllowedRoots []string
 	if allowedRootsRaw != "" {
 		for _, r := range filepath.SplitList(allowedRootsRaw) {
 			if rc := strings.TrimSpace(r); rc != "" {
-				allowedRoots = append(allowedRoots, rc)
+				rawAllowedRoots = append(rawAllowedRoots, rc)
 			}
 		}
 	}
+	allowedRoots := expandPathWithSymlinks(rawAllowedRoots)
 
+	// Allowlist check runs strictly on canonicalPath (after EvalSymlinks) so symlink escapes
+	// are blocked while legitimate symlinks (including macOS /var -> /private/var) are allowed.
+	if len(allowedRoots) > 0 {
+		okRoot := false
+		for _, ar := range allowedRoots {
+			if pathWithinDir(canonicalPath, ar) {
+				okRoot = true
+				break
+			}
+		}
+		if !okRoot {
+			return true
+		}
+	}
+
+	// Denylist checks run with OR semantics across both original and resolved paths.
 	for _, p := range candidates {
 		if strings.HasPrefix(p, `\\`) {
 			return true
@@ -1728,26 +1694,21 @@ func isBlockedDownloadFile(absPath string) bool {
 				return true
 			}
 		}
-		if len(allowedRoots) > 0 {
-			okRoot := false
-			for _, ar := range allowedRoots {
-				if pathWithinDir(p, ar) {
-					okRoot = true
-					break
-				}
-			}
-			if !okRoot {
-				return true
-			}
+		baseName := filepath.Base(p)
+		if runtime.GOOS == "windows" {
+			// Strip Windows trailing dots/spaces before checking filename/extension.
+			baseName = strings.TrimRight(baseName, ". ")
 		}
-		// Strip Windows trailing dots/spaces before checking filename/extension.
-		base := strings.ToLower(strings.TrimRight(filepath.Base(p), ". "))
+		base := strings.ToLower(baseName)
 		switch base {
 		case "web-token", "hook-token", "admin.json", "web.json",
 			"relay-config.json", "authorized_devices.json",
 			"relay-identity.key", "relay-identity.crt",
 			"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+			"authorized_keys", "known_hosts",
 			"credentials", ".git-credentials", ".npmrc", ".netrc", ".pypirc",
+			".pgpass", ".my.cnf", ".bash_history", ".zsh_history",
+			"shadow", "sudoers",
 			".env", ".env.local", ".env.production", ".env.development":
 			return true
 		}
@@ -1927,11 +1888,15 @@ func registerAgyChatRoutes(
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		if isBlockedDownloadFile(absPath) {
+		openPath := absPath
+		if resolved, rerr := filepath.EvalSymlinks(absPath); rerr == nil && resolved != "" {
+			openPath = resolved
+		}
+		if isBlockedDownloadFile(absPath) || isBlockedDownloadFile(openPath) {
 			http.Error(w, "禁止下载敏感凭证文件", http.StatusForbidden)
 			return
 		}
-		fi, err := os.Stat(absPath)
+		fi, err := os.Lstat(openPath)
 		if err != nil {
 			http.Error(w, "文件不存在: "+filepath.Base(absPath), http.StatusNotFound)
 			return
@@ -1940,12 +1905,21 @@ func registerAgyChatRoutes(
 			http.Error(w, "不支持直接下载目录", http.StatusBadRequest)
 			return
 		}
-		f, err := os.Open(absPath)
+		if !fi.Mode().IsRegular() {
+			http.Error(w, "仅支持下载普通文件", http.StatusBadRequest)
+			return
+		}
+		f, err := openRegularFileReadOnly(openPath)
 		if err != nil {
 			http.Error(w, "打开文件失败: "+err.Error(), http.StatusForbidden)
 			return
 		}
 		defer f.Close()
+		fstat, err := f.Stat()
+		if err != nil || !fstat.Mode().IsRegular() || !os.SameFile(fi, fstat) {
+			http.Error(w, "文件状态已变更或非普通文件", http.StatusForbidden)
+			return
+		}
 
 		baseName := filepath.Base(absPath)
 		ext := strings.ToLower(filepath.Ext(baseName))
@@ -2015,6 +1989,8 @@ func registerAgyChatRoutes(
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"tabs":          tabs,
 			"conversations": convs,
+			"host_os":       runtime.GOOS,
+			"host_name":     sanitizedHostName(),
 			"server_time":   time.Now().UTC().Format(time.RFC3339),
 		})
 	})
