@@ -33,6 +33,8 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsAnimationCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.snackbar.Snackbar
@@ -45,6 +47,7 @@ import io.noties.markwon.ext.tables.TablePlugin
 import io.qzz.ifly.agychat.data.AgyAnswerItem
 import io.qzz.ifly.agychat.data.AgyChatItem
 import io.qzz.ifly.agychat.data.AgyPendingQuestion
+import io.qzz.ifly.agychat.data.AppUpdateManager
 import io.qzz.ifly.agychat.data.ChatSessionStore
 import io.qzz.ifly.agychat.data.DownloadTaskStore
 import io.qzz.ifly.agychat.data.OptimisticPrompt
@@ -87,6 +90,7 @@ class ChatActivity : AppCompatActivity() {
     private var isLoadingMore = false
     private var suppressDraftSave = false
     private var lastQueueRenderKey: String = ""
+    private var returnedFromTerminal: Boolean = false
     private val pageSize = 25
 
     private val sessionListener = object : ChatSessionStore.WarmSession.Listener {
@@ -441,18 +445,100 @@ class ChatActivity : AppCompatActivity() {
         AgyChatApp.instance.pokeNetworkAsync()
         ChatSessionStore.attach(warmSession, pageSize, sessionListener)
         if (!warmSession.initialized) {
+            val targetSession = warmSession
+            val targetConv = conversationId
+            val targetPid = boundPid
             scope.launch {
                 try {
                     val snap = withContext(Dispatchers.IO) {
-                        AgyChatApp.instance.api.fetchChat(conversationId, boundPid, limit = pageSize)
+                        AgyChatApp.instance.api.fetchChat(targetConv, targetPid, limit = pageSize)
                     }
-                    ChatSessionStore.applySnapshot(warmSession, snap)
+                    if (!isFinishing && !isDestroyed && warmSession === targetSession) {
+                        ChatSessionStore.applySnapshot(targetSession, snap)
+                    }
                 } catch (_: Throwable) {
                 }
             }
         } else {
             syncFromWarmSession(isIncremental = true)
         }
+        if (returnedFromTerminal && boundPid > 0L) {
+            returnedFromTerminal = false
+            syncTabConversationAfterTerminal()
+        }
+    }
+
+    private fun syncTabConversationAfterTerminal() {
+        val pid = boundPid
+        if (pid <= 0L) return
+        scope.launch {
+            try {
+                val payload = withContext(Dispatchers.IO) {
+                    AgyChatApp.instance.api.fetchConversations()
+                }
+                if (isFinishing || isDestroyed || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                    return@launch
+                }
+                val tab = payload.tabs.firstOrNull { it.wtPid == pid } ?: return@launch
+                val newConvId = tab.conversationId.trim()
+                if (newConvId.isNotBlank() && newConvId != conversationId) {
+                    switchToConversation(newConvId, tab.title)
+                }
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun switchToConversation(newConvId: String, newTitle: String) {
+        if (isFinishing || isDestroyed || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) || newConvId == conversationId) {
+            return
+        }
+        ChatSessionStore.saveDraft(warmSession, binding.etMessage.text.toString())
+        ChatSessionStore.detach(warmSession, sessionListener)
+
+        conversationId = newConvId
+        SessionNotifier.setActiveChat(conversationId, boundPid)
+        val displayTitle = newTitle.ifBlank { newConvId.substringAfter(':').take(8) }
+        binding.tvChatTitle.text = displayTitle
+
+        val nextSession = ChatSessionStore.getOrCreate(conversationId, boundPid, displayTitle)
+        warmSession = nextSession
+        suppressDraftSave = true
+        binding.etMessage.setText(nextSession.draftText)
+        binding.etMessage.setSelection(nextSession.draftText.length)
+        suppressDraftSave = false
+
+        firstLoadDone = false
+        userScrolledUp = false
+        lastQueueRenderKey = ""
+        activeQuestionKey = ""
+        currentPendingQuestion = null
+        questionStates.clear()
+        updatePendingQuestionUi(null)
+        adapter.rebindSessionSets(nextSession.expandedToolIds, nextSession.expandedThinkingIds)
+        adapter.replaceAll(emptyList(), emptyList(), hasMore = false, typing = false)
+
+        ChatSessionStore.attach(nextSession, pageSize, sessionListener)
+        if (nextSession.initialized) {
+            syncFromWarmSession(isIncremental = false, restoringFromCache = true)
+        } else {
+            updateModeBars()
+            renderQueuePanel()
+            val targetConv = conversationId
+            val targetPid = boundPid
+            scope.launch {
+                try {
+                    val snap = withContext(Dispatchers.IO) {
+                        AgyChatApp.instance.api.fetchChat(targetConv, targetPid, limit = pageSize)
+                    }
+                    if (!isFinishing && !isDestroyed && warmSession === nextSession) {
+                        ChatSessionStore.applySnapshot(nextSession, snap)
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        Toast.makeText(this, "已同步终端切换的新会话", Toast.LENGTH_SHORT).show()
     }
 
     override fun onStop() {
@@ -471,6 +557,9 @@ class ChatActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        if (::warmSession.isInitialized) {
+            ChatSessionStore.detach(warmSession, sessionListener)
+        }
         globalLayoutListener?.let {
             window.decorView.viewTreeObserver.removeOnGlobalLayoutListener(it)
         }
@@ -616,6 +705,9 @@ class ChatActivity : AppCompatActivity() {
     private fun loadOlderMessages() {
         val oldestSeq = adapter.oldestSeq() ?: return
         if (conversationId.isBlank() || isLoadingMore || !hasMoreHistory) return
+        val targetSession = warmSession
+        val targetConv = conversationId
+        val targetPid = boundPid
         isLoadingMore = true
         adapter.setLoadMoreState(hasMoreHistory, true)
 
@@ -623,14 +715,15 @@ class ChatActivity : AppCompatActivity() {
             try {
                 val page = withContext(Dispatchers.IO) {
                     AgyChatApp.instance.api.fetchChat(
-                        conversationId = conversationId,
-                        wtPid = boundPid,
+                        conversationId = targetConv,
+                        wtPid = targetPid,
                         limit = pageSize,
                         beforeSeq = oldestSeq
                     )
                 }
+                if (isFinishing || isDestroyed || warmSession !== targetSession) return@launch
                 hasMoreHistory = page.hasMore
-                ChatSessionStore.prependOlder(warmSession, page.items, page.hasMore)
+                ChatSessionStore.prependOlder(targetSession, page.items, page.hasMore)
                 val lm = binding.rvMessages.layoutManager as LinearLayoutManager
                 val firstPos = lm.findFirstVisibleItemPosition()
                 val topOffset = lm.findViewByPosition(firstPos)?.top ?: 0
@@ -640,7 +733,9 @@ class ChatActivity : AppCompatActivity() {
                     lm.scrollToPositionWithOffset(firstPos + added, topOffset)
                 }
             } catch (_: Throwable) {
-                adapter.setLoadMoreState(hasMoreHistory, false)
+                if (!isFinishing && !isDestroyed && warmSession === targetSession) {
+                    adapter.setLoadMoreState(hasMoreHistory, false)
+                }
             } finally {
                 isLoadingMore = false
             }
@@ -1065,6 +1160,7 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun openEmbeddedTerminal() {
+        returnedFromTerminal = true
         startActivity(
             Intent(this, TerminalActivity::class.java).apply {
                 putExtra(TerminalActivity.EXTRA_WT_PID, boundPid)
@@ -1367,6 +1463,9 @@ class ChatActivity : AppCompatActivity() {
         addRow("连接诊断日志", "查看、复制或上传当前连接日志") {
             startActivity(Intent(this, DiagLogActivity::class.java))
         }
+        addRow("检查应用更新", "当前 v${BuildConfig.VERSION_NAME} · 支持代理加速升级") {
+            AppUpdateManager.checkAndPromptIfNeeded(this, scope, manual = true)
+        }
 
         // Terminal quick keys row
         box.addView(ThemeHelper.createFieldLabel(this, "终端快捷键"))
@@ -1542,8 +1641,8 @@ object MarkdownCodeExtractor {
 
 class ChatMessageAdapter(
     private val markwon: Markwon,
-    private val expandedToolIds: MutableSet<String>,
-    private val expandedThinkingIds: MutableSet<String>,
+    private var expandedToolIds: MutableSet<String>,
+    private var expandedThinkingIds: MutableSet<String>,
     private val onDownloadFile: (String) -> Unit,
     private val onOpenUrl: (String) -> Unit,
     private val onCopyText: (String) -> Unit,
@@ -1553,13 +1652,74 @@ class ChatMessageAdapter(
     private val onLoadMoreClick: () -> Unit
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
+    fun rebindSessionSets(
+        toolIds: MutableSet<String>,
+        thinkingIds: MutableSet<String>
+    ) {
+        expandedToolIds = toolIds
+        expandedThinkingIds = thinkingIds
+    }
+
+    private sealed class DisplayRow {
+        abstract val stableId: String
+        data class Single(val item: AgyChatItem) : DisplayRow() {
+            override val stableId: String get() = item.id
+        }
+        data class ToolGroup(val groupKey: String, val items: List<AgyChatItem>) : DisplayRow() {
+            override val stableId: String get() = groupKey
+        }
+    }
+
     private val items = mutableListOf<AgyChatItem>()
+    private var displayRows: List<DisplayRow> = emptyList()
     private val optimistic = mutableListOf<OptimisticPrompt>()
     private var showHeader = false
     private var loadingMore = false
     private var showTypingFooter = false
 
     fun oldestSeq(): Int? = items.firstOrNull()?.seq
+
+    private fun buildDisplayRows(src: List<AgyChatItem>): List<DisplayRow> {
+        if (src.isEmpty()) return emptyList()
+        val out = ArrayList<DisplayRow>(src.size)
+        var i = 0
+        while (i < src.size) {
+            if (src[i].role == "tool") {
+                val start = i
+                while (i < src.size && src[i].role == "tool") {
+                    i++
+                }
+                if (i - start == 1) {
+                    out.add(DisplayRow.Single(src[start]))
+                } else {
+                    val slice = src.subList(start, i).toList()
+                    out.add(DisplayRow.ToolGroup("grp:${slice.first().id}", slice))
+                }
+            } else {
+                out.add(DisplayRow.Single(src[i]))
+                i++
+            }
+        }
+        return out
+    }
+
+    private fun dispatchDisplayRowDiff(oldRows: List<DisplayRow>, newRows: List<DisplayRow>, headerOffset: Int) {
+        val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
+            override fun getOldListSize(): Int = oldRows.size
+            override fun getNewListSize(): Int = newRows.size
+            override fun areItemsTheSame(oldPos: Int, newPos: Int): Boolean =
+                oldRows[oldPos].stableId == newRows[newPos].stableId
+            override fun areContentsTheSame(oldPos: Int, newPos: Int): Boolean =
+                oldRows[oldPos] == newRows[newPos]
+        }, false)
+        displayRows = newRows
+        diff.dispatchUpdatesTo(object : androidx.recyclerview.widget.ListUpdateCallback {
+            override fun onInserted(position: Int, count: Int) = notifyItemRangeInserted(headerOffset + position, count)
+            override fun onRemoved(position: Int, count: Int) = notifyItemRangeRemoved(headerOffset + position, count)
+            override fun onMoved(fromPosition: Int, toPosition: Int) = notifyItemMoved(headerOffset + fromPosition, headerOffset + toPosition)
+            override fun onChanged(position: Int, count: Int, payload: Any?) = notifyItemRangeChanged(headerOffset + position, count, payload)
+        })
+    }
 
     fun setLoadMoreState(hasMore: Boolean, loading: Boolean) {
         val hadHeader = showHeader
@@ -1580,6 +1740,7 @@ class ChatMessageAdapter(
     ) {
         items.clear()
         items.addAll(newItems)
+        displayRows = buildDisplayRows(items)
         optimistic.clear()
         optimistic.addAll(newOptimistic)
         showHeader = hasMore
@@ -1600,16 +1761,18 @@ class ChatMessageAdapter(
             return 0
         }
 
+        val oldRows = displayRows
         items.addAll(0, toInsert)
+        val newRows = buildDisplayRows(items)
         showHeader = willHaveHeader
-        val offset = if (hadHeader) 1 else 0
-        notifyItemRangeInserted(offset, toInsert.size)
         when {
             hadHeader && !willHaveHeader -> notifyItemRemoved(0)
             !hadHeader && willHaveHeader -> notifyItemInserted(0)
             hadHeader && willHaveHeader -> notifyItemChanged(0)
         }
-        return toInsert.size
+        val headerOffset = if (willHaveHeader) 1 else 0
+        dispatchDisplayRowDiff(oldRows, newRows, headerOffset)
+        return (newRows.size - oldRows.size).coerceAtLeast(0)
     }
 
     fun mergeTail(
@@ -1618,27 +1781,31 @@ class ChatMessageAdapter(
         hasMore: Boolean,
         typing: Boolean
     ) {
-        val headerOffset = if (showHeader) 1 else 0
         val idxById = HashMap<String, Int>(items.size)
         for (i in items.indices) {
             idxById[items[i].id] = i
         }
+        var changed = false
         val toAppend = mutableListOf<AgyChatItem>()
         for (incoming in tail) {
             val idx = idxById[incoming.id]
             if (idx != null) {
                 if (items[idx] != incoming) {
                     items[idx] = incoming
-                    notifyItemChanged(headerOffset + idx)
+                    changed = true
                 }
             } else {
                 toAppend.add(incoming)
             }
         }
         if (toAppend.isNotEmpty()) {
-            val start = items.size
             items.addAll(toAppend)
-            notifyItemRangeInserted(headerOffset + start, toAppend.size)
+            changed = true
+        }
+        if (changed) {
+            val oldRows = displayRows
+            val newRows = buildDisplayRows(items)
+            dispatchDisplayRowDiff(oldRows, newRows, if (showHeader) 1 else 0)
         }
         if (!hasMore && showHeader) {
             setLoadMoreState(false, false)
@@ -1648,7 +1815,7 @@ class ChatMessageAdapter(
             optimistic.zip(newOptimistic).any { (a, b) -> a.id != b.id || a.status != b.status }
         val typingChanged = showTypingFooter != typing
         if (optChanged || typingChanged) {
-            val tailStart = (if (showHeader) 1 else 0) + items.size
+            val tailStart = (if (showHeader) 1 else 0) + displayRows.size
             val oldTailCount = optimistic.size + (if (showTypingFooter) 1 else 0)
             optimistic.clear()
             optimistic.addAll(newOptimistic)
@@ -1665,7 +1832,7 @@ class ChatMessageAdapter(
     }
 
     override fun getItemCount(): Int {
-        var c = items.size + optimistic.size
+        var c = displayRows.size + optimistic.size
         if (showHeader) c++
         if (showTypingFooter) c++
         return c
@@ -1677,14 +1844,17 @@ class ChatMessageAdapter(
             if (p == 0) return 3
             p--
         }
-        if (p < items.size) {
-            return when (items[p].role) {
-                "user" -> 0
-                "tool" -> 2
-                else -> 1
+        if (p < displayRows.size) {
+            return when (val row = displayRows[p]) {
+                is DisplayRow.ToolGroup -> 2
+                is DisplayRow.Single -> when (row.item.role) {
+                    "user" -> 0
+                    "tool" -> 2
+                    else -> 1
+                }
             }
         }
-        p -= items.size
+        p -= displayRows.size
         if (p < optimistic.size) {
             return 5
         }
@@ -1748,16 +1918,23 @@ class ChatMessageAdapter(
             }
             p--
         }
-        if (p < items.size) {
-            val item = items[p]
-            when (holder) {
-                is UserVH -> holder.bindReal(item, onOpenUrl, onUserLongPress)
-                is AssistantVH -> holder.bind(item, markwon, expandedThinkingIds, onDownloadFile, onOpenUrl, onCopyText, onFreeSelectText)
-                is ToolVH -> holder.bind(item, expandedToolIds, onCopyText, onFreeSelectText)
+        if (p < displayRows.size) {
+            when (val row = displayRows[p]) {
+                is DisplayRow.ToolGroup -> {
+                    (holder as ToolVH).bindGroup(row.groupKey, row.items, expandedToolIds, onCopyText, onFreeSelectText)
+                }
+                is DisplayRow.Single -> {
+                    val item = row.item
+                    when (holder) {
+                        is UserVH -> holder.bindReal(item, onOpenUrl, onUserLongPress)
+                        is AssistantVH -> holder.bind(item, markwon, expandedThinkingIds, onDownloadFile, onOpenUrl, onCopyText, onFreeSelectText)
+                        is ToolVH -> holder.bind(item, expandedToolIds, onCopyText, onFreeSelectText)
+                    }
+                }
             }
             return
         }
-        p -= items.size
+        p -= displayRows.size
         if (p < optimistic.size) {
             (holder as UserVH).bindOptimistic(optimistic[p], onOptimisticClick)
         }
@@ -2007,12 +2184,97 @@ class ChatMessageAdapter(
     }
 
     class ToolVH(private val b: ItemChatToolBinding) : RecyclerView.ViewHolder(b.root) {
+        fun bindGroup(
+            groupKey: String,
+            groupItems: List<AgyChatItem>,
+            expandedSet: MutableSet<String>,
+            onCopyText: (String) -> Unit,
+            onFreeSelectText: (String, String) -> Unit
+        ) {
+            val totalTools = groupItems.sumOf { it.tools.size.coerceAtLeast(1) }
+            val allTools = groupItems.flatMap { it.tools }
+            val runningTool = allTools.lastOrNull { it.status == "running" }
+            val errorTool = allTools.lastOrNull { it.status == "error" }
+            val status = when {
+                runningTool != null || groupItems.any { it.status == "running" } -> "running"
+                errorTool != null || groupItems.any { it.status == "error" } -> "error"
+                else -> "done"
+            }
+            val icon = when (status) {
+                "running" -> "⏳"
+                "error" -> "✗"
+                else -> "✓"
+            }
+            val headerText = when (status) {
+                "running" -> {
+                    val activeName = runningTool?.name ?: allTools.lastOrNull()?.name.orEmpty()
+                    if (activeName.isNotBlank()) {
+                        "$icon 调用了 $totalTools 个工具 · 正在执行: $activeName"
+                    } else {
+                        "$icon 调用了 $totalTools 个工具 · 执行中"
+                    }
+                }
+                "error" -> {
+                    val errName = errorTool?.name ?: allTools.lastOrNull()?.name.orEmpty()
+                    if (errName.isNotBlank()) {
+                        "$icon 调用了 $totalTools 个工具 · 出错: $errName"
+                    } else {
+                        "$icon 调用了 $totalTools 个工具 · 有失败"
+                    }
+                }
+                else -> "$icon 调用了 $totalTools 个工具"
+            }
+            b.tvToolHeader.text = headerText
+            val headerColor = when (status) {
+                "running" -> R.color.status_amber
+                "error" -> R.color.status_red
+                else -> R.color.text_secondary
+            }
+            b.tvToolHeader.setTextColor(ContextCompat.getColor(b.root.context, headerColor))
+
+            val open = expandedSet.contains(groupKey)
+            b.tvToolExpandHint.text = if (open) "收起 ▴" else "展开 ▾"
+            b.tvToolDetails.visibility = View.GONE
+            b.llToolGroupChildren.visibility = if (open) View.VISIBLE else View.GONE
+            b.llToolFooter.visibility = if (open) View.VISIBLE else View.GONE
+
+            b.llToolGroupChildren.removeAllViews()
+            if (open) {
+                val ctx = b.root.context
+                val inf = LayoutInflater.from(ctx)
+                val dp = ctx.resources.displayMetrics.density
+                for (subItem in groupItems) {
+                    val subBinding = ItemChatToolBinding.inflate(inf, b.llToolGroupChildren, false)
+                    subBinding.root.setPadding(0, (3 * dp).toInt(), 0, (3 * dp).toInt())
+                    ToolVH(subBinding).bind(subItem, expandedSet, onCopyText, onFreeSelectText)
+                    b.llToolGroupChildren.addView(subBinding.root)
+                }
+                b.btnToolCopyAll.visibility = View.GONE
+                b.btnToolSelectText.visibility = View.GONE
+                b.btnToolCollapseBottom.text = "收起全部 ▴"
+            }
+
+            val toggleGroup = View.OnClickListener {
+                if (expandedSet.contains(groupKey)) expandedSet.remove(groupKey) else expandedSet.add(groupKey)
+                bindGroup(groupKey, groupItems, expandedSet, onCopyText, onFreeSelectText)
+            }
+            b.llToolHeader.setOnClickListener(toggleGroup)
+            b.llToolFooter.setOnClickListener(toggleGroup)
+            b.btnToolCollapseBottom.setOnClickListener(toggleGroup)
+        }
+
         fun bind(
             item: AgyChatItem,
             expandedSet: MutableSet<String>,
             onCopyText: (String) -> Unit,
             onFreeSelectText: (String, String) -> Unit
         ) {
+            b.llToolGroupChildren.visibility = View.GONE
+            b.llToolGroupChildren.removeAllViews()
+            b.btnToolCopyAll.visibility = View.VISIBLE
+            b.btnToolSelectText.visibility = View.VISIBLE
+            b.btnToolCollapseBottom.text = "收起 ▴"
+
             val icon = when (item.status) {
                 "running" -> "⏳"
                 "error" -> "✗"
@@ -2022,8 +2284,13 @@ class ChatMessageAdapter(
                 val t = item.tools[0]
                 if (t.summary.isNotBlank()) "$icon ${t.name} · ${t.summary}" else "$icon ${t.name}"
             } else {
-                val names = item.tools.joinToString(", ") { it.name }
-                "$icon 调用 ${item.tools.size} 个工具 · $names"
+                val activeRunning = item.tools.lastOrNull { it.status == "running" }
+                if (activeRunning != null) {
+                    "$icon 调用了 ${item.tools.size} 个工具 · 正在执行: ${activeRunning.name}"
+                } else {
+                    val names = item.tools.joinToString(", ") { it.name }
+                    "$icon 调用了 ${item.tools.size} 个工具 · $names"
+                }
             }
             b.tvToolHeader.text = summary
             val headerColor = when (item.status) {
