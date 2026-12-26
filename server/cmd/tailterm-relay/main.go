@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -138,6 +139,7 @@ func main() {
 		maxPendingPerIP    = flag.Int("max-pending-per-ip", 2, "Max pending sessions per client IP")
 		pendingTimeout     = flag.Duration("pending-timeout", 6*time.Second, "Pending session wait timeout")
 		idleTimeout        = flag.Duration("idle-timeout", 90*time.Second, "Data bridge idle timeout")
+		adminListen        = flag.String("admin-listen", "", "Optional private admin dashboard listen address (loopback / LAN / Tailscale IP only, e.g. 127.0.0.1:18446)")
 	)
 	flag.Parse()
 
@@ -217,10 +219,37 @@ func main() {
 		MaxHeaderBytes:    8 * 1024,
 	}
 
+	var adminSrv *http.Server
+	var sampler *trendSampler
+	if addr := strings.TrimSpace(*adminListen); addr != "" {
+		if !isAllowedAdminListenAddr(addr) {
+			logger.Fatalf("FATAL: --admin-listen %q must be a loopback, RFC1918 LAN, or Tailscale (100.64.0.0/10) address", addr)
+		}
+		adminLn, aerr := net.Listen("tcp", addr)
+		if aerr != nil {
+			logger.Fatalf("FATAL: listen admin dashboard %s: %v", addr, aerr)
+		}
+		sampler = newTrendSampler(srv, 5*time.Minute, 288)
+		adminSrv = &http.Server{
+			Handler:           newAdminHandler(srv, sampler),
+			ReadHeaderTimeout: 5 * time.Second,
+			IdleTimeout:       30 * time.Second,
+			MaxHeaderBytes:    8 * 1024,
+		}
+		go func() {
+			logger.Printf("admin dashboard listening on http://%s (private only)", adminLn.Addr().String())
+			if err := adminSrv.Serve(adminLn); err != nil && err != http.ErrServerClosed {
+				logger.Printf("[WARN] admin dashboard stopped: %v", err)
+			}
+		}()
+	}
+
 	// Handle SIGHUP hot-reload (certs + tokens) and graceful shutdown.
 	sigCh := make(chan os.Signal, 4)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	registerReloadSignal(sigCh)
+	shutdownDone := make(chan struct{})
+	var shutdownOnce sync.Once
 
 	go func() {
 		for sig := range sigCh {
@@ -240,9 +269,28 @@ func main() {
 				continue
 			}
 			logger.Printf("received signal %v, shutting down...", sig)
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = httpSrv.Shutdown(ctx)
-			cancel()
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = httpSrv.Shutdown(ctx)
+			}()
+			if adminSrv != nil {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+					defer cancel()
+					_ = adminSrv.Shutdown(ctx)
+				}()
+			}
+			wg.Wait()
+			if sampler != nil {
+				sampler.Close()
+			}
+			shutdownOnce.Do(func() { close(shutdownDone) })
 			return
 		}
 	}()
@@ -250,6 +298,10 @@ func main() {
 	logger.Printf("listening on %s (tls=%v, public_host=%q, max_nodes=%d, max_sessions=%d)",
 		*listenAddr, useTLS, *publicHost, *maxNodes, *maxSessions)
 	if err := httpSrv.Serve(serveLn); err != nil && err != http.ErrServerClosed {
+		if sampler != nil {
+			sampler.Close()
+		}
 		logger.Fatalf("serve error: %v", err)
 	}
+	<-shutdownDone
 }

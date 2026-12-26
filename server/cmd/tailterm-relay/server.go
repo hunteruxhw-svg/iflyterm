@@ -11,6 +11,8 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -152,6 +154,18 @@ type RelayServer struct {
 	ipPending    map[string]int
 	totalActive  int
 	totalPending int
+	peakNodes    int
+	peakSessions int
+	seenDayKey   string
+	seenToday    map[string]struct{}
+	seen7d       map[string]time.Time
+
+	// Lock-free telemetry counters for private admin dashboard
+	startedAt        time.Time
+	totalSessions    atomic.Int64
+	totalBytes       atomic.Int64
+	totalAuthFails   atomic.Int64
+	totalRateLimited atomic.Int64
 
 	bufPool sync.Pool
 
@@ -178,6 +192,10 @@ func NewRelayServer(cfg ServerConfig) *RelayServer {
 		nodePending: make(map[string]int),
 		pending:     make(map[string]*pendingSession),
 		ipPending:   make(map[string]int),
+		seenDayKey:  now.Format("2006-01-02"),
+		seenToday:   make(map[string]struct{}),
+		seen7d:      make(map[string]time.Time),
+		startedAt:   now,
 		bufPool: sync.Pool{
 			New: func() any {
 				b := make([]byte, 16*1024)
@@ -218,6 +236,152 @@ func (s *RelayServer) Stats() (nodes, pending, active int) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	return len(s.nodes), s.totalPending, s.totalActive
+}
+
+func (s *RelayServer) rolloverSeenLocked(now time.Time) {
+	dayKey := now.Format("2006-01-02")
+	if dayKey != s.seenDayKey {
+		s.seenDayKey = dayKey
+		s.seenToday = make(map[string]struct{})
+		for id := range s.nodes {
+			if len(s.seenToday) >= 4096 {
+				break
+			}
+			s.seenToday[id] = struct{}{}
+		}
+	}
+	cutoff7d := now.Add(-7 * 24 * time.Hour)
+	for k, ts := range s.seen7d {
+		if ts.Before(cutoff7d) {
+			if _, online := s.nodes[k]; !online {
+				delete(s.seen7d, k)
+			}
+		}
+	}
+}
+
+func (s *RelayServer) recordNodeSeenLocked(nodeID string, now time.Time) {
+	s.rolloverSeenLocked(now)
+	if _, exists := s.seenToday[nodeID]; exists || len(s.seenToday) < 4096 {
+		s.seenToday[nodeID] = struct{}{}
+	}
+	if _, exists := s.seen7d[nodeID]; exists || len(s.seen7d) < 8192 {
+		s.seen7d[nodeID] = now
+	}
+}
+
+// RelayOnlineNode describes a currently connected PC control node for the private admin dashboard.
+type RelayOnlineNode struct {
+	NodeID         string `json:"node_id"`
+	NodeShort      string `json:"node_short"`
+	ClientIP       string `json:"client_ip"`
+	ActiveSessions int    `json:"active_sessions"`
+	Pending        int    `json:"pending_sessions"`
+	OnlineSince    string `json:"online_since"`
+	UptimeSec      int64  `json:"uptime_sec"`
+}
+
+// RelayDashboardSnapshot holds runtime & usage metrics exposed exclusively on the private admin port.
+type RelayDashboardSnapshot struct {
+	PublicHost        string            `json:"public_host"`
+	AnonymousMode     bool              `json:"anonymous_mode"`
+	StartedAt         string            `json:"started_at"`
+	UptimeSec         int64             `json:"uptime_sec"`
+	ServerTime        string            `json:"server_time"`
+	OnlineNodes       int               `json:"online_nodes"`
+	MaxNodes          int               `json:"max_nodes"`
+	PeakNodes         int               `json:"peak_nodes"`
+	ActiveSessions    int               `json:"active_sessions"`
+	PendingSessions   int               `json:"pending_sessions"`
+	MaxSessions       int               `json:"max_sessions"`
+	PeakSessions      int               `json:"peak_sessions"`
+	DAUNodes          int               `json:"dau_nodes"`
+	WAUNodes          int               `json:"wau_nodes"`
+	TotalSessions     int64             `json:"total_sessions"`
+	TotalBytesRelayed int64             `json:"total_bytes_relayed"`
+	TotalAuthFails    int64             `json:"total_auth_fails"`
+	TotalRateLimited  int64             `json:"total_rate_limited"`
+	BannedIPs         int               `json:"banned_ips"`
+	Goroutines        int               `json:"goroutines"`
+	HeapAllocMB       float64           `json:"heap_alloc_mb"`
+	SysMemMB          float64           `json:"sys_mem_mb"`
+	NumGC             uint32            `json:"num_gc"`
+	Nodes             []RelayOnlineNode `json:"nodes"`
+}
+
+// DashboardSnapshot gathers a thread-safe usage snapshot without nested locks.
+func (s *RelayServer) DashboardSnapshot() RelayDashboardSnapshot {
+	now := s.nowFn()
+
+	s.stateMu.Lock()
+	s.rolloverSeenLocked(now)
+	onlineList := make([]RelayOnlineNode, 0, len(s.nodes))
+	for id, n := range s.nodes {
+		up := int64(now.Sub(n.createdAt).Seconds())
+		if up < 0 {
+			up = 0
+		}
+		short := id
+		if len(short) > 12 {
+			short = short[:12]
+		}
+		onlineList = append(onlineList, RelayOnlineNode{
+			NodeID:         id,
+			NodeShort:      short,
+			ClientIP:       n.clientIP,
+			ActiveSessions: s.nodeActive[id],
+			Pending:        s.nodePending[id],
+			OnlineSince:    n.createdAt.UTC().Format(time.RFC3339),
+			UptimeSec:      up,
+		})
+	}
+	snap := RelayDashboardSnapshot{
+		PublicHost:        s.cfg.PublicHost,
+		AnonymousMode:     s.cfg.AllowAnonymous,
+		StartedAt:         s.startedAt.UTC().Format(time.RFC3339),
+		UptimeSec:         int64(now.Sub(s.startedAt).Seconds()),
+		ServerTime:        now.UTC().Format(time.RFC3339),
+		OnlineNodes:       len(s.nodes),
+		MaxNodes:          s.cfg.MaxNodes,
+		PeakNodes:         s.peakNodes,
+		ActiveSessions:    s.totalActive,
+		PendingSessions:   s.totalPending,
+		MaxSessions:       s.cfg.MaxSessions,
+		PeakSessions:      s.peakSessions,
+		DAUNodes:          len(s.seenToday),
+		WAUNodes:          len(s.seen7d),
+		TotalSessions:     s.totalSessions.Load(),
+		TotalBytesRelayed: s.totalBytes.Load(),
+		TotalAuthFails:    s.totalAuthFails.Load(),
+		TotalRateLimited:  s.totalRateLimited.Load(),
+		Nodes:             onlineList,
+	}
+	s.stateMu.Unlock()
+
+	sort.Slice(snap.Nodes, func(i, j int) bool {
+		if snap.Nodes[i].ActiveSessions != snap.Nodes[j].ActiveSessions {
+			return snap.Nodes[i].ActiveSessions > snap.Nodes[j].ActiveSessions
+		}
+		return snap.Nodes[i].UptimeSec > snap.Nodes[j].UptimeSec
+	})
+
+	s.ipMu.Lock()
+	banned := 0
+	for _, b := range s.ipBuckets {
+		if now.Before(b.bannedTil) {
+			banned++
+		}
+	}
+	s.ipMu.Unlock()
+	snap.BannedIPs = banned
+
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	snap.Goroutines = runtime.NumGoroutine()
+	snap.HeapAllocMB = float64(ms.HeapAlloc) / (1024 * 1024)
+	snap.SysMemMB = float64(ms.Sys) / (1024 * 1024)
+	snap.NumGC = ms.NumGC
+	return snap
 }
 
 func silent404(w http.ResponseWriter) {
@@ -363,6 +527,7 @@ func (s *RelayServer) checkIPRate(ip string, now time.Time) bool {
 }
 
 func (s *RelayServer) recordAuthFail(ip string, now time.Time) {
+	s.totalAuthFails.Add(1)
 	s.ipMu.Lock()
 	defer s.ipMu.Unlock()
 	b, ok := s.ipBuckets[ip]
@@ -438,6 +603,7 @@ func (s *RelayServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	clientIP := s.extractClientIP(r)
 	if !s.checkIPRate(clientIP, now) {
+		s.totalRateLimited.Add(1)
 		silent404(w)
 		return
 	}
@@ -643,6 +809,10 @@ func (s *RelayServer) handlePCControl(w http.ResponseWriter, r *http.Request, he
 		}
 		s.nodes[headerNodeID] = node
 		s.ipNodes[clientIP]++
+	}
+	s.recordNodeSeenLocked(headerNodeID, s.nowFn())
+	if len(s.nodes) > s.peakNodes {
+		s.peakNodes = len(s.nodes)
 	}
 	s.stateMu.Unlock()
 
@@ -894,6 +1064,10 @@ func (s *RelayServer) handlePCData(w http.ResponseWriter, r *http.Request, heade
 		s.totalPending--
 	}
 	s.totalActive++
+	s.totalSessions.Add(1)
+	if s.totalActive > s.peakSessions {
+		s.peakSessions = s.totalActive
+	}
 	s.decIPPendingLocked(ps.clientIP)
 	s.stateMu.Unlock()
 
@@ -985,6 +1159,7 @@ func (s *RelayServer) bridgePair(nodeID, sessionID string, mobileWS, pcWS *webso
 				if _, werr := dst.Write(buf[:n]); werr != nil {
 					break
 				}
+				s.totalBytes.Add(int64(n))
 				lastActive.Store(s.nowFn().UnixNano())
 			}
 			if rerr != nil {
