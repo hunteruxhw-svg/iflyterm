@@ -93,16 +93,18 @@ type AgyConversationSummary struct {
 }
 
 type agyBinding struct {
-	WTPID          uint32    `json:"wt_pid"`
-	AgyPID         uint32    `json:"agy_pid,omitempty"`
-	AgentPID       uint32    `json:"agent_pid,omitempty"`
-	ConversationID string    `json:"conversation_id"`
-	Source         string    `json:"source"` // "hook" | "manual" | "cmdline" | "clear"
-	RunState       string    `json:"run_state,omitempty"`
-	UpdatedAt      time.Time `json:"updated_at"`
-	Cleared        bool      `json:"cleared,omitempty"`
-	PrevConvID     string    `json:"prev_conversation_id,omitempty"`
-	ClearedAt      time.Time `json:"cleared_at,omitempty"`
+	WTPID            uint32    `json:"wt_pid"`
+	AgyPID           uint32    `json:"agy_pid,omitempty"`
+	AgentPID         uint32    `json:"agent_pid,omitempty"`
+	SessionStartedAt time.Time `json:"session_started_at,omitempty"`
+	Provider         string    `json:"provider,omitempty"`
+	ConversationID   string    `json:"conversation_id"`
+	Source           string    `json:"source"` // "hook" | "manual" | "cmdline" | "auto" | "clear" | "new" | "restart"
+	RunState         string    `json:"run_state,omitempty"`
+	UpdatedAt        time.Time `json:"updated_at"`
+	Cleared          bool      `json:"-"`
+	PrevConvID       string    `json:"-"`
+	ClearedAt        time.Time `json:"-"`
 }
 
 type cachedMeta struct {
@@ -123,6 +125,7 @@ type cachedTranscript struct {
 
 type agyManager struct {
 	mu              sync.RWMutex
+	persistMu       sync.Mutex
 	bindingsByWT    map[uint32]agyBinding // wt_pid -> binding
 	liveTitleByWT   map[uint32]string     // wt_pid -> latest live OSC title
 	cmdCache        map[uint32]string     // agy_pid -> cmdline
@@ -220,7 +223,13 @@ func (m *agyManager) loadBindings() {
 	}
 }
 
-func (m *agyManager) saveBindingsLocked() {
+// persistBindings serializes the latest non-cleared bindings atomically outside m.mu.
+// Lock hierarchy is strictly persistMu -> mu.RLock to prevent out-of-order writes and lock-held disk I/O.
+func (m *agyManager) persistBindings() {
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+
+	m.mu.RLock()
 	list := make([]agyBinding, 0, len(m.bindingsByWT))
 	for _, b := range m.bindingsByWT {
 		if b.Cleared || !isValidConvID(b.ConversationID) {
@@ -228,11 +237,27 @@ func (m *agyManager) saveBindingsLocked() {
 		}
 		list = append(list, b)
 	}
+	m.mu.RUnlock()
+
 	data, err := json.MarshalIndent(list, "", "  ")
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(m.bindingsFile(), data, 0600)
+	target := m.bindingsFile()
+	dir := filepath.Dir(target)
+	if tmp, err := os.CreateTemp(dir, "agy-bindings-*.tmp"); err == nil {
+		tmpName := tmp.Name()
+		_, werr := tmp.Write(data)
+		cerr := tmp.Close()
+		if werr == nil && cerr == nil {
+			_ = os.Chmod(tmpName, 0600)
+			if rerr := os.Rename(tmpName, target); rerr == nil {
+				return
+			}
+		}
+		_ = os.Remove(tmpName)
+	}
+	_ = os.WriteFile(target, data, 0600)
 }
 
 func (m *agyManager) notify() {
@@ -258,12 +283,86 @@ func (m *agyManager) subscribe() (chan struct{}, func()) {
 	}
 }
 
+func sameSessionStart(a, b time.Time) bool {
+	if a.IsZero() || b.IsZero() {
+		return true
+	}
+	d := a.Sub(b)
+	if d < 0 {
+		d = -d
+	}
+	return d <= 2*time.Second
+}
+
+func inferLaunchProvider(launchCmd string) string {
+	fields := strings.Fields(strings.TrimSpace(launchCmd))
+	if len(fields) == 0 {
+		return ""
+	}
+	bin := strings.Trim(fields[0], "\"'")
+	bin = strings.ToLower(baseNameAnyOS(bin))
+	for _, ext := range []string{".exe", ".cmd", ".bat", ".ps1", ".mjs", ".js"} {
+		bin = strings.TrimSuffix(bin, ext)
+	}
+	switch {
+	case bin == "agy" || bin == "agx" || bin == "agxy" || strings.HasPrefix(bin, "antigravity"):
+		return providerAgy
+	case bin == "claude" || bin == "claude-code":
+		return providerClaude
+	case bin == "codex":
+		return providerCodex
+	case bin == "pi":
+		return providerPi
+	default:
+		return ""
+	}
+}
+
+func lookupLiveSessionStart(wtPID uint32) time.Time {
+	if wtPID == 0 {
+		return time.Time{}
+	}
+	for _, sf := range loadLiveSessionFiles() {
+		if sf.PID == wtPID {
+			return sf.StartedAt
+		}
+	}
+	return time.Time{}
+}
+
+func sameCleanDir(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == "" || b == "" {
+		return false
+	}
+	ca := filepath.Clean(a)
+	cb := filepath.Clean(b)
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
+func lookupSessionCwd(convID string) string {
+	sessionPathMu.RLock()
+	cwd := sessionCwdIndex[convID]
+	sessionPathMu.RUnlock()
+	return cwd
+}
+
 func (m *agyManager) setBinding(b agyBinding) {
 	if b.WTPID == 0 || !isValidConvID(b.ConversationID) {
 		return
 	}
 	if b.UpdatedAt.IsZero() {
 		b.UpdatedAt = time.Now()
+	}
+	if b.SessionStartedAt.IsZero() {
+		b.SessionStartedAt = lookupLiveSessionStart(b.WTPID)
+	}
+	if b.Provider == "" {
+		b.Provider, _ = splitConvID(b.ConversationID)
 	}
 	m.mu.Lock()
 	// Ensure one conversation isn't stale-bound to another dead/older WT tab if newly bound via hook/manual.
@@ -272,7 +371,10 @@ func (m *agyManager) setBinding(b agyBinding) {
 			delete(m.bindingsByWT, pid)
 		}
 	}
-	if prev, ok := m.bindingsByWT[b.WTPID]; ok {
+	if prev, ok := m.bindingsByWT[b.WTPID]; ok && sameSessionStart(prev.SessionStartedAt, b.SessionStartedAt) {
+		if b.SessionStartedAt.IsZero() {
+			b.SessionStartedAt = prev.SessionStartedAt
+		}
 		if b.AgyPID == 0 {
 			b.AgyPID = prev.AgyPID
 		}
@@ -283,10 +385,13 @@ func (m *agyManager) setBinding(b agyBinding) {
 			b.RunState = prev.RunState
 		}
 	}
+	b.Cleared = false
+	b.PrevConvID = ""
+	b.ClearedAt = time.Time{}
 	m.bindingsByWT[b.WTPID] = b
 	delete(m.lastFreshScanAt, b.WTPID)
-	m.saveBindingsLocked()
 	m.mu.Unlock()
+	m.persistBindings()
 	m.notify()
 }
 
@@ -312,6 +417,18 @@ func (m *agyManager) bindIfStillCleared(wtPID uint32, expectedClearedAt time.Tim
 	b.Cleared = false
 	b.PrevConvID = ""
 	b.ClearedAt = time.Time{}
+	if b.UpdatedAt.IsZero() {
+		b.UpdatedAt = time.Now()
+	}
+	if b.SessionStartedAt.IsZero() {
+		b.SessionStartedAt = cur.SessionStartedAt
+	}
+	if b.Provider == "" {
+		b.Provider = cur.Provider
+		if b.Provider == "" {
+			b.Provider, _ = splitConvID(b.ConversationID)
+		}
+	}
 	if b.AgyPID == 0 {
 		b.AgyPID = cur.AgyPID
 	}
@@ -320,8 +437,313 @@ func (m *agyManager) bindIfStillCleared(wtPID uint32, expectedClearedAt time.Tim
 	}
 	m.bindingsByWT[wtPID] = b
 	delete(m.lastFreshScanAt, wtPID)
-	m.saveBindingsLocked()
 	m.mu.Unlock()
+	m.persistBindings()
+	m.notify()
+	return true
+}
+
+// bindIfUnbound atomically persists a time-bounded auto-matched conversation only if the tab
+// currently has no active or cleared binding and no other tab owns the conversation.
+func (m *agyManager) bindIfUnbound(wtPID uint32, b agyBinding) bool {
+	if wtPID == 0 || !isValidConvID(b.ConversationID) {
+		return false
+	}
+	m.mu.Lock()
+	if cur, ok := m.bindingsByWT[wtPID]; ok {
+		if cur.Cleared || isValidConvID(cur.ConversationID) {
+			m.mu.Unlock()
+			return false
+		}
+	}
+	for pid, existing := range m.bindingsByWT {
+		if pid != wtPID && !existing.Cleared && existing.ConversationID == b.ConversationID {
+			m.mu.Unlock()
+			return false
+		}
+	}
+	b.WTPID = wtPID
+	b.Cleared = false
+	b.PrevConvID = ""
+	b.ClearedAt = time.Time{}
+	if b.UpdatedAt.IsZero() {
+		b.UpdatedAt = time.Now()
+	}
+	if b.Provider == "" {
+		b.Provider, _ = splitConvID(b.ConversationID)
+	}
+	m.bindingsByWT[wtPID] = b
+	delete(m.lastFreshScanAt, wtPID)
+	m.mu.Unlock()
+	m.persistBindings()
+	m.notify()
+	return true
+}
+
+// bindCmdlineIfAllowed atomically records a startup cmdline binding without clobbering
+// a concurrent /clear or live hook/manual/auto conversation switch on the same agent process.
+func (m *agyManager) bindCmdlineIfAllowed(
+	wtPID uint32,
+	expectedSaved bool,
+	expectedUpdatedAt time.Time,
+	expectedClearedAt time.Time,
+	b agyBinding,
+) bool {
+	if wtPID == 0 || !isValidConvID(b.ConversationID) {
+		return false
+	}
+	if b.UpdatedAt.IsZero() {
+		b.UpdatedAt = time.Now()
+	}
+	if b.Provider == "" {
+		b.Provider, _ = splitConvID(b.ConversationID)
+	}
+	m.mu.Lock()
+	if cur, ok := m.bindingsByWT[wtPID]; ok && sameSessionStart(cur.SessionStartedAt, b.SessionStartedAt) {
+		if b.AgentPID != 0 && cur.AgentPID == b.AgentPID {
+			if cur.Cleared {
+				m.mu.Unlock()
+				return false
+			}
+			if cur.ConversationID != b.ConversationID &&
+				(cur.Source == "hook" || cur.Source == "manual" || cur.Source == "auto") {
+				m.mu.Unlock()
+				return false
+			}
+		}
+		if expectedSaved {
+			if cur.Cleared && !cur.ClearedAt.Equal(expectedClearedAt) {
+				m.mu.Unlock()
+				return false
+			}
+			if !cur.Cleared && !cur.UpdatedAt.Equal(expectedUpdatedAt) {
+				m.mu.Unlock()
+				return false
+			}
+		} else if cur.Cleared || isValidConvID(cur.ConversationID) {
+			// A concurrent hook/manual/clear arrived after our snapshot; let it win.
+			m.mu.Unlock()
+			return false
+		}
+		if b.SessionStartedAt.IsZero() {
+			b.SessionStartedAt = cur.SessionStartedAt
+		}
+		if b.AgyPID == 0 {
+			b.AgyPID = cur.AgyPID
+		}
+		if cur.ConversationID == b.ConversationID {
+			if b.RunState == "" {
+				b.RunState = cur.RunState
+			}
+			if cur.Source != "" && b.Source == "cmdline" {
+				b.Source = cur.Source
+			}
+		}
+	}
+	for pid, existing := range m.bindingsByWT {
+		if pid != wtPID && existing.ConversationID == b.ConversationID {
+			delete(m.bindingsByWT, pid)
+		}
+	}
+	b.WTPID = wtPID
+	b.Cleared = false
+	b.PrevConvID = ""
+	b.ClearedAt = time.Time{}
+	m.bindingsByWT[wtPID] = b
+	delete(m.lastFreshScanAt, wtPID)
+	m.mu.Unlock()
+	m.persistBindings()
+	m.notify()
+	return true
+}
+
+// backfillBindingMeta atomically fills missing AgentPID/SessionStartedAt/Provider on an
+// unchanged active binding without overwriting concurrent hooks or /clear resets.
+func (m *agyManager) backfillBindingMeta(
+	wtPID uint32,
+	expectedConvID string,
+	expectedUpdatedAt time.Time,
+	agentPID uint32,
+	sessionStartedAt time.Time,
+	provider string,
+) bool {
+	if wtPID == 0 || !isValidConvID(expectedConvID) {
+		return false
+	}
+	m.mu.Lock()
+	cur, ok := m.bindingsByWT[wtPID]
+	if !ok || cur.Cleared || cur.ConversationID != expectedConvID || !cur.UpdatedAt.Equal(expectedUpdatedAt) || !sameSessionStart(cur.SessionStartedAt, sessionStartedAt) {
+		m.mu.Unlock()
+		return false
+	}
+	changed := false
+	if cur.AgentPID == 0 && agentPID != 0 {
+		cur.AgentPID = agentPID
+		changed = true
+	}
+	if cur.SessionStartedAt.IsZero() && !sessionStartedAt.IsZero() {
+		cur.SessionStartedAt = sessionStartedAt
+		changed = true
+	}
+	if cur.Provider == "" && provider != "" {
+		cur.Provider = provider
+		changed = true
+	}
+	if !changed {
+		m.mu.Unlock()
+		return false
+	}
+	m.bindingsByWT[wtPID] = cur
+	m.mu.Unlock()
+	m.persistBindings()
+	return true
+}
+
+// markTabFresh marks a newly spawned terminal tab (/api/agy/new) as a clean blank session so
+// Pass 3 auto-match can never graft an unrelated historical conversation onto it.
+func (m *agyManager) markTabFresh(wtPID uint32, sessionStartedAt time.Time, provider string) {
+	if wtPID == 0 {
+		return
+	}
+	now := time.Now()
+	m.mu.Lock()
+	m.bindingsByWT[wtPID] = agyBinding{
+		WTPID:            wtPID,
+		SessionStartedAt: sessionStartedAt,
+		Provider:         provider,
+		ConversationID:   "",
+		Source:           "new",
+		RunState:         "idle",
+		UpdatedAt:        now,
+		Cleared:          true,
+		PrevConvID:       "",
+		ClearedAt:        now,
+	}
+	delete(m.lastFreshScanAt, wtPID)
+	m.mu.Unlock()
+	m.persistBindings()
+	invalidateDiscoverCache()
+	m.notify()
+}
+
+// resetTabForNewAgent transitions a tab to a fresh cleared state when its child agent CLI process
+// restarts (different AgentPID) inside the same terminal tab. Calling it repeatedly for the same
+// newAgentPID is idempotent and preserves ClearedAt so freshly created transcripts can still match.
+// If expectedOldAgentPID is non-zero and the live binding was already updated concurrently to a
+// different AgentPID (e.g. a fresh manual bind or hook), it refuses to clobber and returns cur.
+func (m *agyManager) resetTabForNewAgent(
+	wtPID uint32,
+	sessionStartedAt time.Time,
+	expectedOldAgentPID uint32,
+	newAgentPID uint32,
+	newAgentStartedAt time.Time,
+	provider string,
+	prevConvID string,
+) agyBinding {
+	if wtPID == 0 {
+		return agyBinding{}
+	}
+	now := time.Now()
+	m.mu.Lock()
+	if cur, ok := m.bindingsByWT[wtPID]; ok {
+		if cur.Cleared && cur.AgentPID == newAgentPID && sameSessionStart(cur.SessionStartedAt, sessionStartedAt) {
+			m.mu.Unlock()
+			return cur
+		}
+		if !cur.Cleared && cur.AgentPID == newAgentPID && isValidConvID(cur.ConversationID) && sameSessionStart(cur.SessionStartedAt, sessionStartedAt) {
+			m.mu.Unlock()
+			return cur
+		}
+		if expectedOldAgentPID != 0 && cur.AgentPID != expectedOldAgentPID && sameSessionStart(cur.SessionStartedAt, sessionStartedAt) {
+			m.mu.Unlock()
+			return cur
+		}
+		if prevConvID == "" {
+			if cur.ConversationID != "" {
+				prevConvID = cur.ConversationID
+			} else {
+				prevConvID = cur.PrevConvID
+			}
+		}
+		if sessionStartedAt.IsZero() {
+			sessionStartedAt = cur.SessionStartedAt
+		}
+	}
+	clearedAt := now
+	if !newAgentStartedAt.IsZero() && !newAgentStartedAt.After(now) {
+		clearedAt = newAgentStartedAt
+	}
+	nb := agyBinding{
+		WTPID:            wtPID,
+		AgentPID:         newAgentPID,
+		SessionStartedAt: sessionStartedAt,
+		Provider:         provider,
+		ConversationID:   "",
+		Source:           "restart",
+		RunState:         "idle",
+		UpdatedAt:        now,
+		Cleared:          true,
+		PrevConvID:       prevConvID,
+		ClearedAt:        clearedAt,
+	}
+	m.bindingsByWT[wtPID] = nb
+	delete(m.lastFreshScanAt, wtPID)
+	m.mu.Unlock()
+	m.persistBindings()
+	invalidateDiscoverCache()
+	m.notify()
+	return nb
+}
+
+func (m *agyManager) backfillClearedAgent(wtPID uint32, expectedClearedAt time.Time, agentPID uint32, provider string) {
+	if wtPID == 0 || agentPID == 0 {
+		return
+	}
+	m.mu.Lock()
+	cur, ok := m.bindingsByWT[wtPID]
+	if ok && cur.Cleared && cur.ClearedAt.Equal(expectedClearedAt) && cur.AgentPID == 0 {
+		cur.AgentPID = agentPID
+		if provider != "" {
+			cur.Provider = provider
+		}
+		m.bindingsByWT[wtPID] = cur
+	}
+	m.mu.Unlock()
+}
+
+func (m *agyManager) deleteBindingIfStale(
+	wtPID uint32,
+	expectedCleared bool,
+	expectedConvID string,
+	expectedAgentPID uint32,
+	expectedStamp time.Time,
+) bool {
+	if wtPID == 0 {
+		return false
+	}
+	m.mu.Lock()
+	cur, ok := m.bindingsByWT[wtPID]
+	if !ok || cur.Cleared != expectedCleared || cur.ConversationID != expectedConvID || cur.AgentPID != expectedAgentPID {
+		m.mu.Unlock()
+		return false
+	}
+	if !expectedStamp.IsZero() {
+		if expectedCleared {
+			if !cur.ClearedAt.Equal(expectedStamp) {
+				m.mu.Unlock()
+				return false
+			}
+		} else {
+			if !cur.UpdatedAt.Equal(expectedStamp) {
+				m.mu.Unlock()
+				return false
+			}
+		}
+	}
+	delete(m.bindingsByWT, wtPID)
+	delete(m.lastFreshScanAt, wtPID)
+	m.mu.Unlock()
+	m.persistBindings()
 	m.notify()
 	return true
 }
@@ -464,27 +886,41 @@ func (m *agyManager) markTabCleared(wtPID uint32) {
 		return
 	}
 	now := time.Now()
+	liveStart := lookupLiveSessionStart(wtPID)
 	m.mu.Lock()
 	prev := m.bindingsByWT[wtPID]
+	if !sameSessionStart(prev.SessionStartedAt, liveStart) {
+		prev = agyBinding{}
+	}
 	prevConv := prev.ConversationID
 	if prevConv == "" && prev.PrevConvID != "" {
 		prevConv = prev.PrevConvID
 	}
+	sessionStart := liveStart
+	if sessionStart.IsZero() {
+		sessionStart = prev.SessionStartedAt
+	}
+	prov := prev.Provider
+	if prov == "" && prevConv != "" {
+		prov, _ = splitConvID(prevConv)
+	}
 	m.bindingsByWT[wtPID] = agyBinding{
-		WTPID:          wtPID,
-		AgyPID:         prev.AgyPID,
-		AgentPID:       prev.AgentPID,
-		ConversationID: "",
-		Source:         "clear",
-		RunState:       "idle",
-		UpdatedAt:      now,
-		Cleared:        true,
-		PrevConvID:     prevConv,
-		ClearedAt:      now,
+		WTPID:            wtPID,
+		AgyPID:           prev.AgyPID,
+		AgentPID:         prev.AgentPID,
+		SessionStartedAt: sessionStart,
+		Provider:         prov,
+		ConversationID:   "",
+		Source:           "clear",
+		RunState:         "idle",
+		UpdatedAt:        now,
+		Cleared:          true,
+		PrevConvID:       prevConv,
+		ClearedAt:        now,
 	}
 	delete(m.lastFreshScanAt, wtPID)
-	m.saveBindingsLocked()
 	m.mu.Unlock()
+	m.persistBindings()
 	invalidateDiscoverCache()
 	m.notify()
 }
@@ -600,10 +1036,13 @@ func (m *agyManager) updateHookState(wtPID, agyPID uint32, convID, event string)
 	}
 	if wtPID != 0 && isValidConvID(convID) {
 		now := time.Now()
+		liveStart := lookupLiveSessionStart(wtPID)
+		prov, _ := splitConvID(convID)
 		m.mu.Lock()
 		prev, hasPrev := m.bindingsByWT[wtPID]
+		sameSession := hasPrev && sameSessionStart(prev.SessionStartedAt, liveStart)
 		// Ignore a delayed Stop/idle hook from the old conversation right after /clear (atomic under write lock).
-		if hasPrev && prev.Cleared && prev.PrevConvID != "" && convID == prev.PrevConvID &&
+		if sameSession && prev.Cleared && prev.PrevConvID != "" && convID == prev.PrevConvID &&
 			runState == "idle" && now.Sub(prev.ClearedAt) < 15*time.Second {
 			m.mu.Unlock()
 			return
@@ -613,16 +1052,22 @@ func (m *agyManager) updateHookState(wtPID, agyPID uint32, convID, event string)
 				delete(m.bindingsByWT, pid)
 			}
 		}
-		nb := agyBinding{
-			WTPID:          wtPID,
-			AgyPID:         agyPID,
-			AgentPID:       agentPID,
-			ConversationID: convID,
-			Source:         "hook",
-			RunState:       runState,
-			UpdatedAt:      now,
+		sessionStart := liveStart
+		if sessionStart.IsZero() && sameSession {
+			sessionStart = prev.SessionStartedAt
 		}
-		if hasPrev && prev.ConversationID == convID {
+		nb := agyBinding{
+			WTPID:            wtPID,
+			AgyPID:           agyPID,
+			AgentPID:         agentPID,
+			SessionStartedAt: sessionStart,
+			Provider:         prov,
+			ConversationID:   convID,
+			Source:           "hook",
+			RunState:         runState,
+			UpdatedAt:        now,
+		}
+		if sameSession && prev.ConversationID == convID {
 			if nb.AgyPID == 0 {
 				nb.AgyPID = prev.AgyPID
 			}
@@ -635,8 +1080,8 @@ func (m *agyManager) updateHookState(wtPID, agyPID uint32, convID, event string)
 		}
 		m.bindingsByWT[wtPID] = nb
 		delete(m.lastFreshScanAt, wtPID)
-		m.saveBindingsLocked()
 		m.mu.Unlock()
+		m.persistBindings()
 		m.notify()
 		return
 	}
@@ -1239,12 +1684,12 @@ func (m *agyManager) tryBindFreshAfterClear(wtPID uint32, b agyBinding) (string,
 	}
 	m.mu.Unlock()
 
-	if b.PrevConvID == "" && b.AgentPID == 0 {
+	if b.PrevConvID == "" && b.AgentPID == 0 && b.Provider == "" {
 		// Pure shell tab with no prior agent conversation should not steal unrelated new chats.
 		return "", false
 	}
-	wantProv := ""
-	if b.PrevConvID != "" {
+	wantProv := b.Provider
+	if wantProv == "" && b.PrevConvID != "" {
 		wantProv, _ = splitConvID(b.PrevConvID)
 	}
 	invalidateDiscoverCache()
@@ -1260,13 +1705,15 @@ func (m *agyManager) tryBindFreshAfterClear(wtPID uint32, b agyBinding) (string,
 			continue
 		}
 		if m.bindIfStillCleared(wtPID, b.ClearedAt, agyBinding{
-			WTPID:          wtPID,
-			AgyPID:         b.AgyPID,
-			AgentPID:       b.AgentPID,
-			ConversationID: d.ConvID,
-			Source:         "auto",
-			RunState:       "idle",
-			UpdatedAt:      time.Now(),
+			WTPID:            wtPID,
+			AgyPID:           b.AgyPID,
+			AgentPID:         b.AgentPID,
+			SessionStartedAt: b.SessionStartedAt,
+			Provider:         d.Provider,
+			ConversationID:   d.ConvID,
+			Source:           "auto",
+			RunState:         "idle",
+			UpdatedAt:        time.Now(),
 		}) {
 			return d.ConvID, true
 		}
@@ -1278,45 +1725,84 @@ func (m *agyManager) tryBindFreshAfterClear(wtPID uint32, b agyBinding) (string,
 // resolveBindingFast resolves (conversation_id, bound_wt_pid) using in-memory bindings and live session files
 // without scanning all 40 transcript files or spawning PowerShell CIM queries.
 func (m *agyManager) resolveBindingFast(convID string, pidNum int, getCachedTitle func(uint32) string) (string, uint32, string) {
-	livePIDs := make(map[uint32]bool)
+	liveStartByPID := make(map[uint32]time.Time)
 	for _, sf := range loadLiveSessionFiles() {
-		livePIDs[sf.PID] = true
+		liveStartByPID[sf.PID] = sf.StartedAt
 	}
 
 	m.mu.RLock()
 	var resolvedConv = convID
 	var boundPID uint32
+	var boundAgentPID uint32
 	var hookRunState string
 	var clearedBinding agyBinding
 	var isClearedTab bool
+	var candidateConv string
+	_, targetIsLive := liveStartByPID[uint32(pidNum)]
 
 	// When the caller targets a live terminal tab (pidNum > 0), that tab's latest live binding
-	// (including a fresh /clear reset or a newly switched conversation) is authoritative over
+	// (including a fresh /clear or /new reset or a newly switched conversation) is authoritative over
 	// any stale conversation_id the client held before switching to terminal mode.
-	if pidNum > 0 && livePIDs[uint32(pidNum)] {
-		if b, ok := m.bindingsByWT[uint32(pidNum)]; ok {
+	if pidNum > 0 && targetIsLive {
+		liveStart := liveStartByPID[uint32(pidNum)]
+		if b, ok := m.bindingsByWT[uint32(pidNum)]; ok && sameSessionStart(b.SessionStartedAt, liveStart) {
 			if b.Cleared {
 				isClearedTab = true
 				clearedBinding = b
 				resolvedConv = ""
 				boundPID = uint32(pidNum)
+				boundAgentPID = b.AgentPID
 				hookRunState = "idle"
-			} else if isValidConvID(b.ConversationID) && !isSubagentTranscript(b.ConversationID) {
-				resolvedConv = b.ConversationID
+			} else if isValidConvID(b.ConversationID) {
+				candidateConv = b.ConversationID
 				boundPID = b.WTPID
+				boundAgentPID = b.AgentPID
 				hookRunState = b.RunState
 			}
 		}
 	} else if resolvedConv != "" {
 		for pid, b := range m.bindingsByWT {
-			if !b.Cleared && b.ConversationID == resolvedConv && livePIDs[pid] {
+			liveStart, alive := liveStartByPID[pid]
+			if !b.Cleared && b.ConversationID == resolvedConv && alive && sameSessionStart(b.SessionStartedAt, liveStart) {
 				boundPID = pid
+				boundAgentPID = b.AgentPID
 				hookRunState = b.RunState
 				break
 			}
 		}
 	}
 	m.mu.RUnlock()
+
+	// Check subagent/btw status outside m.mu.RLock() to avoid lock-held disk I/O.
+	if candidateConv != "" {
+		if isSubagentTranscript(candidateConv) {
+			boundPID = 0
+			boundAgentPID = 0
+			hookRunState = ""
+		} else {
+			resolvedConv = candidateConv
+		}
+	}
+
+	// If the previously bound agent CLI process already exited, do NOT serve the stale binding;
+	// fall through to a live process-tree scan so a restarted CLI or plain shell is detected immediately.
+	if boundPID != 0 && boundAgentPID != 0 && !isProcessAlive(boundAgentPID) {
+		isClearedTab = false
+		boundPID = 0
+		hookRunState = ""
+		resolvedConv = convID
+	}
+
+	// If a /new or /clear launch grace window expired without an AgentPID ever being observed,
+	// fall through to a live process-tree scan so we backfill AgentPID or prune a failed launch.
+	if isClearedTab && boundAgentPID == 0 &&
+		(clearedBinding.Source == "new" || clearedBinding.Source == "clear") &&
+		time.Since(clearedBinding.ClearedAt) >= 15*time.Second {
+		isClearedTab = false
+		boundPID = 0
+		hookRunState = ""
+		resolvedConv = convID
+	}
 
 	if isClearedTab {
 		if freshID, ok := m.tryBindFreshAfterClear(uint32(pidNum), clearedBinding); ok {
@@ -1325,20 +1811,28 @@ func (m *agyManager) resolveBindingFast(convID string, pidNum int, getCachedTitl
 		return "", uint32(pidNum), "idle"
 	}
 
-	if boundPID == 0 && pidNum > 0 && livePIDs[uint32(pidNum)] {
-		// Fallback to full tab match only when the tab wasn't bound yet.
+	if boundPID == 0 && pidNum > 0 && targetIsLive {
+		// Fallback to full tab match when the tab wasn't bound yet or its previous agent exited.
 		tabs, _ := m.listConversationsAndTabs(getCachedTitle)
 		for _, t := range tabs {
 			if int(t.WTPID) == pidNum {
-				if t.BindSource == "clear" {
+				if t.BindSource == "clear" || t.BindSource == "new" || t.BindSource == "restart" {
 					return "", t.WTPID, "idle"
 				}
 				if t.ConversationID != "" {
-					resolvedConv = t.ConversationID
+					return t.ConversationID, t.WTPID, t.RunState
 				}
-				boundPID = t.WTPID
-				hookRunState = t.RunState
-				break
+				if t.HasAgy {
+					// Live agent CLI running with no conversation yet (brand-new blank session):
+					// do NOT leak a stale conversation_id query parameter.
+					return "", t.WTPID, "idle"
+				}
+				// Tab is now a plain shell (CLI exited): preserve historical convID as read-only
+				// (boundPID=0) so Chat UI neither wipes the chat nor injects input into raw shell.
+				if convID != "" {
+					return convID, 0, ""
+				}
+				return "", 0, "idle"
 			}
 		}
 	} else if boundPID == 0 && resolvedConv != "" {
@@ -1431,15 +1925,51 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 	// Build tabs with explicit bindings (hook / manual / cmdline).
 	usedConvs := make(map[string]bool)
 	tabs := make([]AgyTabSummary, 0, len(liveSessions))
+	tabStartByIdx := make([]time.Time, 0, len(liveSessions))
+	tabAgentStartByIdx := make([]time.Time, 0, len(liveSessions))
 
+	liveStartByPID := make(map[uint32]time.Time, len(liveSessions))
+	for _, ls := range liveSessions {
+		liveStartByPID[ls.Info.PID] = ls.Info.StartedAt
+	}
+
+	// Collect non-live PIDs outside lock so isProcessAlive checks never run under m.mu.
 	m.mu.RLock()
+	var missingPIDs []uint32
+	for pid := range m.bindingsByWT {
+		if _, alive := liveStartByPID[pid]; !alive {
+			missingPIDs = append(missingPIDs, pid)
+		}
+	}
+	m.mu.RUnlock()
+
+	deadPIDs := make(map[uint32]bool, len(missingPIDs))
+	for _, pid := range missingPIDs {
+		if !isProcessAlive(pid) {
+			deadPIDs[pid] = true
+		}
+	}
+
+	m.mu.Lock()
+	pruned := false
+	for pid, b := range m.bindingsByWT {
+		if startAt, alive := liveStartByPID[pid]; alive {
+			if !sameSessionStart(b.SessionStartedAt, startAt) {
+				// OS recycled this PID for a brand-new terminal tab; discard old binding.
+				delete(m.bindingsByWT, pid)
+				delete(m.lastFreshScanAt, pid)
+				pruned = true
+			}
+		} else if b.Cleared || deadPIDs[pid] || time.Since(b.UpdatedAt) > 24*time.Hour {
+			delete(m.bindingsByWT, pid)
+			delete(m.lastFreshScanAt, pid)
+			pruned = true
+		}
+	}
 	savedBindings := make(map[uint32]agyBinding, len(m.bindingsByWT))
 	for k, v := range m.bindingsByWT {
 		savedBindings[k] = v
 	}
-	m.mu.RUnlock()
-
-	m.mu.Lock()
 	m.liveTitleByWT = make(map[uint32]string, len(liveSessions))
 	for _, ls := range liveSessions {
 		if t := strings.TrimSpace(ls.Info.Title); t != "" {
@@ -1447,11 +1977,15 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 		}
 	}
 	m.mu.Unlock()
+	if pruned {
+		m.persistBindings()
+	}
 
 	type clearedPending struct {
-		tabIdx   int
-		binding  agyBinding
-		agentPID uint32
+		tabIdx           int
+		binding          agyBinding
+		agentPID         uint32
+		sessionStartedAt time.Time
 	}
 	var clearedTabs []clearedPending
 
@@ -1466,6 +2000,10 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 			}
 		}
 		ap := agentByWT[info.PID]
+		var agentStart time.Time
+		if ap.PID != 0 {
+			agentStart = queryProcessStartTime(ap.PID)
+		}
 		tab := AgyTabSummary{
 			WTPID:    info.PID,
 			AgyPID:   ap.PID,
@@ -1484,27 +2022,80 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 		b, hasSaved := savedBindings[info.PID]
 		sameClearedProc := hasSaved && b.Cleared && (b.AgentPID == 0 || ap.PID == 0 || b.AgentPID == ap.PID)
 		savedValid := hasSaved && !b.Cleared && isValidConvID(b.ConversationID) && !isSubagentTranscript(b.ConversationID)
-		if savedValid && ap.PID != 0 && b.AgentPID != 0 && b.AgentPID != ap.PID {
-			// Agent CLI process in this tab was restarted (e.g. user ran `agxy resume`); drop stale binding.
+
+		// Detect agent CLI restart inside the same terminal tab (different child AgentPID).
+		if hasSaved && ap.PID != 0 && b.AgentPID != 0 && b.AgentPID != ap.PID {
 			savedValid = false
+			sameClearedProc = false
+			if cmdCID == "" {
+				prevConv := b.ConversationID
+				if prevConv == "" {
+					prevConv = b.PrevConvID
+				}
+				rb := m.resetTabForNewAgent(info.PID, info.StartedAt, b.AgentPID, ap.PID, agentStart, ap.Provider, prevConv)
+				if !rb.Cleared && isValidConvID(rb.ConversationID) && !isSubagentTranscript(rb.ConversationID) {
+					b = rb
+					savedValid = true
+				} else {
+					b = rb
+					sameClearedProc = true
+				}
+			}
 		}
-		// If a live hook already reported a conversation for THIS exact agent process PID
-		// (e.g. user ran /new or /resume inside the same CLI process), prefer the hook over the
-		// immutable startup cmdline flag.
-		sameProcHook := savedValid && b.Source == "hook" && b.AgentPID != 0 && ap.PID != 0 && b.AgentPID == ap.PID
+
+		// Detect agent CLI exiting back to a plain shell.
+		if savedValid && ap.PID == 0 {
+			if b.AgentPID != 0 {
+				m.deleteBindingIfStale(info.PID, false, b.ConversationID, b.AgentPID, b.UpdatedAt)
+				savedValid = false
+			} else if b.Source != "manual" || time.Since(b.UpdatedAt) > 30*time.Second {
+				m.deleteBindingIfStale(info.PID, false, b.ConversationID, 0, b.UpdatedAt)
+				savedValid = false
+			}
+		}
+		if sameClearedProc && ap.PID == 0 {
+			if b.AgentPID == 0 && b.Source == "new" && time.Since(b.ClearedAt) < 15*time.Second {
+				// Launch grace while /api/agy/new CLI is still initializing in pwsh.
+			} else if b.AgentPID == 0 && b.Source == "clear" && b.PrevConvID != "" && time.Since(b.ClearedAt) < 15*time.Second {
+				// Brief grace right after /clear when AgentPID wasn't populated yet.
+			} else {
+				// Cleared/restarted CLI has exited back to plain shell (or launch timed out).
+				m.deleteBindingIfStale(info.PID, true, "", b.AgentPID, b.ClearedAt)
+				sameClearedProc = false
+			}
+		}
+
+		// If a live hook, manual bind, or post-/clear auto-match already reported a conversation for
+		// THIS exact agent process PID, prefer it over the immutable startup cmdline flag.
+		sameProcLiveBind := savedValid && b.AgentPID != 0 && ap.PID != 0 && b.AgentPID == ap.PID &&
+			(b.Source == "hook" || b.Source == "manual" || b.Source == "auto")
 
 		if sameClearedProc {
+			// Emit "clear" on the wire so installed mobile clients treat new/restart/clear uniformly as blank.
 			tab.BindSource = "clear"
-			if tab.Provider == "" && b.PrevConvID != "" {
-				tab.Provider, _ = splitConvID(b.PrevConvID)
-				tab.HasAgy = true
+			if ap.PID != 0 && b.AgentPID == 0 {
+				m.backfillClearedAgent(info.PID, b.ClearedAt, ap.PID, ap.Provider)
+				b.AgentPID = ap.PID
+				if ap.Provider != "" {
+					b.Provider = ap.Provider
+				}
+			}
+			if tab.Provider == "" {
+				if b.Provider != "" {
+					tab.Provider = b.Provider
+					tab.HasAgy = true
+				} else if b.PrevConvID != "" {
+					tab.Provider, _ = splitConvID(b.PrevConvID)
+					tab.HasAgy = true
+				}
 			}
 			clearedTabs = append(clearedTabs, clearedPending{
-				tabIdx:   len(tabs),
-				binding:  b,
-				agentPID: ap.PID,
+				tabIdx:           len(tabs),
+				binding:          b,
+				agentPID:         ap.PID,
+				sessionStartedAt: info.StartedAt,
 			})
-		} else if cmdCID != "" && !sameProcHook {
+		} else if cmdCID != "" && !sameProcLiveBind {
 			tab.ConversationID = cmdCID
 			if hasSaved && b.ConversationID == cmdCID && b.Source != "" {
 				tab.BindSource = b.Source
@@ -1519,25 +2110,30 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 				}
 			}
 			usedConvs[cmdCID] = true
-			if !hasSaved || b.ConversationID != cmdCID || (ap.PID != 0 && b.AgentPID != ap.PID) {
+			if !hasSaved || b.ConversationID != cmdCID || (ap.PID != 0 && b.AgentPID != ap.PID) || b.SessionStartedAt.IsZero() {
 				src := "cmdline"
 				if hasSaved && b.ConversationID == cmdCID && b.Source != "" {
 					src = b.Source
 				}
-				m.setBinding(agyBinding{
-					WTPID:          info.PID,
-					AgentPID:       ap.PID,
-					ConversationID: cmdCID,
-					Source:         src,
-					UpdatedAt:      time.Now(),
+				m.bindCmdlineIfAllowed(info.PID, hasSaved, b.UpdatedAt, b.ClearedAt, agyBinding{
+					WTPID:            info.PID,
+					AgentPID:         ap.PID,
+					SessionStartedAt: info.StartedAt,
+					Provider:         ap.Provider,
+					ConversationID:   cmdCID,
+					Source:           src,
+					UpdatedAt:        time.Now(),
 				})
 			}
 		} else if savedValid {
 			bProv, _ := splitConvID(b.ConversationID)
-			if ap.Provider == "" || bProv == ap.Provider {
+			if ap.Provider != "" && bProv != ap.Provider {
+				// Tab is now running a different provider CLI; discard old provider's binding.
+				m.deleteBindingIfStale(info.PID, false, b.ConversationID, b.AgentPID, b.UpdatedAt)
+			} else {
 				tab.ConversationID = b.ConversationID
 				tab.BindSource = b.Source
-				if tab.Provider == "" {
+				if tab.Provider == "" && (ap.PID != 0 || (b.Source == "manual" && time.Since(b.UpdatedAt) <= 30*time.Second)) {
 					tab.Provider = bProv
 					tab.HasAgy = true
 				}
@@ -1550,21 +2146,33 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 					}
 				}
 				usedConvs[b.ConversationID] = true
+				if (ap.PID != 0 && b.AgentPID == 0) || b.SessionStartedAt.IsZero() || b.Provider == "" {
+					m.backfillBindingMeta(info.PID, b.ConversationID, b.UpdatedAt, ap.PID, info.StartedAt, bProv)
+				}
 			}
 		}
 		tabs = append(tabs, tab)
+		tabStartByIdx = append(tabStartByIdx, info.StartedAt)
+		tabAgentStartByIdx = append(tabAgentStartByIdx, agentStart)
 	}
 
-	// Pass 2: for tabs in cleared state, bind only a genuinely newer unclaimed transcript
+	// Pass 2: for tabs in cleared/new/restart state, bind only a genuinely newer unclaimed transcript
 	// (ModTime > ClearedAt) via atomic bindIfStillCleared so newer hooks/clears are never overwritten.
 	for _, ct := range clearedTabs {
 		b := ct.binding
 		tab := &tabs[ct.tabIdx]
-		if ct.agentPID == 0 && b.PrevConvID == "" {
+		if b.Source == "new" && ct.agentPID == 0 {
+			// Do not auto-claim another host session before the newly launched CLI process even starts.
+			continue
+		}
+		if ct.agentPID == 0 && b.PrevConvID == "" && b.Provider == "" {
 			// Pure shell tab without an active agent or previous conversation stays unbound.
 			continue
 		}
 		wantProv := tab.Provider
+		if wantProv == "" {
+			wantProv = b.Provider
+		}
 		if wantProv == "" {
 			wantProv = providerAgy
 		}
@@ -1581,12 +2189,14 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 			}
 			if mt, ok := convModByID[c.ConversationID]; ok && mt.After(b.ClearedAt) {
 				if m.bindIfStillCleared(tab.WTPID, b.ClearedAt, agyBinding{
-					WTPID:          tab.WTPID,
-					AgyPID:         b.AgyPID,
-					AgentPID:       ct.agentPID,
-					ConversationID: c.ConversationID,
-					Source:         "auto",
-					UpdatedAt:      time.Now(),
+					WTPID:            tab.WTPID,
+					AgyPID:           b.AgyPID,
+					AgentPID:         ct.agentPID,
+					SessionStartedAt: ct.sessionStartedAt,
+					Provider:         wantProv,
+					ConversationID:   c.ConversationID,
+					Source:           "auto",
+					UpdatedAt:        time.Now(),
 				}) {
 					tab.ConversationID = c.ConversationID
 					tab.BindSource = "auto"
@@ -1597,7 +2207,11 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 		}
 	}
 
-	// Auto-match any remaining unbound agent tabs to the most recently active unbound conversation of the SAME provider.
+	// Pass 3: strictly time-bounded auto-match for remaining unbound agent tabs.
+	// Only match an unclaimed conversation whose transcript was actually modified AFTER both the
+	// terminal tab and the active agent CLI process started (with 5s clock-skew tolerance),
+	// preferring exact Cwd matches. Never graft older historical chats onto a brand-new blank CLI.
+	nowAuto := time.Now()
 	for i := range tabs {
 		if !tabs[i].HasAgy || tabs[i].ConversationID != "" || tabs[i].BindSource == "clear" {
 			continue
@@ -1606,16 +2220,53 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 		if wantProv == "" {
 			wantProv = providerAgy
 		}
+		minModTime := nowAuto.Add(-2 * time.Minute)
+		if !tabStartByIdx[i].IsZero() {
+			minModTime = tabStartByIdx[i].Add(-5 * time.Second)
+		}
+		if !tabAgentStartByIdx[i].IsZero() {
+			if cand := tabAgentStartByIdx[i].Add(-5 * time.Second); cand.After(minModTime) {
+				minModTime = cand
+			}
+		}
+		chosenID := ""
+		fallbackID := ""
 		for _, c := range convs {
 			cProv := c.Provider
 			if cProv == "" {
 				cProv = providerAgy
 			}
-			if cProv == wantProv && !usedConvs[c.ConversationID] && !isSubagentTranscript(c.ConversationID) {
-				tabs[i].ConversationID = c.ConversationID
-				tabs[i].BindSource = "auto"
-				usedConvs[c.ConversationID] = true
+			if cProv != wantProv || usedConvs[c.ConversationID] || isSubagentTranscript(c.ConversationID) {
+				continue
+			}
+			mt, ok := convModByID[c.ConversationID]
+			if !ok || !mt.After(minModTime) {
+				continue
+			}
+			if sameCleanDir(tabs[i].Cwd, lookupSessionCwd(c.ConversationID)) {
+				chosenID = c.ConversationID
 				break
+			}
+			if fallbackID == "" {
+				fallbackID = c.ConversationID
+			}
+		}
+		if chosenID == "" {
+			chosenID = fallbackID
+		}
+		if chosenID != "" {
+			if m.bindIfUnbound(tabs[i].WTPID, agyBinding{
+				WTPID:            tabs[i].WTPID,
+				AgentPID:         tabs[i].AgyPID,
+				SessionStartedAt: tabStartByIdx[i],
+				Provider:         wantProv,
+				ConversationID:   chosenID,
+				Source:           "auto",
+				UpdatedAt:        nowAuto,
+			}) {
+				tabs[i].ConversationID = chosenID
+				tabs[i].BindSource = "auto"
+				usedConvs[chosenID] = true
 			}
 		}
 	}
@@ -2615,6 +3266,7 @@ func registerAgyChatRoutes(
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		mgr.markTabFresh(info.PID, info.StartedAt, inferLaunchProvider(launchCmd))
 		// Wait briefly for pwsh prompt to initialize before launching CLI.
 		time.Sleep(1100 * time.Millisecond)
 		_ = sendToWTBroker(info.PID, []byte(launchCmd+"\r"))
@@ -2673,11 +3325,14 @@ func registerAgyChatRoutes(
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		prov, _ := splitConvID(req.ConversationID)
 		mgr.setBinding(agyBinding{
-			WTPID:          info.PID,
-			ConversationID: req.ConversationID,
-			Source:         "manual",
-			UpdatedAt:      time.Now(),
+			WTPID:            info.PID,
+			SessionStartedAt: info.StartedAt,
+			Provider:         prov,
+			ConversationID:   req.ConversationID,
+			Source:           "manual",
+			UpdatedAt:        time.Now(),
 		})
 		time.Sleep(1100 * time.Millisecond)
 		_ = sendToWTBroker(info.PID, []byte(launchCmd+"\r"))

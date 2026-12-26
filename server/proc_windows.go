@@ -5,6 +5,7 @@ package main
 import (
 	"fmt"
 	"strings"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -86,6 +87,26 @@ func snapshotProcesses() map[uint32]procEntry {
 func queryProcessCwd(pid uint32) string {
 	// Windows relies on OSC 9;9 dynamic CWD tracking.
 	return ""
+}
+
+func queryProcessStartTime(pid uint32) time.Time {
+	if pid == 0 {
+		return time.Time{}
+	}
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return time.Time{}
+	}
+	defer windows.CloseHandle(h)
+	var creation, exit, kernel, user windows.Filetime
+	if err := windows.GetProcessTimes(h, &creation, &exit, &kernel, &user); err != nil {
+		return time.Time{}
+	}
+	ns := creation.Nanoseconds()
+	if ns <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
 }
 
 func isProcessAlive(pid uint32) bool {

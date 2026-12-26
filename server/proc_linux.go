@@ -95,6 +95,17 @@ func queryProcessCwd(pid uint32) string {
 	return strings.TrimSpace(strings.TrimSuffix(target, " (deleted)"))
 }
 
+func queryProcessStartTime(pid uint32) time.Time {
+	if pid == 0 || pid > math.MaxInt32 {
+		return time.Time{}
+	}
+	fi, err := os.Stat(fmt.Sprintf("/proc/%d", pid))
+	if err != nil {
+		return time.Time{}
+	}
+	return fi.ModTime()
+}
+
 func isProcessAlive(pid uint32) bool {
 	if pid == 0 || pid > math.MaxInt32 {
 		return false

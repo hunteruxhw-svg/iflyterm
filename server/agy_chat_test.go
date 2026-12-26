@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -365,6 +366,238 @@ func TestBindIfStillClearedAtomicity(t *testing.T) {
 	mgr.mu.RUnlock()
 	if got.ConversationID != convHook || got.Source != "hook" {
 		t.Fatalf("expected hook binding preserved, got %+v", got)
+	}
+}
+
+func TestFreshNewTabDoesNotGraftOldConversation(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", tmp)
+	t.Setenv("CLAUDE_PROJECTS_DIR", filepath.Join(tmp, "claude"))
+	t.Setenv("CODEX_SESSIONS_DIR", filepath.Join(tmp, "codex"))
+	t.Setenv("PI_SESSIONS_DIR", filepath.Join(tmp, "pi"))
+	t.Setenv("LOCALAPPDATA", tmp)
+	t.Setenv("XDG_STATE_HOME", tmp)
+	t.Cleanup(invalidateDiscoverCache)
+
+	// Create an old historical conversation transcript modified 2 hours ago.
+	oldConv := "55555555-5555-4555-8555-555555555555"
+	oldDir := filepath.Join(tmp, "brain", oldConv, ".system_generated", "logs")
+	if err := os.MkdirAll(oldDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	oldPath := filepath.Join(oldDir, "transcript.jsonl")
+	oldLine := `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-26T00:00:00Z","content":"<USER_REQUEST>\nold chat\n</USER_REQUEST>"}` + "\n"
+	if err := os.WriteFile(oldPath, []byte(oldLine), 0644); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(oldPath, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := newAgyManager()
+	tabStart := time.Now()
+	mgr.markTabFresh(49052, tabStart, providerAgy)
+
+	// Backdate ClearedAt slightly past the 600ms debounce so tryBindFreshAfterClear actually scans disk.
+	mgr.mu.Lock()
+	b := mgr.bindingsByWT[49052]
+	b.ClearedAt = tabStart.Add(-2 * time.Second)
+	mgr.bindingsByWT[49052] = b
+	mgr.mu.Unlock()
+
+	if cid, ok := mgr.tryBindFreshAfterClear(49052, b); ok || cid != "" {
+		t.Fatalf("fresh new tab must NOT bind 2-hour-old historical chat, got (%q, %v)", cid, ok)
+	}
+
+	// Now simulate the user sending their first message: a brand-new transcript appears with ModTime > ClearedAt.
+	newConv := "66666666-6666-4666-8666-666666666666"
+	newDir := filepath.Join(tmp, "brain", newConv, ".system_generated", "logs")
+	if err := os.MkdirAll(newDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	newPath := filepath.Join(newDir, "transcript.jsonl")
+	newLine := `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-27T07:05:00Z","content":"<USER_REQUEST>\nbrand new chat\n</USER_REQUEST>"}` + "\n"
+	if err := os.WriteFile(newPath, []byte(newLine), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// Reset scan throttle for deterministic test.
+	mgr.mu.Lock()
+	delete(mgr.lastFreshScanAt, 49052)
+	mgr.mu.Unlock()
+
+	cid, ok := mgr.tryBindFreshAfterClear(49052, b)
+	if !ok || cid != newConv {
+		t.Fatalf("fresh new tab should bind newly created transcript %q, got (%q, %v)", newConv, cid, ok)
+	}
+}
+
+func TestSessionStartAndAgentRestartInvalidation(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("LOCALAPPDATA", tmp)
+	t.Setenv("XDG_STATE_HOME", tmp)
+
+	t1 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 12, 27, 7, 0, 0, 0, time.UTC)
+	if !sameSessionStart(t1, t1.Add(500*time.Millisecond)) {
+		t.Fatalf("timestamps within 2s should match")
+	}
+	if sameSessionStart(t1, t2) {
+		t.Fatalf("reused PID with different start time must not match")
+	}
+	if got := inferLaunchProvider("agxy --dangerously-skip-permissions"); got != providerAgy {
+		t.Fatalf("inferLaunchProvider(agxy) = %q, want %q", got, providerAgy)
+	}
+	if got := inferLaunchProvider("claude --model sonnet"); got != providerClaude {
+		t.Fatalf("inferLaunchProvider(claude) = %q, want %q", got, providerClaude)
+	}
+	if got := inferLaunchProvider("pwsh.exe"); got != "" {
+		t.Fatalf("inferLaunchProvider(pwsh) = %q, want empty", got)
+	}
+
+	mgr := newAgyManager()
+	oldConv := "77777777-7777-4777-8777-777777777777"
+	mgr.setBinding(agyBinding{
+		WTPID:            49052,
+		AgentPID:         10001,
+		SessionStartedAt: t2,
+		ConversationID:   oldConv,
+		Source:           "hook",
+		UpdatedAt:        time.Now(),
+	})
+
+	// Restarting agent CLI inside the same tab must clear old conversation and record PrevConvID.
+	agentStart := time.Now().Add(-2 * time.Second)
+	rb1 := mgr.resetTabForNewAgent(49052, t2, 10001, 10002, agentStart, providerAgy, oldConv)
+	if !rb1.Cleared || rb1.ConversationID != "" || rb1.PrevConvID != oldConv || rb1.AgentPID != 10002 {
+		t.Fatalf("unexpected restart binding: %+v", rb1)
+	}
+	if !rb1.ClearedAt.Equal(agentStart) {
+		t.Fatalf("expected ClearedAt to use newAgentStartedAt %v, got %v", agentStart, rb1.ClearedAt)
+	}
+	// Calling resetTabForNewAgent again for the same new AgentPID must be idempotent (preserve ClearedAt).
+	time.Sleep(10 * time.Millisecond)
+	rb2 := mgr.resetTabForNewAgent(49052, t2, 10001, 10002, time.Now(), providerAgy, oldConv)
+	if !rb2.ClearedAt.Equal(rb1.ClearedAt) {
+		t.Fatalf("expected idempotent ClearedAt, got %v vs %v", rb2.ClearedAt, rb1.ClearedAt)
+	}
+	// If expectedOldAgentPID does not match current binding (e.g. concurrent manual bind/hook), refuse to clobber.
+	manualConv := "88888888-8888-4888-8888-888888888888"
+	mgr.setBinding(agyBinding{
+		WTPID:            49052,
+		AgentPID:         0,
+		SessionStartedAt: t2,
+		ConversationID:   manualConv,
+		Source:           "manual",
+		UpdatedAt:        time.Now(),
+	})
+	rb3 := mgr.resetTabForNewAgent(49052, t2, 10001, 10003, time.Now(), providerAgy, oldConv)
+	if rb3.Cleared || rb3.ConversationID != manualConv {
+		t.Fatalf("resetTabForNewAgent clobbered concurrent manual binding: %+v", rb3)
+	}
+}
+
+func TestCASBindingGuardsAndPersistence(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("LOCALAPPDATA", tmp)
+	t.Setenv("XDG_STATE_HOME", tmp)
+
+	convA := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	convB := "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+	convC := "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+	tStart := time.Date(2026, 12, 27, 8, 0, 0, 0, time.UTC)
+
+	// 1. Legacy agy-bindings.json (without session_started_at/provider) loads cleanly,
+	//    and saving omits runtime-only cleared_at field.
+	mgr0 := newAgyManager()
+	legacyJSON := `[{"wt_pid":2001,"agent_pid":3001,"conversation_id":"` + convA + `","source":"hook","updated_at":"2026-12-27T08:00:00Z"}]`
+	if err := os.WriteFile(mgr0.bindingsFile(), []byte(legacyJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mgr := newAgyManager()
+	mgr.mu.RLock()
+	loaded, ok := mgr.bindingsByWT[2001]
+	mgr.mu.RUnlock()
+	if !ok || loaded.ConversationID != convA || loaded.AgentPID != 3001 {
+		t.Fatalf("failed to load legacy binding: ok=%v got=%+v", ok, loaded)
+	}
+
+	// 2. backfillBindingMeta updates missing metadata only when UpdatedAt matches, and never clobbers /clear.
+	if !mgr.backfillBindingMeta(2001, convA, loaded.UpdatedAt, 3001, tStart, providerAgy) {
+		t.Fatalf("expected backfillBindingMeta to succeed on unchanged binding")
+	}
+	rawSaved, err := os.ReadFile(mgr.bindingsFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawSaved), "cleared_at") {
+		t.Fatalf("persisted agy-bindings.json should omit cleared_at, got: %s", string(rawSaved))
+	}
+	mgr.markTabCleared(2001)
+	if mgr.backfillBindingMeta(2001, convA, loaded.UpdatedAt, 3001, tStart, providerAgy) {
+		t.Fatalf("backfillBindingMeta must not overwrite cleared tab")
+	}
+
+	// 3. deleteBindingIfStale rejects mismatched ClearedAt / UpdatedAt stamps.
+	mgr.mu.RLock()
+	clearedB := mgr.bindingsByWT[2001]
+	mgr.mu.RUnlock()
+	if mgr.deleteBindingIfStale(2001, true, "", clearedB.AgentPID, clearedB.ClearedAt.Add(-time.Second)) {
+		t.Fatalf("deleteBindingIfStale must reject stale ClearedAt")
+	}
+	if !mgr.deleteBindingIfStale(2001, true, "", clearedB.AgentPID, clearedB.ClearedAt) {
+		t.Fatalf("deleteBindingIfStale should delete matching cleared binding")
+	}
+
+	// 4. bindIfUnbound binds an unbound tab once and rejects duplicate conversation or already-bound tab.
+	if !mgr.bindIfUnbound(2002, agyBinding{AgentPID: 3002, SessionStartedAt: tStart, ConversationID: convB, Source: "auto"}) {
+		t.Fatalf("bindIfUnbound should succeed on empty tab")
+	}
+	if mgr.bindIfUnbound(2002, agyBinding{AgentPID: 3002, SessionStartedAt: tStart, ConversationID: convC, Source: "auto"}) {
+		t.Fatalf("bindIfUnbound must not overwrite already-bound tab")
+	}
+	if mgr.bindIfUnbound(2003, agyBinding{AgentPID: 3003, SessionStartedAt: tStart, ConversationID: convB, Source: "auto"}) {
+		t.Fatalf("bindIfUnbound must not steal convB from tab 2002")
+	}
+
+	// 5. bindCmdlineIfAllowed must NOT overwrite a same-AgentPID live auto/hook switch or /clear.
+	mgr.mu.RLock()
+	b2002 := mgr.bindingsByWT[2002]
+	mgr.mu.RUnlock()
+	if mgr.bindCmdlineIfAllowed(2002, true, b2002.UpdatedAt, time.Time{}, agyBinding{
+		AgentPID:         3002,
+		SessionStartedAt: tStart,
+		ConversationID:   convA,
+		Source:           "cmdline",
+	}) {
+		t.Fatalf("bindCmdlineIfAllowed must not clobber same-AgentPID auto binding with immutable startup cmdCID")
+	}
+	mgr.markTabCleared(2002)
+	if mgr.bindCmdlineIfAllowed(2002, true, b2002.UpdatedAt, time.Time{}, agyBinding{
+		AgentPID:         3002,
+		SessionStartedAt: tStart,
+		ConversationID:   convA,
+		Source:           "cmdline",
+	}) {
+		t.Fatalf("bindCmdlineIfAllowed must not clobber concurrent /clear")
+	}
+
+	// 6. backfillClearedAgent updates Provider to observed running child process provider.
+	mgr.markTabFresh(2004, tStart, providerAgy)
+	mgr.mu.RLock()
+	fresh2004 := mgr.bindingsByWT[2004]
+	mgr.mu.RUnlock()
+	mgr.backfillClearedAgent(2004, fresh2004.ClearedAt, 3004, providerClaude)
+	mgr.mu.RLock()
+	after2004 := mgr.bindingsByWT[2004]
+	mgr.mu.RUnlock()
+	if after2004.AgentPID != 3004 || after2004.Provider != providerClaude {
+		t.Fatalf("backfillClearedAgent did not update AgentPID/Provider: %+v", after2004)
+	}
+
+	// 7. queryProcessStartTime returns a valid non-zero timestamp for the current process.
+	if st := queryProcessStartTime(uint32(os.Getpid())); st.IsZero() || st.After(time.Now().Add(5*time.Second)) {
+		t.Fatalf("queryProcessStartTime(self) returned invalid time: %v", st)
 	}
 }
 

@@ -26,6 +26,12 @@ var (
 		cwd string
 		at  time.Time
 	})
+
+	darwinStartMu    sync.Mutex
+	darwinStartCache = make(map[uint32]struct {
+		started time.Time
+		at      time.Time
+	})
 )
 
 func parseDarwinPSLine(line string) (pid, ppid uint32, state, comm string, ok bool) {
@@ -152,6 +158,45 @@ func queryProcessCwd(pid uint32) string {
 	}{cwd: cwd, at: time.Now()}
 	darwinCwdMu.Unlock()
 	return cwd
+}
+
+func queryProcessStartTime(pid uint32) time.Time {
+	if pid == 0 || pid > math.MaxInt32 {
+		return time.Time{}
+	}
+	darwinStartMu.Lock()
+	if c, ok := darwinStartCache[pid]; ok && time.Since(c.at) < 10*time.Second {
+		darwinStartMu.Unlock()
+		return c.started
+	}
+	darwinStartMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ps", "-o", "lstart=", "-p", strconv.FormatUint(uint64(pid), 10))
+	cmd.Env = append(cmd.Environ(), "LC_ALL=C")
+	out, err := cmd.Output()
+	var started time.Time
+	if err == nil {
+		raw := strings.Join(strings.Fields(strings.TrimSpace(string(out))), " ")
+		if t, perr := time.ParseInLocation("Mon Jan 2 15:04:05 2006", raw, time.Local); perr == nil {
+			started = t
+		}
+	}
+
+	darwinStartMu.Lock()
+	if len(darwinStartCache) > 256 {
+		darwinStartCache = make(map[uint32]struct {
+			started time.Time
+			at      time.Time
+		})
+	}
+	darwinStartCache[pid] = struct {
+		started time.Time
+		at      time.Time
+	}{started: started, at: time.Now()}
+	darwinStartMu.Unlock()
+	return started
 }
 
 func isProcessAlive(pid uint32) bool {
