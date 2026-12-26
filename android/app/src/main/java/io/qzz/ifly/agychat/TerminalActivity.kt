@@ -46,7 +46,10 @@ class TerminalActivity : AppCompatActivity() {
     private var lastNavBottom = 0
     private var lastImeBottom = 0
     private var lastAppliedBottom = 0
+    private var imeAnimationRunning = false
+    private var webViewDestroyed = false
     private var globalLayoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
+    private val imeSettledRunnable = Runnable { notifyWebImeSettled() }
 
     private val hostSwitchListener = object : HostSwitchListener {
         override fun onHostSwitched(newHostId: String, newEpoch: Long) {
@@ -115,6 +118,9 @@ class TerminalActivity : AppCompatActivity() {
         globalLayoutListener?.let {
             binding.rootTerminal.viewTreeObserver.removeOnGlobalLayoutListener(it)
         }
+        ViewCompat.setOnApplyWindowInsetsListener(binding.rootTerminal, null)
+        ViewCompat.setWindowInsetsAnimationCallback(binding.rootTerminal, null)
+        binding.webViewTerminal.removeCallbacks(imeSettledRunnable)
         try {
             binding.webViewTerminal.evaluateJavascript(
                 "window.wtMirrorRelease && window.wtMirrorRelease();",
@@ -122,6 +128,7 @@ class TerminalActivity : AppCompatActivity() {
             )
         } catch (_: Throwable) {
         }
+        webViewDestroyed = true
         binding.webViewTerminal.stopLoading()
         binding.webViewTerminal.removeAllViews()
         binding.webViewTerminal.destroy()
@@ -306,6 +313,7 @@ class TerminalActivity : AppCompatActivity() {
             )
             val navBars = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
             val imeBars = insets.getInsets(WindowInsetsCompat.Type.ime())
+            val imeChanged = imeBars.bottom != lastImeBottom
             lastNavBottom = navBars.bottom
             lastImeBottom = imeBars.bottom
 
@@ -315,23 +323,52 @@ class TerminalActivity : AppCompatActivity() {
                 binding.appBarTerminal.paddingRight,
                 binding.appBarTerminal.paddingBottom
             )
-            applyBottomPadding(maxOf(navBars.bottom, imeBars.bottom))
+            val targetBottom = maxOf(navBars.bottom, imeBars.bottom)
+            // When an IME animation is in flight, defer resizing the WebView until onEnd so
+            // xterm.js and ConPTY receive a single clean resize instead of duplicate redraws.
+            if (!imeAnimationRunning) {
+                if (imeChanged && targetBottom != lastAppliedBottom) {
+                    notifyWebImePrepare()
+                }
+                applyBottomPadding(targetBottom)
+                if (imeChanged) {
+                    scheduleWebImeSettled()
+                }
+            }
             WindowInsetsCompat.CONSUMED
         }
 
+        // Do NOT resize the WebView on every IME animation frame (onProgress); doing so floods
+        // xterm.js and Windows ConPTY with rapid resize/redraw cycles that jump scrollback to top.
+        // Instead lock followBottom in onPrepare and apply the final inset once in onEnd.
         ViewCompat.setWindowInsetsAnimationCallback(
             binding.rootTerminal,
             object : WindowInsetsAnimationCompat.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                override fun onPrepare(animation: WindowInsetsAnimationCompat) {
+                    if ((animation.typeMask and WindowInsetsCompat.Type.ime()) != 0) {
+                        imeAnimationRunning = true
+                        notifyWebImePrepare()
+                    }
+                }
+
                 override fun onProgress(
                     insets: WindowInsetsCompat,
                     runningAnimations: MutableList<WindowInsetsAnimationCompat>
                 ): WindowInsetsCompat {
-                    val navBottom = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
-                    val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
-                    lastNavBottom = navBottom
-                    lastImeBottom = imeBottom
-                    applyBottomPadding(maxOf(navBottom, imeBottom))
                     return insets
+                }
+
+                override fun onEnd(animation: WindowInsetsAnimationCompat) {
+                    if ((animation.typeMask and WindowInsetsCompat.Type.ime()) != 0) {
+                        imeAnimationRunning = false
+                        val rootInsets = ViewCompat.getRootWindowInsets(binding.rootTerminal)
+                        if (rootInsets != null) {
+                            lastNavBottom = rootInsets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
+                            lastImeBottom = rootInsets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+                        }
+                        applyBottomPadding(maxOf(lastNavBottom, lastImeBottom))
+                        scheduleWebImeSettled()
+                    }
                 }
             }
         )
@@ -343,11 +380,41 @@ class TerminalActivity : AppCompatActivity() {
                 val screenH = binding.rootTerminal.rootView.height
                 val kbH = screenH - r.bottom
                 val effective = if (kbH > screenH * 0.15f) maxOf(kbH, lastNavBottom) else maxOf(lastNavBottom, lastImeBottom)
-                applyBottomPadding(effective)
+                if (effective != lastAppliedBottom) {
+                    notifyWebImePrepare()
+                    applyBottomPadding(effective)
+                    scheduleWebImeSettled()
+                }
             }
             binding.rootTerminal.viewTreeObserver.addOnGlobalLayoutListener(globalLayoutListener)
         }
         ViewCompat.requestApplyInsets(binding.rootTerminal)
+    }
+
+    private fun scheduleWebImeSettled() {
+        if (!::binding.isInitialized || webViewDestroyed || isFinishing || isDestroyed) return
+        binding.webViewTerminal.removeCallbacks(imeSettledRunnable)
+        binding.webViewTerminal.post(imeSettledRunnable)
+    }
+
+    private fun notifyWebImePrepare() {
+        if (!::binding.isInitialized || webViewDestroyed || isFinishing || isDestroyed) return
+        runCatching {
+            binding.webViewTerminal.evaluateJavascript(
+                "window.wtMirrorPrepareIme && window.wtMirrorPrepareIme();",
+                null
+            )
+        }
+    }
+
+    private fun notifyWebImeSettled() {
+        if (!::binding.isInitialized || webViewDestroyed || isFinishing || isDestroyed) return
+        runCatching {
+            binding.webViewTerminal.evaluateJavascript(
+                "window.wtMirrorOnImeSettled && window.wtMirrorOnImeSettled();",
+                null
+            )
+        }
     }
 
     private fun applyBottomPadding(bottomPx: Int) {
