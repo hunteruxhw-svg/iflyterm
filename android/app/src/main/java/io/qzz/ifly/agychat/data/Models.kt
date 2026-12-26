@@ -30,7 +30,9 @@ data class AgyConversationSummary(
 
 data class ConversationsPayload(
     val tabs: List<AgyTabSummary>,
-    val conversations: List<AgyConversationSummary>
+    val conversations: List<AgyConversationSummary>,
+    val hostOs: String = "",
+    val hostName: String = ""
 )
 
 data class AgyChatTool(
@@ -170,7 +172,12 @@ object AgyJsonParser {
                 )
             )
         }
-        return ConversationsPayload(tabs, convs)
+        return ConversationsPayload(
+            tabs = tabs,
+            conversations = convs,
+            hostOs = root.optString("host_os", ""),
+            hostName = root.optString("host_name", "")
+        )
     }
 
     fun parseChatSnapshot(raw: String): ChatSnapshot {

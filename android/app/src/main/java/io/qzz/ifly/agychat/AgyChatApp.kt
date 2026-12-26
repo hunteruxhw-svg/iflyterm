@@ -8,19 +8,28 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.system.Os
+import android.webkit.CookieManager
+import android.webkit.WebStorage
 import io.qzz.ifly.agychat.data.AgyApiClient
+import io.qzz.ifly.agychat.data.ChatSessionStore
 import io.qzz.ifly.agychat.data.DiagLogStore
 import io.qzz.ifly.agychat.data.DiagSyncAgent
 import io.qzz.ifly.agychat.data.DownloadTaskStore
+import io.qzz.ifly.agychat.data.DuplicateHostMatch
+import io.qzz.ifly.agychat.data.HostProfile
+import io.qzz.ifly.agychat.data.HostStore
+import io.qzz.ifly.agychat.data.SessionNotifier
 import io.qzz.ifly.agychat.tsnet.RelayPairResult
 import io.qzz.ifly.agychat.tsnet.TsnetBridge
 import io.qzz.ifly.agychat.tsnet.TsnetStatus
 import okhttp3.Interceptor
-import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.util.Locale
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 enum class ConnectionMode(val prefValue: String, val displayName: String) {
     RELAY("relay", "公网加密中转 (E2EE)"),
@@ -28,12 +37,20 @@ enum class ConnectionMode(val prefValue: String, val displayName: String) {
     DIRECT("direct", "直连模式");
 
     companion object {
-        fun fromPref(v: String?): ConnectionMode = when (v?.lowercase()) {
+        fun fromPref(v: String?): ConnectionMode = when (v?.lowercase(Locale.US)) {
             "relay" -> RELAY
             "direct" -> DIRECT
             else -> TSNET
         }
     }
+}
+
+data class HostTag(val hostId: String, val epoch: Long)
+
+class HostSwitchingException(message: String) : IOException(message)
+
+interface HostSwitchListener {
+    fun onHostSwitched(newHostId: String, newEpoch: Long)
 }
 
 class AgyChatApp : Application() {
@@ -43,23 +60,33 @@ class AgyChatApp : Application() {
     lateinit var api: AgyApiClient
         private set
 
-    // Serialized background worker for engine start/stop so JNI never blocks Android UI thread.
+    // Serialized background worker for engine start/stop/hot-swap so JNI never blocks Android UI thread.
     private val tunnelExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "tunnel-lifecycle").apply { isDaemon = true }
     }
 
-    // Separate worker for one-time pairing so pairing I/O never blocks engine stop/cancel.
+    // Separate worker for one-time pairing so pairing I/O never blocks host switching or tunnel stop.
     private val pairExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "relay-pair-worker").apply { isDaemon = true }
     }
 
-    data class ProxyAuth(val port: Int = 0, val token: String = "")
+    data class ProxyAuth(
+        val hostId: String = "",
+        val epoch: Long = 0L,
+        val port: Int = 0,
+        val token: String = ""
+    )
+
+    val activeHostEpoch = AtomicLong(1L)
 
     @Volatile
     private var proxyAuth: ProxyAuth = ProxyAuth()
 
-    val localProxyPort: Int
-        get() = proxyAuth.port
+    @Volatile
+    private var lastHostSwitchAtMs: Long = 0L
+
+    private val pairSeq = AtomicLong(0L)
+    private val hostSwitchListeners = CopyOnWriteArraySet<HostSwitchListener>()
 
     @Volatile
     var isPairingInProgress: Boolean = false
@@ -77,10 +104,23 @@ class AgyChatApp : Application() {
         }
     }
 
+    fun currentHostEpoch(): Long = activeHostEpoch.get()
+
+    fun currentHostTag(): HostTag = HostTag(getActiveHostId(), activeHostEpoch.get())
+
+    fun addHostSwitchListener(l: HostSwitchListener) {
+        hostSwitchListeners.add(l)
+    }
+
+    fun removeHostSwitchListener(l: HostSwitchListener) {
+        hostSwitchListeners.remove(l)
+    }
+
     /**
      * Shared OkHttp interceptor mounted on AgyApiClient (API + WS + download) AND DownloadTaskStore (HTTP 206).
      * 1. Enforces cleartext HTTP is ONLY allowed for loopback / RFC1918 LAN / Tailscale CGNAT (100.64.0.0/10).
-     * 2. Injects X-TailTerm-Local-Token strictly when usesLocalTunnel() && host == 127.0.0.1 && port == active proxy port.
+     * 2. Enforces HostTag(hostId, epoch) across ALL modes (RELAY, TSNET, DIRECT) to eliminate cross-host leaks.
+     * 3. Strictly validates atomic proxyAuth (NO fallback to native bridge) when usesLocalTunnel() is true.
      */
     val localProxyAuthInterceptor = Interceptor { chain ->
         val req = chain.request()
@@ -88,17 +128,27 @@ class AgyChatApp : Application() {
         if (url.scheme.equals("http", ignoreCase = true) && !isPrivateCleartextHost(url.host)) {
             throw IOException("安全策略禁止通过明文 HTTP 连接公网地址（${url.host}），请改用 HTTPS 或公网加密中转")
         }
-        val snap = proxyAuth
-        val activePort = if (snap.port > 0) snap.port else TsnetBridge.getStatus().proxyPort
-        val tok = snap.token.ifEmpty { if (activePort > 0 && TsnetBridge.loaded) TsnetBridge.getLocalProxyToken() else "" }
-        if (usesLocalTunnel() &&
-            activePort > 0 &&
-            tok.isNotEmpty() &&
-            url.host == "127.0.0.1" &&
-            url.port == activePort
-        ) {
+
+        val curEpoch = activeHostEpoch.get()
+        val curHostId = getActiveHostId()
+        val tag = req.tag(HostTag::class.java)
+        if (tag != null && (tag.epoch != curEpoch || tag.hostId != curHostId)) {
+            throw HostSwitchingException("主机已切换，已拦截旧主机请求")
+        }
+
+        if (usesLocalTunnel()) {
+            val snap = proxyAuth
+            if (snap.port <= 0 ||
+                snap.token.isEmpty() ||
+                snap.epoch != curEpoch ||
+                snap.hostId != curHostId ||
+                url.host != "127.0.0.1" ||
+                url.port != snap.port
+            ) {
+                throw HostSwitchingException("加密隧道正在切换中，请稍候重试")
+            }
             val authed = req.newBuilder()
-                .header(LOCAL_TOKEN_HEADER, tok)
+                .header(LOCAL_TOKEN_HEADER, snap.token)
                 .build()
             return@Interceptor chain.proceed(authed)
         }
@@ -112,30 +162,31 @@ class AgyChatApp : Application() {
         ThemeHelper.applySavedTheme(prefs)
         migrateLegacyDefaults()
         DiagLogStore.init(this)
+        HostStore.initAndMigrate(this, prefs)
         DownloadTaskStore.init(this)
         TsnetBridge.registerNetworkWatcher(this)
         registerForegroundWatcher()
 
         api = AgyApiClient(
             baseUrlProvider = { resolveBaseUrl() },
+            hostTagProvider = { currentHostTag() },
             localAuthInterceptor = localProxyAuthInterceptor
         )
 
-        val mode = getConnectionMode()
+        val active = HostStore.getActiveHost()
+        val epoch = activeHostEpoch.get()
+        SessionNotifier.onHostSwitched(active?.id.orEmpty(), epoch)
         DiagLogStore.log(
             "Config",
-            "mode=${mode.prefValue} relay=${getRelayUrl().ifBlank { "(empty)" }} node=${getRelayNodeId().ifBlank { "(empty)" }} target=${getTargetAddr().ifBlank { "(empty)" }} direct=${getDirectBaseUrl().ifBlank { "(empty)" }}"
+            "hosts=${HostStore.listHosts().size} active=${active?.name ?: "(none)"} mode=${getConnectionMode().prefValue}"
         )
 
-        when (mode) {
-            ConnectionMode.RELAY -> if (hasRelayConfigured()) startRelayAsync()
-            ConnectionMode.TSNET -> if (getTargetAddr().isNotBlank()) startEmbeddedTsnetAsync()
-            ConnectionMode.DIRECT -> Unit
+        if (active != null && active.hasServerConfigured()) {
+            startTunnelForHost(active, epoch, authKey = "")
         }
     }
 
     private fun migrateLegacyDefaults() {
-        // Seamless v0.2.10 -> v0.2.11 migration: map legacy KEY_USE_TSNET to KEY_CONN_MODE once.
         if (!prefs.contains(KEY_CONN_MODE)) {
             val legacyTsnet = prefs.getBoolean(KEY_USE_TSNET, true)
             prefs.edit()
@@ -144,35 +195,40 @@ class AgyChatApp : Application() {
         }
     }
 
-    fun getConnectionMode(): ConnectionMode =
-        ConnectionMode.fromPref(prefs.getString(KEY_CONN_MODE, ConnectionMode.TSNET.prefValue))
+    fun getActiveHost(): HostProfile? = HostStore.getActiveHost()
+    fun getActiveHostId(): String = HostStore.getActiveHostId()
+    fun getActiveHostName(): String = getActiveHost()?.name.orEmpty().ifBlank { "未配置主机" }
+    fun listHosts(): List<HostProfile> = HostStore.listHosts()
 
+    fun getConnectionMode(): ConnectionMode = getActiveHost()?.mode ?: ConnectionMode.RELAY
     fun isEmbeddedTsnetEnabled(): Boolean = getConnectionMode() == ConnectionMode.TSNET
-
     fun isRelayEnabled(): Boolean = getConnectionMode() == ConnectionMode.RELAY
+    fun usesLocalTunnel(): Boolean = getActiveHost()?.let { it.mode != ConnectionMode.DIRECT } ?: false
 
-    /** True when traffic goes through tsnet-bridge local loopback proxy (both RELAY and TSNET). */
-    fun usesLocalTunnel(): Boolean = getConnectionMode() != ConnectionMode.DIRECT
+    fun hasRelayConfigured(): Boolean = getActiveHost()?.hasRelayConfigured() ?: false
+    fun hasServerConfigured(): Boolean = getActiveHost()?.hasServerConfigured() ?: false
 
-    fun hasRelayConfigured(): Boolean =
-        getRelayUrl().isNotBlank() && getRelayNodeId().length == 32 && getRelayPcFp().length == 64
+    fun getTargetAddr(): String = getActiveHost()?.tsTargetAddr ?: DEFAULT_TARGET_ADDR
+    fun getTargetHost(): String = getActiveHost()?.tsTargetHost ?: DEFAULT_TARGET_HOST
+    fun getDirectBaseUrl(): String = getActiveHost()?.directUrl ?: DEFAULT_DIRECT_URL
+    fun getHostname(): String = getActiveHost()?.tsHostname?.ifBlank { DEFAULT_HOSTNAME } ?: DEFAULT_HOSTNAME
 
-    fun hasServerConfigured(): Boolean = when (getConnectionMode()) {
-        ConnectionMode.RELAY -> hasRelayConfigured()
-        ConnectionMode.TSNET -> getTargetAddr().isNotBlank()
-        ConnectionMode.DIRECT -> getDirectBaseUrl().isNotBlank()
+    fun getRelayUrl(): String = getActiveHost()?.relayUrl.orEmpty()
+    fun getRelayNodeId(): String = getActiveHost()?.relayNodeId.orEmpty()
+    fun getRelayPcFp(): String = getActiveHost()?.relayPcFp.orEmpty()
+    fun getRelayDeviceId(): String = getActiveHost()?.relayDeviceId.orEmpty()
+    fun getRelayPcName(): String = getActiveHost()?.name.orEmpty()
+
+    fun getLaunchCommand(): String = getActiveHost()?.launchCmd?.ifBlank { DEFAULT_LAUNCH_CMD } ?: DEFAULT_LAUNCH_CMD
+    fun getLaunchArgs(): String = getActiveHost()?.launchArgs.orEmpty()
+    fun getLaunchCwd(): String = getActiveHost()?.launchCwd.orEmpty()
+
+    fun saveLaunchDefaults(command: String, args: String, cwd: String) {
+        val activeId = getActiveHostId()
+        if (activeId.isNotBlank()) {
+            HostStore.updateLaunchDefaults(activeId, command, args, cwd)
+        }
     }
-
-    fun getTargetAddr(): String = prefs.getString(KEY_TARGET_ADDR, DEFAULT_TARGET_ADDR) ?: DEFAULT_TARGET_ADDR
-    fun getTargetHost(): String = prefs.getString(KEY_TARGET_HOST, DEFAULT_TARGET_HOST) ?: DEFAULT_TARGET_HOST
-    fun getDirectBaseUrl(): String = prefs.getString(KEY_DIRECT_URL, DEFAULT_DIRECT_URL) ?: DEFAULT_DIRECT_URL
-    fun getHostname(): String = prefs.getString(KEY_HOSTNAME, DEFAULT_HOSTNAME) ?: DEFAULT_HOSTNAME
-
-    fun getRelayUrl(): String = prefs.getString(KEY_RELAY_URL, "") ?: ""
-    fun getRelayNodeId(): String = prefs.getString(KEY_RELAY_NODE_ID, "") ?: ""
-    fun getRelayPcFp(): String = prefs.getString(KEY_RELAY_PC_FP, "") ?: ""
-    fun getRelayDeviceId(): String = prefs.getString(KEY_RELAY_DEVICE_ID, "") ?: ""
-    fun getRelayPcName(): String = prefs.getString(KEY_RELAY_PC_NAME, "") ?: ""
 
     private fun registerForegroundWatcher() {
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
@@ -198,6 +254,9 @@ class AgyChatApp : Application() {
         })
     }
 
+    /**
+     * Global E2EE mobile identity directory (device-identity.{key,crt} MUST stay at this exact path).
+     */
     fun getRelayStateDir(): File {
         val dir = File(noBackupFilesDir, "relay-state").apply { mkdirs() }
         runCatching { Os.chmod(dir.absolutePath, 0b111_000_000) } // 0700
@@ -220,54 +279,13 @@ class AgyChatApp : Application() {
         return target
     }
 
-    private fun relaySecretFile(): File = File(getRelayStateDir(), "relay-secret.json")
-
-    // SECURITY: relay_token is stored exclusively under noBackupFilesDir (never SharedPreferences),
-    // written atomically via 0600 temp file + rename to eliminate TOCTOU permission windows.
-    fun getRelayToken(): String {
-        return runCatching {
-            val f = relaySecretFile()
-            if (!f.exists()) return ""
-            JSONObject(f.readText(Charsets.UTF_8)).optString("relay_token", "")
-        }.getOrDefault("")
-    }
-
-    fun saveRelayToken(token: String) {
-        runCatching {
-            val dir = getRelayStateDir()
-            val dst = relaySecretFile()
-            val tmp = File(dir, "relay-secret.tmp.${System.nanoTime()}")
-            tmp.createNewFile()
-            runCatching { Os.chmod(tmp.absolutePath, 0b110_000_000) } // 0600 before writing secret
-            val obj = JSONObject().put("relay_token", token.trim())
-            tmp.writeText(obj.toString(), Charsets.UTF_8)
-            if (!tmp.renameTo(dst)) {
-                dst.writeText(obj.toString(), Charsets.UTF_8)
-                runCatching { Os.chmod(dst.absolutePath, 0b110_000_000) }
-                tmp.delete()
-            }
-        }
-    }
-
-    fun getLaunchCommand(): String = prefs.getString(KEY_LAUNCH_CMD, DEFAULT_LAUNCH_CMD) ?: DEFAULT_LAUNCH_CMD
-    fun getLaunchArgs(): String = prefs.getString(KEY_LAUNCH_ARGS, "") ?: ""
-    fun getLaunchCwd(): String = prefs.getString(KEY_LAUNCH_CWD, DEFAULT_LAUNCH_CWD) ?: DEFAULT_LAUNCH_CWD
-
-    fun saveLaunchDefaults(command: String, args: String, cwd: String) {
-        prefs.edit()
-            .putString(KEY_LAUNCH_CMD, command.trim().ifBlank { DEFAULT_LAUNCH_CMD })
-            .putString(KEY_LAUNCH_ARGS, args.trim())
-            .putString(KEY_LAUNCH_CWD, cwd.trim())
-            .apply()
-    }
+    fun getRelayToken(hostId: String = getActiveHostId()): String = HostStore.getRelayToken(hostId)
 
     data class ParsedPair(
         val mode: ConnectionMode,
-        // Legacy / Tailscale / Direct fields
         val targetAddr: String = "",
         val targetHost: String = "",
         val directUrl: String = "",
-        // Relay E2EE fields
         val relayUrl: String = "",
         val nodeId: String = "",
         val pcFp: String = "",
@@ -284,16 +302,6 @@ class AgyChatApp : Application() {
         return true
     }
 
-    private fun sanitizeDisplay(s: String, maxLen: Int = 64): String {
-        val sb = StringBuilder()
-        for (ch in s.trim()) {
-            if (ch.code < 0x20 || ch.code == 0x7F) continue
-            sb.append(ch)
-            if (sb.length >= maxLen) break
-        }
-        return sb.toString().trim()
-    }
-
     fun parsePairUri(raw: String): ParsedPair? {
         val text = raw.trim()
         if (text.isEmpty()) return null
@@ -303,16 +311,15 @@ class AgyChatApp : Application() {
             !uri.scheme.equals("agychat", ignoreCase = true)
         ) return null
 
-        val modeParam = uri.getQueryParameter("mode")?.trim()?.lowercase().orEmpty()
+        val modeParam = uri.getQueryParameter("mode")?.trim()?.lowercase(Locale.US).orEmpty()
         if (modeParam == "relay") {
             val relayUrl = uri.getQueryParameter("relay")?.trim().orEmpty()
-            val nodeId = uri.getQueryParameter("node")?.trim()?.lowercase().orEmpty()
-            val pcFp = uri.getQueryParameter("fp")?.trim()?.lowercase().orEmpty()
-            val code = uri.getQueryParameter("code")?.trim()?.lowercase().orEmpty()
+            val nodeId = uri.getQueryParameter("node")?.trim()?.lowercase(Locale.US).orEmpty()
+            val pcFp = uri.getQueryParameter("fp")?.trim()?.lowercase(Locale.US).orEmpty()
+            val code = uri.getQueryParameter("code")?.trim()?.lowercase(Locale.US).orEmpty()
             val rt = uri.getQueryParameter("rt")?.trim().orEmpty()
-            val name = sanitizeDisplay(uri.getQueryParameter("name").orEmpty(), 64)
+            val name = HostStore.sanitizeName(uri.getQueryParameter("name").orEmpty(), 64)
 
-            // Strictly enforce wss:// and valid cryptographic field lengths.
             if (!relayUrl.startsWith("wss://", ignoreCase = true)) return null
             if (!isLowerHex(nodeId, 32) || !isLowerHex(pcFp, 64)) return null
             if (code.isNotEmpty() && !isLowerHex(code, 32)) return null
@@ -328,7 +335,6 @@ class AgyChatApp : Application() {
             )
         }
 
-        // Backwards-compatible Tailscale / Direct pair URI (strictly validate http/https scheme).
         val addr = uri.getQueryParameter("addr")?.trim().orEmpty()
         val host = uri.getQueryParameter("host")?.trim().orEmpty()
         val direct = uri.getQueryParameter("direct")?.trim().orEmpty()
@@ -352,83 +358,123 @@ class AgyChatApp : Application() {
         )
     }
 
-    fun saveConnectionSettingsAsync(
-        mode: ConnectionMode,
-        targetAddr: String,
-        targetHost: String,
-        directUrl: String,
-        authKey: String,
-        relayUrl: String = getRelayUrl(),
-        relayNodeId: String = getRelayNodeId(),
-        relayPcFp: String = getRelayPcFp(),
-        relayToken: String? = null,
-        relayPcName: String = getRelayPcName()
-    ) {
-        val cleanAddr = targetAddr.trim()
-        val cleanHost = targetHost.trim()
-        val cleanDirect = directUrl.trim().let { if (it.isEmpty() || isValidHttpOrHttpsUrl(it)) it else "" }
-        val cleanRelayUrl = relayUrl.trim()
-        val cleanNode = relayNodeId.trim().lowercase()
-        val cleanFp = relayPcFp.trim().lowercase()
-
-        prefs.edit()
-            .putString(KEY_CONN_MODE, mode.prefValue)
-            .putBoolean(KEY_USE_TSNET, mode == ConnectionMode.TSNET)
-            .putString(KEY_TARGET_ADDR, cleanAddr)
-            .putString(KEY_TARGET_HOST, cleanHost)
-            .putString(KEY_DIRECT_URL, cleanDirect)
-            .putString(KEY_RELAY_URL, cleanRelayUrl)
-            .putString(KEY_RELAY_NODE_ID, cleanNode)
-            .putString(KEY_RELAY_PC_FP, cleanFp)
-            .putString(KEY_RELAY_PC_NAME, sanitizeDisplay(relayPcName, 64))
-            .apply()
-
-        if (relayToken != null) {
-            saveRelayToken(relayToken)
+    private fun teardownActiveSubsystems(targetHostId: String, epoch: Long) {
+        ChatSessionStore.onHostSwitched(targetHostId)
+        DownloadTaskStore.onHostSwitched(this, targetHostId)
+        api.onHostSwitched()
+        DiagSyncAgent.onHostSwitched(targetHostId, epoch)
+        SessionNotifier.onHostSwitched(targetHostId, epoch)
+        runCatching { CookieManager.getInstance().removeAllCookies(null) }
+        runCatching { WebStorage.getInstance().deleteAllData() }
+        val broadcast = Runnable {
+            for (l in hostSwitchListeners) {
+                runCatching { l.onHostSwitched(targetHostId, epoch) }
+            }
         }
-
-        lastPairError = ""
-        DiagLogStore.log(
-            "Config",
-            "saveSettings mode=${mode.prefValue} relay=$cleanRelayUrl node=$cleanNode target=$cleanAddr direct=$cleanDirect"
-        )
-        DiagSyncAgent.reset()
-
-        when (mode) {
-            ConnectionMode.RELAY -> if (hasRelayConfigured()) startRelayAsync() else stopTunnelAsync()
-            ConnectionMode.TSNET -> if (cleanAddr.isNotBlank()) startEmbeddedTsnetAsync(authKey.trim()) else stopTunnelAsync()
-            ConnectionMode.DIRECT -> stopTunnelAsync()
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            broadcast.run()
+        } else {
+            appHandler.post(broadcast)
         }
     }
 
     /**
-     * Executes one-time E2EE public-key pairing via ALPN tailterm-pair/1 in a dedicated worker,
-     * discards pairCode immediately from memory (never persisted), saves verified device_id,
-     * and launches the mTLS+yamux business tunnel.
+     * Zero-leak atomic host switch state machine:
+     * 1. Bump activeHostEpoch & clear proxyAuth synchronously on caller/main thread.
+     * 2. Synchronously tear down all old-host subsystem caches/WS/downloads/notifications & broadcast UI listeners.
+     * 3. Serially swap or stop native tunnel on tunnelExecutor.
+     */
+    fun switchActiveHost(targetHostId: String, tsAuthKey: String = "", forceRestart: Boolean = false) {
+        val prevId = getActiveHostId()
+        val target = if (targetHostId.isNotBlank()) HostStore.setActiveHostId(targetHostId) else null
+        val effectiveId = target?.id.orEmpty()
+        if (!forceRestart && prevId == effectiveId && effectiveId.isNotBlank() && activeHostEpoch.get() > 1L) {
+            return
+        }
+
+        val epoch = activeHostEpoch.incrementAndGet()
+        lastHostSwitchAtMs = System.currentTimeMillis()
+        proxyAuth = ProxyAuth()
+        lastPairError = ""
+
+        DiagLogStore.log(
+            "HostSwitch",
+            "epoch=$epoch from=$prevId to=$effectiveId (${target?.name ?: "none"}, mode=${target?.mode?.prefValue ?: "none"})"
+        )
+
+        teardownActiveSubsystems(effectiveId, epoch)
+
+        if (target != null && target.hasServerConfigured()) {
+            startTunnelForHost(target, epoch, tsAuthKey)
+        } else {
+            stopTunnelForEpoch(epoch)
+        }
+    }
+
+    fun saveHostProfileAsync(
+        profile: HostProfile,
+        relayTokenUpdate: String? = null,
+        tsAuthKey: String = "",
+        switchToIt: Boolean = true
+    ): HostProfile {
+        val saved = HostStore.upsertHost(profile, relayTokenUpdate)
+        DiagLogStore.log(
+            "HostStore",
+            "upsert id=${saved.id} name=${saved.name} mode=${saved.mode.prefValue} switch=$switchToIt"
+        )
+        if (switchToIt || getActiveHostId() == saved.id) {
+            switchActiveHost(saved.id, tsAuthKey = tsAuthKey, forceRestart = true)
+        }
+        return saved
+    }
+
+    fun deleteHostAsync(hostId: String) {
+        val wasActive = getActiveHostId() == hostId
+        val nextActiveId = HostStore.deleteHost(hostId)
+        ChatSessionStore.clearHostCache(hostId)
+        DiagLogStore.clearHostOfflineErrors(hostId)
+        DiagLogStore.log("HostStore", "deleted host=$hostId wasActive=$wasActive nextActive=$nextActiveId")
+        if (wasActive) {
+            switchActiveHost(nextActiveId, forceRestart = true)
+        } else {
+            val epoch = activeHostEpoch.get()
+            appHandler.post {
+                for (l in hostSwitchListeners) {
+                    runCatching { l.onHostSwitched(getActiveHostId(), epoch) }
+                }
+            }
+        }
+    }
+
+    /**
+     * Decoupled one-time E2EE public-key pairing via ALPN tailterm-pair/1.
+     * - NEVER calls DiagSyncAgent.reset() or interrupts the currently active host.
+     * - Reuses an existing relay_token ONLY when an existing host matches exact (nodeId, pcFp, normRelayUrl).
+     * - On success, upserts the host into HostStore and auto-switches ONLY if activeHostEpoch hasn't moved.
      */
     fun pairAndStartRelayAsync(
         parsed: ParsedPair,
-        onResult: (RelayPairResult) -> Unit
+        overwriteHostId: String? = null,
+        onResult: (result: RelayPairResult, savedHost: HostProfile?, autoSwitched: Boolean) -> Unit
     ) {
         if (!TsnetBridge.loaded) {
-            onResult(RelayPairResult(ok = false, error = "libtsnetbridge.so 未加载"))
+            onResult(RelayPairResult(ok = false, error = "libtsnetbridge.so 未加载"), null, false)
             return
         }
+        val myPairSeq = pairSeq.incrementAndGet()
+        val pairStartEpoch = activeHostEpoch.get()
         isPairingInProgress = true
         lastPairError = ""
-        DiagSyncAgent.reset()
 
         pairExecutor.execute {
             val stateDir = getRelayStateDir().absolutePath
             val devName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
             val devModel = Build.MODEL.orEmpty()
             val appVer = DiagLogStore.getVersionLabel(this)
-            val existingHost = runCatching { android.net.Uri.parse(getRelayUrl()).host }.getOrNull().orEmpty()
-            val newHost = runCatching { android.net.Uri.parse(parsed.relayUrl).host }.getOrNull().orEmpty()
+
             val effectiveToken = when {
                 parsed.relayToken.isNotBlank() -> parsed.relayToken
-                existingHost.isNotBlank() && existingHost.equals(newHost, ignoreCase = true) -> getRelayToken()
-                else -> ""
+                else -> HostStore.findReusableRelayToken(parsed.relayUrl, parsed.nodeId, parsed.pcFp)
             }
 
             val res = TsnetBridge.pairRelay(
@@ -443,122 +489,200 @@ class AgyChatApp : Application() {
                 appVer = appVer
             )
 
-            isPairingInProgress = false
-            if (res.ok) {
-                lastPairError = ""
-                saveRelayToken(effectiveToken)
-                prefs.edit()
-                    .putString(KEY_CONN_MODE, ConnectionMode.RELAY.prefValue)
-                    .putBoolean(KEY_USE_TSNET, false)
-                    .putString(KEY_RELAY_URL, parsed.relayUrl)
-                    .putString(KEY_RELAY_NODE_ID, parsed.nodeId)
-                    .putString(KEY_RELAY_PC_FP, parsed.pcFp)
-                    .putString(KEY_RELAY_DEVICE_ID, res.deviceId)
-                    .putString(KEY_RELAY_PC_NAME, sanitizeDisplay(res.pcName.ifBlank { parsed.pcName }, 64))
-                    .apply()
-                DiagLogStore.log("Relay", "pairing succeeded: deviceId=${res.deviceId} pc=${res.pcName}")
-                startRelayAsync()
-            } else {
-                lastPairError = res.error.ifBlank { "配对失败" }
-                DiagLogStore.log("Relay", "pairing failed: $lastPairError")
+            if (pairSeq.get() == myPairSeq) {
+                isPairingInProgress = false
             }
-            onResult(res)
+            if (!res.ok) {
+                if (pairSeq.get() == myPairSeq) {
+                    lastPairError = res.error.ifBlank { "配对失败" }
+                }
+                DiagLogStore.log("Relay", "pairing failed: ${res.error}")
+                onResult(res, null, false)
+                return@execute
+            }
+
+            if (pairSeq.get() == myPairSeq) {
+                lastPairError = ""
+            }
+
+            val existing = when {
+                !overwriteHostId.isNullOrBlank() -> HostStore.getHost(overwriteHostId)
+                else -> when (val dup = HostStore.findDuplicateForPair(parsed)) {
+                    is DuplicateHostMatch.Exact -> dup.existing
+                    is DuplicateHostMatch.RelayFingerprintConflict -> dup.existing
+                    DuplicateHostMatch.None -> null
+                }
+            }
+            val resolvedName = HostStore.sanitizeName(
+                res.pcName.ifBlank { parsed.pcName }.ifBlank { existing?.name.orEmpty() },
+                64
+            ).ifBlank {
+                HostStore.defaultNameFor(ConnectionMode.RELAY, "", parsed.nodeId, "", "", "")
+            }
+
+            val profile = (existing ?: HostProfile(
+                id = HostStore.newHostId(),
+                name = resolvedName,
+                mode = ConnectionMode.RELAY
+            )).copy(
+                name = resolvedName,
+                mode = ConnectionMode.RELAY,
+                relayUrl = parsed.relayUrl,
+                relayNodeId = parsed.nodeId,
+                relayPcFp = parsed.pcFp,
+                relayDeviceId = res.deviceId,
+                lastUsedAt = System.currentTimeMillis()
+            )
+            val saved = HostStore.upsertHost(profile, relayTokenUpdate = effectiveToken)
+            DiagLogStore.log("Relay", "pairing succeeded: host=${saved.id} deviceId=${res.deviceId} pc=${saved.name}")
+
+            val shouldAutoSwitch = activeHostEpoch.get() == pairStartEpoch || getActiveHostId().isBlank()
+            if (shouldAutoSwitch) {
+                appHandler.post {
+                    switchActiveHost(saved.id, forceRestart = true)
+                    onResult(res, saved, true)
+                }
+            } else {
+                onResult(res, saved, false)
+            }
         }
     }
 
-    fun startRelayAsync() {
+    private fun startTunnelForHost(host: HostProfile, epoch: Long, authKey: String) {
+        if (host.mode == ConnectionMode.DIRECT) {
+            stopTunnelForEpoch(epoch)
+            return
+        }
         if (!TsnetBridge.loaded) {
-            DiagLogStore.log("Relay", "skip start: native library not loaded (${TsnetBridge.loadError})")
+            DiagLogStore.log("Tunnel", "skip start: native library not loaded (${TsnetBridge.loadError})")
             return
         }
         tunnelExecutor.execute {
-            val stateDir = getRelayStateDir().absolutePath
-            proxyAuth = ProxyAuth()
-            val port = TsnetBridge.nativeStartRelay(
-                stateDir,
-                getRelayUrl(),
-                getRelayNodeId(),
-                getRelayPcFp(),
-                getRelayToken(),
-                getRelayDeviceId()
-            )
-            val tok = if (port > 0) TsnetBridge.getLocalProxyToken() else ""
-            proxyAuth = if (port > 0) ProxyAuth(port, tok) else ProxyAuth()
-            DiagLogStore.log("Relay", "nativeStartRelay returned proxyPort=${proxyAuth.port}")
+            if (activeHostEpoch.get() != epoch) return@execute
+            when (host.mode) {
+                ConnectionMode.RELAY -> {
+                    val stateDir = getRelayStateDir().absolutePath
+                    val tok = HostStore.getRelayToken(host.id)
+                    val port = TsnetBridge.nativeStartRelay(
+                        stateDir,
+                        host.relayUrl,
+                        host.relayNodeId,
+                        host.relayPcFp,
+                        tok,
+                        host.relayDeviceId,
+                        epoch
+                    )
+                    if (activeHostEpoch.get() != epoch) {
+                        // Superseded while JNI was starting; stop stale tunnel cleanly.
+                        if (port > 0) TsnetBridge.nativeStop()
+                        return@execute
+                    }
+                    val localTok = if (port > 0) TsnetBridge.getLocalProxyToken() else ""
+                    proxyAuth = if (port > 0 && localTok.isNotEmpty()) {
+                        ProxyAuth(host.id, epoch, port, localTok)
+                    } else {
+                        ProxyAuth()
+                    }
+                    DiagLogStore.log("Relay", "nativeStartRelay epoch=$epoch host=${host.name} proxyPort=${proxyAuth.port}")
+                }
+                ConnectionMode.TSNET -> {
+                    DiagLogStore.log("Tsnet", "starting tsnet epoch=$epoch host=${host.name} target=${host.tsTargetAddr}")
+                    TsnetBridge.pushAndroidInterfaces()
+                    val stateDir = getTsnetStateDir()
+                    val port = TsnetBridge.nativeStart(
+                        stateDir.absolutePath,
+                        host.tsHostname.ifBlank { DEFAULT_HOSTNAME },
+                        host.tsTargetAddr,
+                        host.tsTargetHost,
+                        authKey,
+                        epoch
+                    )
+                    if (activeHostEpoch.get() != epoch) {
+                        if (port > 0) TsnetBridge.nativeStop()
+                        return@execute
+                    }
+                    val localTok = if (port > 0) TsnetBridge.getLocalProxyToken() else ""
+                    proxyAuth = if (port > 0 && localTok.isNotEmpty()) {
+                        ProxyAuth(host.id, epoch, port, localTok)
+                    } else {
+                        ProxyAuth()
+                    }
+                    DiagLogStore.log("Tsnet", "nativeStart epoch=$epoch host=${host.name} proxyPort=${proxyAuth.port}")
+                }
+                ConnectionMode.DIRECT -> Unit
+            }
         }
     }
 
-    fun startEmbeddedTsnetAsync(authKey: String = "") {
-        if (!TsnetBridge.loaded) {
-            DiagLogStore.log("Tsnet", "skip start: native library not loaded (${TsnetBridge.loadError})")
-            return
-        }
-        tunnelExecutor.execute {
-            DiagLogStore.log("Tsnet", "starting tsnet hostname=${getHostname()} target=${getTargetAddr()} host=${getTargetHost()}")
-            TsnetBridge.pushAndroidInterfaces()
-            val stateDir = getTsnetStateDir()
-            proxyAuth = ProxyAuth()
-            val port = TsnetBridge.nativeStart(
-                stateDir.absolutePath,
-                getHostname(),
-                getTargetAddr(),
-                getTargetHost(),
-                authKey
-            )
-            val tok = if (port > 0) TsnetBridge.getLocalProxyToken() else ""
-            proxyAuth = if (port > 0) ProxyAuth(port, tok) else ProxyAuth()
-            DiagLogStore.log("Tsnet", "nativeStart returned proxyPort=${proxyAuth.port}")
-        }
-    }
-
-    fun stopTunnelAsync() {
+    private fun stopTunnelForEpoch(epoch: Long) {
         if (!TsnetBridge.loaded) return
         tunnelExecutor.execute {
+            if (activeHostEpoch.get() != epoch) return@execute
             DiagLogStore.flushNativeLogsToDisk("before_stop")
-            DiagLogStore.log("Tunnel", "stopping embedded tunnel")
+            DiagLogStore.log("Tunnel", "stopping embedded tunnel epoch=$epoch")
             TsnetBridge.nativeStop()
-            proxyAuth = ProxyAuth()
+            if (activeHostEpoch.get() == epoch) {
+                proxyAuth = ProxyAuth()
+            }
         }
     }
 
+    /** Global Security Action: logout embedded Tailscale identity (affects all TSNET hosts). */
     fun logoutAndRestartTsnetAsync() {
         if (!TsnetBridge.loaded) return
-        DiagSyncAgent.reset()
+        val epoch = activeHostEpoch.incrementAndGet()
+        lastHostSwitchAtMs = System.currentTimeMillis()
+        proxyAuth = ProxyAuth()
+        teardownActiveSubsystems(getActiveHostId(), epoch)
         tunnelExecutor.execute {
-            DiagLogStore.log("Tsnet", "logoutAndRestartTsnet triggered")
+            if (activeHostEpoch.get() != epoch) return@execute
+            DiagLogStore.log("Tsnet", "global logoutAndRestartTsnet triggered epoch=$epoch")
             TsnetBridge.nativeLogout()
-            proxyAuth = ProxyAuth()
-            TsnetBridge.pushAndroidInterfaces()
-            val stateDir = getTsnetStateDir()
-            val port = TsnetBridge.nativeStart(
-                stateDir.absolutePath,
-                getHostname(),
-                getTargetAddr(),
-                getTargetHost(),
-                ""
-            )
-            val tok = if (port > 0) TsnetBridge.getLocalProxyToken() else ""
-            proxyAuth = if (port > 0) ProxyAuth(port, tok) else ProxyAuth()
-            DiagLogStore.log("Tsnet", "restart after logout proxyPort=${proxyAuth.port}")
+            val cur = HostStore.getActiveHost()
+            if (cur != null && cur.mode == ConnectionMode.TSNET && cur.hasServerConfigured() && activeHostEpoch.get() == epoch) {
+                TsnetBridge.pushAndroidInterfaces()
+                val port = TsnetBridge.nativeStart(
+                    getTsnetStateDir().absolutePath,
+                    cur.tsHostname.ifBlank { DEFAULT_HOSTNAME },
+                    cur.tsTargetAddr,
+                    cur.tsTargetHost,
+                    "",
+                    epoch
+                )
+                if (activeHostEpoch.get() == epoch && port > 0) {
+                    val tok = TsnetBridge.getLocalProxyToken()
+                    proxyAuth = if (tok.isNotEmpty()) ProxyAuth(cur.id, epoch, port, tok) else ProxyAuth()
+                }
+            }
         }
     }
 
+    /** Global Security Action: reset device E2EE keypair (invalidates ALL paired Relay hosts). */
     fun resetRelayIdentityAsync() {
         if (!TsnetBridge.loaded) return
-        DiagSyncAgent.reset()
+        val epoch = activeHostEpoch.incrementAndGet()
+        lastHostSwitchAtMs = System.currentTimeMillis()
+        proxyAuth = ProxyAuth()
+        pairSeq.incrementAndGet()
+        isPairingInProgress = false
+        HostStore.clearAllRelayDeviceIds()
+        teardownActiveSubsystems(getActiveHostId(), epoch)
         tunnelExecutor.execute {
+            TsnetBridge.nativeCancelPair()
             TsnetBridge.nativeResetRelayIdentity(getRelayStateDir().absolutePath)
-            proxyAuth = ProxyAuth()
-            prefs.edit().remove(KEY_RELAY_DEVICE_ID).apply()
-            DiagLogStore.log("Relay", "reset local device identity")
+            DiagLogStore.log("Relay", "global reset device identity completed epoch=$epoch")
         }
     }
 
-    /** Wakes up active tunnel (RELAY or TSNET) & clears stale idle HTTP sockets after sleep / Wi-Fi <-> 5G switch. */
+    /** Wakes up active tunnel after sleep / network switch; throttled right after a host switch. */
     fun pokeNetworkAsync() {
         if (!usesLocalTunnel() || !TsnetBridge.loaded) return
+        val epoch = activeHostEpoch.get()
+        if (System.currentTimeMillis() - lastHostSwitchAtMs < 2_000L) return
+        if (proxyAuth.epoch != epoch || proxyAuth.port <= 0) return
         tunnelExecutor.execute {
-            DiagLogStore.log("Net", "pokeNetworkAsync mode=${getConnectionMode().prefValue}")
+            if (activeHostEpoch.get() != epoch) return@execute
+            DiagLogStore.log("Net", "pokeNetworkAsync mode=${getConnectionMode().prefValue} epoch=$epoch")
             if (isEmbeddedTsnetEnabled()) {
                 TsnetBridge.pushAndroidInterfaces()
             }
@@ -566,34 +690,58 @@ class AgyChatApp : Application() {
         }
     }
 
-    fun getTsnetStatus(): TsnetStatus = TsnetBridge.getStatus()
+    /**
+     * Epoch-verified tunnel status for UI/diagnostics: never leaks an old host's "running" status
+     * into the newly selected host during switch windows.
+     */
+    fun getActiveTunnelStatus(): TsnetStatus {
+        val curEpoch = activeHostEpoch.get()
+        val modePref = getConnectionMode().prefValue
+        if (!usesLocalTunnel()) {
+            return TsnetStatus(epoch = curEpoch, mode = modePref, state = "stopped")
+        }
+        val st = TsnetBridge.getStatus()
+        if (st.epoch != curEpoch) {
+            return TsnetStatus(epoch = curEpoch, mode = modePref, state = "starting")
+        }
+        val snap = proxyAuth
+        if (st.state == "running" && (snap.epoch != curEpoch || snap.port <= 0 || snap.hostId != getActiveHostId())) {
+            return st.copy(state = "starting", proxyPort = 0)
+        }
+        return st
+    }
 
+    fun getTsnetStatus(): TsnetStatus = getActiveTunnelStatus()
+
+    /** Strictly read-only access to the active host's local proxy token (zero write-back side effects). */
     fun getLocalProxyToken(): String {
         val snap = proxyAuth
-        if (snap.token.isNotEmpty()) return snap.token
-        if (!TsnetBridge.loaded) return ""
-        val fresh = TsnetBridge.getLocalProxyToken()
-        if (fresh.isNotEmpty()) proxyAuth = snap.copy(token = fresh)
-        return fresh
+        if (snap.epoch != activeHostEpoch.get() || snap.hostId != getActiveHostId()) return ""
+        return snap.token
     }
 
     fun currentActiveProxyPort(): Int {
-        val p = proxyAuth.port
-        if (p > 0) return p
-        return TsnetBridge.getStatus().proxyPort
+        val snap = proxyAuth
+        if (snap.epoch != activeHostEpoch.get() || snap.hostId != getActiveHostId()) return 0
+        return snap.port
     }
 
     fun resolveBaseUrl(): String {
-        return if (usesLocalTunnel()) {
-            val status = TsnetBridge.getStatus()
-            val port = if (status.proxyPort > 0) status.proxyPort else proxyAuth.port
-            if (port > 0 && status.state == "running") {
-                "http://127.0.0.1:$port"
+        val host = getActiveHost() ?: return ""
+        return if (host.mode != ConnectionMode.DIRECT) {
+            val curEpoch = activeHostEpoch.get()
+            val snap = proxyAuth
+            if (snap.epoch != curEpoch || snap.hostId != host.id || snap.port <= 0 || snap.token.isEmpty()) {
+                return ""
+            }
+            val st = TsnetBridge.getStatus()
+            if (st.epoch == curEpoch && st.state == "running" && st.proxyPort == snap.port) {
+                "http://127.0.0.1:${snap.port}"
             } else {
                 ""
             }
         } else {
-            val direct = getDirectBaseUrl().trim()
+            val direct = host.directUrl.trim()
             if (isValidHttpOrHttpsUrl(direct)) direct else ""
         }
     }
@@ -606,13 +754,13 @@ class AgyChatApp : Application() {
 
         fun isValidHttpOrHttpsUrl(raw: String): Boolean {
             val u = runCatching { android.net.Uri.parse(raw.trim()) }.getOrNull() ?: return false
-            val scheme = u.scheme?.lowercase() ?: return false
+            val scheme = u.scheme?.lowercase(Locale.US) ?: return false
             if (scheme != "http" && scheme != "https") return false
             return !u.host.isNullOrBlank()
         }
 
         fun isPrivateCleartextHost(host: String): Boolean {
-            val h = host.trim().lowercase().trim('[', ']')
+            val h = host.trim().lowercase(Locale.US).trim('[', ']')
             if (h == "localhost" || h == "127.0.0.1" || h == "::1" || h.endsWith(".local") || h.endsWith(".ts.net")) {
                 return true
             }

@@ -44,6 +44,7 @@ import java.util.Locale
 
 class FilePreviewActivity : AppCompatActivity() {
     companion object {
+        const val EXTRA_HOST_ID = "host_id"
         const val EXTRA_REMOTE_PATH = "remote_path"
         const val EXTRA_LOCAL_URI = "local_uri"
         const val EXTRA_FILE_NAME = "file_name"
@@ -58,6 +59,8 @@ class FilePreviewActivity : AppCompatActivity() {
     private lateinit var markwon: Markwon
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
+    private var boundHostId: String = ""
+    private var boundEpoch: Long = 0L
     private var remotePath: String = ""
     private var localUriStr: String = ""
     private var fileName: String = "文件"
@@ -69,8 +72,29 @@ class FilePreviewActivity : AppCompatActivity() {
     private var showMarkdownRendered: Boolean = true
     private var highlightedCache: CharSequence? = null
 
+    private val hostSwitchListener = object : HostSwitchListener {
+        override fun onHostSwitched(newHostId: String, newEpoch: Long) {
+            if (remotePath.isNotBlank() && !isFinishing && !isDestroyed) {
+                finish()
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val app = AgyChatApp.instance
+        remotePath = intent.getStringExtra(EXTRA_REMOTE_PATH).orEmpty()
+        localUriStr = intent.getStringExtra(EXTRA_LOCAL_URI).orEmpty()
+        if (remotePath.isNotBlank()) {
+            boundHostId = intent.getStringExtra(EXTRA_HOST_ID).orEmpty().ifBlank { app.getActiveHostId() }
+            boundEpoch = app.currentHostEpoch()
+            if (boundHostId.isNotBlank() && boundHostId != app.getActiveHostId()) {
+                finish()
+                return
+            }
+            app.addHostSwitchListener(hostSwitchListener)
+        }
+
         WindowCompat.setDecorFitsSystemWindows(window, false)
         ThemeHelper.applySystemBars(this)
         binding = ActivityFilePreviewBinding.inflate(layoutInflater)
@@ -98,8 +122,6 @@ class FilePreviewActivity : AppCompatActivity() {
         }
         ViewCompat.requestApplyInsets(binding.rootPreview)
 
-        remotePath = intent.getStringExtra(EXTRA_REMOTE_PATH).orEmpty()
-        localUriStr = intent.getStringExtra(EXTRA_LOCAL_URI).orEmpty()
         fileName = intent.getStringExtra(EXTRA_FILE_NAME).orEmpty().ifBlank {
             remotePath.substringBefore('#').substringAfterLast('/').substringAfterLast('\\').ifBlank { "文件" }
         }
@@ -124,11 +146,13 @@ class FilePreviewActivity : AppCompatActivity() {
                     builder.linkResolver { view, link ->
                         val trimmed = link.trim()
                         if (trimmed.startsWith("file://", ignoreCase = true) ||
-                            Regex("^[A-Za-z]:[/\\\\].+").matches(trimmed)
+                            Regex("^[A-Za-z]:[/\\\\].+").matches(trimmed) ||
+                            (trimmed.startsWith("/") && !trimmed.startsWith("//"))
                         ) {
                             val nextName = trimmed.substringBefore('#').substringAfterLast('/').substringAfterLast('\\')
                             if (CodeHighlighter.isPreviewableText(nextName) || CodeHighlighter.isImage(nextName)) {
                                 startActivity(Intent(view.context, FilePreviewActivity::class.java).apply {
+                                    putExtra(EXTRA_HOST_ID, boundHostId)
                                     putExtra(EXTRA_REMOTE_PATH, trimmed)
                                     putExtra(EXTRA_FILE_NAME, nextName)
                                 })
@@ -154,7 +178,18 @@ class FilePreviewActivity : AppCompatActivity() {
         loadFileContent()
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (remotePath.isNotBlank()) {
+            val app = AgyChatApp.instance
+            if (app.getActiveHostId() != boundHostId || app.currentHostEpoch() != boundEpoch) {
+                finish()
+            }
+        }
+    }
+
     override fun onDestroy() {
+        AgyChatApp.instance.removeHostSwitchListener(hostSwitchListener)
         super.onDestroy()
         scope.cancel()
     }
@@ -205,7 +240,10 @@ class FilePreviewActivity : AppCompatActivity() {
                     showMarkdownRendered = false
                 }
                 renderTextContent()
+            } catch (e: CancellationException) {
+                throw e
             } catch (t: Throwable) {
+                if (isFinishing || isDestroyed || t is HostSwitchingException) return@launch
                 binding.viewPreviewLoading.visibility = View.VISIBLE
                 binding.tvLoadingHint.text = "加载失败：${t.message}"
                 binding.tvPreviewMeta.text = "加载失败"
@@ -284,7 +322,8 @@ class FilePreviewActivity : AppCompatActivity() {
                     remotePath = remotePath,
                     outputFactory = { _, _ -> cappedOut },
                     onProgress = { _, _ -> },
-                    onCallCreated = { activeCall = it }
+                    onCallCreated = { activeCall = it },
+                    hostTag = HostTag(boundHostId, boundEpoch)
                 )
             } catch (_: PreviewCapReachedException) {
                 // Intentionally stopped early once preview cap reached.
@@ -413,7 +452,8 @@ class FilePreviewActivity : AppCompatActivity() {
                 AgyChatApp.instance.api.downloadFile(
                     remotePath = remotePath,
                     outputFactory = { _, _ -> FileOutputStream(outFile) },
-                    onProgress = { _, _ -> }
+                    onProgress = { _, _ -> },
+                    hostTag = HostTag(boundHostId, boundEpoch)
                 )
             } catch (t: Throwable) {
                 runCatching { outFile.delete() }

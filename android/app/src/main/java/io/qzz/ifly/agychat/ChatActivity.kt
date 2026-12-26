@@ -56,6 +56,7 @@ import io.qzz.ifly.agychat.databinding.ActivityChatBinding
 import io.qzz.ifly.agychat.databinding.ItemChatAssistantBinding
 import io.qzz.ifly.agychat.databinding.ItemChatToolBinding
 import io.qzz.ifly.agychat.databinding.ItemChatUserBinding
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -67,6 +68,7 @@ import java.util.Locale
 
 class ChatActivity : AppCompatActivity() {
     companion object {
+        const val EXTRA_HOST_ID = "host_id"
         const val EXTRA_CONV_ID = "conv_id"
         const val EXTRA_WT_PID = "wt_pid"
         const val EXTRA_TITLE = "title"
@@ -79,6 +81,8 @@ class ChatActivity : AppCompatActivity() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private lateinit var warmSession: ChatSessionStore.WarmSession
+    private var boundHostId: String = ""
+    private var boundEpoch: Long = 0L
     private var conversationId: String = ""
     private var boundPid: Long = 0L
     private var cwd: String = ""
@@ -122,8 +126,24 @@ class ChatActivity : AppCompatActivity() {
     private var lastAppliedBottom = 0
     private var globalLayoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
 
+    private val hostSwitchListener = object : HostSwitchListener {
+        override fun onHostSwitched(newHostId: String, newEpoch: Long) {
+            if (!isFinishing && !isDestroyed) {
+                finish()
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val app = AgyChatApp.instance
+        boundHostId = intent.getStringExtra(EXTRA_HOST_ID).orEmpty().ifBlank { app.getActiveHostId() }
+        boundEpoch = app.currentHostEpoch()
+        if (boundHostId.isBlank() || boundHostId != app.getActiveHostId()) {
+            finish()
+            return
+        }
+
         WindowCompat.setDecorFitsSystemWindows(window, false)
         ThemeHelper.applySystemBars(this)
         binding = ActivityChatBinding.inflate(layoutInflater)
@@ -133,10 +153,11 @@ class ChatActivity : AppCompatActivity() {
 
         conversationId = intent.getStringExtra(EXTRA_CONV_ID).orEmpty()
         boundPid = intent.getLongExtra(EXTRA_WT_PID, 0L)
-        cwd = intent.getStringExtra(EXTRA_CWD).orEmpty().ifBlank { AgyChatApp.instance.getLaunchCwd() }
+        cwd = intent.getStringExtra(EXTRA_CWD).orEmpty().ifBlank { app.getLaunchCwd() }
         val initTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "终端对话" }
         binding.tvChatTitle.text = initTitle
-        warmSession = ChatSessionStore.getOrCreate(conversationId, boundPid, initTitle)
+        warmSession = ChatSessionStore.getOrCreate(conversationId, boundPid, initTitle, hostId = boundHostId)
+        app.addHostSwitchListener(hostSwitchListener)
 
         markwon = Markwon.builder(this)
             .usePlugin(StrikethroughPlugin.create())
@@ -441,19 +462,25 @@ class ChatActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
-        SessionNotifier.setActiveChat(conversationId, boundPid)
-        AgyChatApp.instance.pokeNetworkAsync()
+        val app = AgyChatApp.instance
+        if (app.getActiveHostId() != boundHostId || app.currentHostEpoch() != boundEpoch) {
+            finish()
+            return
+        }
+        SessionNotifier.setActiveChat(boundHostId, conversationId, boundPid)
+        app.pokeNetworkAsync()
         ChatSessionStore.attach(warmSession, pageSize, sessionListener)
         if (!warmSession.initialized) {
             val targetSession = warmSession
             val targetConv = conversationId
             val targetPid = boundPid
+            val reqTag = HostTag(boundHostId, boundEpoch)
             scope.launch {
                 try {
                     val snap = withContext(Dispatchers.IO) {
-                        AgyChatApp.instance.api.fetchChat(targetConv, targetPid, limit = pageSize)
+                        app.api.fetchChat(targetConv, targetPid, limit = pageSize, hostTag = reqTag)
                     }
-                    if (!isFinishing && !isDestroyed && warmSession === targetSession) {
+                    if (!isFinishing && !isDestroyed && warmSession === targetSession && app.currentHostEpoch() == boundEpoch) {
                         ChatSessionStore.applySnapshot(targetSession, snap)
                     }
                 } catch (_: Throwable) {
@@ -471,12 +498,15 @@ class ChatActivity : AppCompatActivity() {
     private fun syncTabConversationAfterTerminal() {
         val pid = boundPid
         if (pid <= 0L) return
+        val reqTag = HostTag(boundHostId, boundEpoch)
         scope.launch {
             try {
                 val payload = withContext(Dispatchers.IO) {
-                    AgyChatApp.instance.api.fetchConversations()
+                    AgyChatApp.instance.api.fetchConversations(hostTag = reqTag)
                 }
-                if (isFinishing || isDestroyed || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                if (isFinishing || isDestroyed || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) ||
+                    AgyChatApp.instance.currentHostEpoch() != boundEpoch
+                ) {
                     return@launch
                 }
                 val tab = payload.tabs.firstOrNull { it.wtPid == pid } ?: return@launch
@@ -497,11 +527,11 @@ class ChatActivity : AppCompatActivity() {
         ChatSessionStore.detach(warmSession, sessionListener)
 
         conversationId = newConvId
-        SessionNotifier.setActiveChat(conversationId, boundPid)
+        SessionNotifier.setActiveChat(boundHostId, conversationId, boundPid)
         val displayTitle = newTitle.ifBlank { newConvId.substringAfter(':').take(8) }
         binding.tvChatTitle.text = displayTitle
 
-        val nextSession = ChatSessionStore.getOrCreate(conversationId, boundPid, displayTitle)
+        val nextSession = ChatSessionStore.getOrCreate(conversationId, boundPid, displayTitle, hostId = boundHostId)
         warmSession = nextSession
         suppressDraftSave = true
         binding.etMessage.setText(nextSession.draftText)
@@ -526,14 +556,19 @@ class ChatActivity : AppCompatActivity() {
             renderQueuePanel()
             val targetConv = conversationId
             val targetPid = boundPid
+            val reqTag = HostTag(boundHostId, boundEpoch)
             scope.launch {
                 try {
                     val snap = withContext(Dispatchers.IO) {
-                        AgyChatApp.instance.api.fetchChat(targetConv, targetPid, limit = pageSize)
+                        AgyChatApp.instance.api.fetchChat(targetConv, targetPid, limit = pageSize, hostTag = reqTag)
                     }
-                    if (!isFinishing && !isDestroyed && warmSession === nextSession) {
+                    if (!isFinishing && !isDestroyed && warmSession === nextSession &&
+                        AgyChatApp.instance.currentHostEpoch() == boundEpoch
+                    ) {
                         ChatSessionStore.applySnapshot(nextSession, snap)
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (_: Throwable) {
                 }
             }
@@ -543,20 +578,23 @@ class ChatActivity : AppCompatActivity() {
 
     override fun onStop() {
         SessionNotifier.clearActiveChat()
-        // Persist draft unconditionally on exit.
-        ChatSessionStore.saveDraft(warmSession, binding.etMessage.text.toString())
-        val lm = binding.rvMessages.layoutManager as? LinearLayoutManager
-        if (lm != null && firstLoadDone) {
-            val firstPos = lm.findFirstVisibleItemPosition()
-            warmSession.savedFirstPos = firstPos
-            warmSession.savedTopOffset = lm.findViewByPosition(firstPos)?.top ?: 0
-            warmSession.savedAtBottom = !userScrolledUp
+        if (::warmSession.isInitialized && ::binding.isInitialized) {
+            // Persist draft unconditionally on exit.
+            ChatSessionStore.saveDraft(warmSession, binding.etMessage.text.toString())
+            val lm = binding.rvMessages.layoutManager as? LinearLayoutManager
+            if (lm != null && firstLoadDone) {
+                val firstPos = lm.findFirstVisibleItemPosition()
+                warmSession.savedFirstPos = firstPos
+                warmSession.savedTopOffset = lm.findViewByPosition(firstPos)?.top ?: 0
+                warmSession.savedAtBottom = !userScrolledUp
+            }
+            ChatSessionStore.detach(warmSession, sessionListener)
         }
-        ChatSessionStore.detach(warmSession, sessionListener)
         super.onStop()
     }
 
     override fun onDestroy() {
+        AgyChatApp.instance.removeHostSwitchListener(hostSwitchListener)
         if (::warmSession.isInitialized) {
             ChatSessionStore.detach(warmSession, sessionListener)
         }
@@ -570,7 +608,8 @@ class ChatActivity : AppCompatActivity() {
     private fun handleMarkdownLink(ctx: Context, link: String) {
         val trimmed = link.trim()
         if (trimmed.startsWith("file://", ignoreCase = true) ||
-            Regex("^[A-Za-z]:[/\\\\].+").matches(trimmed)
+            Regex("^[A-Za-z]:[/\\\\].+").matches(trimmed) ||
+            (trimmed.startsWith("/") && !trimmed.startsWith("//"))
         ) {
             confirmAndDownloadFile(trimmed)
             return
@@ -590,6 +629,7 @@ class ChatActivity : AppCompatActivity() {
 
     private fun openInAppPreviewRemote(remotePath: String, fileName: String) {
         startActivity(Intent(this, FilePreviewActivity::class.java).apply {
+            putExtra(FilePreviewActivity.EXTRA_HOST_ID, boundHostId)
             putExtra(FilePreviewActivity.EXTRA_REMOTE_PATH, remotePath)
             putExtra(FilePreviewActivity.EXTRA_FILE_NAME, fileName)
         })
@@ -684,12 +724,14 @@ class ChatActivity : AppCompatActivity() {
     private fun formatDisplayPath(raw: String): String {
         var s = raw.trim().substringBefore('#')
         if (s.startsWith("file://", ignoreCase = true)) {
-            s = s.removePrefix("file://").removePrefix("FILE://")
+            s = s.substring(7)
             s = runCatching { URLDecoder.decode(s, "UTF-8") }.getOrDefault(s)
+            // Windows file:///C:/... -> C:\... ; POSIX file:///Users/... -> /Users/...
             if (s.length >= 3 && s[0] == '/' && s[2] == ':') {
-                s = s.substring(1)
+                s = s.substring(1).replace('/', '\\')
+            } else if (s.length >= 2 && s[1] == ':') {
+                s = s.replace('/', '\\')
             }
-            s = s.replace('/', '\\')
         }
         return s
     }
@@ -711,6 +753,7 @@ class ChatActivity : AppCompatActivity() {
         isLoadingMore = true
         adapter.setLoadMoreState(hasMoreHistory, true)
 
+        val reqTag = HostTag(boundHostId, boundEpoch)
         scope.launch {
             try {
                 val page = withContext(Dispatchers.IO) {
@@ -718,10 +761,13 @@ class ChatActivity : AppCompatActivity() {
                         conversationId = targetConv,
                         wtPid = targetPid,
                         limit = pageSize,
-                        beforeSeq = oldestSeq
+                        beforeSeq = oldestSeq,
+                        hostTag = reqTag
                     )
                 }
-                if (isFinishing || isDestroyed || warmSession !== targetSession) return@launch
+                if (isFinishing || isDestroyed || warmSession !== targetSession ||
+                    AgyChatApp.instance.currentHostEpoch() != boundEpoch
+                ) return@launch
                 hasMoreHistory = page.hasMore
                 ChatSessionStore.prependOlder(targetSession, page.items, page.hasMore)
                 val lm = binding.rvMessages.layoutManager as LinearLayoutManager
@@ -732,8 +778,12 @@ class ChatActivity : AppCompatActivity() {
                 if (added > 0 && firstPos >= 0) {
                     lm.scrollToPositionWithOffset(firstPos + added, topOffset)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Throwable) {
-                if (!isFinishing && !isDestroyed && warmSession === targetSession) {
+                if (!isFinishing && !isDestroyed && warmSession === targetSession &&
+                    AgyChatApp.instance.currentHostEpoch() == boundEpoch
+                ) {
                     adapter.setLoadMoreState(hasMoreHistory, false)
                 }
             } finally {
@@ -1143,18 +1193,25 @@ class ChatActivity : AppCompatActivity() {
         }
         binding.btnQuestionSubmit.isEnabled = false
         binding.btnQuestionSubmit.text = "正在提交..."
+        val reqTag = HostTag(boundHostId, boundEpoch)
         scope.launch {
             try {
                 withContext(Dispatchers.IO) {
-                    AgyChatApp.instance.api.submitQuestionAnswers(boundPid, conversationId, answers)
+                    AgyChatApp.instance.api.submitQuestionAnswers(boundPid, conversationId, answers, hostTag = reqTag)
                 }
+                if (isFinishing || isDestroyed || AgyChatApp.instance.currentHostEpoch() != boundEpoch) return@launch
                 Toast.makeText(this@ChatActivity, "已提交选择", Toast.LENGTH_SHORT).show()
                 binding.cardPendingQuestion.visibility = View.GONE
+            } catch (e: CancellationException) {
+                throw e
             } catch (t: Throwable) {
+                if (t is HostSwitchingException || isFinishing || isDestroyed) return@launch
                 Toast.makeText(this@ChatActivity, "提交失败: ${t.message}", Toast.LENGTH_LONG).show()
                 updateQuestionSubmitButton()
             } finally {
-                binding.btnQuestionSubmit.text = "提交回答"
+                if (!isFinishing && !isDestroyed) {
+                    binding.btnQuestionSubmit.text = "提交回答"
+                }
             }
         }
     }
@@ -1163,6 +1220,7 @@ class ChatActivity : AppCompatActivity() {
         returnedFromTerminal = true
         startActivity(
             Intent(this, TerminalActivity::class.java).apply {
+                putExtra(TerminalActivity.EXTRA_HOST_ID, boundHostId)
                 putExtra(TerminalActivity.EXTRA_WT_PID, boundPid)
                 putExtra(TerminalActivity.EXTRA_TITLE, binding.tvChatTitle.text?.toString().orEmpty())
             }
@@ -1331,13 +1389,18 @@ class ChatActivity : AppCompatActivity() {
             Toast.makeText(this, "未绑定活跃终端", Toast.LENGTH_SHORT).show()
             return
         }
+        val reqTag = HostTag(boundHostId, boundEpoch)
         scope.launch {
             try {
                 withContext(Dispatchers.IO) {
-                    AgyChatApp.instance.api.sendControl(boundPid, conversationId, control)
+                    AgyChatApp.instance.api.sendControl(boundPid, conversationId, control, hostTag = reqTag)
                 }
+                if (isFinishing || isDestroyed || AgyChatApp.instance.currentHostEpoch() != boundEpoch) return@launch
                 Toast.makeText(this@ChatActivity, okHint, Toast.LENGTH_SHORT).show()
+            } catch (e: CancellationException) {
+                throw e
             } catch (t: Throwable) {
+                if (t is HostSwitchingException || isFinishing || isDestroyed) return@launch
                 Toast.makeText(this@ChatActivity, "发送失败: ${t.message}", Toast.LENGTH_SHORT).show()
             }
         }
@@ -1387,21 +1450,28 @@ class ChatActivity : AppCompatActivity() {
         if (conversationId.isBlank()) return
         binding.btnResumeConv.isEnabled = false
         binding.btnResumeConv.text = "正在电脑终端恢复 ($command)..."
+        val reqTag = HostTag(boundHostId, boundEpoch)
         scope.launch {
             try {
                 val pid = withContext(Dispatchers.IO) {
-                    AgyChatApp.instance.api.resumeConversation(conversationId, targetCwd, command, args)
+                    AgyChatApp.instance.api.resumeConversation(conversationId, targetCwd, command, args, hostTag = reqTag)
                 }
+                if (isFinishing || isDestroyed || AgyChatApp.instance.currentHostEpoch() != boundEpoch) return@launch
                 boundPid = pid
                 warmSession.boundPid = pid
                 Toast.makeText(this@ChatActivity, "已在电脑终端恢复 (PID $pid)", Toast.LENGTH_SHORT).show()
                 updateModeBars()
                 ChatSessionStore.forceReconnect(warmSession, pageSize)
+            } catch (e: CancellationException) {
+                throw e
             } catch (t: Throwable) {
+                if (t is HostSwitchingException || isFinishing || isDestroyed) return@launch
                 Toast.makeText(this@ChatActivity, "恢复失败: ${t.message}", Toast.LENGTH_LONG).show()
             } finally {
-                binding.btnResumeConv.isEnabled = true
-                binding.btnResumeConv.text = "在电脑终端恢复并继续对话"
+                if (!isFinishing && !isDestroyed) {
+                    binding.btnResumeConv.isEnabled = true
+                    binding.btnResumeConv.text = "在电脑终端恢复并继续对话"
+                }
             }
         }
     }

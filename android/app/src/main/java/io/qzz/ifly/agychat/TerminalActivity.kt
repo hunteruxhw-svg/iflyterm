@@ -15,6 +15,7 @@ import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
@@ -33,11 +34,14 @@ import io.qzz.ifly.agychat.databinding.ActivityTerminalBinding
  */
 class TerminalActivity : AppCompatActivity() {
     companion object {
+        const val EXTRA_HOST_ID = "host_id"
         const val EXTRA_WT_PID = "wt_pid"
         const val EXTRA_TITLE = "title"
     }
 
     private lateinit var binding: ActivityTerminalBinding
+    private var boundHostId: String = ""
+    private var boundEpoch: Long = 0L
     private var wtPid: Long = 0L
     private var targetBaseUrl: String = ""
     private var lastNavBottom = 0
@@ -45,8 +49,24 @@ class TerminalActivity : AppCompatActivity() {
     private var lastAppliedBottom = 0
     private var globalLayoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
 
+    private val hostSwitchListener = object : HostSwitchListener {
+        override fun onHostSwitched(newHostId: String, newEpoch: Long) {
+            if (!isFinishing && !isDestroyed) {
+                finish()
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val app = AgyChatApp.instance
+        boundHostId = intent.getStringExtra(EXTRA_HOST_ID).orEmpty().ifBlank { app.getActiveHostId() }
+        boundEpoch = app.currentHostEpoch()
+        if (boundHostId.isNotBlank() && boundHostId != app.getActiveHostId()) {
+            finish()
+            return
+        }
+
         WindowCompat.setDecorFitsSystemWindows(window, false)
         ThemeHelper.applySystemBars(this)
         binding = ActivityTerminalBinding.inflate(layoutInflater)
@@ -63,8 +83,17 @@ class TerminalActivity : AppCompatActivity() {
             loadTerminalPage()
         }
 
+        app.addHostSwitchListener(hostSwitchListener)
         configureWebView()
         loadTerminalPage()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        val app = AgyChatApp.instance
+        if (app.getActiveHostId() != boundHostId || app.currentHostEpoch() != boundEpoch) {
+            finish()
+        }
     }
 
     override fun onResume() {
@@ -79,6 +108,11 @@ class TerminalActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        AgyChatApp.instance.removeHostSwitchListener(hostSwitchListener)
+        if (!::binding.isInitialized) {
+            super.onDestroy()
+            return
+        }
         globalLayoutListener?.let {
             binding.rootTerminal.viewTreeObserver.removeOnGlobalLayoutListener(it)
         }
@@ -108,7 +142,7 @@ class TerminalActivity : AppCompatActivity() {
             allowFileAccessFromFileURLs = false
             @Suppress("DEPRECATION")
             allowUniversalAccessFromFileURLs = false
-            cacheMode = WebSettings.LOAD_DEFAULT
+            cacheMode = WebSettings.LOAD_NO_CACHE
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             setSupportZoom(false)
             builtInZoomControls = false
@@ -223,14 +257,6 @@ class TerminalActivity : AppCompatActivity() {
             tok.isNotEmpty() &&
             parsed?.host == "127.0.0.1" &&
             parsed.port == activePort
-        if (isLocalProxy) {
-            runCatching {
-                val cm = CookieManager.getInstance()
-                cm.setAcceptCookie(true)
-                cm.setCookie(base, "tt_local_token=$tok; Path=/; HttpOnly; SameSite=Strict")
-                cm.flush()
-            }
-        }
         val url = buildString {
             append(base)
             append("/?embed=1")
@@ -240,7 +266,34 @@ class TerminalActivity : AppCompatActivity() {
             }
         }
         binding.tvTermSubtitle.text = "正在加载实时终端..."
-        binding.webViewTerminal.loadUrl(url)
+
+        // Strictly clear previous host's WebView cache, storage, and cookies BEFORE setting new cookie & loading.
+        binding.webViewTerminal.clearCache(true)
+        binding.webViewTerminal.clearHistory()
+        runCatching { WebStorage.getInstance().deleteAllData() }
+
+        val loadAction = {
+            if (!isFinishing && !isDestroyed && app.getActiveHostId() == boundHostId && app.currentHostEpoch() == boundEpoch) {
+                if (isLocalProxy) {
+                    runCatching {
+                        val cm = CookieManager.getInstance()
+                        cm.setAcceptCookie(true)
+                        cm.setCookie(base, "tt_local_token=$tok; Path=/; HttpOnly; SameSite=Strict")
+                        cm.flush()
+                    }
+                }
+                binding.webViewTerminal.loadUrl(url)
+            }
+        }
+
+        val cm = runCatching { CookieManager.getInstance() }.getOrNull()
+        if (cm != null) {
+            cm.removeAllCookies {
+                runOnUiThread { loadAction() }
+            }
+        } else {
+            loadAction()
+        }
     }
 
     private fun setupInsetsAndImeLifting() {

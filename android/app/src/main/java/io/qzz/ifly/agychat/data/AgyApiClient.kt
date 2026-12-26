@@ -1,5 +1,6 @@
 package io.qzz.ifly.agychat.data
 
+import io.qzz.ifly.agychat.HostTag
 import okhttp3.Call
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
@@ -24,6 +25,7 @@ data class DownloadedFileInfo(
 
 class AgyApiClient(
     private val baseUrlProvider: () -> String,
+    private val hostTagProvider: () -> HostTag,
     localAuthInterceptor: Interceptor? = null
 ) {
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
@@ -43,15 +45,31 @@ class AgyApiClient(
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
+    fun onHostSwitched() {
+        client.dispatcher.cancelAll()
+        downloadClient.dispatcher.cancelAll()
+        Thread {
+            runCatching { client.connectionPool.evictAll() }
+            runCatching { downloadClient.connectionPool.evictAll() }
+        }.apply { isDaemon = true }.start()
+    }
+
+    private fun newReq(url: String, tag: HostTag): Request.Builder {
+        return Request.Builder()
+            .url(url)
+            .tag(HostTag::class.java, tag)
+    }
+
     fun downloadFile(
         remotePath: String,
         outputFactory: (fileName: String, mimeType: String) -> OutputStream,
         onProgress: (downloaded: Long, total: Long) -> Unit,
-        onCallCreated: ((Call) -> Unit)? = null
+        onCallCreated: ((Call) -> Unit)? = null,
+        hostTag: HostTag
     ): DownloadedFileInfo {
         val base = requireBaseUrl()
         val encoded = URLEncoder.encode(remotePath, "UTF-8")
-        val req = Request.Builder().url("$base/api/agy/file?path=$encoded").get().build()
+        val req = newReq("$base/api/agy/file?path=$encoded", hostTag).get().build()
         val call = downloadClient.newCall(req)
         onCallCreated?.invoke(call)
         call.execute().use { resp ->
@@ -106,9 +124,9 @@ class AgyApiClient(
         return DownloadTaskStore.sanitizeFileName(name.ifBlank { "download.bin" })
     }
 
-    fun fetchConversations(): ConversationsPayload {
+    fun fetchConversations(hostTag: HostTag): ConversationsPayload {
         val base = requireBaseUrl()
-        val req = Request.Builder().url("$base/api/agy/conversations").get().build()
+        val req = newReq("$base/api/agy/conversations", hostTag).get().build()
         client.newCall(req).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
@@ -121,7 +139,8 @@ class AgyApiClient(
     fun fetchMonitor(
         conversationId: String = "",
         wtPid: Long = 0L,
-        includeRbuild: Boolean = false
+        includeRbuild: Boolean = false,
+        hostTag: HostTag
     ): MonitorPayload {
         val base = requireBaseUrl()
         val parts = mutableListOf<String>()
@@ -135,7 +154,7 @@ class AgyApiClient(
             parts.add("include_rbuild=1")
         }
         val qs = if (parts.isEmpty()) "" else "?" + parts.joinToString("&")
-        val req = Request.Builder().url("$base/api/agy/monitor$qs").get().build()
+        val req = newReq("$base/api/agy/monitor$qs", hostTag).get().build()
         client.newCall(req).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
@@ -149,11 +168,12 @@ class AgyApiClient(
         conversationId: String,
         wtPid: Long,
         limit: Int = 25,
-        beforeSeq: Int = 0
+        beforeSeq: Int = 0,
+        hostTag: HostTag
     ): ChatSnapshot {
         val base = requireBaseUrl()
         val qs = buildQuery(conversationId, wtPid, limit, beforeSeq)
-        val req = Request.Builder().url("$base/api/agy/chat?$qs").get().build()
+        val req = newReq("$base/api/agy/chat?$qs", hostTag).get().build()
         client.newCall(req).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
@@ -167,7 +187,8 @@ class AgyApiClient(
         wtPid: Long,
         conversationId: String,
         text: String,
-        mode: String = ""
+        mode: String = "",
+        hostTag: HostTag
     ) {
         val base = requireBaseUrl()
         val payload = JSONObject().apply {
@@ -176,12 +197,12 @@ class AgyApiClient(
             put("text", text)
             if (mode.isNotBlank()) put("mode", mode)
         }
-        postJson("$base/api/agy/send", payload)
+        postJson("$base/api/agy/send", payload, hostTag)
     }
 
-    fun closeTab(wtPid: Long) {
+    fun closeTab(wtPid: Long, hostTag: HostTag) {
         val base = requireBaseUrl()
-        val req = Request.Builder().url("$base/api/sessions?pid=$wtPid").delete().build()
+        val req = newReq("$base/api/sessions?pid=$wtPid", hostTag).delete().build()
         client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful && resp.code != 204) {
                 throw IOException("关闭失败 HTTP ${resp.code}")
@@ -189,20 +210,21 @@ class AgyApiClient(
         }
     }
 
-    fun sendControl(wtPid: Long, conversationId: String, control: String) {
+    fun sendControl(wtPid: Long, conversationId: String, control: String, hostTag: HostTag) {
         val base = requireBaseUrl()
         val payload = JSONObject().apply {
             put("pid", wtPid)
             put("conversation_id", conversationId)
             put("control", control)
         }
-        postJson("$base/api/agy/send", payload)
+        postJson("$base/api/agy/send", payload, hostTag)
     }
 
     fun submitQuestionAnswers(
         wtPid: Long,
         conversationId: String,
-        answers: List<AgyAnswerItem>
+        answers: List<AgyAnswerItem>,
+        hostTag: HostTag
     ) {
         val base = requireBaseUrl()
         val arr = JSONArray()
@@ -222,17 +244,17 @@ class AgyApiClient(
             put("conversation_id", conversationId)
             put("answers", arr)
         }
-        postJson("$base/api/agy/answer", payload)
+        postJson("$base/api/agy/answer", payload, hostTag)
     }
 
-    fun createNewSession(cwd: String, command: String = "", args: String = ""): Long {
+    fun createNewSession(cwd: String, command: String = "", args: String = "", hostTag: HostTag): Long {
         val base = requireBaseUrl()
         val payload = JSONObject().apply {
             put("cwd", cwd)
             if (command.isNotBlank()) put("command", command)
             if (args.isNotBlank()) put("args", args)
         }
-        val resp = postJson("$base/api/agy/new", payload)
+        val resp = postJson("$base/api/agy/new", payload, hostTag)
         return JSONObject(resp).optLong("wt_pid", 0)
     }
 
@@ -240,7 +262,8 @@ class AgyApiClient(
         conversationId: String,
         cwd: String,
         command: String = "",
-        args: String = ""
+        args: String = "",
+        hostTag: HostTag
     ): Long {
         val base = requireBaseUrl()
         val payload = JSONObject().apply {
@@ -249,24 +272,25 @@ class AgyApiClient(
             if (command.isNotBlank()) put("command", command)
             if (args.isNotBlank()) put("args", args)
         }
-        val resp = postJson("$base/api/agy/resume", payload)
+        val resp = postJson("$base/api/agy/resume", payload, hostTag)
         return JSONObject(resp).optLong("wt_pid", 0)
     }
 
-    fun bindConversation(wtPid: Long, conversationId: String) {
+    fun bindConversation(wtPid: Long, conversationId: String, hostTag: HostTag) {
         val base = requireBaseUrl()
         val payload = JSONObject().apply {
             put("pid", wtPid)
             put("conversation_id", conversationId)
         }
-        postJson("$base/api/agy/bind", payload)
+        postJson("$base/api/agy/bind", payload, hostTag)
     }
 
     fun uploadDiagLog(
         report: String,
         device: String = "",
         version: String = "",
-        reason: String = "manual_upload"
+        reason: String = "manual_upload",
+        hostTag: HostTag
     ) {
         val base = requireBaseUrl()
         val payload = JSONObject().apply {
@@ -275,13 +299,14 @@ class AgyApiClient(
             if (version.isNotBlank()) put("version", version)
             if (reason.isNotBlank()) put("reason", reason)
         }
-        postJson("$base/api/diag/log", payload)
+        postJson("$base/api/diag/log", payload, hostTag)
     }
 
     fun openDiagWebSocket(
         device: String,
         version: String,
-        listener: WebSocketListener
+        listener: WebSocketListener,
+        hostTag: HostTag
     ): WebSocket {
         val base = requireBaseUrl()
         val wsBase = when {
@@ -291,7 +316,7 @@ class AgyApiClient(
         }
         val devEnc = URLEncoder.encode(device, "UTF-8")
         val verEnc = URLEncoder.encode(version, "UTF-8")
-        val req = Request.Builder().url("$wsBase/ws/diag/agent?device=$devEnc&version=$verEnc").build()
+        val req = newReq("$wsBase/ws/diag/agent?device=$devEnc&version=$verEnc", hostTag).build()
         return client.newWebSocket(req, listener)
     }
 
@@ -299,7 +324,8 @@ class AgyApiClient(
         conversationId: String,
         wtPid: Long,
         limit: Int = 25,
-        listener: WebSocketListener
+        listener: WebSocketListener,
+        hostTag: HostTag
     ): WebSocket {
         val base = requireBaseUrl()
         val wsBase = when {
@@ -308,13 +334,12 @@ class AgyApiClient(
             else -> base
         }
         val qs = buildQuery(conversationId, wtPid, limit, 0)
-        val req = Request.Builder().url("$wsBase/ws/agy/chat?$qs").build()
+        val req = newReq("$wsBase/ws/agy/chat?$qs", hostTag).build()
         return client.newWebSocket(req, listener)
     }
 
-    private fun postJson(url: String, body: JSONObject): String {
-        val req = Request.Builder()
-            .url(url)
+    private fun postJson(url: String, body: JSONObject, hostTag: HostTag): String {
+        val req = newReq(url, hostTag)
             .post(body.toString().toRequestBody(jsonMedia))
             .build()
         client.newCall(req).execute().use { resp ->

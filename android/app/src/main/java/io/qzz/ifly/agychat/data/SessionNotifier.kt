@@ -11,22 +11,27 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
-import io.qzz.ifly.agychat.ChatActivity
+import io.qzz.ifly.agychat.AgyChatApp
+import io.qzz.ifly.agychat.MainActivity
 import io.qzz.ifly.agychat.R
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Local Android notification engine for session state transitions:
- * - completed (running -> idle)
- * - needs_review (waiting for user approval / question)
- * - error (execution error)
- *
- * Works both from real-time /ws/diag/agent pushes (even in background or while viewing another chat)
- * and as a fallback from MainActivity tab polling, with automatic deduplication & foreground suppression.
+ * Local Android notification engine for session state transitions, strictly namespaced by hostId
+ * so different hosts sharing the same PID never collide or misroute taps.
  */
 object SessionNotifier {
     private const val CHANNEL_ID = "iflyterm_session_events"
     private const val DEDUP_WINDOW_MS = 25_000L
+
+    private val pollLock = Any()
+    private var currentPollHostId: String = ""
+    private var currentPollEpoch: Long = 0L
+    private var pollSeeded: Boolean = false
+    private val lastPolledState = HashMap<String, String>() // "$hostId:$wtPid" -> runState
+
+    @Volatile
+    private var activeHostId: String = ""
 
     @Volatile
     private var activeConvId: String = ""
@@ -34,19 +39,27 @@ object SessionNotifier {
     @Volatile
     private var activeWtPid: Long = 0L
 
-    private val lastPolledState = ConcurrentHashMap<Long, String>()
     private val recentNotified = ConcurrentHashMap<String, Long>()
-    @Volatile
-    private var pollSeeded: Boolean = false
 
-    fun setActiveChat(conversationId: String, wtPid: Long) {
+    fun setActiveChat(hostId: String, conversationId: String, wtPid: Long) {
+        activeHostId = hostId
         activeConvId = conversationId
         activeWtPid = wtPid
     }
 
     fun clearActiveChat() {
+        activeHostId = ""
         activeConvId = ""
         activeWtPid = 0L
+    }
+
+    fun onHostSwitched(newHostId: String, newEpoch: Long) {
+        synchronized(pollLock) {
+            currentPollHostId = newHostId
+            currentPollEpoch = newEpoch
+            pollSeeded = false
+            lastPolledState.clear()
+        }
     }
 
     fun ensureChannel(context: Context) {
@@ -65,38 +78,51 @@ object SessionNotifier {
         }
     }
 
-    fun onTabsPolled(context: Context, tabs: List<AgyTabSummary>) {
-        val livePids = HashSet<Long>(tabs.size)
-        for (t in tabs) {
-            if (!t.hasAgy) continue
-            livePids.add(t.wtPid)
-            val cur = t.runState.ifBlank { "idle" }
-            val prev = lastPolledState.put(t.wtPid, cur)
-            if (!pollSeeded || prev == null || prev == cur) continue
-            val ev = when {
-                cur == "needs_review" -> "needs_review"
-                cur == "error" -> "error"
-                prev == "running" && cur == "idle" -> "completed"
-                else -> ""
+    fun onTabsPolled(context: Context, hostId: String, epoch: Long, tabs: List<AgyTabSummary>) {
+        val toNotify = mutableListOf<Pair<String, AgyTabSummary>>()
+        synchronized(pollLock) {
+            if (hostId != currentPollHostId || epoch != currentPollEpoch) return
+            val liveKeys = HashSet<String>(tabs.size)
+            for (t in tabs) {
+                if (!t.hasAgy) continue
+                val key = "$hostId:${t.wtPid}"
+                liveKeys.add(key)
+                val cur = t.runState.ifBlank { "idle" }
+                val prev = lastPolledState.put(key, cur)
+                if (!pollSeeded || prev == null || prev == cur) continue
+                val ev = when {
+                    cur == "needs_review" -> "needs_review"
+                    cur == "error" -> "error"
+                    prev == "running" && cur == "idle" -> "completed"
+                    else -> ""
+                }
+                if (ev.isNotEmpty()) {
+                    toNotify.add(ev to t)
+                }
             }
-            if (ev.isNotEmpty()) {
-                notifyEvent(
-                    context = context,
-                    event = ev,
-                    wtPid = t.wtPid,
-                    conversationId = t.conversationId,
-                    title = t.title,
-                    preview = t.preview,
-                    cwd = t.cwd
-                )
-            }
+            lastPolledState.keys.removeAll { it !in liveKeys }
+            pollSeeded = true
         }
-        lastPolledState.keys.removeAll { it !in livePids }
-        pollSeeded = true
+        val hostName = HostStore.getHost(hostId)?.name.orEmpty()
+        for ((ev, t) in toNotify) {
+            notifyEvent(
+                context = context,
+                hostId = hostId,
+                hostName = hostName,
+                event = ev,
+                wtPid = t.wtPid,
+                conversationId = t.conversationId,
+                title = t.title,
+                preview = t.preview,
+                cwd = t.cwd
+            )
+        }
     }
 
     fun notifyEvent(
         context: Context,
+        hostId: String,
+        hostName: String = "",
         event: String,
         wtPid: Long,
         conversationId: String,
@@ -105,12 +131,17 @@ object SessionNotifier {
         cwd: String
     ) {
         val appCtx = context.applicationContext
-        // Suppress notification if user is already actively reading this exact session.
-        val viewingSame = (conversationId.isNotBlank() && conversationId == activeConvId) ||
-            (wtPid > 0L && wtPid == activeWtPid)
+        val resolvedHostId = hostId.ifBlank { AgyChatApp.instance.getActiveHostId() }
+        val resolvedHostName = hostName.ifBlank { HostStore.getHost(resolvedHostId)?.name.orEmpty() }
+
+        // Suppress notification ONLY if user is actively viewing this exact (hostId, session).
+        val viewingSame = resolvedHostId == activeHostId && (
+            (conversationId.isNotBlank() && conversationId == activeConvId) ||
+                (wtPid > 0L && wtPid == activeWtPid)
+            )
         if (viewingSame) return
 
-        val dedupKey = "$wtPid:$conversationId:$event"
+        val dedupKey = "$resolvedHostId:$wtPid:$conversationId:$event"
         val now = System.currentTimeMillis()
         if (recentNotified.size > 64) {
             recentNotified.entries.removeIf { now - it.value > DEDUP_WINDOW_MS }
@@ -130,23 +161,27 @@ object SessionNotifier {
         ensureChannel(appCtx)
 
         val cleanTitle = title.trim().ifBlank { "终端会话 #$wtPid" }
+        val hostPrefix = if (resolvedHostName.isNotBlank()) "[$resolvedHostName] " else ""
         val (notifTitle, fallbackBody) = when (event) {
-            "needs_review" -> "✋ 需要审核 · $cleanTitle" to "会话正在等待你的确认或选择，点击前往处理"
-            "error" -> "⚠ 执行出错 · $cleanTitle" to "会话执行遇到错误，点击查看详情"
-            "completed" -> "✅ 任务完成 · $cleanTitle" to "AI 已完成本轮处理，点击查看结果"
+            "needs_review" -> "${hostPrefix}✋ 需要审核 · $cleanTitle" to "会话正在等待你的确认或选择，点击前往处理"
+            "error" -> "${hostPrefix}⚠ 执行出错 · $cleanTitle" to "会话执行遇到错误，点击查看详情"
+            "completed" -> "${hostPrefix}✅ 任务完成 · $cleanTitle" to "AI 已完成本轮处理，点击查看结果"
             else -> return
         }
         val body = preview.trim().ifBlank { fallbackBody }
 
-        val openIntent = Intent(appCtx, ChatActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(ChatActivity.EXTRA_CONV_ID, conversationId)
-            putExtra(ChatActivity.EXTRA_WT_PID, wtPid)
-            putExtra(ChatActivity.EXTRA_TITLE, cleanTitle)
-            putExtra(ChatActivity.EXTRA_CWD, cwd)
+        // Route through MainActivity so tapping a notification from a non-active host switches hosts first.
+        val openIntent = Intent(appCtx, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(MainActivity.EXTRA_ROUTE_HOST_ID, resolvedHostId)
+            putExtra(MainActivity.EXTRA_ROUTE_CONV_ID, conversationId)
+            putExtra(MainActivity.EXTRA_ROUTE_WT_PID, wtPid)
+            putExtra(MainActivity.EXTRA_ROUTE_TITLE, cleanTitle)
+            putExtra(MainActivity.EXTRA_ROUTE_CWD, cwd)
         }
+        val hostHash = resolvedHostId.hashCode()
         val baseId = if (wtPid > 0L) (wtPid and 0x7FFF).toInt() else (conversationId.hashCode() and 0x7FFF)
-        val reqCode = (baseId * 31) + event.hashCode()
+        val reqCode = ((hostHash * 31) + baseId) * 31 + event.hashCode()
         val pi = PendingIntent.getActivity(
             appCtx,
             reqCode,
@@ -165,11 +200,7 @@ object SessionNotifier {
             .build()
 
         runCatching {
-            val notifId = if (wtPid > 0L) {
-                ((wtPid and 0xFFFFFF).toInt()).coerceAtLeast(1001)
-            } else {
-                2000 + (conversationId.hashCode() and 0x7FFF)
-            }
+            val notifId = 1001 + (((hostHash * 31) + baseId) and 0x7FFFFFFF) % 20000
             NotificationManagerCompat.from(appCtx).notify(notifId, notif)
         }
     }

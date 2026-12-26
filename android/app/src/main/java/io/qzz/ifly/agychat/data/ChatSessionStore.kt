@@ -5,10 +5,12 @@ import android.content.SharedPreferences
 import android.os.Handler
 import android.os.Looper
 import io.qzz.ifly.agychat.AgyChatApp
+import io.qzz.ifly.agychat.HostTag
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 data class QueuedPrompt(
@@ -28,10 +30,11 @@ data class OptimisticPrompt(
 
 /**
  * Application-scoped in-memory cache + warm WebSocket pool (60s idle TTL)
- * + persistent per-session drafts + editable/deletable/steerable send queue.
+ * + persistent per-host/per-session drafts + editable/deletable/steerable send queue.
+ * All session/conversation/draft namespaces are strictly partitioned by hostId.
  */
 object ChatSessionStore {
-    private const val MAX_CACHED_CHATS = 12
+    private const val MAX_CACHED_CHATS = 16
     private const val WARM_WS_TTL_MS = 60_000L
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -39,13 +42,39 @@ object ChatSessionStore {
         Thread(r, "agy-send-queue").apply { isDaemon = true }
     }
 
-    @Volatile
-    var cachedConversations: ConversationsPayload? = null
+    private val cachedConversationsByHost = ConcurrentHashMap<String, ConversationsPayload>()
+
+    fun getCachedConversations(hostId: String = AgyChatApp.instance.getActiveHostId()): ConversationsPayload? {
+        if (hostId.isBlank()) return null
+        return cachedConversationsByHost[hostId]
+    }
+
+    fun putCachedConversations(hostId: String, payload: ConversationsPayload) {
+        if (hostId.isBlank()) return
+        cachedConversationsByHost[hostId] = payload
+    }
+
+    fun clearHostCache(hostId: String) {
+        if (hostId.isBlank()) return
+        cachedConversationsByHost.remove(hostId)
+        val toClose = mutableListOf<WarmSession>()
+        synchronized(sessionsLock) {
+            val it = sessions.entries.iterator()
+            while (it.hasNext()) {
+                val e = it.next()
+                if (e.value.hostId == hostId) {
+                    toClose.add(e.value)
+                    it.remove()
+                }
+            }
+        }
+        toClose.forEach { closeWsInternal(it) }
+    }
 
     private val draftPrefs: SharedPreferences
         get() = AgyChatApp.instance.getSharedPreferences("agy_chat_drafts", Context.MODE_PRIVATE)
 
-    class WarmSession(val key: String) {
+    class WarmSession(val hostId: String, val key: String) {
         var conversationId: String = ""
         var title: String = ""
         var boundPid: Long = 0L
@@ -59,7 +88,6 @@ object ChatSessionStore {
         val expandedToolIds = mutableSetOf<String>()
         val expandedThinkingIds = mutableSetOf<String>()
 
-        // Per-session unsent draft, local editable queue (while agent is busy), and optimistic in-flight bubbles.
         var draftText: String = ""
         val queuedPrompts = mutableListOf<QueuedPrompt>()
         var queueExpanded: Boolean = true
@@ -70,8 +98,11 @@ object ChatSessionStore {
         var savedTopOffset: Int = 0
         var savedAtBottom: Boolean = true
 
+        @Volatile
         var ws: WebSocket? = null
+        @Volatile
         var wsConnected: Boolean = false
+        @Volatile
         var wsGeneration: Long = 0L
         var retryDelayMs: Long = 2_000L
         var listener: Listener? = null
@@ -84,6 +115,7 @@ object ChatSessionStore {
         }
     }
 
+    private val sessionsLock = Any()
     private val sessions = object : LinkedHashMap<String, WarmSession>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, WarmSession>?): Boolean {
             if (size > MAX_CACHED_CHATS) {
@@ -94,43 +126,82 @@ object ChatSessionStore {
         }
     }
 
-    fun sessionKey(conversationId: String, wtPid: Long): String {
+    private fun baseSessionKey(conversationId: String, wtPid: Long): String {
         return if (conversationId.isNotBlank()) "conv:$conversationId" else "pid:$wtPid"
     }
 
-    fun getDraftFor(conversationId: String, wtPid: Long): String {
-        val convKey = if (conversationId.isNotBlank()) "conv:$conversationId" else ""
-        val pidKey = if (wtPid > 0) "pid:$wtPid" else ""
-        if (convKey.isNotEmpty()) {
-            val v = draftPrefs.getString(convKey, "").orEmpty()
+    fun sessionKey(hostId: String, conversationId: String, wtPid: Long): String {
+        return "$hostId::${baseSessionKey(conversationId, wtPid)}"
+    }
+
+    fun getDraftFor(
+        conversationId: String,
+        wtPid: Long,
+        hostId: String = AgyChatApp.instance.getActiveHostId()
+    ): String {
+        if (hostId.isBlank()) return ""
+        val convBase = if (conversationId.isNotBlank()) "conv:$conversationId" else ""
+        val pidBase = if (wtPid > 0) "pid:$wtPid" else ""
+
+        if (convBase.isNotEmpty()) {
+            val v = draftPrefs.getString("$hostId::$convBase", "").orEmpty()
             if (v.isNotBlank()) return v
         }
-        if (pidKey.isNotEmpty()) {
-            val v = draftPrefs.getString(pidKey, "").orEmpty()
+        if (pidBase.isNotEmpty()) {
+            val v = draftPrefs.getString("$hostId::$pidBase", "").orEmpty()
             if (v.isNotBlank()) return v
+        }
+
+        // Legacy fallback ONLY for the single migrated host, promoting to namespaced key & removing old key.
+        if (hostId == HostStore.migratedLegacyHostId) {
+            if (convBase.isNotEmpty()) {
+                val legacy = draftPrefs.getString(convBase, "").orEmpty()
+                if (legacy.isNotBlank()) {
+                    draftPrefs.edit().putString("$hostId::$convBase", legacy).remove(convBase).apply()
+                    return legacy
+                }
+            }
+            if (pidBase.isNotEmpty()) {
+                val legacy = draftPrefs.getString(pidBase, "").orEmpty()
+                if (legacy.isNotBlank()) {
+                    draftPrefs.edit().putString("$hostId::$pidBase", legacy).remove(pidBase).apply()
+                    return legacy
+                }
+            }
         }
         return ""
     }
 
     fun saveDraft(session: WarmSession, text: String) {
         session.draftText = text
-        val key = sessionKey(session.conversationId, session.boundPid)
+        val hostId = session.hostId
+        val convBase = if (session.conversationId.isNotBlank()) "conv:${session.conversationId}" else ""
+        val pidBase = if (session.boundPid > 0) "pid:${session.boundPid}" else ""
+        val primaryKey = sessionKey(hostId, session.conversationId, session.boundPid)
         val ed = draftPrefs.edit()
         if (text.isEmpty()) {
-            ed.remove(key)
-            if (session.boundPid > 0) ed.remove("pid:${session.boundPid}")
+            ed.remove(primaryKey)
+            if (pidBase.isNotEmpty()) ed.remove("$hostId::$pidBase")
+            if (hostId == HostStore.migratedLegacyHostId) {
+                if (convBase.isNotEmpty()) ed.remove(convBase)
+                if (pidBase.isNotEmpty()) ed.remove(pidBase)
+            }
         } else {
-            ed.putString(key, text)
+            ed.putString(primaryKey, text)
         }
         ed.apply()
     }
 
-    @Synchronized
-    fun getOrCreate(conversationId: String, wtPid: Long, fallbackTitle: String): WarmSession {
-        val key = sessionKey(conversationId, wtPid)
+    fun getOrCreate(
+        conversationId: String,
+        wtPid: Long,
+        fallbackTitle: String,
+        hostId: String = AgyChatApp.instance.getActiveHostId()
+    ): WarmSession = synchronized(sessionsLock) {
+        val key = sessionKey(hostId, conversationId, wtPid)
         var s = sessions[key]
         if (s == null && conversationId.isNotBlank() && wtPid > 0) {
-            val byPid = sessions.remove("pid:$wtPid")
+            val byPid = sessions.remove("$hostId::pid:$wtPid")
             if (byPid != null) {
                 byPid.conversationId = conversationId
                 sessions[key] = byPid
@@ -138,22 +209,31 @@ object ChatSessionStore {
             }
         }
         if (s == null) {
-            s = WarmSession(key).apply {
+            s = WarmSession(hostId, key).apply {
                 this.conversationId = conversationId
                 this.boundPid = wtPid
                 this.title = fallbackTitle
-                this.draftText = getDraftFor(conversationId, wtPid)
+                this.draftText = getDraftFor(conversationId, wtPid, hostId)
             }
             sessions[key] = s
         } else {
             if (wtPid > 0) s.boundPid = wtPid
             if (s.title.isBlank() && fallbackTitle.isNotBlank()) s.title = fallbackTitle
             if (s.draftText.isEmpty()) {
-                val persisted = getDraftFor(s.conversationId, s.boundPid)
+                val persisted = getDraftFor(s.conversationId, s.boundPid, hostId)
                 if (persisted.isNotEmpty()) s.draftText = persisted
             }
         }
-        return s
+        s
+    }
+
+    fun onHostSwitched(newHostId: String) {
+        // Unconditionally close ALL warm WebSockets even on same-host forceRestart (e.g. URL/mode edit).
+        val list = synchronized(sessionsLock) { sessions.values.toList() }
+        for (s in list) {
+            closeWsInternal(s)
+            s.dispatchingQueue = false
+        }
     }
 
     fun enqueuePrompt(session: WarmSession, text: String) {
@@ -169,13 +249,21 @@ object ChatSessionStore {
         return removed
     }
 
-    /** Immediately sends text (normal Enter or Alt+M steer) with 0ms optimistic bubble feedback. */
+    /** Immediately sends text (normal Enter or Alt+M steer) with strict HostTag isolation. */
     fun dispatchNow(
         session: WarmSession,
         text: String,
         steer: Boolean = false,
         onError: ((String) -> Unit)? = null
     ) {
+        val app = AgyChatApp.instance
+        val expectedHostId = session.hostId
+        val expectedEpoch = app.currentHostEpoch()
+        if (expectedHostId != app.getActiveHostId()) {
+            onError?.invoke("已切换主机，无法向旧主机发送消息")
+            return
+        }
+
         val opt = OptimisticPrompt(text = text, status = "sending", isSteer = steer)
         session.optimisticPrompts.add(opt)
         session.runState = "running"
@@ -183,13 +271,18 @@ object ChatSessionStore {
 
         val pid = session.boundPid
         val convId = session.conversationId
+        val tag = HostTag(expectedHostId, expectedEpoch)
         sendExecutor.execute {
             try {
-                AgyChatApp.instance.api.sendPrompt(
+                if (app.getActiveHostId() != expectedHostId || app.currentHostEpoch() != expectedEpoch) {
+                    throw IllegalStateException("已切换主机")
+                }
+                app.api.sendPrompt(
                     wtPid = pid,
                     conversationId = convId,
                     text = text,
-                    mode = if (steer) "steer" else ""
+                    mode = if (steer) "steer" else "",
+                    hostTag = tag
                 )
                 mainHandler.post {
                     opt.status = "sent"
@@ -223,11 +316,12 @@ object ChatSessionStore {
     }
 
     private fun maybeAutoDispatchQueue(session: WarmSession) {
+        val app = AgyChatApp.instance
+        if (session.hostId != app.getActiveHostId()) return
         if (session.runState != "idle") return
         if (session.boundPid <= 0L) return
         if (session.queuedPrompts.isEmpty()) return
         if (session.dispatchingQueue) return
-        // Wait if an optimistic message is still in flight.
         if (session.optimisticPrompts.any { it.status == "sending" }) return
 
         session.dispatchingQueue = true
@@ -280,14 +374,15 @@ object ChatSessionStore {
     }
 
     private fun scheduleChatReconnect(session: WarmSession, pageSize: Int, statusText: String) {
-        if (session.listener == null) return
+        val app = AgyChatApp.instance
+        if (session.listener == null || session.hostId != app.getActiveHostId()) return
         session.reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
         session.listener?.onConnectionStatus(statusText)
         val delay = session.retryDelayMs
         session.retryDelayMs = (session.retryDelayMs * 2).coerceAtMost(15_000L)
         val retry = Runnable {
             session.reconnectRunnable = null
-            if (session.listener != null) {
+            if (session.listener != null && session.hostId == app.getActiveHostId()) {
                 ensureConnected(session, pageSize)
             }
         }
@@ -296,7 +391,8 @@ object ChatSessionStore {
     }
 
     private fun ensureConnected(session: WarmSession, pageSize: Int) {
-        if (session.ws != null) return
+        val app = AgyChatApp.instance
+        if (session.ws != null || session.hostId != app.getActiveHostId()) return
         session.reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
         session.reconnectRunnable = null
 
@@ -305,15 +401,22 @@ object ChatSessionStore {
         }
 
         val myGen = ++session.wsGeneration
+        val myEpoch = app.currentHostEpoch()
+        val myHostId = session.hostId
         try {
-            session.ws = AgyChatApp.instance.api.openChatWebSocket(
+            session.ws = app.api.openChatWebSocket(
                 conversationId = session.conversationId,
                 wtPid = session.boundPid,
                 limit = pageSize,
+                hostTag = HostTag(myHostId, myEpoch),
                 listener = object : WebSocketListener() {
                     override fun onOpen(webSocket: WebSocket, response: Response) {
+                        if (session.wsGeneration != myGen || app.currentHostEpoch() != myEpoch || app.getActiveHostId() != myHostId) {
+                            webSocket.close(1000, "host_switched")
+                            return
+                        }
                         DiagLogStore.log("WS", "chat WS opened key=${session.key} pid=${session.boundPid}")
-                        DiagSyncAgent.ensureConnected(AgyChatApp.instance, "chat_ws_open")
+                        DiagSyncAgent.ensureConnected(app, "chat_ws_open")
                         mainHandler.post {
                             if (session.wsGeneration != myGen || session.ws !== webSocket) return@post
                             session.wsConnected = true
@@ -323,6 +426,7 @@ object ChatSessionStore {
                     }
 
                     override fun onMessage(webSocket: WebSocket, text: String) {
+                        if (session.wsGeneration != myGen || app.currentHostEpoch() != myEpoch) return
                         val snap = runCatching { AgyJsonParser.parseChatSnapshot(text) }.getOrNull() ?: return
                         mainHandler.post {
                             if (session.wsGeneration != myGen || session.ws !== webSocket) return@post
@@ -331,10 +435,14 @@ object ChatSessionStore {
                     }
 
                     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                        // Guard BEFORE calling pokeNetwork/recordFailureSnapshot so host-switch teardown is silent.
+                        if (session.wsGeneration != myGen || app.currentHostEpoch() != myEpoch || app.getActiveHostId() != myHostId) {
+                            return
+                        }
                         val code = response?.code ?: 0
                         DiagLogStore.log("WS", "chat WS failure key=${session.key} http=$code err=${t.javaClass.simpleName}: ${t.message}")
-                        DiagLogStore.recordFailureSnapshot(AgyChatApp.instance, "chat_ws_failure:$code:${t.message}")
-                        AgyChatApp.instance.pokeNetworkAsync()
+                        DiagLogStore.recordFailureSnapshot(app, "chat_ws_failure:$code:${t.message}")
+                        app.pokeNetworkAsync()
                         mainHandler.post {
                             if (session.wsGeneration != myGen || session.ws !== webSocket) return@post
                             session.ws = null
@@ -344,12 +452,13 @@ object ChatSessionStore {
                     }
 
                     override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                        if (session.wsGeneration != myGen || app.currentHostEpoch() != myEpoch) return
                         DiagLogStore.log("WS", "chat WS closed key=${session.key} code=$code reason=$reason")
                         mainHandler.post {
                             if (session.wsGeneration != myGen || session.ws !== webSocket) return@post
                             session.ws = null
                             session.wsConnected = false
-                            if (reason != "idle") {
+                            if (reason != "idle" && reason != "host_switched") {
                                 scheduleChatReconnect(session, pageSize, "服务连接已重置，正在重连...")
                             }
                         }
@@ -357,8 +466,10 @@ object ChatSessionStore {
                 }
             )
         } catch (t: Throwable) {
-            DiagLogStore.log("WS", "chat WS open threw: ${t.message}")
-            scheduleChatReconnect(session, pageSize, "连接等待中，正在重试...")
+            if (session.wsGeneration == myGen && app.currentHostEpoch() == myEpoch) {
+                DiagLogStore.log("WS", "chat WS open threw: ${t.message}")
+                scheduleChatReconnect(session, pageSize, "连接等待中，正在重试...")
+            }
         }
     }
 
@@ -408,7 +519,6 @@ object ChatSessionStore {
             incremental = true
         }
 
-        // Reconcile optimistic sent bubbles once real transcript user messages arrive.
         if (session.optimisticPrompts.isNotEmpty()) {
             val recentUserTexts = session.items.takeLast(8)
                 .filter { it.role == "user" }
@@ -433,8 +543,9 @@ object ChatSessionStore {
         session.idleCloseRunnable = null
         session.reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
         session.reconnectRunnable = null
-        session.ws?.close(1000, "idle")
+        val old = session.ws
         session.ws = null
         session.wsConnected = false
+        old?.close(1000, "host_switched")
     }
 }

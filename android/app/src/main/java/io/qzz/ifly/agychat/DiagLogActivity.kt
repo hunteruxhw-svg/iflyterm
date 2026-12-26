@@ -108,20 +108,24 @@ class DiagLogActivity : AppCompatActivity() {
     }
 
     private fun uploadReportToPc() {
+        val app = AgyChatApp.instance
+        val reqTag = app.currentHostTag()
+        val hostLabel = app.getActiveHostName()
         binding.btnDiagUpload.isEnabled = false
         binding.btnDiagUpload.text = "上传中..."
         val report = currentReport
         scope.launch {
             try {
                 withContext(Dispatchers.IO) {
-                    AgyChatApp.instance.api.uploadDiagLog(
+                    app.api.uploadDiagLog(
                         report = report,
                         device = DiagLogStore.getDeviceLabel(),
                         version = DiagLogStore.getVersionLabel(this@DiagLogActivity),
-                        reason = "manual_upload"
+                        reason = "manual_upload",
+                        hostTag = reqTag
                     )
                 }
-                Toast.makeText(this@DiagLogActivity, "已上传至电脑 (~/.wt-mirror/android-diag.log)", Toast.LENGTH_LONG).show()
+                Toast.makeText(this@DiagLogActivity, "已上传至主机「$hostLabel」(android-diag.log)", Toast.LENGTH_LONG).show()
             } catch (t: Throwable) {
                 Toast.makeText(this@DiagLogActivity, "上传失败（请点复制全部）: ${t.message}", Toast.LENGTH_LONG).show()
             } finally {

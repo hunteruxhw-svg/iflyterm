@@ -17,6 +17,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import io.qzz.ifly.agychat.data.DownloadTask
 import io.qzz.ifly.agychat.data.DownloadTaskStore
+import io.qzz.ifly.agychat.data.HostStore
 import io.qzz.ifly.agychat.databinding.ActivityDownloadsBinding
 import io.qzz.ifly.agychat.databinding.ItemDownloadTaskBinding
 
@@ -67,7 +68,7 @@ class DownloadManagerActivity : AppCompatActivity() {
 
         adapter = DownloadTaskAdapter(
             onPause = { task -> DownloadTaskStore.pause(this, task.id) },
-            onResume = { task -> DownloadTaskStore.resume(this, task.id) },
+            onResume = { task -> handleResumeClick(task) },
             onPrimaryCompleted = { task -> openCompletedPrimary(task) },
             onOpenExternal = { task -> openExternal(task) },
             onDelete = { task -> confirmDelete(task) }
@@ -179,6 +180,32 @@ class DownloadManagerActivity : AppCompatActivity() {
         }
     }
 
+    private fun handleResumeClick(task: DownloadTask) {
+        val app = AgyChatApp.instance
+        if (task.hostId.isNotBlank() && task.hostId != app.getActiveHostId()) {
+            val targetHost = HostStore.getHost(task.hostId)
+            if (targetHost == null) {
+                Toast.makeText(
+                    this,
+                    "该下载所属的主机「${task.hostName.ifBlank { task.hostId.take(8) }}」已被移除，无法继续下载",
+                    Toast.LENGTH_LONG
+                ).show()
+                return
+            }
+            AlertDialog.Builder(this)
+                .setTitle("切换到对应主机继续下载？")
+                .setMessage("该文件属于主机「${targetHost.name}」，当前连接的是「${app.getActiveHostName()}」。切换过去后再点击继续即可断点续传。")
+                .setPositiveButton("切换过去") { _, _ ->
+                    app.switchActiveHost(targetHost.id)
+                    Toast.makeText(this, "已切换到「${targetHost.name}」，待隧道就绪后点继续", Toast.LENGTH_LONG).show()
+                }
+                .setNegativeButton("取消", null)
+                .show()
+            return
+        }
+        DownloadTaskStore.resume(this, task.id)
+    }
+
     private fun confirmDelete(task: DownloadTask) {
         AlertDialog.Builder(this)
             .setTitle("删除下载项")
@@ -231,7 +258,7 @@ class DownloadTaskAdapter(
             onDelete: (DownloadTask) -> Unit
         ) {
             val ctx = b.root.context
-            b.tvDlFileName.text = task.fileName
+            b.tvDlFileName.text = if (task.hostName.isNotBlank()) "[${task.hostName}] ${task.fileName}" else task.fileName
 
             val pct = if (task.totalBytes > 0) {
                 ((task.downloadedBytes * 100L) / task.totalBytes).toInt().coerceIn(0, 100)

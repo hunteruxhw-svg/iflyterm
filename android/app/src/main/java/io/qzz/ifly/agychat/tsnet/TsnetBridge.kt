@@ -13,6 +13,7 @@ import java.net.NetworkInterface
 
 // SECURITY: local_proxy_token is intentionally NEVER stored in TsnetStatus.
 data class TsnetStatus(
+    val epoch: Long = 0L,
     val mode: String = "", // tsnet | relay | ""
     val state: String = "stopped", // stopped | starting | pairing | needs_login | running | pc_offline | revoked | error
     val authUrl: String = "",
@@ -68,7 +69,8 @@ object TsnetBridge {
         hostname: String,
         targetAddr: String,
         targetHost: String,
-        authKey: String
+        authKey: String,
+        epoch: Long
     ): Int
 
     external fun nativeStartRelay(
@@ -77,7 +79,8 @@ object TsnetBridge {
         nodeId: String,
         pcFp: String,
         relayToken: String,
-        deviceId: String
+        deviceId: String,
+        epoch: Long
     ): Int
 
     external fun nativePairRelayBytes(
@@ -92,6 +95,7 @@ object TsnetBridge {
         appVer: String
     ): ByteArray
 
+    external fun nativeCancelPair()
     external fun nativeResetRelayIdentity(stateDir: String)
     external fun nativeStop()
     external fun nativeLogout()
@@ -235,6 +239,7 @@ object TsnetBridge {
             val raw = String(nativeStatusJsonBytes(), Charsets.UTF_8)
             val json = JSONObject(raw)
             TsnetStatus(
+                epoch = json.optLong("epoch", 0L),
                 mode = json.optString("mode", ""),
                 state = json.optString("state", "stopped"),
                 authUrl = json.optString("auth_url", ""),

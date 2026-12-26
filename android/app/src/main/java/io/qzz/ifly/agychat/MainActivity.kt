@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -13,14 +14,12 @@ import android.text.Spannable
 import android.text.SpannableStringBuilder
 import android.text.TextWatcher
 import android.text.style.ForegroundColorSpan
+import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
-import android.widget.EditText
 import android.widget.LinearLayout
-import android.widget.RadioButton
-import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -30,7 +29,6 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.journeyapps.barcodescanner.ScanContract
@@ -42,9 +40,13 @@ import io.qzz.ifly.agychat.data.ChatSessionStore
 import io.qzz.ifly.agychat.data.ConversationsPayload
 import io.qzz.ifly.agychat.data.DiagLogStore
 import io.qzz.ifly.agychat.data.DiagSyncAgent
+import io.qzz.ifly.agychat.data.DuplicateHostMatch
+import io.qzz.ifly.agychat.data.HostProfile
+import io.qzz.ifly.agychat.data.HostStore
 import io.qzz.ifly.agychat.data.SessionNotifier
 import io.qzz.ifly.agychat.databinding.ActivityMainBinding
 import io.qzz.ifly.agychat.databinding.ItemConversationBinding
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -54,11 +56,21 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
+    companion object {
+        const val EXTRA_ROUTE_HOST_ID = "route_host_id"
+        const val EXTRA_ROUTE_CONV_ID = "route_conv_id"
+        const val EXTRA_ROUTE_WT_PID = "route_wt_pid"
+        const val EXTRA_ROUTE_TITLE = "route_title"
+        const val EXTRA_ROUTE_CWD = "route_cwd"
+    }
+
     private lateinit var binding: ActivityMainBinding
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var pollJob: Job? = null
+    private var fetchJob: Job? = null
     private var currentAuthUrl: String = ""
     private var lastLoadedOk = false
     private var lastFetchError: String = ""
@@ -67,8 +79,39 @@ class MainActivity : AppCompatActivity() {
     private var latestPayload: ConversationsPayload? = null
     private var searchQuery: String = ""
     private var isFetchingConversations = false
+    private var fetchSeq = 0L
     private var visibleHistoryLimit: Int = 8
     private var lastConsumedPairUri: String = ""
+
+    private val hostSwitchListener = object : HostSwitchListener {
+        override fun onHostSwitched(newHostId: String, newEpoch: Long) {
+            if (isFinishing || isDestroyed) return
+            fetchJob?.cancel()
+            fetchJob = null
+            isFetchingConversations = false
+            lastLoadedOk = false
+            lastFetchError = ""
+            latestPayload = null
+            currentAuthUrl = ""
+            visibleHistoryLimit = 8
+            binding.swipeRefresh.isRefreshing = false
+
+            updateHostHeaderUi()
+            val cached = ChatSessionStore.getCachedConversations(newHostId)
+            if (cached != null) {
+                lastLoadedOk = true
+                binding.cardConnecting.visibility = View.GONE
+                renderPayload(cached)
+            } else {
+                adapter.submit(emptyList())
+                binding.tvEmptyHint.visibility = View.GONE
+            }
+            val ready = refreshStatusUi()
+            if (ready) {
+                loadConversations(showErrors = false)
+            }
+        }
+    }
 
     private val qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
         val raw = result.contents?.trim().orEmpty()
@@ -77,7 +120,7 @@ class MainActivity : AppCompatActivity() {
         if (parsed == null) {
             Toast.makeText(
                 this,
-                "未识别到有效的 iFlyTerm 配对二维码（请在电脑运行 wt-mirror pair --relay）",
+                "未识别到有效的 iFlyTerm 配对二维码（请在电脑运行 tailterm pair --relay）",
                 Toast.LENGTH_LONG
             ).show()
             return@registerForActivityResult
@@ -99,10 +142,12 @@ class MainActivity : AppCompatActivity() {
 
     private val adapter = ConversationListAdapter(
         onClick = { row ->
+            val curHostId = AgyChatApp.instance.getActiveHostId()
             when (row) {
                 is ListRow.TabRow -> {
                     if (row.tab.hasAgy) {
                         val intent = Intent(this, ChatActivity::class.java).apply {
+                            putExtra(ChatActivity.EXTRA_HOST_ID, curHostId)
                             putExtra(ChatActivity.EXTRA_CONV_ID, row.tab.conversationId)
                             putExtra(ChatActivity.EXTRA_WT_PID, row.tab.wtPid)
                             putExtra(ChatActivity.EXTRA_TITLE, row.tab.title)
@@ -111,6 +156,7 @@ class MainActivity : AppCompatActivity() {
                         startActivity(intent)
                     } else {
                         val intent = Intent(this, TerminalActivity::class.java).apply {
+                            putExtra(TerminalActivity.EXTRA_HOST_ID, curHostId)
                             putExtra(TerminalActivity.EXTRA_WT_PID, row.tab.wtPid)
                             putExtra(TerminalActivity.EXTRA_TITLE, row.tab.title.ifBlank { "终端 #${row.tab.wtPid}" })
                         }
@@ -119,6 +165,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 is ListRow.HistoryRow -> {
                     val intent = Intent(this, ChatActivity::class.java).apply {
+                        putExtra(ChatActivity.EXTRA_HOST_ID, curHostId)
                         putExtra(ChatActivity.EXTRA_CONV_ID, row.conv.conversationId)
                         putExtra(ChatActivity.EXTRA_WT_PID, row.conv.boundPid)
                         putExtra(ChatActivity.EXTRA_TITLE, row.conv.title)
@@ -173,7 +220,7 @@ class MainActivity : AppCompatActivity() {
         binding.rvConversations.adapter = adapter
 
         resolveAppVersion()
-        binding.tvAppVersion.text = appVersionLabel
+        updateHostHeaderUi()
         SessionNotifier.ensureChannel(this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -185,39 +232,50 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        // Instant render from in-memory cache so navigating back never flashes a loading screen.
-        ChatSessionStore.cachedConversations?.let { cached ->
+        val app = AgyChatApp.instance
+        app.addHostSwitchListener(hostSwitchListener)
+
+        // Instant render from active host's in-memory cache so navigating back never flashes loading.
+        ChatSessionStore.getCachedConversations(app.getActiveHostId())?.let { cached ->
             lastLoadedOk = true
             binding.cardConnecting.visibility = View.GONE
             renderPayload(cached)
         }
 
         binding.swipeRefresh.setOnRefreshListener {
-            AgyChatApp.instance.pokeNetworkAsync()
+            app.pokeNetworkAsync()
             loadConversations(showErrors = true)
         }
-        binding.btnTsnetStatus.setOnClickListener { showConnectionDialog() }
-        binding.btnAuthSettings.setOnClickListener { showConnectionDialog() }
+        binding.btnHostSwitcher.setOnClickListener { showHostManagerSheet() }
+        binding.btnTsnetStatus.setOnClickListener {
+            val active = app.getActiveHost()
+            if (active != null) {
+                showHostEditorSheet(active)
+            } else {
+                showHostManagerSheet()
+            }
+        }
+        binding.btnAuthSettings.setOnClickListener {
+            val active = app.getActiveHost()
+            if (active != null) showHostEditorSheet(active) else showHostManagerSheet()
+        }
         binding.btnConnScanQr.setOnClickListener { launchQrScanner() }
-        binding.btnConnSettings.setOnClickListener { showConnectionDialog() }
-        binding.tvAppVersion.setOnClickListener {
-            AppUpdateManager.checkAndPromptIfNeeded(this, scope, manual = true)
+        binding.btnConnSettings.setOnClickListener {
+            val active = app.getActiveHost()
+            if (active != null) showHostEditorSheet(active) else showHostEditorSheet(null)
         }
         binding.btnConnDiagLog.setOnClickListener {
             startActivity(Intent(this, DiagLogActivity::class.java))
         }
         binding.btnConnRetry.setOnClickListener {
             lastFetchError = ""
-            AgyChatApp.instance.pokeNetworkAsync()
+            app.pokeNetworkAsync()
             refreshStatusUi()
             loadConversations(showErrors = true)
         }
         binding.btnOpenAuthUrl.setOnClickListener { openAuthInBrowser() }
         binding.btnMainMonitor.setOnClickListener {
-            MonitorSheetHelper.show(
-                context = this,
-                scope = scope
-            )
+            MonitorSheetHelper.show(context = this, scope = scope)
         }
         binding.btnMainDownloads.setOnClickListener {
             startActivity(Intent(this, DownloadManagerActivity::class.java))
@@ -226,7 +284,8 @@ class MainActivity : AppCompatActivity() {
         binding.btnMainTerminal.setOnClickListener {
             startActivity(
                 Intent(this, TerminalActivity::class.java).apply {
-                    putExtra(TerminalActivity.EXTRA_TITLE, "实时终端标签")
+                    putExtra(TerminalActivity.EXTRA_HOST_ID, app.getActiveHostId())
+                    putExtra(TerminalActivity.EXTRA_TITLE, "${app.getActiveHostName()} · 实时终端")
                 }
             )
         }
@@ -239,7 +298,12 @@ class MainActivity : AppCompatActivity() {
                 latestPayload?.let { renderPayload(it) }
             }
         })
+
         handlePairIntent(intent)
+        val fromHistory = (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+        if (savedInstanceState == null && !fromHistory) {
+            handleNotificationRoute(intent)
+        }
         AppUpdateManager.checkAndPromptIfNeeded(this, scope, manual = false)
     }
 
@@ -247,13 +311,71 @@ class MainActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handlePairIntent(intent)
-        AppUpdateManager.checkAndPromptIfNeeded(this, scope, manual = false)
+        handleNotificationRoute(intent)
+    }
+
+    private fun updateHostHeaderUi() {
+        val app = AgyChatApp.instance
+        val active = app.getActiveHost()
+        val count = app.listHosts().size
+        if (active == null) {
+            binding.tvHostSwitcher.text = "iFlyTerm · 添加主机 ▾"
+            binding.tvAppVersion.text = appVersionLabel
+        } else {
+            val osTag = if (active.osHint.isNotBlank()) "[${active.osBadge()}] " else ""
+            binding.tvHostSwitcher.text = "$osTag${active.name} ▾"
+            binding.tvAppVersion.text = if (count > 1) {
+                "$appVersionLabel · 共 ${count} 台主机"
+            } else {
+                appVersionLabel
+            }
+        }
+    }
+
+    private fun handleNotificationRoute(intent: Intent?) {
+        if (intent == null) return
+        val routeHostId = intent.getStringExtra(EXTRA_ROUTE_HOST_ID).orEmpty()
+        val routeConvId = intent.getStringExtra(EXTRA_ROUTE_CONV_ID).orEmpty()
+        val routeWtPid = intent.getLongExtra(EXTRA_ROUTE_WT_PID, 0L)
+        val routeTitle = intent.getStringExtra(EXTRA_ROUTE_TITLE).orEmpty()
+        val routeCwd = intent.getStringExtra(EXTRA_ROUTE_CWD).orEmpty()
+        if (routeHostId.isBlank() && routeConvId.isBlank() && routeWtPid <= 0L) return
+
+        // Immediately clear extras so configuration changes / rotation never replay navigation.
+        intent.removeExtra(EXTRA_ROUTE_HOST_ID)
+        intent.removeExtra(EXTRA_ROUTE_CONV_ID)
+        intent.removeExtra(EXTRA_ROUTE_WT_PID)
+        intent.removeExtra(EXTRA_ROUTE_TITLE)
+        intent.removeExtra(EXTRA_ROUTE_CWD)
+
+        val app = AgyChatApp.instance
+        if (routeHostId.isNotBlank()) {
+            val targetHost = HostStore.getHost(routeHostId)
+            if (targetHost == null) {
+                Toast.makeText(this, "该通知对应的主机已被删除", Toast.LENGTH_LONG).show()
+                return
+            }
+            if (app.getActiveHostId() != routeHostId) {
+                app.switchActiveHost(routeHostId)
+            }
+        }
+        val finalHostId = app.getActiveHostId()
+        if (finalHostId.isNotBlank() && (routeConvId.isNotBlank() || routeWtPid > 0L)) {
+            startActivity(
+                Intent(this, ChatActivity::class.java).apply {
+                    putExtra(ChatActivity.EXTRA_HOST_ID, finalHostId)
+                    putExtra(ChatActivity.EXTRA_CONV_ID, routeConvId)
+                    putExtra(ChatActivity.EXTRA_WT_PID, routeWtPid)
+                    putExtra(ChatActivity.EXTRA_TITLE, routeTitle)
+                    putExtra(ChatActivity.EXTRA_CWD, routeCwd)
+                }
+            )
+        }
     }
 
     private fun handlePairIntent(intent: Intent?) {
         val raw = intent?.dataString?.trim().orEmpty()
         if (raw.isEmpty()) return
-        // Immediately clear Intent data to prevent replay across Activity recreation/rotation.
         intent?.data = null
         if (raw == lastConsumedPairUri) return
         lastConsumedPairUri = raw
@@ -267,8 +389,38 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showConfirmPairDialog(parsed: AgyChatApp.ParsedPair) {
-        val app = AgyChatApp.instance
-        val replacing = app.hasServerConfigured()
+        val dupMatch = HostStore.findDuplicateForPair(parsed)
+        val fpShort = { fp: String ->
+            if (fp.length >= 24) "${fp.take(12)}...${fp.takeLast(12)}" else fp
+        }
+
+        if (dupMatch is DuplicateHostMatch.RelayFingerprintConflict) {
+            val oldHost = dupMatch.existing
+            val warnMsg = buildString {
+                append("⚠️ 安全警告：节点 ID 相同，但电脑公钥指纹已发生变化！\n\n")
+                append("已有主机：${oldHost.name}\n")
+                append("原指纹：${fpShort(oldHost.relayPcFp)}\n")
+                append("新指纹：${fpShort(dupMatch.newPcFp)}\n\n")
+                append("仅在您明确重装了该电脑系统或重置过服务端密钥时才可继续；否则可能存在中间人伪造风险！")
+            }
+            AlertDialog.Builder(this)
+                .setTitle("高危：电脑公钥指纹变更")
+                .setMessage(warnMsg)
+                .setPositiveButton("确认覆盖并配对") { _, _ ->
+                    executeConfirmedPair(parsed, overwriteHostId = oldHost.id)
+                }
+                .setNegativeButton("取消", null)
+                .show()
+            return
+        }
+
+        val existingToUpdate = (dupMatch as? DuplicateHostMatch.Exact)?.existing
+        val title = if (existingToUpdate != null) {
+            "更新主机「${existingToUpdate.name}」？"
+        } else {
+            "添加新主机？"
+        }
+
         val msg = buildString {
             append("连接模式：${parsed.mode.displayName}\n")
             when (parsed.mode) {
@@ -277,11 +429,9 @@ class MainActivity : AppCompatActivity() {
                     append("中转服务器：${host.ifBlank { parsed.relayUrl }}\n")
                     if (parsed.pcName.isNotBlank()) append("电脑名称：${parsed.pcName}\n")
                     append("节点 ID：${parsed.nodeId}\n")
-                    val fp = parsed.pcFp
-                    val fpShort = if (fp.length >= 24) "${fp.take(12)}...${fp.takeLast(12)}" else fp
-                    append("电脑公钥指纹：$fpShort\n")
-                    if (fp.length == 64) {
-                        append("完整指纹：\n${fp.chunked(16).joinToString("\n")}\n")
+                    append("电脑公钥指纹：${fpShort(parsed.pcFp)}\n")
+                    if (parsed.pcFp.length == 64) {
+                        append("完整指纹：\n${parsed.pcFp.chunked(16).joinToString("\n")}\n")
                     }
                     append("配对方式：${if (parsed.pairCode.isNotEmpty()) "一次性 E2EE 公钥配对" else "仅导入中转参数"}\n")
                 }
@@ -293,36 +443,49 @@ class MainActivity : AppCompatActivity() {
                     append("直连地址：${parsed.directUrl}\n")
                 }
             }
-            if (replacing) {
-                append("\n⚠️ 确认后将替换当前已配对的电脑配置，请务必核对来源与电脑指纹。")
+            if (existingToUpdate != null) {
+                append("\n将更新已有主机配置，不会影响其他已添加的电脑。")
+            } else {
+                append("\n将作为一台新主机添加到主机列表中，您随时可在顶部一键切换。")
             }
         }.trim()
 
         AlertDialog.Builder(this)
-            .setTitle("确认配对新电脑？")
+            .setTitle(title)
             .setMessage(msg)
-            .setPositiveButton("确认配对") { _, _ ->
-                executeConfirmedPair(parsed)
+            .setPositiveButton(if (existingToUpdate != null) "确认更新" else "确认添加") { _, _ ->
+                executeConfirmedPair(parsed, overwriteHostId = existingToUpdate?.id)
             }
             .setNegativeButton("取消", null)
             .show()
     }
 
-    private fun executeConfirmedPair(parsed: AgyChatApp.ParsedPair) {
+    private fun executeConfirmedPair(parsed: AgyChatApp.ParsedPair, overwriteHostId: String? = null) {
         val app = AgyChatApp.instance
-        lastLoadedOk = false
-        lastFetchError = ""
         if (parsed.mode == ConnectionMode.RELAY && parsed.pairCode.isNotEmpty()) {
-            Toast.makeText(this, "正在与电脑进行端到端公钥配对...", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "正在后台与电脑进行端到端公钥配对...", Toast.LENGTH_SHORT).show()
             refreshStatusUi()
-            app.pairAndStartRelayAsync(parsed) { res ->
+            app.pairAndStartRelayAsync(parsed, overwriteHostId) { res, savedHost, autoSwitched ->
                 runOnUiThread {
-                    if (res.ok) {
-                        Toast.makeText(
-                            this@MainActivity,
-                            "E2EE 配对成功：${res.pcName.ifBlank { res.deviceId }}",
-                            Toast.LENGTH_LONG
-                        ).show()
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (res.ok && savedHost != null) {
+                        updateHostHeaderUi()
+                        if (autoSwitched) {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "E2EE 配对成功并已切换至：${savedHost.name}",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        } else {
+                            AlertDialog.Builder(this@MainActivity)
+                                .setTitle("新主机配对成功")
+                                .setMessage("已添加主机「${savedHost.name}」。是否立即切换到该主机？")
+                                .setPositiveButton("立即切换") { _, _ ->
+                                    app.switchActiveHost(savedHost.id)
+                                }
+                                .setNegativeButton("留在当前", null)
+                                .show()
+                        }
                     } else {
                         Toast.makeText(
                             this@MainActivity,
@@ -335,28 +498,46 @@ class MainActivity : AppCompatActivity() {
             }
             return
         }
-        app.saveConnectionSettingsAsync(
-            mode = parsed.mode,
-            targetAddr = parsed.targetAddr,
-            targetHost = parsed.targetHost,
-            directUrl = parsed.directUrl,
-            authKey = "",
-            relayUrl = if (parsed.mode == ConnectionMode.RELAY) parsed.relayUrl else app.getRelayUrl(),
-            relayNodeId = if (parsed.mode == ConnectionMode.RELAY) parsed.nodeId else app.getRelayNodeId(),
-            relayPcFp = if (parsed.mode == ConnectionMode.RELAY) parsed.pcFp else app.getRelayPcFp(),
-            relayToken = if (parsed.mode == ConnectionMode.RELAY && parsed.relayToken.isNotBlank()) parsed.relayToken else null,
-            relayPcName = if (parsed.mode == ConnectionMode.RELAY) parsed.pcName else app.getRelayPcName()
-        )
-        val label = when (parsed.mode) {
-            ConnectionMode.RELAY -> parsed.pcName.ifBlank { parsed.nodeId.take(12) }
-            ConnectionMode.TSNET -> parsed.targetHost.ifBlank { parsed.targetAddr }
-            ConnectionMode.DIRECT -> parsed.directUrl
+
+        val existing = overwriteHostId?.let { HostStore.getHost(it) }
+        val resolvedName = existing?.name?.ifBlank { "" }.orEmpty().ifBlank {
+            HostStore.defaultNameFor(
+                parsed.mode,
+                parsed.pcName,
+                parsed.nodeId,
+                parsed.targetAddr,
+                parsed.targetHost,
+                parsed.directUrl
+            )
         }
-        Toast.makeText(this, "已导入配对配置：$label", Toast.LENGTH_LONG).show()
+        val profile = (existing ?: HostProfile(
+            id = HostStore.newHostId(),
+            name = resolvedName,
+            mode = parsed.mode
+        )).copy(
+            name = resolvedName,
+            mode = parsed.mode,
+            relayUrl = if (parsed.mode == ConnectionMode.RELAY) parsed.relayUrl else existing?.relayUrl.orEmpty(),
+            relayNodeId = if (parsed.mode == ConnectionMode.RELAY) parsed.nodeId else existing?.relayNodeId.orEmpty(),
+            relayPcFp = if (parsed.mode == ConnectionMode.RELAY) parsed.pcFp else existing?.relayPcFp.orEmpty(),
+            tsTargetAddr = if (parsed.mode == ConnectionMode.TSNET) parsed.targetAddr else existing?.tsTargetAddr.orEmpty(),
+            tsTargetHost = if (parsed.mode == ConnectionMode.TSNET) parsed.targetHost else existing?.tsTargetHost.orEmpty(),
+            directUrl = if (parsed.directUrl.isNotBlank()) parsed.directUrl else existing?.directUrl.orEmpty(),
+            lastUsedAt = System.currentTimeMillis()
+        )
+        val saved = app.saveHostProfileAsync(
+            profile = profile,
+            relayTokenUpdate = if (parsed.mode == ConnectionMode.RELAY && parsed.relayToken.isNotBlank()) parsed.relayToken else null,
+            switchToIt = true
+        )
+        updateHostHeaderUi()
+        Toast.makeText(this, "已导入并切换至：${saved.name}", Toast.LENGTH_LONG).show()
         refreshStatusUi()
     }
 
     private fun confirmCloseTab(tab: AgyTabSummary) {
+        val app = AgyChatApp.instance
+        val reqTag = app.currentHostTag()
         AlertDialog.Builder(this)
             .setTitle("关闭电脑终端标签？")
             .setMessage("确定要关闭「${tab.title.ifBlank { "PID ${tab.wtPid}" }}」吗？\n历史对话记录仍会保留，之后可随时恢复。")
@@ -364,11 +545,13 @@ class MainActivity : AppCompatActivity() {
                 scope.launch {
                     try {
                         withContext(Dispatchers.IO) {
-                            AgyChatApp.instance.api.closeTab(tab.wtPid)
+                            app.api.closeTab(tab.wtPid, hostTag = reqTag)
                         }
+                        if (app.currentHostEpoch() != reqTag.epoch) return@launch
                         Toast.makeText(this@MainActivity, "已关闭标签 PID=${tab.wtPid}", Toast.LENGTH_SHORT).show()
                         loadConversations(showErrors = false)
                     } catch (t: Throwable) {
+                        if (t is HostSwitchingException) return@launch
                         Toast.makeText(this@MainActivity, "关闭失败: ${t.message}", Toast.LENGTH_LONG).show()
                     }
                 }
@@ -385,7 +568,7 @@ class MainActivity : AppCompatActivity() {
                 @Suppress("DEPRECATION")
                 packageManager.getPackageInfo(packageName, 0)
             }
-            val name = pi.versionName ?: "0.1.6"
+            val name = pi.versionName ?: "0.4.0"
             val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else {
                 @Suppress("DEPRECATION")
                 pi.versionCode.toLong()
@@ -393,15 +576,15 @@ class MainActivity : AppCompatActivity() {
             appVersionLabel = "v$name"
             appVersionFull = "iFlyTerm v$name (Build $code)"
         } catch (_: Throwable) {
-            appVersionLabel = "v0.3.0"
-            appVersionFull = "iFlyTerm v0.3.0"
+            appVersionLabel = "v0.4.0"
+            appVersionFull = "iFlyTerm v0.4.0"
         }
     }
 
     override fun onResume() {
         super.onResume()
+        updateHostHeaderUi()
         AgyChatApp.instance.pokeNetworkAsync()
-        // Refresh draft badges immediately when returning from ChatActivity.
         latestPayload?.let { renderPayload(it) }
         startPolling()
     }
@@ -412,6 +595,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        AgyChatApp.instance.removeHostSwitchListener(hostSwitchListener)
         super.onDestroy()
         scope.cancel()
     }
@@ -433,7 +617,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshStatusUi(): Boolean {
         val app = AgyChatApp.instance
-        if (app.isPairingInProgress) {
+        if (app.isPairingInProgress && !app.hasServerConfigured()) {
             setStatusPill("配对中...", R.color.status_amber)
             binding.cardAuthBanner.visibility = View.GONE
             updateConnectingCard(
@@ -449,15 +633,15 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (!app.hasServerConfigured()) {
-            setStatusPill("未配对", R.color.status_amber)
+            setStatusPill("未添加主机", R.color.status_amber)
             binding.cardAuthBanner.visibility = View.GONE
             updateConnectingCard(
                 show = !lastLoadedOk,
-                step1 = "○  1. 在电脑运行 wt-mirror pair --relay（或 pair）生成配对二维码",
-                step2 = "○  2. 点击下方「扫码配对」或在「连接设置」粘贴配对链接",
-                step3 = "○  3. 自动建立端到端加密隧道并同步电脑终端会话",
-                headline = "欢迎使用 iFlyTerm · 请先配对电脑",
-                detail = "支持「公网加密中转 (E2EE，免 Tailscale)」「内置 Tailscale SDK」「直连模式」三种连接方式。",
+                step1 = "○  1. 在 Windows / macOS / Linux 运行 tailterm pair --relay（或 pair）",
+                step2 = "○  2. 点击下方「扫码配对」或顶部「添加主机」管理多台电脑",
+                step3 = "○  3. 自动建立端到端加密隧道并随时一键切换主机",
+                headline = "欢迎使用 iFlyTerm · 请添加电脑主机",
+                detail = "支持 Windows / macOS / Linux，以及公网加密中转 (E2EE)、内置 Tailscale、直连三种模式。",
                 inProgress = false
             )
             return false
@@ -469,10 +653,10 @@ class MainActivity : AppCompatActivity() {
                 binding.cardAuthBanner.visibility = View.GONE
                 updateConnectingCard(
                     show = !lastLoadedOk,
-                    step1 = "✓  1. 已选择直连模式",
+                    step1 = "✓  1. 已选择直连模式（${app.getActiveHostName()}）",
                     step2 = "✓  2. 目标：${app.getDirectBaseUrl()}",
-                    step3 = if (lastFetchError.isBlank()) "⏳  3. 正在拉取电脑终端会话..." else "✗  3. 连接失败",
-                    headline = if (lastFetchError.isBlank()) "正在连接电脑" else "连接电脑超时",
+                    step3 = if (lastFetchError.isBlank()) "⏳  3. 正在拉取终端会话..." else "✗  3. 连接失败",
+                    headline = if (lastFetchError.isBlank()) "正在连接 ${app.getActiveHostName()}" else "连接超时",
                     detail = lastFetchError,
                     inProgress = lastFetchError.isBlank()
                 )
@@ -480,8 +664,8 @@ class MainActivity : AppCompatActivity() {
             }
 
             ConnectionMode.RELAY -> {
-                val st = app.getTsnetStatus()
-                val pcLabel = app.getRelayPcName().ifBlank { app.getRelayNodeId().take(12) }
+                val st = app.getActiveTunnelStatus()
+                val pcLabel = app.getActiveHostName()
                 return when (st.state) {
                     "running" -> {
                         val pill = if (st.rttMs > 0) "中转在线 · ${st.rttMs}ms" else "中转在线"
@@ -494,7 +678,7 @@ class MainActivity : AppCompatActivity() {
                             show = !lastLoadedOk,
                             step1 = "✓  1. 已连接零信任公网中转 (WSS 443)",
                             step2 = "✓  2. TLS 1.3 双向证书钉扎隧道就绪 ($pcLabel)",
-                            step3 = if (lastFetchError.isBlank()) "⏳  3. 正在拉取电脑终端会话..." else "✗  3. 拉取电脑会话失败",
+                            step3 = if (lastFetchError.isBlank()) "⏳  3. 正在拉取终端会话..." else "✗  3. 拉取会话失败",
                             headline = if (lastFetchError.isBlank()) "E2EE 隧道就绪，正在同步会话" else "连接电脑失败",
                             detail = detailMsg,
                             inProgress = lastFetchError.isBlank()
@@ -502,35 +686,32 @@ class MainActivity : AppCompatActivity() {
                         true
                     }
                     "revoked" -> {
-                        // Always show top-level revoked alert banner even when cached list is visible!
                         setStatusPill("设备已吊销", R.color.status_red)
                         DiagLogStore.recordFailureSnapshot(this, "relay_device_revoked")
                         binding.cardAuthBanner.visibility = View.VISIBLE
-                        binding.tvAuthTitle.text = "此设备已被电脑吊销"
+                        binding.tvAuthTitle.text = "此设备已被「$pcLabel」吊销"
                         binding.tvAuthDesc.text = st.lastError.ifBlank {
-                            "该手机证书已从电脑授权列表移除。请在电脑重新运行 wt-mirror pair --relay 获取新配对链接，再点击右侧「连接设置」重新配对。"
+                            "该手机证书已从该主机授权列表移除。请在电脑重新运行 tailterm pair --relay 并扫码重新配对。"
                         }
                         binding.btnOpenAuthUrl.isEnabled = false
                         binding.cardConnecting.visibility = View.GONE
                         false
                     }
                     "pc_offline" -> {
-                        setStatusPill("电脑离线", R.color.status_amber)
+                        setStatusPill("主机离线", R.color.status_amber)
                         binding.cardAuthBanner.visibility = View.GONE
                         updateConnectingCard(
                             show = !lastLoadedOk,
                             step1 = "✓  1. 已连接公网加密中转",
-                            step2 = "⏳  2. 目标电脑 ($pcLabel) 当前离线，等待上线...",
-                            step3 = "○  3. 电脑上线后将自动建立 E2EE 隧道",
-                            headline = "等待目标电脑上线",
-                            detail = st.lastError.ifBlank { "请确认电脑已运行 wt-mirror web 且网络畅通" },
+                            step2 = "⏳  2. 主机「$pcLabel」当前离线，等待上线...",
+                            step3 = "○  3. 上线后将自动建立 E2EE 隧道",
+                            headline = "等待主机上线",
+                            detail = st.lastError.ifBlank { "请确认电脑已运行 tailterm web 服务，或点左上角切换其他主机" },
                             inProgress = true
                         )
                         false
                     }
                     "error" -> {
-                        // WeChat-style calm in-place reconnect: warning amber pill only, no intrusive banner.
-                        // Users can tap the status pill anytime to inspect st.lastError and logs.
                         setStatusPill("重连中...", R.color.status_amber)
                         DiagLogStore.recordFailureSnapshot(this, "relay_state_error:${st.lastError}")
                         binding.cardAuthBanner.visibility = View.GONE
@@ -538,7 +719,7 @@ class MainActivity : AppCompatActivity() {
                             show = !lastLoadedOk,
                             step1 = "⏳  1. 网络波动，正在自动重连公网中转...",
                             step2 = "○  2. 重建 TLS 1.3 双向钉扎加密隧道",
-                            step3 = "○  3. 同步电脑终端会话列表",
+                            step3 = "○  3. 同步「$pcLabel」终端会话列表",
                             headline = "连接中（自动重试）",
                             detail = st.lastError.ifBlank { "点击右上角状态胶囊可查看连接详情" },
                             inProgress = true
@@ -551,9 +732,9 @@ class MainActivity : AppCompatActivity() {
                         updateConnectingCard(
                             show = !lastLoadedOk,
                             step1 = "⏳  1. 正在连接零信任公网中转...",
-                            step2 = "○  2. 建立 TLS 1.3 双向钉扎加密隧道",
-                            step3 = "○  3. 拉取电脑终端会话列表",
-                            headline = "正在连接电脑 (E2EE)",
+                            step2 = "○  2. 建立 TLS 1.3 双向钉扎加密隧道 ($pcLabel)",
+                            step3 = "○  3. 拉取终端会话列表",
+                            headline = "正在连接 $pcLabel (E2EE)",
                             detail = app.lastPairError.ifBlank { st.lastLog.take(90) },
                             inProgress = true
                         )
@@ -563,7 +744,8 @@ class MainActivity : AppCompatActivity() {
             }
 
             ConnectionMode.TSNET -> {
-                val st = app.getTsnetStatus()
+                val st = app.getActiveTunnelStatus()
+                val pcLabel = app.getActiveHostName()
                 currentAuthUrl = st.authUrl
                 return when (st.state) {
                     "running" -> {
@@ -576,7 +758,7 @@ class MainActivity : AppCompatActivity() {
                             show = !lastLoadedOk,
                             step1 = "✓  1. 内置 Tailscale 节点已启动",
                             step2 = "✓  2. 加密隧道已连上 (${st.tailscaleIp.ifBlank { "Tailnet" }})",
-                            step3 = if (lastFetchError.isBlank()) "⏳  3. 正在拉取电脑终端会话..." else "✗  3. 拉取电脑会话超时/失败",
+                            step3 = if (lastFetchError.isBlank()) "⏳  3. 正在拉取「$pcLabel」会话..." else "✗  3. 拉取会话超时/失败",
                             headline = if (lastFetchError.isBlank()) "隧道就绪，正在同步会话" else "连接电脑失败",
                             detail = detailMsg,
                             inProgress = lastFetchError.isBlank()
@@ -588,9 +770,9 @@ class MainActivity : AppCompatActivity() {
                         binding.cardAuthBanner.visibility = View.VISIBLE
                         binding.tvAuthTitle.text = "首次使用需登录内置 Tailscale"
                         binding.tvAuthDesc.text = if (st.authUrl.isNotBlank()) {
-                            "点击下方按钮在浏览器授权一次，之后自动永久保持连接，无需打开系统 Tailscale 应用。"
+                            "登录一次后所有 Tailscale 主机共享节点状态，无需打开系统 Tailscale 应用。"
                         } else {
-                            "正在获取 Tailscale 登录链接，也可以直接点右侧切换公网加密中转或直连模式。"
+                            "正在获取 Tailscale 登录链接，也可以切回公网中转主机。"
                         }
                         binding.btnOpenAuthUrl.isEnabled = st.authUrl.isNotBlank()
                         binding.cardConnecting.visibility = View.GONE
@@ -598,7 +780,6 @@ class MainActivity : AppCompatActivity() {
                         false
                     }
                     "error" -> {
-                        // Calm in-place reconnect on transient Tailscale hiccups; tap pill to view details.
                         setStatusPill("重连中...", R.color.status_amber)
                         DiagLogStore.recordFailureSnapshot(this, "tsnet_state_error:${st.lastError}")
                         binding.cardAuthBanner.visibility = View.GONE
@@ -606,7 +787,7 @@ class MainActivity : AppCompatActivity() {
                             show = !lastLoadedOk,
                             step1 = "⏳  1. 网络波动，正在重连内置 Tailscale...",
                             step2 = "○  2. 重建 Tailnet 加密隧道",
-                            step3 = "○  3. 同步电脑终端会话列表",
+                            step3 = "○  3. 同步「$pcLabel」终端会话列表",
                             headline = "连接中（自动重试）",
                             detail = st.lastError.ifBlank { "点击右上角状态胶囊可查看连接详情" },
                             inProgress = true
@@ -618,10 +799,10 @@ class MainActivity : AppCompatActivity() {
                         binding.cardAuthBanner.visibility = View.GONE
                         updateConnectingCard(
                             show = !lastLoadedOk,
-                            step1 = "⏳  1. 正在初始化内置 Tailscale 节点...",
+                            step1 = "⏳  1. 正在连接内置 Tailscale ($pcLabel)...",
                             step2 = "○  2. 建立 Tailnet 加密隧道",
-                            step3 = "○  3. 拉取电脑终端会话列表",
-                            headline = "正在连接电脑",
+                            step3 = "○  3. 拉取终端会话列表",
+                            headline = "正在连接 $pcLabel",
                             detail = st.lastLog.take(90),
                             inProgress = true
                         )
@@ -700,32 +881,53 @@ class MainActivity : AppCompatActivity() {
 
     private fun loadConversations(showErrors: Boolean) {
         if (isFetchingConversations && !showErrors) return
+        val app = AgyChatApp.instance
+        val reqHostId = app.getActiveHostId()
+        val reqEpoch = app.currentHostEpoch()
+        if (reqHostId.isBlank()) {
+            binding.swipeRefresh.isRefreshing = false
+            return
+        }
+
+        if (showErrors) {
+            fetchJob?.cancel()
+        }
+        val myFetchSeq = ++fetchSeq
         isFetchingConversations = true
-        scope.launch {
+        fetchJob = scope.launch {
             val t0 = System.currentTimeMillis()
             try {
                 val payload = withContext(Dispatchers.IO) {
-                    AgyChatApp.instance.api.fetchConversations()
+                    app.api.fetchConversations(hostTag = HostTag(reqHostId, reqEpoch))
+                }
+                if (app.currentHostEpoch() != reqEpoch || app.getActiveHostId() != reqHostId) {
+                    return@launch
                 }
                 val ms = System.currentTimeMillis() - t0
                 if (!lastLoadedOk || lastFetchError.isNotBlank()) {
                     DiagLogStore.log(
                         "API",
-                        "fetchConversations OK in ${ms}ms (tabs=${payload.tabs.size}, convs=${payload.conversations.size})"
+                        "fetchConversations OK host=${app.getActiveHostName()} in ${ms}ms (tabs=${payload.tabs.size}, convs=${payload.conversations.size}, os=${payload.hostOs})"
                     )
+                }
+                if (payload.hostOs.isNotBlank() || payload.hostName.isNotBlank()) {
+                    HostStore.updateHostMetaFromServer(reqHostId, payload.hostOs, payload.hostName)
+                    updateHostHeaderUi()
                 }
                 lastLoadedOk = true
                 lastFetchError = ""
-                ChatSessionStore.cachedConversations = payload
+                ChatSessionStore.putCachedConversations(reqHostId, payload)
                 binding.cardConnecting.visibility = View.GONE
                 renderPayload(payload)
-                SessionNotifier.onTabsPolled(this@MainActivity, payload.tabs)
-                DiagSyncAgent.ensureConnected(AgyChatApp.instance, "conv_loaded")
+                SessionNotifier.onTabsPolled(this@MainActivity, reqHostId, reqEpoch, payload.tabs)
+                DiagSyncAgent.ensureConnected(app, "conv_loaded")
             } catch (t: Throwable) {
+                if (t is CancellationException || t is HostSwitchingException) return@launch
+                if (app.currentHostEpoch() != reqEpoch || app.getActiveHostId() != reqHostId) return@launch
                 val ms = System.currentTimeMillis() - t0
                 lastFetchError = t.message ?: "连接超时"
                 DiagLogStore.log("API", "fetchConversations FAIL in ${ms}ms: ${t.javaClass.simpleName}: $lastFetchError")
-                DiagLogStore.recordFailureSnapshot(AgyChatApp.instance, "fetchConversations:$lastFetchError")
+                DiagLogStore.recordFailureSnapshot(app, "fetchConversations:$lastFetchError")
                 if (showErrors) {
                     Toast.makeText(this@MainActivity, "刷新失败: $lastFetchError", Toast.LENGTH_SHORT).show()
                 }
@@ -733,22 +935,24 @@ class MainActivity : AppCompatActivity() {
                     refreshStatusUi()
                 }
             } finally {
-                isFetchingConversations = false
-                binding.swipeRefresh.isRefreshing = false
+                if (app.currentHostEpoch() == reqEpoch && fetchSeq == myFetchSeq) {
+                    isFetchingConversations = false
+                    binding.swipeRefresh.isRefreshing = false
+                }
             }
         }
     }
 
     private fun renderPayload(payload: ConversationsPayload) {
         latestPayload = payload
-        val q = searchQuery.lowercase()
+        val q = searchQuery.lowercase(Locale.ROOT)
         val rows = mutableListOf<ListRow>()
         val chatTabs = payload.tabs.filter { t ->
             t.hasAgy && (q.isEmpty() ||
-                t.title.lowercase().contains(q) ||
-                t.preview.lowercase().contains(q) ||
-                t.provider.lowercase().contains(q) ||
-                t.cwd.lowercase().contains(q))
+                t.title.lowercase(Locale.ROOT).contains(q) ||
+                t.preview.lowercase(Locale.ROOT).contains(q) ||
+                t.provider.lowercase(Locale.ROOT).contains(q) ||
+                t.cwd.lowercase(Locale.ROOT).contains(q))
         }
         if (chatTabs.isNotEmpty()) {
             rows.add(ListRow.Header("活跃对话终端（长按可关闭标签）"))
@@ -756,8 +960,8 @@ class MainActivity : AppCompatActivity() {
         }
         val otherTabs = payload.tabs.filter { t ->
             !t.hasAgy && (q.isEmpty() ||
-                t.title.lowercase().contains(q) ||
-                t.cwd.lowercase().contains(q))
+                t.title.lowercase(Locale.ROOT).contains(q) ||
+                t.cwd.lowercase(Locale.ROOT).contains(q))
         }
         if (otherTabs.isNotEmpty()) {
             rows.add(ListRow.Header("其他活跃终端（点击直达终端 · 长按可关闭）"))
@@ -765,9 +969,9 @@ class MainActivity : AppCompatActivity() {
         }
         val history = payload.conversations.filter { c ->
             c.boundPid == 0L && (q.isEmpty() ||
-                c.title.lowercase().contains(q) ||
-                c.provider.lowercase().contains(q) ||
-                c.preview.lowercase().contains(q))
+                c.title.lowercase(Locale.ROOT).contains(q) ||
+                c.provider.lowercase(Locale.ROOT).contains(q) ||
+                c.preview.lowercase(Locale.ROOT).contains(q))
         }
         if (history.isNotEmpty()) {
             rows.add(ListRow.Header("历史对话（共 ${history.size} 条 · 可浏览或恢复）"))
@@ -788,11 +992,358 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showNewChatDialog() {
+    // =========================================================================
+    // Multi-Host Switcher & Management Sheet
+    // =========================================================================
+
+    private fun showHostManagerSheet() {
+        val app = AgyChatApp.instance
+        val dp = resources.displayMetrics.density
+        val hosts = app.listHosts()
+        val activeId = app.getActiveHostId()
+
+        val (sheet, root) = ThemeHelper.createStyledSheet(this)
+        root.addView(
+            ThemeHelper.createSheetHeader(
+                this,
+                "切换与管理主机",
+                if (hosts.isEmpty()) "支持同时管理多台 Windows / macOS / Linux 电脑" else "已保存 ${hosts.size} 台主机 · 点击即可无缝热切"
+            )
+        )
+
+        val listBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, (4 * dp).toInt(), 0, (4 * dp).toInt())
+        }
+
+        if (hosts.isEmpty()) {
+            val emptyTv = TextView(this).apply {
+                text = "尚未添加任何主机。\n请在 Windows / macOS / Linux 电脑上运行 tailterm pair --relay 后扫码添加。"
+                textSize = 13f
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
+                setBackgroundResource(R.drawable.bg_tool_card)
+                setPadding((14 * dp).toInt(), (14 * dp).toInt(), (14 * dp).toInt(), (14 * dp).toInt())
+            }
+            listBox.addView(emptyTv)
+        } else {
+            for (h in hosts) {
+                val isCurrent = h.id == activeId
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setBackgroundResource(if (isCurrent) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
+                    setPadding((12 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt())
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        sheet.dismiss()
+                        if (!isCurrent) {
+                            app.switchActiveHost(h.id)
+                            Toast.makeText(this@MainActivity, "已切换至：${h.name}", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+
+                val badge = TextView(this).apply {
+                    text = h.osBadge()
+                    textSize = 11f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(ContextCompat.getColor(this@MainActivity, if (isCurrent) R.color.accent_blue else R.color.text_secondary))
+                    setBackgroundResource(R.drawable.bg_pill)
+                    setPadding((8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
+                }
+                card.addView(badge, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = (10 * dp).toInt()
+                })
+
+                val infoCol = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                }
+                val tvName = TextView(this).apply {
+                    text = if (isCurrent) "● ${h.name}" else h.name
+                    textSize = 14.5f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(ContextCompat.getColor(this@MainActivity, if (isCurrent) R.color.accent_blue else R.color.text_primary))
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                }
+                val tvSub = TextView(this).apply {
+                    text = h.shortSummary()
+                    textSize = 11.5f
+                    setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_muted))
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    setPadding(0, (2 * dp).toInt(), 0, 0)
+                }
+                infoCol.addView(tvName)
+                infoCol.addView(tvSub)
+                card.addView(infoCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+                val btnEdit = TextView(this).apply {
+                    text = "编辑"
+                    textSize = 12f
+                    setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_blue))
+                    setPadding((10 * dp).toInt(), (6 * dp).toInt(), (8 * dp).toInt(), (6 * dp).toInt())
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        sheet.dismiss()
+                        showHostEditorSheet(h)
+                    }
+                }
+                val btnDel = TextView(this).apply {
+                    text = "删除"
+                    textSize = 12f
+                    setTextColor(ContextCompat.getColor(this@MainActivity, R.color.status_red))
+                    setPadding((8 * dp).toInt(), (6 * dp).toInt(), (8 * dp).toInt(), (6 * dp).toInt())
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        AlertDialog.Builder(this@MainActivity)
+                            .setTitle("删除主机「${h.name}」？")
+                            .setMessage("将清除该主机的连接配置与私有访问令牌（不影响其他主机与电脑端本地文件）。")
+                            .setPositiveButton("删除") { _, _ ->
+                                sheet.dismiss()
+                                app.deleteHostAsync(h.id)
+                                updateHostHeaderUi()
+                                Toast.makeText(this@MainActivity, "已删除主机：${h.name}", Toast.LENGTH_SHORT).show()
+                            }
+                            .setNegativeButton("取消", null)
+                            .show()
+                    }
+                }
+                card.addView(btnEdit)
+                card.addView(btnDel)
+
+                listBox.addView(
+                    card,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = (8 * dp).toInt()
+                    }
+                )
+            }
+        }
+
+        val scroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(listBox)
+        }
+        val maxScrollH = (resources.displayMetrics.heightPixels * 0.48f).toInt()
+        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        scroll.post {
+            if (scroll.height > maxScrollH) {
+                scroll.layoutParams = scroll.layoutParams.apply { height = maxScrollH }
+            }
+        }
+
+        val addRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, (10 * dp).toInt(), 0, (4 * dp).toInt())
+        }
+        val btnScan = com.google.android.material.button.MaterialButton(this).apply {
+            text = "扫码添加主机"
+            textSize = 13f
+            setOnClickListener {
+                sheet.dismiss()
+                launchQrScanner()
+            }
+        }
+        val btnManual = com.google.android.material.button.MaterialButton(
+            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = "＋ 手动添加"
+            textSize = 13f
+            setOnClickListener {
+                sheet.dismiss()
+                showHostEditorSheet(null)
+            }
+        }
+        addRow.addView(btnScan, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f).apply { marginEnd = (8 * dp).toInt() })
+        addRow.addView(btnManual, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        root.addView(addRow)
+
+        val btnGlobal = com.google.android.material.button.MaterialButton(
+            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = "⚙ 全局外观、升级与安全设置"
+            textSize = 12.5f
+            setOnClickListener {
+                sheet.dismiss()
+                showGlobalSettingsSheet()
+            }
+        }
+        root.addView(
+            btnGlobal,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (4 * dp).toInt()
+            }
+        )
+
+        sheet.setContentView(root)
+        sheet.show()
+    }
+
+    // =========================================================================
+    // Global Appearance, Update & Security Settings Sheet
+    // =========================================================================
+
+    private fun showGlobalSettingsSheet() {
         val app = AgyChatApp.instance
         val dp = resources.displayMetrics.density
         val (sheet, root) = ThemeHelper.createStyledSheet(this)
-        root.addView(ThemeHelper.createSheetHeader(this, "新建对话", "选择预设或输入任意终端命令启动新会话"))
+        root.addView(ThemeHelper.createSheetHeader(this, "全局与安全设置", appVersionFull))
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, (2 * dp).toInt(), 0, (6 * dp).toInt())
+        }
+
+        // Quick tools
+        val quickRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, (4 * dp).toInt(), 0, (6 * dp).toInt())
+        }
+        val btnUpdate = com.google.android.material.button.MaterialButton(
+            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = "检查更新"
+            textSize = 12.5f
+            setOnClickListener {
+                sheet.dismiss()
+                AppUpdateManager.checkAndPromptIfNeeded(this@MainActivity, scope, manual = true)
+            }
+        }
+        val btnDiag = com.google.android.material.button.MaterialButton(
+            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = "诊断日志"
+            textSize = 12.5f
+            setOnClickListener {
+                sheet.dismiss()
+                startActivity(Intent(this@MainActivity, DiagLogActivity::class.java))
+            }
+        }
+        quickRow.addView(btnUpdate, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (8 * dp).toInt() })
+        quickRow.addView(btnDiag, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        box.addView(quickRow)
+
+        box.addView(ThemeHelper.createFieldLabel(this, "外观主题"))
+        box.addView(ThemeHelper.createThemeSelectorRow(this, app.prefs) {
+            sheet.dismiss()
+        })
+
+        val etUpdateProxy = ThemeHelper.createStyledEditText(
+            this,
+            "默认 ${AppUpdateManager.DEFAULT_CF_PROXY}（失败自动降级公共代理与 GitHub）",
+            AppUpdateManager.getPrimaryProxy(this)
+        )
+        box.addView(ThemeHelper.createFieldLabel(this, "自升级 GitHub 加速代理"))
+        box.addView(etUpdateProxy)
+
+        val btnSaveProxy = com.google.android.material.button.MaterialButton(this).apply {
+            text = "保存代理配置"
+            textSize = 13f
+            setOnClickListener {
+                hideKeyboard(root)
+                val v = etUpdateProxy.text.toString().trim()
+                if (!AppUpdateManager.isValidCustomProxy(v)) {
+                    Toast.makeText(this@MainActivity, "仅支持合法的 https:// 地址（留空使用默认代理）", Toast.LENGTH_LONG).show()
+                    return@setOnClickListener
+                }
+                AppUpdateManager.setPrimaryProxy(this@MainActivity, v)
+                Toast.makeText(this@MainActivity, "已保存自升级代理配置", Toast.LENGTH_SHORT).show()
+                sheet.dismiss()
+            }
+        }
+        box.addView(
+            btnSaveProxy,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (10 * dp).toInt()
+            }
+        )
+
+        // Dangerous global security actions (explicitly separated from per-host editor)
+        box.addView(ThemeHelper.createFieldLabel(this, "全局设备身份安全操作（影响所有同类主机）"))
+        val dangerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, (4 * dp).toInt(), 0, (4 * dp).toInt())
+        }
+        val btnResetRelay = com.google.android.material.button.MaterialButton(
+            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = "重置全局 E2EE 密钥"
+            textSize = 12f
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.status_red))
+            setOnClickListener {
+                val relayHosts = app.listHosts().filter { it.mode == ConnectionMode.RELAY }
+                val names = relayHosts.joinToString("、") { it.name }.ifBlank { "无" }
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("确认重置全局 E2EE 设备密钥？")
+                    .setMessage("此操作将重新生成本机 Ed25519 公私钥，导致全部 ${relayHosts.size} 台公网中转主机（$names）均需重新扫码配对。")
+                    .setPositiveButton("确认重置") { _, _ ->
+                        sheet.dismiss()
+                        lastLoadedOk = false
+                        app.resetRelayIdentityAsync()
+                        Toast.makeText(this@MainActivity, "已重置全局设备密钥，请重新配对中转主机", Toast.LENGTH_LONG).show()
+                        refreshStatusUi()
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
+        }
+        val btnLogoutTs = com.google.android.material.button.MaterialButton(
+            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = "注销全局 Tailscale"
+            textSize = 12f
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.status_red))
+            setOnClickListener {
+                val tsHosts = app.listHosts().filter { it.mode == ConnectionMode.TSNET }
+                val names = tsHosts.joinToString("、") { it.name }.ifBlank { "无" }
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("确认注销内置 Tailscale 节点？")
+                    .setMessage("此操作将清除共享的内置 Tailscale 登录状态，影响全部 ${tsHosts.size} 台 Tailscale 主机（$names），注销后需重新浏览器授权。")
+                    .setPositiveButton("确认注销") { _, _ ->
+                        sheet.dismiss()
+                        lastLoadedOk = false
+                        app.logoutAndRestartTsnetAsync()
+                        Toast.makeText(this@MainActivity, "正在后台注销内置 Tailscale...", Toast.LENGTH_SHORT).show()
+                        refreshStatusUi()
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
+        }
+        dangerRow.addView(btnResetRelay, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (8 * dp).toInt() })
+        dangerRow.addView(btnLogoutTs, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        box.addView(dangerRow)
+
+        val scroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(box)
+        }
+        root.addView(scroll)
+        sheet.setContentView(root)
+        sheet.setOnDismissListener { hideKeyboard(root) }
+        sheet.show()
+    }
+
+    // =========================================================================
+    // New Chat Sheet (OS-aware shell presets)
+    // =========================================================================
+
+    private fun showNewChatDialog() {
+        val app = AgyChatApp.instance
+        val activeHost = app.getActiveHost()
+        val dp = resources.displayMetrics.density
+        val (sheet, root) = ThemeHelper.createStyledSheet(this)
+        root.addView(
+            ThemeHelper.createSheetHeader(
+                this,
+                "新建对话 · ${app.getActiveHostName()}",
+                "选择预设或输入任意终端命令启动新会话"
+            )
+        )
 
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -801,13 +1352,12 @@ class MainActivity : AppCompatActivity() {
 
         box.addView(ThemeHelper.createFieldLabel(this, "快捷命令预设（点击快速填充）"))
 
-        val presets = listOf(
-            "agy" to "agy",
-            "claude" to "claude",
-            "codex" to "codex",
-            "pi" to "pi",
-            "pwsh" to "pwsh"
-        )
+        val presets = when (activeHost?.osHint?.lowercase(Locale.US)) {
+            "windows" -> listOf("agy" to "agy", "claude" to "claude", "codex" to "codex", "pi" to "pi", "pwsh" to "pwsh")
+            "darwin" -> listOf("agy" to "agy", "claude" to "claude", "codex" to "codex", "pi" to "pi", "zsh" to "zsh", "bash" to "bash")
+            "linux" -> listOf("agy" to "agy", "claude" to "claude", "codex" to "codex", "pi" to "pi", "bash" to "bash", "zsh" to "zsh")
+            else -> listOf("agy" to "agy", "claude" to "claude", "codex" to "codex", "pi" to "pi", "pwsh" to "pwsh", "zsh" to "zsh", "bash" to "bash")
+        }
         val presetScroll = android.widget.HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
         }
@@ -819,7 +1369,7 @@ class MainActivity : AppCompatActivity() {
 
         val etCommand = ThemeHelper.createStyledEditText(this, "启动命令，例如 claude / codex / pi / agy", app.getLaunchCommand())
         val etArgs = ThemeHelper.createStyledEditText(this, "附加参数（可选），例如 --model <model-name>", app.getLaunchArgs())
-        val etCwd = ThemeHelper.createStyledEditText(this, "工作目录（留空使用电脑默认目录）", app.getLaunchCwd())
+        val etCwd = ThemeHelper.createStyledEditText(this, "工作目录（留空使用主机默认目录）", app.getLaunchCwd())
 
         val tvPreview = TextView(this).apply {
             textSize = 12f
@@ -832,7 +1382,7 @@ class MainActivity : AppCompatActivity() {
             val c = etCommand.text.toString().trim().ifEmpty { AgyChatApp.DEFAULT_LAUNCH_CMD }
             val a = etArgs.text.toString().trim()
             val full = if (a.isEmpty()) c else "$c $a"
-            tvPreview.text = "将在新终端执行：$full"
+            tvPreview.text = "将在「${app.getActiveHostName()}」新终端执行：$full"
         }
 
         val chipViews = mutableListOf<Pair<TextView, String>>()
@@ -888,7 +1438,7 @@ class MainActivity : AppCompatActivity() {
         refreshChips()
         updatePreview()
 
-        box.addView(ThemeHelper.createFieldLabel(this, "启动命令（同时作为恢复历史对话的默认命令）"))
+        box.addView(ThemeHelper.createFieldLabel(this, "启动命令（同时作为该主机恢复历史对话的默认命令）"))
         box.addView(etCommand)
         box.addView(ThemeHelper.createFieldLabel(this, "附加参数（可选）"))
         box.addView(etArgs)
@@ -926,6 +1476,7 @@ class MainActivity : AppCompatActivity() {
             textSize = 13.5f
             setOnClickListener {
                 hideKeyboard(root)
+                val reqTag = app.currentHostTag()
                 val cmd = etCommand.text.toString().trim().ifEmpty { AgyChatApp.DEFAULT_LAUNCH_CMD }
                 val args = etArgs.text.toString().trim()
                 val cwd = etCwd.text.toString().trim().ifEmpty { AgyChatApp.DEFAULT_LAUNCH_CWD }
@@ -934,27 +1485,35 @@ class MainActivity : AppCompatActivity() {
                 scope.launch {
                     try {
                         val pid = withContext(Dispatchers.IO) {
-                            AgyChatApp.instance.api.createNewSession(cwd, cmd, args)
+                            app.api.createNewSession(cwd, cmd, args, hostTag = reqTag)
                         }
+                        if (app.currentHostEpoch() != reqTag.epoch) return@launch
                         Toast.makeText(this@MainActivity, "已创建终端标签 PID=$pid", Toast.LENGTH_SHORT).show()
                         delay(1200)
+                        if (app.currentHostEpoch() != reqTag.epoch) return@launch
                         loadConversations(showErrors = false)
-                        val lowCmd = cmd.lowercase()
-                        val isPlainShell = lowCmd == "pwsh" || lowCmd == "pwsh.exe" || lowCmd == "powershell" || lowCmd == "cmd" || lowCmd == "bash"
+                        val lowCmd = cmd.lowercase(Locale.US)
+                        val isPlainShell = lowCmd in setOf(
+                            "pwsh", "pwsh.exe", "powershell", "powershell.exe",
+                            "cmd", "cmd.exe", "zsh", "bash", "sh", "fish"
+                        )
                         val intent = if (!isPlainShell) {
                             Intent(this@MainActivity, ChatActivity::class.java).apply {
+                                putExtra(ChatActivity.EXTRA_HOST_ID, reqTag.hostId)
                                 putExtra(ChatActivity.EXTRA_WT_PID, pid)
-                                putExtra(ChatActivity.EXTRA_TITLE, "$cmd ($cwd)")
+                                putExtra(ChatActivity.EXTRA_TITLE, if (cwd.isNotBlank()) "$cmd ($cwd)" else cmd)
                                 putExtra(ChatActivity.EXTRA_CWD, cwd)
                             }
                         } else {
                             Intent(this@MainActivity, TerminalActivity::class.java).apply {
+                                putExtra(TerminalActivity.EXTRA_HOST_ID, reqTag.hostId)
                                 putExtra(TerminalActivity.EXTRA_WT_PID, pid)
-                                putExtra(TerminalActivity.EXTRA_TITLE, "$cmd ($cwd)")
+                                putExtra(TerminalActivity.EXTRA_TITLE, if (cwd.isNotBlank()) "$cmd ($cwd)" else cmd)
                             }
                         }
                         startActivity(intent)
                     } catch (t: Throwable) {
+                        if (t is HostSwitchingException) return@launch
                         Toast.makeText(this@MainActivity, "创建失败: ${t.message}", Toast.LENGTH_LONG).show()
                     }
                 }
@@ -975,56 +1534,61 @@ class MainActivity : AppCompatActivity() {
         imm.hideSoftInputFromWindow(token, 0)
     }
 
-    private fun showConnectionDialog() {
+    // =========================================================================
+    // Single-Host Editor / Add Host Sheet
+    // =========================================================================
+
+    private fun showHostEditorSheet(editingHost: HostProfile?) {
         val app = AgyChatApp.instance
-        val st = app.getTsnetStatus()
-        val curMode = app.getConnectionMode()
+        val isEditingCurrent = editingHost != null && editingHost.id == app.getActiveHostId()
+        val st = if (isEditingCurrent) app.getActiveTunnelStatus() else null
         val dp = resources.displayMetrics.density
 
         val (sheet, root) = ThemeHelper.createStyledSheet(this)
-        root.addView(ThemeHelper.createSheetHeader(this, "连接与外观设置", appVersionFull))
+        val sheetTitle = if (editingHost != null) "主机设置 · ${editingHost.name}" else "添加新主机"
+        root.addView(ThemeHelper.createSheetHeader(this, sheetTitle, appVersionFull))
 
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, (2 * dp).toInt(), 0, (4 * dp).toInt())
         }
 
-        // Status summary card
-        val tvState = TextView(this).apply {
-            text = buildString {
-                append("当前模式：${curMode.displayName}  ·  状态：${st.state}")
-                if (st.rttMs > 0) append(" (${st.rttMs}ms)")
-                append("\n")
-                if (curMode == ConnectionMode.RELAY) {
-                    if (app.getRelayPcName().isNotBlank()) append("已配对电脑：${app.getRelayPcName()}")
-                    if (app.getRelayDeviceId().isNotBlank()) append("  (${app.getRelayDeviceId()})")
-                    if (app.getRelayPcName().isNotBlank() || app.getRelayDeviceId().isNotBlank()) append("\n")
-                    if (st.deviceFp.length >= 16) append("手机指纹：${st.deviceFp.take(10)}...${st.deviceFp.takeLast(6)}\n")
-                } else if (st.tailscaleIp.isNotBlank()) {
-                    append("Tailscale IP：${st.tailscaleIp}\n")
-                }
-                if (st.proxyPort > 0) append("本地鉴权代理：127.0.0.1:${st.proxyPort}\n")
-                if (st.lastError.isNotBlank()) append("最近错误：${st.lastError}\n")
-            }.trim()
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
-            textSize = 12f
-            setLineSpacing(0f, 1.25f)
-            setBackgroundResource(R.drawable.bg_tool_card)
-            setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+        if (isEditingCurrent && st != null) {
+            val tvState = TextView(this).apply {
+                text = buildString {
+                    append("模式：${editingHost!!.mode.displayName}  ·  状态：${st.state}")
+                    if (st.rttMs > 0) append(" (${st.rttMs}ms)")
+                    append("\n")
+                    if (editingHost.mode == ConnectionMode.RELAY) {
+                        if (editingHost.relayDeviceId.isNotBlank()) append("授权设备 ID：${editingHost.relayDeviceId}\n")
+                        if (st.deviceFp.length >= 16) append("手机指纹：${st.deviceFp.take(10)}...${st.deviceFp.takeLast(6)}\n")
+                    } else if (st.tailscaleIp.isNotBlank()) {
+                        append("Tailscale IP：${st.tailscaleIp}\n")
+                    }
+                    if (st.proxyPort > 0) append("本地鉴权代理：127.0.0.1:${st.proxyPort}\n")
+                    if (st.lastError.isNotBlank()) append("最近错误：${st.lastError}\n")
+                }.trim()
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
+                textSize = 12f
+                setLineSpacing(0f, 1.25f)
+                setBackgroundResource(R.drawable.bg_tool_card)
+                setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+            }
+            box.addView(tvState)
         }
-        box.addView(tvState)
 
-        // Quick actions row: Paste Pair URI + Diagnostic Log
         val quickRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, (10 * dp).toInt(), 0, (4 * dp).toInt())
         }
-        var selectedMode = curMode
+        var selectedMode = editingHost?.mode ?: ConnectionMode.RELAY
+
+        val etHostName = ThemeHelper.createStyledEditText(this, "主机别名，例如 MacBook Pro / 公司台式机", editingHost?.name.orEmpty())
 
         val relayGroup = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val etRelayUrl = ThemeHelper.createStyledEditText(this, "中转地址 (wss://relay.example.com/v1)", app.getRelayUrl())
-        val etRelayNode = ThemeHelper.createStyledEditText(this, "电脑节点 ID (32位 hex)", app.getRelayNodeId())
-        val etRelayPcFp = ThemeHelper.createStyledEditText(this, "电脑公钥指纹 pc_fp (64位 hex)", app.getRelayPcFp())
+        val etRelayUrl = ThemeHelper.createStyledEditText(this, "中转地址 (wss://relay.example.com/v1)", editingHost?.relayUrl.orEmpty())
+        val etRelayNode = ThemeHelper.createStyledEditText(this, "电脑节点 ID (32位 hex)", editingHost?.relayNodeId.orEmpty())
+        val etRelayPcFp = ThemeHelper.createStyledEditText(this, "电脑公钥指纹 pc_fp (64位 hex)", editingHost?.relayPcFp.orEmpty())
         val etRelayToken = ThemeHelper.createStyledEditText(this, "中转访问令牌（留空保持已保存令牌）").apply {
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
@@ -1038,9 +1602,9 @@ class MainActivity : AppCompatActivity() {
         relayGroup.addView(etRelayToken)
 
         val tsGroup = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val etTargetAddr = ThemeHelper.createStyledEditText(this, "例如 http://100.x.y.z:7681 或 https://...", app.getTargetAddr())
-        val etTargetHost = ThemeHelper.createStyledEditText(this, "可选 HTTPS Host 域名 (HTTP 模式留空)", app.getTargetHost())
-        val etAuthKey = ThemeHelper.createStyledEditText(this, "可选：Tailscale AuthKey (tskey-auth-...)").apply {
+        val etTargetAddr = ThemeHelper.createStyledEditText(this, "例如 http://100.x.y.z:7681 或 https://...", editingHost?.tsTargetAddr.orEmpty())
+        val etTargetHost = ThemeHelper.createStyledEditText(this, "可选 HTTPS Host 域名 (HTTP 模式留空)", editingHost?.tsTargetHost.orEmpty())
+        val etAuthKey = ThemeHelper.createStyledEditText(this, "可选：一次性 Tailscale AuthKey（不落盘）").apply {
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
         tsGroup.addView(ThemeHelper.createFieldLabel(this, "目标电脑地址"))
@@ -1051,18 +1615,16 @@ class MainActivity : AppCompatActivity() {
         tsGroup.addView(etAuthKey)
 
         val directGroup = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val etDirectUrl = ThemeHelper.createStyledEditText(this, "例如 https://term.example.com 或 http://100.x.y.z:7681", app.getDirectBaseUrl())
+        val etDirectUrl = ThemeHelper.createStyledEditText(this, "例如 https://term.example.com 或 http://100.x.y.z:7681", editingHost?.directUrl.orEmpty())
         directGroup.addView(ThemeHelper.createFieldLabel(this, "直连服务地址"))
         directGroup.addView(etDirectUrl)
 
-        val etDefaultCmd = ThemeHelper.createStyledEditText(this, "例如 claude / codex / pi / agy", app.getLaunchCommand())
-        val etUpdateProxy = ThemeHelper.createStyledEditText(
+        val etDefaultCmd = ThemeHelper.createStyledEditText(
             this,
-            "默认 ${AppUpdateManager.DEFAULT_CF_PROXY}（失败自动降级公共代理与 GitHub）",
-            AppUpdateManager.getPrimaryProxy(this)
+            "例如 claude / codex / pi / agy",
+            editingHost?.launchCmd ?: AgyChatApp.DEFAULT_LAUNCH_CMD
         )
 
-        // Modern 3-mode selector cards
         val modeOptions = listOf(
             Triple(ConnectionMode.RELAY, "公网加密中转", "零信任 E2EE · 免 Tailscale"),
             Triple(ConnectionMode.TSNET, "内置 Tailscale", "免开系统 VPN"),
@@ -1106,7 +1668,7 @@ class MainActivity : AppCompatActivity() {
                 if (parsed == null) {
                     Toast.makeText(
                         this@MainActivity,
-                        "剪贴板未检测到有效配对链接（请在电脑运行 wt-mirror pair --relay 或 pair）",
+                        "剪贴板未检测到有效配对链接（请在电脑运行 tailterm pair --relay 或 pair）",
                         Toast.LENGTH_LONG
                     ).show()
                     return@setOnClickListener
@@ -1117,6 +1679,9 @@ class MainActivity : AppCompatActivity() {
                     return@setOnClickListener
                 }
                 selectedMode = parsed.mode
+                if (parsed.pcName.isNotBlank() && etHostName.text.isNullOrBlank()) {
+                    etHostName.setText(parsed.pcName)
+                }
                 when (parsed.mode) {
                     ConnectionMode.RELAY -> {
                         etRelayUrl.setText(parsed.relayUrl)
@@ -1134,7 +1699,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 updateModeUi()
-                Toast.makeText(this@MainActivity, "已填充配对信息，点「保存并重连」生效", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@MainActivity, "已填充配对信息，点「保存并连接」生效", Toast.LENGTH_SHORT).show()
             }
         }
         quickRow.addView(btnScanQr, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (8 * dp).toInt() })
@@ -1145,37 +1710,33 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, (4 * dp).toInt(), 0, (4 * dp).toInt())
         }
-        val btnCheckUpdate = com.google.android.material.button.MaterialButton(
+        val btnSwitchHost = com.google.android.material.button.MaterialButton(
             this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
         ).apply {
-            text = "检查更新"
+            text = "切换 / 管理主机"
             textSize = 12.5f
             setOnClickListener {
                 sheet.dismiss()
-                AppUpdateManager.checkAndPromptIfNeeded(this@MainActivity, scope, manual = true)
+                showHostManagerSheet()
             }
         }
-        val btnDiagLog = com.google.android.material.button.MaterialButton(
+        val btnGlobalSettings = com.google.android.material.button.MaterialButton(
             this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
         ).apply {
-            text = "诊断日志"
+            text = "全局与安全设置"
             textSize = 12.5f
             setOnClickListener {
                 sheet.dismiss()
-                startActivity(Intent(this@MainActivity, DiagLogActivity::class.java))
+                showGlobalSettingsSheet()
             }
         }
-        quickRow2.addView(btnCheckUpdate, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (8 * dp).toInt() })
-        quickRow2.addView(btnDiagLog, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        quickRow2.addView(btnSwitchHost, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (8 * dp).toInt() })
+        quickRow2.addView(btnGlobalSettings, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         box.addView(quickRow2)
 
-        // Theme selector
-        box.addView(ThemeHelper.createFieldLabel(this, "外观主题"))
-        box.addView(ThemeHelper.createThemeSelectorRow(this, app.prefs) {
-            sheet.dismiss()
-        })
+        box.addView(ThemeHelper.createFieldLabel(this, "主机别名"))
+        box.addView(etHostName)
 
-        // Mode selector
         box.addView(ThemeHelper.createFieldLabel(this, "连接方式"))
         val modeRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1185,7 +1746,7 @@ class MainActivity : AppCompatActivity() {
             val tvTitle = TextView(this).apply {
                 text = title
                 textSize = 12.5f
-                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setTypeface(typeface, Typeface.BOLD)
                 maxLines = 1
             }
             val tvSub = TextView(this).apply {
@@ -1221,16 +1782,14 @@ class MainActivity : AppCompatActivity() {
         box.addView(relayGroup)
         box.addView(tsGroup)
         box.addView(directGroup)
-        box.addView(ThemeHelper.createFieldLabel(this, "默认启动 / 恢复命令"))
+        box.addView(ThemeHelper.createFieldLabel(this, "该主机默认启动 / 恢复命令"))
         box.addView(etDefaultCmd)
-        box.addView(ThemeHelper.createFieldLabel(this, "自升级 GitHub 加速代理（失败自动降级公共代理/直连）"))
-        box.addView(etUpdateProxy)
 
         val scroll = ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
             addView(box)
         }
-        val maxScrollH = (resources.displayMetrics.heightPixels * 0.62f).toInt()
+        val maxScrollH = (resources.displayMetrics.heightPixels * 0.60f).toInt()
         root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         scroll.post {
             if (scroll.height > maxScrollH) {
@@ -1238,34 +1797,23 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Bottom actions
         val bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = android.view.Gravity.CENTER_VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
             setPadding(0, (12 * dp).toInt(), 0, 0)
         }
-        val btnReset = com.google.android.material.button.MaterialButton(
-            this, null, com.google.android.material.R.attr.borderlessButtonStyle
+        val btnCancel = com.google.android.material.button.MaterialButton(
+            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
         ).apply {
-            text = if (curMode == ConnectionMode.RELAY) "重置密钥" else "注销 TS"
-            textSize = 12.5f
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.status_red))
+            text = "取消"
+            textSize = 13f
             setOnClickListener {
                 hideKeyboard(root)
                 sheet.dismiss()
-                lastLoadedOk = false
-                if (curMode == ConnectionMode.RELAY) {
-                    app.resetRelayIdentityAsync()
-                    Toast.makeText(this@MainActivity, "已重置手机设备密钥，请重新粘贴配对链接", Toast.LENGTH_LONG).show()
-                } else {
-                    app.logoutAndRestartTsnetAsync()
-                    Toast.makeText(this@MainActivity, "正在后台注销并重新获取 Tailscale 登录链接...", Toast.LENGTH_SHORT).show()
-                }
-                refreshStatusUi()
             }
         }
         val btnSave = com.google.android.material.button.MaterialButton(this).apply {
-            text = "保存并重连"
+            text = if (editingHost != null) "保存并连接" else "添加并连接"
             textSize = 13.5f
             setOnClickListener {
                 hideKeyboard(root)
@@ -1274,42 +1822,53 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this@MainActivity, "中转地址必须使用 wss:// 加密协议", Toast.LENGTH_LONG).show()
                     return@setOnClickListener
                 }
-                val targetAddr = etTargetAddr.text.toString().trim()
-                val targetHost = etTargetHost.text.toString().trim()
                 val directUrl = etDirectUrl.text.toString().trim()
-                val authKey = etAuthKey.text.toString().trim()
-                val relayNode = etRelayNode.text.toString().trim()
-                val relayFp = etRelayPcFp.text.toString().trim()
-                val relayTokInput = etRelayToken.text.toString().trim()
-                val updateProxyInput = etUpdateProxy.text.toString().trim()
-                if (!AppUpdateManager.isValidCustomProxy(updateProxyInput)) {
-                    Toast.makeText(this@MainActivity, "自升级加速代理仅支持合法的 https:// 地址（留空使用默认代理）", Toast.LENGTH_LONG).show()
+                if (selectedMode == ConnectionMode.DIRECT && directUrl.isNotBlank() && !AgyChatApp.isValidHttpOrHttpsUrl(directUrl)) {
+                    Toast.makeText(this@MainActivity, "请输入合法的 http:// 或 https:// 直连地址", Toast.LENGTH_LONG).show()
                     return@setOnClickListener
                 }
-                val defaultCmd = etDefaultCmd.text.toString().trim()
-                app.saveLaunchDefaults(defaultCmd, app.getLaunchArgs(), app.getLaunchCwd())
-                AppUpdateManager.setPrimaryProxy(this@MainActivity, updateProxyInput)
-                sheet.dismiss()
-                lastLoadedOk = false
-                lastFetchError = ""
-                app.saveConnectionSettingsAsync(
+                val targetAddr = etTargetAddr.text.toString().trim()
+                val targetHost = etTargetHost.text.toString().trim()
+                val authKey = etAuthKey.text.toString().trim()
+                val relayNode = etRelayNode.text.toString().trim().lowercase(Locale.US)
+                val relayFp = etRelayPcFp.text.toString().trim().lowercase(Locale.US)
+                val relayTokInput = etRelayToken.text.toString().trim()
+                val defaultCmd = etDefaultCmd.text.toString().trim().ifBlank { AgyChatApp.DEFAULT_LAUNCH_CMD }
+                val rawName = etHostName.text.toString().trim()
+                val resolvedName = rawName.ifBlank {
+                    HostStore.defaultNameFor(selectedMode, "", relayNode, targetAddr, targetHost, directUrl)
+                }
+
+                val profile = (editingHost ?: HostProfile(
+                    id = HostStore.newHostId(),
+                    name = resolvedName,
+                    mode = selectedMode
+                )).copy(
+                    name = resolvedName,
                     mode = selectedMode,
-                    targetAddr = targetAddr,
-                    targetHost = targetHost,
-                    directUrl = directUrl,
-                    authKey = authKey,
                     relayUrl = relayUrl,
                     relayNodeId = relayNode,
                     relayPcFp = relayFp,
-                    relayToken = if (relayTokInput.isNotEmpty()) relayTokInput else null
+                    tsTargetAddr = targetAddr,
+                    tsTargetHost = targetHost,
+                    directUrl = directUrl,
+                    launchCmd = defaultCmd,
+                    lastUsedAt = System.currentTimeMillis()
                 )
-                Toast.makeText(this@MainActivity, "已保存（${selectedMode.displayName}），正在后台连接...", Toast.LENGTH_SHORT).show()
+                sheet.dismiss()
+                val saved = app.saveHostProfileAsync(
+                    profile = profile,
+                    relayTokenUpdate = if (relayTokInput.isNotEmpty()) relayTokInput else null,
+                    tsAuthKey = authKey,
+                    switchToIt = true
+                )
+                updateHostHeaderUi()
+                Toast.makeText(this@MainActivity, "已保存「${saved.name}」，正在后台连接...", Toast.LENGTH_SHORT).show()
                 refreshStatusUi()
             }
         }
-        bottomBar.addView(btnReset)
-        bottomBar.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        bottomBar.addView(btnSave, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        bottomBar.addView(btnCancel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (10 * dp).toInt() })
+        bottomBar.addView(btnSave, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.5f))
         root.addView(bottomBar)
 
         sheet.setContentView(root)
@@ -1358,7 +1917,7 @@ class ConversationListAdapter(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
                     )
-                    gravity = android.view.Gravity.CENTER
+                    gravity = Gravity.CENTER
                     setPadding((16 * dp).toInt(), (10 * dp).toInt(), (16 * dp).toInt(), (14 * dp).toInt())
                 }
                 val btn = TextView(ctx).apply {
@@ -1399,7 +1958,7 @@ class ConversationListAdapter(
 
     class ItemVH(private val b: ItemConversationBinding) : RecyclerView.ViewHolder(b.root) {
         private fun formatTitleWithProvider(provider: String, rawTitle: String): CharSequence {
-            val (tag, colorHex) = when (provider.lowercase()) {
+            val (tag, colorHex) = when (provider.lowercase(Locale.US)) {
                 "claude" -> "[Claude] " to "#D97706"
                 "codex" -> "[Codex] " to "#16A34A"
                 "pi" -> "[pi] " to "#7C3AED"
@@ -1439,7 +1998,7 @@ class ConversationListAdapter(
                 else -> Triple("✓ 空闲", R.color.status_green, false)
             }
             b.tvBadge.text = badgeText
-            b.tvBadge.setTypeface(null, if (bold) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+            b.tvBadge.setTypeface(null, if (bold) Typeface.BOLD else Typeface.NORMAL)
             val color = ContextCompat.getColor(b.root.context, colorRes)
             b.tvBadge.setTextColor(color)
             (b.viewDot.background as? GradientDrawable)?.setColor(color)
@@ -1477,7 +2036,7 @@ class ConversationListAdapter(
 fun formatRelativeTime(isoUtc: String): String {
     if (isoUtc.isBlank()) return ""
     return try {
-        val sdf = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", java.util.Locale.US).apply {
+        val sdf = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).apply {
             timeZone = java.util.TimeZone.getTimeZone("UTC")
         }
         val ts = sdf.parse(isoUtc.take(19))?.time ?: return ""
@@ -1487,10 +2046,10 @@ fun formatRelativeTime(isoUtc: String): String {
             diffSec < 3600 -> "${diffSec / 60} 分钟前"
             diffSec < 86400 -> "${diffSec / 3600} 小时前"
             diffSec < 172800 -> {
-                val hm = java.text.SimpleDateFormat("HH:mm", java.util.Locale.US).format(java.util.Date(ts))
+                val hm = java.text.SimpleDateFormat("HH:mm", Locale.US).format(java.util.Date(ts))
                 "昨天 $hm"
             }
-            else -> java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.US).format(java.util.Date(ts))
+            else -> java.text.SimpleDateFormat("MM-dd HH:mm", Locale.US).format(java.util.Date(ts))
         }
     } catch (_: Throwable) {
         ""

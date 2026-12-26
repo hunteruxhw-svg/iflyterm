@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import io.qzz.ifly.agychat.AgyChatApp
+import io.qzz.ifly.agychat.HostTag
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -11,14 +12,8 @@ import org.json.JSONObject
 import java.util.concurrent.Executors
 
 /**
- * Background diagnostic agent over WebSocket (/ws/diag/agent).
- *
- * 1. Offline resilience: when the app cannot connect, DiagLogStore persists all failure logs &
- *    snapshots to local disk (files/logs/tailterm-diag.log).
- * 2. Auto-sync on connect: the moment connectivity returns, this agent opens /ws/diag/agent and
- *    automatically pushes the full diagnostic report (including past offline failures) to the PC.
- * 3. Live pull from PC/MCP: while connected, the PC/MCP can send {"type":"pull","req_id":"..."}
- *    to retrieve a real-time diagnostic snapshot on demand without manual user action.
+ * Background diagnostic & real-time session-event WebSocket (/ws/diag/agent).
+ * Strictly scoped by (boundHostId, boundEpoch, wsGen) so host switches never leak reports or events.
  */
 object DiagSyncAgent {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -29,6 +24,8 @@ object DiagSyncAgent {
     private val stateLock = Any()
     private var ws: WebSocket? = null
     private var wsGen: Long = 0L
+    private var boundHostId: String = ""
+    private var boundEpoch: Long = 0L
     private var connected: Boolean = false
     private var connecting: Boolean = false
     @Volatile
@@ -61,23 +58,49 @@ object DiagSyncAgent {
         }
     }
 
+    fun onHostSwitched(newHostId: String, newEpoch: Long) {
+        cancelRetry()
+        val old: WebSocket?
+        synchronized(stateLock) {
+            wsGen++
+            boundHostId = newHostId
+            boundEpoch = newEpoch
+            old = ws
+            ws = null
+            connecting = false
+            connected = false
+            retryDelayMs = 5_000L
+        }
+        old?.close(1000, "host_switched")
+    }
+
+    fun reset() {
+        val app = runCatching { AgyChatApp.instance }.getOrNull()
+        onHostSwitched(app?.getActiveHostId().orEmpty(), app?.currentHostEpoch() ?: 0L)
+    }
+
     fun ensureConnected(context: Context, reason: String = "reachable") {
         if (backgroundPaused) return
         val appCtx = context.applicationContext
-        val base = AgyChatApp.instance.resolveBaseUrl()
+        val app = AgyChatApp.instance
+        val base = app.resolveBaseUrl()
         if (base.isBlank()) return
 
+        val myHostId = app.getActiveHostId()
+        val myEpoch = app.currentHostEpoch()
         val myGen: Long
         synchronized(stateLock) {
             val curWs = ws
-            if (connected && curWs != null) {
-                if (DiagLogStore.hasPendingOfflineErrors) {
-                    pushReportAsync(appCtx, curWs, "offline_recovery:$reason")
+            if (connected && curWs != null && boundHostId == myHostId && boundEpoch == myEpoch) {
+                if (DiagLogStore.hasPendingOfflineErrorsFor(myHostId)) {
+                    pushReportAsync(appCtx, curWs, myHostId, myEpoch, wsGen, "offline_recovery:$reason")
                 }
                 return
             }
-            if (connecting) return
+            if (connecting && boundHostId == myHostId && boundEpoch == myEpoch) return
             connecting = true
+            boundHostId = myHostId
+            boundEpoch = myEpoch
             wsGen++
             myGen = wsGen
         }
@@ -87,13 +110,14 @@ object DiagSyncAgent {
         val version = DiagLogStore.getVersionLabel(appCtx)
 
         try {
-            val socket = AgyChatApp.instance.api.openDiagWebSocket(
+            val socket = app.api.openDiagWebSocket(
                 device = device,
                 version = version,
+                hostTag = HostTag(myHostId, myEpoch),
                 listener = object : WebSocketListener() {
                     override fun onOpen(webSocket: WebSocket, response: Response) {
                         val valid = synchronized(stateLock) {
-                            if (wsGen != myGen || backgroundPaused) {
+                            if (wsGen != myGen || boundEpoch != myEpoch || boundHostId != myHostId || backgroundPaused || app.currentHostEpoch() != myEpoch) {
                                 false
                             } else {
                                 ws = webSocket
@@ -107,42 +131,45 @@ object DiagSyncAgent {
                             webSocket.close(1000, "superseded")
                             return
                         }
-                        DiagLogStore.log("DiagAgent", "实时诊断通道已连接 ($reason)")
+                        DiagLogStore.log("DiagAgent", "实时诊断通道已连接 host=${app.getActiveHostName()} ($reason)")
                         val now = System.currentTimeMillis()
-                        if (DiagLogStore.hasPendingOfflineErrors || now - lastAutoSyncAt >= 45_000L) {
-                            pushReportAsync(appCtx, webSocket, "auto_connect:$reason")
+                        if (DiagLogStore.hasPendingOfflineErrorsFor(myHostId) || now - lastAutoSyncAt >= 45_000L) {
+                            pushReportAsync(appCtx, webSocket, myHostId, myEpoch, myGen, "auto_connect:$reason")
                         }
                     }
 
                     override fun onMessage(webSocket: WebSocket, text: String) {
-                        handleServerCommand(appCtx, webSocket, text)
+                        handleServerCommand(appCtx, webSocket, myHostId, myEpoch, myGen, text)
                     }
 
                     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                         val shouldRetry = synchronized(stateLock) {
-                            if (wsGen != myGen) return@synchronized false
+                            if (wsGen != myGen || boundEpoch != myEpoch) return@synchronized false
                             ws = null
                             connecting = false
                             connected = false
-                            !backgroundPaused
+                            !backgroundPaused && app.currentHostEpoch() == myEpoch
                         }
-                        if (shouldRetry) scheduleReconnect(appCtx)
+                        if (shouldRetry) scheduleReconnect(appCtx, myHostId, myEpoch)
                     }
 
                     override fun onClosed(webSocket: WebSocket, code: Int, reasonText: String) {
                         val shouldRetry = synchronized(stateLock) {
-                            if (wsGen != myGen) return@synchronized false
+                            if (wsGen != myGen || boundEpoch != myEpoch) return@synchronized false
                             ws = null
                             connecting = false
                             connected = false
-                            !backgroundPaused && reasonText != "background_sleep"
+                            !backgroundPaused &&
+                                reasonText != "background_sleep" &&
+                                reasonText != "host_switched" &&
+                                app.currentHostEpoch() == myEpoch
                         }
-                        if (shouldRetry) scheduleReconnect(appCtx)
+                        if (shouldRetry) scheduleReconnect(appCtx, myHostId, myEpoch)
                     }
                 }
             )
             synchronized(stateLock) {
-                if (wsGen == myGen && !backgroundPaused) {
+                if (wsGen == myGen && boundEpoch == myEpoch && !backgroundPaused) {
                     ws = socket
                 } else {
                     socket.close(1000, "superseded")
@@ -155,27 +182,32 @@ object DiagSyncAgent {
                     connected = false
                 }
             }
-            if (!backgroundPaused) scheduleReconnect(appCtx)
+            if (!backgroundPaused && app.currentHostEpoch() == myEpoch) {
+                scheduleReconnect(appCtx, myHostId, myEpoch)
+            }
         }
     }
 
-    fun reset() {
-        cancelRetry()
-        val old: WebSocket?
-        synchronized(stateLock) {
-            wsGen++
-            old = ws
-            ws = null
-            connecting = false
-            connected = false
+    private fun isStillValid(hostId: String, epoch: Long, gen: Long): Boolean {
+        val app = AgyChatApp.instance
+        if (app.currentHostEpoch() != epoch || app.getActiveHostId() != hostId) return false
+        return synchronized(stateLock) {
+            wsGen == gen && boundEpoch == epoch && boundHostId == hostId
         }
-        old?.close(1000, "settings_changed")
     }
 
-    private fun pushReportAsync(appCtx: Context, target: WebSocket?, reason: String) {
+    private fun pushReportAsync(
+        appCtx: Context,
+        target: WebSocket?,
+        hostId: String,
+        epoch: Long,
+        gen: Long,
+        reason: String
+    ) {
         if (target == null) return
         worker.execute {
             runCatching {
+                if (!isStillValid(hostId, epoch, gen)) return@runCatching
                 val report = DiagLogStore.buildFullReport(appCtx)
                 val payload = JSONObject().apply {
                     put("type", "report")
@@ -184,22 +216,31 @@ object DiagSyncAgent {
                     put("reason", reason)
                     put("report", report)
                 }
-                if (target.send(payload.toString())) {
+                if (isStillValid(hostId, epoch, gen) && target.send(payload.toString())) {
                     lastAutoSyncAt = System.currentTimeMillis()
-                    DiagLogStore.markOfflineErrorsSynced()
+                    DiagLogStore.markOfflineErrorsSynced(hostId)
                 }
             }
         }
     }
 
-    private fun handleServerCommand(appCtx: Context, target: WebSocket, raw: String) {
+    private fun handleServerCommand(
+        appCtx: Context,
+        target: WebSocket,
+        hostId: String,
+        epoch: Long,
+        gen: Long,
+        raw: String
+    ) {
         worker.execute {
             runCatching {
+                if (!isStillValid(hostId, epoch, gen)) return@runCatching
                 val obj = JSONObject(raw)
                 val msgType = obj.optString("type")
                 if (msgType == "session_event") {
                     SessionNotifier.notifyEvent(
                         context = appCtx,
+                        hostId = hostId,
                         event = obj.optString("event", ""),
                         wtPid = obj.optLong("wt_pid", 0L),
                         conversationId = obj.optString("conversation_id", ""),
@@ -224,29 +265,43 @@ object DiagSyncAgent {
                 } else {
                     val report = DiagLogStore.buildFullReport(appCtx)
                     reply.put("report", report)
-                    DiagLogStore.markOfflineErrorsSynced()
+                    DiagLogStore.markOfflineErrorsSynced(hostId)
                     lastAutoSyncAt = System.currentTimeMillis()
                 }
-                target.send(reply.toString())
+                if (isStillValid(hostId, epoch, gen)) {
+                    target.send(reply.toString())
+                }
             }
         }
     }
 
     private fun cancelRetry() {
-        reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
-        reconnectRunnable = null
+        val old = synchronized(stateLock) {
+            val prev = reconnectRunnable
+            reconnectRunnable = null
+            prev
+        }
+        old?.let { mainHandler.removeCallbacks(it) }
     }
 
-    private fun scheduleReconnect(appCtx: Context) {
-        cancelRetry()
-        val delay = retryDelayMs
-        retryDelayMs = (retryDelayMs * 2).coerceAtMost(30_000L)
-        val r = Runnable {
-            if (AgyChatApp.instance.resolveBaseUrl().isNotBlank()) {
-                ensureConnected(appCtx, "retry")
+    private fun scheduleReconnect(appCtx: Context, hostId: String, epoch: Long) {
+        val delay: Long
+        val r: Runnable
+        val old: Runnable?
+        synchronized(stateLock) {
+            if (boundHostId != hostId || boundEpoch != epoch) return
+            old = reconnectRunnable
+            delay = retryDelayMs
+            retryDelayMs = (retryDelayMs * 2).coerceAtMost(30_000L)
+            r = Runnable {
+                val app = AgyChatApp.instance
+                if (app.currentHostEpoch() == epoch && app.getActiveHostId() == hostId && app.resolveBaseUrl().isNotBlank()) {
+                    ensureConnected(appCtx, "retry")
+                }
             }
+            reconnectRunnable = r
         }
-        reconnectRunnable = r
+        old?.let { mainHandler.removeCallbacks(it) }
         mainHandler.postDelayed(r, delay)
     }
 }

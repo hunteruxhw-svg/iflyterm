@@ -17,6 +17,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
 import io.qzz.ifly.agychat.AgyChatApp
 import io.qzz.ifly.agychat.DownloadManagerActivity
+import io.qzz.ifly.agychat.HostTag
 import io.qzz.ifly.agychat.R
 import okhttp3.Call
 import okhttp3.OkHttpClient
@@ -40,6 +41,8 @@ data class DownloadTask(
     val id: String = UUID.randomUUID().toString(),
     var fileName: String,
     val remotePath: String,
+    var hostId: String = "",
+    var hostName: String = "",
     var mimeType: String = "application/octet-stream",
     var localPath: String = "",
     var partPath: String = "",
@@ -102,6 +105,9 @@ object DownloadTaskStore {
             ensureNotificationChannels(context.applicationContext)
             loadFromPrefs(context.applicationContext)
             // Any task that was "downloading" before app process died becomes "paused" so user can resume cleanly.
+            // Also backfill legacy tasks missing hostId to migratedLegacyHostId.
+            val legacyHostId = HostStore.migratedLegacyHostId
+            val legacyHostName = if (legacyHostId.isNotBlank()) HostStore.getHost(legacyHostId)?.name.orEmpty() else ""
             var changed = false
             for (t in tasks) {
                 if (t.status == DownloadTask.STATUS_DOWNLOADING) {
@@ -109,9 +115,45 @@ object DownloadTaskStore {
                     t.speedBps = 0L
                     changed = true
                 }
+                if (t.hostId.isBlank() && t.status != DownloadTask.STATUS_COMPLETED && legacyHostId.isNotBlank()) {
+                    t.hostId = legacyHostId
+                    t.hostName = legacyHostName
+                    changed = true
+                }
             }
             if (changed) saveToPrefsLocked(context.applicationContext)
             initialized = true
+        }
+    }
+
+    fun onHostSwitched(context: Context, newHostId: String) {
+        val appCtx = context.applicationContext
+        val toPauseIds = mutableListOf<String>()
+        synchronized(lock) {
+            var changed = false
+            for (t in tasks) {
+                // Pause all active downloads on host switch OR same-host config restart so none fail on epoch mismatch.
+                if (t.status == DownloadTask.STATUS_DOWNLOADING) {
+                    t.status = DownloadTask.STATUS_PAUSED
+                    t.speedBps = 0L
+                    t.errorMsg = if (t.hostId != newHostId) "已切换主机，下载已暂停" else "连接已重建，请点击继续"
+                    toPauseIds.add(t.id)
+                    changed = true
+                }
+            }
+            if (changed) saveToPrefsLocked(appCtx)
+        }
+        for (id in toPauseIds) {
+            pausedFlags[id] = true
+            activeRunTokens.remove(id)
+            activeCalls.remove(id)?.cancel()
+            cancelNotification(appCtx, id)
+        }
+        Thread {
+            runCatching { client.connectionPool.evictAll() }
+        }.apply { isDaemon = true }.start()
+        if (toPauseIds.isNotEmpty()) {
+            notifyListeners()
         }
     }
 
@@ -152,10 +194,13 @@ object DownloadTaskStore {
         val finalFile = uniqueFile(dir, cleanName)
         val partFile = File(dir, "${finalFile.name}.part")
 
+        val activeHost = AgyChatApp.instance.getActiveHost()
         val task = DownloadTask(
             id = taskId,
             fileName = finalFile.name,
             remotePath = remotePath,
+            hostId = activeHost?.id.orEmpty(),
+            hostName = activeHost?.name.orEmpty(),
             localPath = finalFile.absolutePath,
             partPath = partFile.absolutePath,
             status = DownloadTask.STATUS_DOWNLOADING
@@ -266,11 +311,18 @@ object DownloadTaskStore {
             var currentCall: Call? = null
 
             try {
-                val base = AgyChatApp.instance.resolveBaseUrl().trim().trimEnd('/')
+                val app = AgyChatApp.instance
+                val expectedHostId = snapshot.hostId.ifBlank { app.getActiveHostId() }
+                val expectedEpoch = app.currentHostEpoch()
+                if (expectedHostId.isNotBlank() && app.getActiveHostId() != expectedHostId) {
+                    throw IOException("该下载属于主机「${snapshot.hostName.ifBlank { expectedHostId.take(8) }}」，请先切换回该主机再继续")
+                }
+                val base = app.resolveBaseUrl().trim().trimEnd('/')
                 if (base.isEmpty()) {
                     throw IOException("尚未连接到电脑（请先等待加密隧道就绪）")
                 }
                 val encoded = URLEncoder.encode(snapshot.remotePath, "UTF-8")
+                val hostTag = HostTag(expectedHostId, expectedEpoch)
 
                 while (true) {
                     if (activeRunTokens[taskId] != runToken || pausedFlags[taskId] == true || deletedFlags[taskId] == true) {
@@ -278,6 +330,7 @@ object DownloadTaskStore {
                     }
                     val reqBuilder = Request.Builder()
                         .url("$base/api/agy/file?path=$encoded")
+                        .tag(HostTag::class.java, hostTag)
                         .get()
                     if (existingBytes > 0L) {
                         reqBuilder.header("Range", "bytes=$existingBytes-")
@@ -666,6 +719,8 @@ object DownloadTaskStore {
                         id = o.optString("id", UUID.randomUUID().toString()),
                         fileName = o.optString("fileName", "download.bin"),
                         remotePath = o.optString("remotePath", ""),
+                        hostId = o.optString("hostId", ""),
+                        hostName = o.optString("hostName", ""),
                         mimeType = o.optString("mimeType", "application/octet-stream"),
                         localPath = o.optString("localPath", ""),
                         partPath = o.optString("partPath", ""),
@@ -691,6 +746,8 @@ object DownloadTaskStore {
                     put("id", t.id)
                     put("fileName", t.fileName)
                     put("remotePath", t.remotePath)
+                    put("hostId", t.hostId)
+                    put("hostName", t.hostName)
                     put("mimeType", t.mimeType)
                     put("localPath", t.localPath)
                     put("partPath", t.partPath)

@@ -57,6 +57,9 @@ object MonitorSheetHelper {
         initialContext: AgyContextStats? = null
     ) {
         val dp = context.resources.displayMetrics.density
+        val app = AgyChatApp.instance
+        val openedHostId = app.getActiveHostId()
+        val openedEpoch = app.currentHostEpoch()
         val (dialog, root) = ThemeHelper.createStyledSheet(context)
 
         // Header row
@@ -108,16 +111,18 @@ object MonitorSheetHelper {
         fun loadData(includeRbuild: Boolean) {
             tvStatus.text = if (includeRbuild) "正在查询会话与外部构建状态..." else "正在刷新实时状态..."
             btnRefresh.isEnabled = false
+            val reqTag = HostTag(openedHostId, openedEpoch)
             scope.launch {
                 try {
                     val payload = withContext(Dispatchers.IO) {
                         AgyChatApp.instance.api.fetchMonitor(
                             conversationId = conversationId,
                             wtPid = wtPid,
-                            includeRbuild = includeRbuild
+                            includeRbuild = includeRbuild,
+                            hostTag = reqTag
                         )
                     }
-                    if (!dialog.isShowing) return@launch
+                    if (!dialog.isShowing || app.currentHostEpoch() != openedEpoch) return@launch
                     if (includeRbuild) lastRbuildLoaded = true
                     tvStatus.text = "已更新 · ${payload.serverTime.substringAfter('T').substringBefore('Z')} UTC"
                     renderMonitorBody(
@@ -131,10 +136,9 @@ object MonitorSheetHelper {
                             if (task.logPath.isBlank()) {
                                 Toast.makeText(context, "该任务暂无日志文件", Toast.LENGTH_SHORT).show()
                             } else {
-                                // Keep the monitor BottomSheet open so Back from FilePreviewActivity
-                                // returns directly to the task list for viewing multiple logs.
                                 context.startActivity(
                                     Intent(context, FilePreviewActivity::class.java).apply {
+                                        putExtra(FilePreviewActivity.EXTRA_HOST_ID, openedHostId)
                                         putExtra(FilePreviewActivity.EXTRA_REMOTE_PATH, task.logPath)
                                         putExtra(FilePreviewActivity.EXTRA_FILE_NAME, "${task.taskId}.log")
                                     }
@@ -161,6 +165,12 @@ object MonitorSheetHelper {
         dialog.setContentView(root)
         dialog.behavior.state = BottomSheetBehavior.STATE_EXPANDED
         dialog.behavior.skipCollapsed = true
+        val switchListener = object : HostSwitchListener {
+            override fun onHostSwitched(newHostId: String, newEpoch: Long) {
+                if (dialog.isShowing) runCatching { dialog.dismiss() }
+            }
+        }
+        app.addHostSwitchListener(switchListener)
         val owner = context as? LifecycleOwner
         if (owner != null) {
             val observer = object : DefaultLifecycleObserver {
@@ -171,7 +181,12 @@ object MonitorSheetHelper {
                 }
             }
             owner.lifecycle.addObserver(observer)
-            dialog.setOnDismissListener { owner.lifecycle.removeObserver(observer) }
+            dialog.setOnDismissListener {
+                app.removeHostSwitchListener(switchListener)
+                owner.lifecycle.removeObserver(observer)
+            }
+        } else {
+            dialog.setOnDismissListener { app.removeHostSwitchListener(switchListener) }
         }
         dialog.show()
 

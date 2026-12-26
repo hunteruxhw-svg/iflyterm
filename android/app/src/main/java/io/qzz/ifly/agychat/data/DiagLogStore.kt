@@ -14,6 +14,7 @@ import java.net.NetworkInterface
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Persistent & in-memory diagnostic logger for TailTerm Android.
@@ -30,9 +31,16 @@ object DiagLogStore {
     private var logFile: File? = null
     @Volatile
     private var lastFailureSnapAt: Long = 0L
-    @Volatile
-    var hasPendingOfflineErrors: Boolean = false
-        private set
+    private val pendingOfflineErrorHosts = ConcurrentHashMap.newKeySet<String>()
+
+    fun hasPendingOfflineErrorsFor(hostId: String): Boolean {
+        if (hostId.isBlank()) return false
+        return pendingOfflineErrorHosts.contains(hostId)
+    }
+
+    fun clearHostOfflineErrors(hostId: String) {
+        if (hostId.isNotBlank()) pendingOfflineErrorHosts.remove(hostId)
+    }
     private val tsFmt = object : ThreadLocal<SimpleDateFormat>() {
         override fun initialValue(): SimpleDateFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
     }
@@ -74,10 +82,12 @@ object DiagLogStore {
         val now = System.currentTimeMillis()
         if (now - lastFailureSnapAt < 20_000L) return
         lastFailureSnapAt = now
-        hasPendingOfflineErrors = true
-
         val app = AgyChatApp.instance
-        val st = app.getTsnetStatus()
+        val activeId = app.getActiveHostId()
+        if (activeId.isNotBlank()) {
+            pendingOfflineErrorHosts.add(activeId)
+        }
+        val st = app.getActiveTunnelStatus()
         val mode = app.getConnectionMode().prefValue
         val target = when (app.getConnectionMode()) {
             io.qzz.ifly.agychat.ConnectionMode.RELAY -> "${app.getRelayUrl()} (node=${app.getRelayNodeId()})"
@@ -112,8 +122,10 @@ object DiagLogStore {
         }
     }
 
-    fun markOfflineErrorsSynced() {
-        hasPendingOfflineErrors = false
+    fun markOfflineErrorsSynced(hostId: String = AgyChatApp.instance.getActiveHostId()) {
+        if (hostId.isNotBlank()) {
+            pendingOfflineErrorHosts.remove(hostId)
+        }
     }
 
     fun init(context: Context) {
@@ -204,6 +216,8 @@ object DiagLogStore {
         sb.appendLine()
 
         sb.appendLine("=== 1. 当前连接设置 ===")
+        sb.appendLine("已托管主机数: ${app.listHosts().size}")
+        sb.appendLine("当前主机: ${app.getActiveHostName()} (id=${app.getActiveHostId().take(8)}, os=${app.getActiveHost()?.osHint.orEmpty().ifBlank { "unknown" }}, epoch=${app.currentHostEpoch()})")
         sb.appendLine("连接模式: ${app.getConnectionMode().displayName}")
         sb.appendLine("relayUrl: ${app.getRelayUrl().ifBlank { "(未配置)" }}")
         sb.appendLine("relayNodeId: ${app.getRelayNodeId().ifBlank { "(未配置)" }}")
