@@ -16,8 +16,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  server-build:
-    name: Build & Test Server + Relay
+  server-windows:
+    name: Build & Test Server (Windows)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -29,28 +29,25 @@ jobs:
           go-version-file: server/go.mod
           cache-dependency-path: server/go.sum
 
-      - name: Run Go unit tests
+      - name: Run Go unit tests (Windows)
         working-directory: server
         shell: pwsh
         run: go test -count=1 -v ./...
 
-      - name: Build Windows server & cross-platform relay binaries
+      - name: Build Windows server & relay binaries
         working-directory: server
         shell: pwsh
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          GIT_SHA: ${{ github.sha }}
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $ver = if ("${{ github.ref_name }}" -match '^v') { "${{ github.ref_name }}" } else { "dev-${{ github.sha }}".Substring(0, 11) }
+          $ver = if ($env:REF_NAME -match '^v') { $env:REF_NAME } else { "dev-$($env:GIT_SHA.Substring(0, 7))" }
 
           $env:CGO_ENABLED = "0"
           $env:GOOS = "windows"; $env:GOARCH = "amd64"
           go build -trimpath -ldflags "-s -w" -o dist/tailterm.exe .
           go build -trimpath -ldflags "-s -w" -o dist/tailterm-relay-windows-amd64.exe ./cmd/tailterm-relay
-
-          $env:GOOS = "linux"; $env:GOARCH = "amd64"
-          go build -trimpath -ldflags "-s -w" -o dist/tailterm-relay-linux-amd64 ./cmd/tailterm-relay
-
-          $env:GOOS = "linux"; $env:GOARCH = "arm64"
-          go build -trimpath -ldflags "-s -w" -o dist/tailterm-relay-linux-arm64 ./cmd/tailterm-relay
 
           # Package Windows server bundle ZIP
           $stage = "dist/stage-win"
@@ -64,13 +61,113 @@ jobs:
           Remove-Item -Recurse -Force $stage
           Remove-Item -Force dist/tailterm.exe
 
-      - name: Upload server artifacts
+      - name: Upload Windows server artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: iflyterm-server-artifacts
+          name: iflyterm-server-windows
           path: |
             server/dist/iFlyTerm-server-*.zip
             server/dist/tailterm-relay-*
+
+  server-linux:
+    name: Build & Test Server (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+
+      - name: Run Go unit tests with -race (Linux)
+        working-directory: server
+        run: go test -race -count=1 -v ./...
+
+      - name: Build Linux server & relay binaries (amd64 + arm64)
+        working-directory: server
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          mkdir -p dist
+          VER="${REF_NAME}"
+          if [[ ! "$VER" =~ ^v ]]; then
+            VER="dev-${GIT_SHA::7}"
+          fi
+          for ARCH in amd64 arm64; do
+            STAGE="dist/stage-linux-${ARCH}"
+            mkdir -p "${STAGE}/scripts"
+            CGO_ENABLED=0 GOOS=linux GOARCH="${ARCH}" go build -trimpath -ldflags "-s -w" -o "${STAGE}/tailterm" .
+            CGO_ENABLED=0 GOOS=linux GOARCH="${ARCH}" go build -trimpath -ldflags "-s -w" -o "dist/tailterm-relay-linux-${ARCH}" ./cmd/tailterm-relay
+            cp scripts/install.sh "${STAGE}/scripts/install.sh"
+            cp scripts/uninstall.sh "${STAGE}/scripts/uninstall.sh"
+            cp ../README.md "${STAGE}/README.md"
+            cp ../LICENSE "${STAGE}/LICENSE"
+            chmod +x "${STAGE}/tailterm" "${STAGE}/scripts/install.sh" "${STAGE}/scripts/uninstall.sh" "dist/tailterm-relay-linux-${ARCH}"
+            tar -czf "dist/iFlyTerm-server-${VER}-linux-${ARCH}.tar.gz" -C "${STAGE}" .
+            rm -rf "${STAGE}"
+          done
+          ls -lh dist/
+
+      - name: Upload Linux server artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: iflyterm-server-linux
+          path: |
+            server/dist/iFlyTerm-server-*.tar.gz
+            server/dist/tailterm-relay-*
+
+  server-macos:
+    name: Build & Test Server (macOS)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+
+      - name: Run Go unit tests with -race (macOS)
+        working-directory: server
+        run: go test -race -count=1 -v ./...
+
+      - name: Build macOS server bundles (arm64 + amd64)
+        working-directory: server
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          mkdir -p dist
+          VER="${REF_NAME}"
+          if [[ ! "$VER" =~ ^v ]]; then
+            VER="dev-${GIT_SHA::7}"
+          fi
+          for ARCH in arm64 amd64; do
+            STAGE="dist/stage-darwin-${ARCH}"
+            mkdir -p "${STAGE}/scripts"
+            CGO_ENABLED=0 GOOS=darwin GOARCH="${ARCH}" go build -trimpath -ldflags "-s -w" -o "${STAGE}/tailterm" .
+            cp scripts/install.sh "${STAGE}/scripts/install.sh"
+            cp scripts/uninstall.sh "${STAGE}/scripts/uninstall.sh"
+            cp ../README.md "${STAGE}/README.md"
+            cp ../LICENSE "${STAGE}/LICENSE"
+            chmod +x "${STAGE}/tailterm" "${STAGE}/scripts/install.sh" "${STAGE}/scripts/uninstall.sh"
+            COPYFILE_DISABLE=1 tar -czf "dist/iFlyTerm-server-${VER}-darwin-${ARCH}.tar.gz" -C "${STAGE}" .
+            rm -rf "${STAGE}"
+          done
+          ls -lh dist/
+
+      - name: Upload macOS server artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: iflyterm-server-macos
+          path: |
+            server/dist/iFlyTerm-server-*.tar.gz
 
   android-build:
     name: Build & Sign Official Android APK (arm64-v8a)
@@ -161,11 +258,14 @@ jobs:
 
       - name: Build Android APK
         working-directory: android
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          GIT_SHA: ${{ github.sha }}
         run: |
           mkdir -p dist
-          VER="${{ github.ref_name }}"
+          VER="${REF_NAME}"
           if [[ ! "$VER" =~ ^v ]]; then
-            VER="dev-${GITHUB_SHA::7}"
+            VER="dev-${GIT_SHA::7}"
           fi
           if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
             gradle assembleRelease --no-daemon --stacktrace
@@ -192,7 +292,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [server-build, android-build]
+    needs: [server-windows, server-linux, server-macos, android-build]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
