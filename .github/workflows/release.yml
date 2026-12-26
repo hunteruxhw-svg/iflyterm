@@ -95,23 +95,25 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK & NDK
-        uses: android-actions/setup-android@v3
-
       - name: Ensure Android NDK & Build-Tools 35
         run: |
-          (set +o pipefail; yes | sdkmanager --licenses >/dev/null 2>&1 || true)
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          (set +o pipefail; yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true)
           NDK_BIN=""
-          for d in "$ANDROID_HOME"/ndk/*; do
+          for d in "$SDK_ROOT"/ndk/*; do
             if [ -x "$d/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang" ]; then
               NDK_BIN="$d/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
             fi
           done
           if [ -z "$NDK_BIN" ]; then
-            sdkmanager "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0" >/dev/null
-            NDK_BIN="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+            "$SDKMANAGER" "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0" >/dev/null
+            NDK_BIN="$SDK_ROOT/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
           else
-            sdkmanager "platforms;android-35" "build-tools;35.0.0" >/dev/null
+            "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" >/dev/null
           fi
           echo "NDK_CLANG=$NDK_BIN" >> "$GITHUB_ENV"
           echo "Using NDK clang: $NDK_BIN"
