@@ -286,7 +286,28 @@
         </ScrollView>
     </LinearLayout>
 
-    <!-- Bottom Input Bar (ChatGPT-style circular send/stop + optional Alt+M steer button while running) -->
+    <!-- Pending Attached Images Preview Tray -->
+    <HorizontalScrollView
+        android:id="@+id/panelPendingImages"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="@color/bg_surface"
+        android:paddingStart="12dp"
+        android:paddingEnd="12dp"
+        android:paddingTop="8dp"
+        android:paddingBottom="2dp"
+        android:scrollbars="none"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:id="@+id/llPendingImages"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal" />
+    </HorizontalScrollView>
+
+    <!-- Bottom Input Bar (Attach image + ChatGPT-style circular send/stop + optional Alt+M steer button while running) -->
     <LinearLayout
         android:id="@+id/barInput"
         android:layout_width="match_parent"
@@ -294,10 +315,21 @@
         android:background="@color/bg_surface"
         android:gravity="bottom"
         android:orientation="horizontal"
-        android:paddingStart="12dp"
+        android:paddingStart="8dp"
         android:paddingEnd="12dp"
         android:paddingTop="8dp"
         android:paddingBottom="10dp">
+
+        <ImageButton
+            android:id="@+id/btnAttachImage"
+            android:layout_width="40dp"
+            android:layout_height="40dp"
+            android:layout_marginEnd="6dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="添加图片"
+            android:padding="8dp"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_add_photo" />
 
         <EditText
             android:id="@+id/etMessage"

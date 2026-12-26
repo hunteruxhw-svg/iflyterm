@@ -432,6 +432,7 @@ class AgyChatApp : Application() {
         val wasActive = getActiveHostId() == hostId
         val nextActiveId = HostStore.deleteHost(hostId)
         ChatSessionStore.clearHostCache(hostId)
+        ChatImageHelper.clearHostThumbnails(hostId)
         DiagLogStore.clearHostOfflineErrors(hostId)
         DiagLogStore.log("HostStore", "deleted host=$hostId wasActive=$wasActive nextActive=$nextActiveId")
         if (wasActive) {

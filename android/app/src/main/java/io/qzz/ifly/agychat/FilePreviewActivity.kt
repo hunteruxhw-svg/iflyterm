@@ -15,6 +15,7 @@ import android.view.View
 import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -24,7 +25,6 @@ import io.noties.markwon.AbstractMarkwonPlugin
 import io.noties.markwon.Markwon
 import io.noties.markwon.MarkwonConfiguration
 import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
-import io.noties.markwon.ext.tables.TablePlugin
 import com.google.android.material.snackbar.Snackbar
 import io.qzz.ifly.agychat.data.DownloadTaskStore
 import io.qzz.ifly.agychat.databinding.ActivityFilePreviewBinding
@@ -140,7 +140,6 @@ class FilePreviewActivity : AppCompatActivity() {
 
         markwon = Markwon.builder(this)
             .usePlugin(StrikethroughPlugin.create())
-            .usePlugin(TablePlugin.create(this))
             .usePlugin(object : AbstractMarkwonPlugin() {
                 override fun configureConfiguration(builder: MarkwonConfiguration.Builder) {
                     builder.linkResolver { view, link ->
@@ -340,8 +339,7 @@ class FilePreviewActivity : AppCompatActivity() {
             binding.btnToggleMode.text = "源码"
             binding.scrollCodeVertical.visibility = View.GONE
             binding.scrollMarkdown.visibility = View.VISIBLE
-            markwon.setMarkdown(binding.tvMarkdownBody, rawText)
-            SelectableLinkMovementMethod.applyTo(binding.tvMarkdownBody)
+            renderMarkdownBlocks(rawText)
         } else {
             if (isMarkdownFile) {
                 binding.btnToggleMode.text = "渲染"
@@ -360,6 +358,111 @@ class FilePreviewActivity : AppCompatActivity() {
                     }
                     highlightedCache = highlighted
                     binding.tvCodeBody.text = highlighted
+                }
+            }
+        }
+    }
+
+    private fun renderMarkdownBlocks(markdown: String) {
+        val container = binding.llMarkdownBlocks
+        container.removeAllViews()
+        val dp = resources.displayMetrics.density
+        val onCopy: (String) -> Unit = { txt ->
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("markdown", txt))
+            Toast.makeText(this, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
+        }
+        val onOpenUrl: (String) -> Unit = { url ->
+            runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+        }
+        val segments = MarkdownRichSegmenter.splitSegments(markdown)
+        segments.forEachIndexed { idx, seg ->
+            val topMarginPx = if (idx > 0) (10 * dp).toInt() else 0
+            when (seg) {
+                is MarkdownRichSegmenter.Segment.Prose -> {
+                    val tv = android.widget.TextView(this).apply {
+                        setTextColor(ContextCompat.getColor(this@FilePreviewActivity, R.color.text_primary))
+                        highlightColor = ContextCompat.getColor(this@FilePreviewActivity, R.color.text_highlight)
+                        textSize = 15f
+                        setLineSpacing(0f, 1.35f)
+                        setTextIsSelectable(true)
+                    }
+                    markwon.setMarkdown(tv, seg.markdown)
+                    SelectableLinkMovementMethod.applyTo(tv, onOpenUrl)
+                    container.addView(
+                        tv,
+                        android.widget.LinearLayout.LayoutParams(
+                            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                            android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { topMargin = topMarginPx }
+                    )
+                }
+                is MarkdownRichSegmenter.Segment.Code -> {
+                    val card = android.widget.LinearLayout(this).apply {
+                        orientation = android.widget.LinearLayout.VERTICAL
+                        setBackgroundResource(R.drawable.bg_code_card)
+                    }
+                    val header = android.widget.LinearLayout(this).apply {
+                        orientation = android.widget.LinearLayout.HORIZONTAL
+                        gravity = android.view.Gravity.CENTER_VERTICAL
+                        setBackgroundColor(ContextCompat.getColor(this@FilePreviewActivity, R.color.bg_code_header))
+                        setPadding((10 * dp).toInt(), (5 * dp).toInt(), (10 * dp).toInt(), (5 * dp).toInt())
+                    }
+                    header.addView(
+                        android.widget.TextView(this).apply {
+                            text = seg.lang.ifBlank { "CODE" }.uppercase(Locale.US)
+                            textSize = 10.5f
+                            setTextColor(ContextCompat.getColor(this@FilePreviewActivity, R.color.text_muted))
+                        },
+                        android.widget.LinearLayout.LayoutParams(0, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    )
+                    header.addView(
+                        android.widget.TextView(this).apply {
+                            text = "复制"
+                            textSize = 11.5f
+                            setTextColor(ContextCompat.getColor(this@FilePreviewActivity, R.color.accent_blue))
+                            setPadding((8 * dp).toInt(), (2 * dp).toInt(), (4 * dp).toInt(), (2 * dp).toInt())
+                            setOnClickListener { onCopy(seg.code) }
+                        }
+                    )
+                    card.addView(header)
+                    val hScroll = android.widget.HorizontalScrollView(this).apply {
+                        isHorizontalScrollBarEnabled = true
+                        addView(android.widget.TextView(this@FilePreviewActivity).apply {
+                            text = seg.code
+                            typeface = android.graphics.Typeface.MONOSPACE
+                            textSize = 12.5f
+                            setLineSpacing(0f, 1.25f)
+                            setTextColor(ContextCompat.getColor(this@FilePreviewActivity, R.color.text_code_block))
+                            highlightColor = ContextCompat.getColor(this@FilePreviewActivity, R.color.text_highlight)
+                            setTextIsSelectable(true)
+                            setPadding((11 * dp).toInt(), (8 * dp).toInt(), (11 * dp).toInt(), (10 * dp).toInt())
+                        })
+                    }
+                    card.addView(hScroll)
+                    container.addView(
+                        card,
+                        android.widget.LinearLayout.LayoutParams(
+                            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                            android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { topMargin = topMarginPx }
+                    )
+                }
+                is MarkdownRichSegmenter.Segment.Table -> {
+                    val tableCard = MarkdownTableRenderer.createTableCard(
+                        context = this,
+                        table = seg,
+                        markwon = markwon,
+                        onOpenUrl = onOpenUrl,
+                        onCopyMarkdown = onCopy
+                    )
+                    container.addView(
+                        tableCard,
+                        android.widget.LinearLayout.LayoutParams(
+                            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                            android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { topMargin = topMarginPx }
+                    )
                 }
             }
         }

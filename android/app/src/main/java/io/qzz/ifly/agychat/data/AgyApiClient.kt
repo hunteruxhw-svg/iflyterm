@@ -4,6 +4,7 @@ import io.qzz.ifly.agychat.HostTag
 import okhttp3.Call
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -21,6 +22,13 @@ data class DownloadedFileInfo(
     val fileName: String,
     val mimeType: String,
     val totalBytes: Long
+)
+
+data class UploadedImageResult(
+    val path: String,
+    val name: String,
+    val size: Long,
+    val mime: String
 )
 
 class AgyApiClient(
@@ -336,6 +344,45 @@ class AgyApiClient(
         val qs = buildQuery(conversationId, wtPid, limit, 0)
         val req = newReq("$wsBase/ws/agy/chat?$qs", hostTag).build()
         return client.newWebSocket(req, listener)
+    }
+
+    fun uploadImage(
+        bytes: ByteArray,
+        fileName: String,
+        mimeType: String,
+        hostTag: HostTag
+    ): UploadedImageResult {
+        val base = requireBaseUrl()
+        val mediaType = (mimeType.ifBlank { "image/png" }).toMediaType()
+        val safeName = fileName.ifBlank { "image.png" }
+        val multipart = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("file", safeName, bytes.toRequestBody(mediaType))
+            .build()
+        val uploadClient = client.newBuilder()
+            .writeTimeout(60, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .build()
+        val req = newReq("$base/api/agy/upload", hostTag)
+            .post(multipart)
+            .build()
+        uploadClient.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IOException("上传图片失败 (HTTP ${resp.code}): ${raw.take(160)}")
+            }
+            val obj = JSONObject(raw)
+            val path = obj.optString("path").trim()
+            if (!obj.optBoolean("ok", false) || path.isEmpty()) {
+                throw IOException("服务端未返回有效图片路径")
+            }
+            return UploadedImageResult(
+                path = path,
+                name = obj.optString("name", safeName),
+                size = obj.optLong("size", bytes.size.toLong()),
+                mime = obj.optString("mime", mimeType)
+            )
+        }
     }
 
     private fun postJson(url: String, body: JSONObject, hostTag: HostTag): String {

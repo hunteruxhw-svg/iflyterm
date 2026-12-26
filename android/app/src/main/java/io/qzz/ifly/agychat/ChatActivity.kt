@@ -6,12 +6,14 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.text.Editable
 import android.text.TextWatcher
+import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
 import android.view.View
@@ -19,12 +21,15 @@ import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageButton
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -43,7 +48,6 @@ import io.noties.markwon.Markwon
 import io.noties.markwon.MarkwonConfiguration
 import io.noties.markwon.core.MarkwonTheme
 import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
-import io.noties.markwon.ext.tables.TablePlugin
 import io.qzz.ifly.agychat.data.AgyAnswerItem
 import io.qzz.ifly.agychat.data.AgyChatItem
 import io.qzz.ifly.agychat.data.AgyPendingQuestion
@@ -94,8 +98,30 @@ class ChatActivity : AppCompatActivity() {
     private var isLoadingMore = false
     private var suppressDraftSave = false
     private var lastQueueRenderKey: String = ""
+    private var lastPendingImagesKey: String = ""
     private var returnedFromTerminal: Boolean = false
     private val pageSize = 25
+    private val pendingImageUris = mutableListOf<Uri>()
+    private val maxPendingImages = 4
+
+    private val pickImagesLauncher = registerForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(4)
+    ) { uris ->
+        if (uris.isNullOrEmpty()) return@registerForActivityResult
+        var added = 0
+        for (u in uris) {
+            if (pendingImageUris.size >= maxPendingImages) break
+            if (!pendingImageUris.contains(u)) {
+                pendingImageUris.add(u)
+                added++
+            }
+        }
+        if (added == 0 && pendingImageUris.size >= maxPendingImages) {
+            Toast.makeText(this, "单条消息最多附加 $maxPendingImages 张图片", Toast.LENGTH_SHORT).show()
+        }
+        renderPendingImagesPanel()
+        updateActionButton()
+    }
 
     private val sessionListener = object : ChatSessionStore.WarmSession.Listener {
         override fun onSessionUpdated(session: ChatSessionStore.WarmSession, isIncremental: Boolean) {
@@ -161,7 +187,6 @@ class ChatActivity : AppCompatActivity() {
 
         markwon = Markwon.builder(this)
             .usePlugin(StrikethroughPlugin.create())
-            .usePlugin(TablePlugin.create(this))
             .usePlugin(object : AbstractMarkwonPlugin() {
                 override fun configureTheme(builder: MarkwonTheme.Builder) {
                     val dp = resources.displayMetrics.density
@@ -187,9 +212,15 @@ class ChatActivity : AppCompatActivity() {
 
         adapter = ChatMessageAdapter(
             markwon = markwon,
+            scope = scope,
+            hostTagProvider = { HostTag(boundHostId, boundEpoch) },
             expandedToolIds = warmSession.expandedToolIds,
             expandedThinkingIds = warmSession.expandedThinkingIds,
             onDownloadFile = { remotePath -> confirmAndDownloadFile(remotePath) },
+            onPreviewImage = { remotePath ->
+                val name = formatDisplayPath(remotePath).substringAfterLast('\\').substringAfterLast('/').ifBlank { "image.png" }
+                openInAppPreviewRemote(remotePath, name)
+            },
             onOpenUrl = { url -> handleMarkdownLink(this, url) },
             onCopyText = { text -> copyToClipboard(text) },
             onFreeSelectText = { title, text -> showFreeSelectDialog(title, text) },
@@ -225,11 +256,12 @@ class ChatActivity : AppCompatActivity() {
 
         binding.btnBack.setOnClickListener { finish() }
         binding.btnScrollBottom.setOnClickListener { scrollToBottom() }
+        binding.btnAttachImage.setOnClickListener { openImagePicker() }
         binding.btnSend.setOnClickListener { onPrimaryActionClicked() }
         binding.btnSteerSend.setOnClickListener { onSteerSendClicked() }
         binding.btnSend.setOnLongClickListener {
             val txt = binding.etMessage.text.toString().trim()
-            if (txt.isNotEmpty() && boundPid > 0L) {
+            if ((txt.isNotEmpty() || pendingImageUris.isNotEmpty()) && boundPid > 0L && !isSending) {
                 showSendOptionsDialog(txt)
                 true
             } else false
@@ -309,56 +341,47 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun showFreeSelectDialog(title: String, text: String) {
-        val dp = resources.displayMetrics.density
-        val scroll = android.widget.ScrollView(this).apply {
-            setBackgroundColor(ContextCompat.getColor(this@ChatActivity, R.color.bg_root))
-        }
-        val tv = TextView(this).apply {
-            this.text = text
-            textSize = 13f
-            typeface = android.graphics.Typeface.MONOSPACE
-            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_primary))
-            setLineSpacing(0f, 1.3f)
-            setPadding((14 * dp).toInt(), (12 * dp).toInt(), (14 * dp).toInt(), (12 * dp).toInt())
-            setTextIsSelectable(true)
-        }
-        scroll.addView(tv)
-        AlertDialog.Builder(this)
-            .setTitle(title)
-            .setView(scroll)
-            .setPositiveButton("复制全部") { _, _ -> copyToClipboard(text) }
-            .setNegativeButton("关闭", null)
-            .show()
+        ThemeHelper.showTextViewerSheet(
+            context = this,
+            title = title,
+            text = text,
+            monospace = true,
+            primaryActionText = "复制全部",
+            onPrimaryAction = { copyToClipboard(text) }
+        )
     }
 
     private fun showUserMessageMenu(item: AgyChatItem) {
-        val actions = arrayOf("复制内容", "放回输入框重新编辑")
-        AlertDialog.Builder(this)
-            .setItems(actions) { _, which ->
-                when (which) {
-                    0 -> copyToClipboard(item.content)
-                    1 -> putTextIntoInput(item.content)
-                }
-            }
-            .show()
+        ThemeHelper.showActionSheet(
+            context = this,
+            title = "消息操作",
+            options = listOf(
+                ThemeHelper.SheetAction("复制内容") { copyToClipboard(item.content) },
+                ThemeHelper.SheetAction("放回输入框重新编辑") { putTextIntoInput(item.content) }
+            )
+        )
     }
 
     private fun handleOptimisticTap(opt: OptimisticPrompt) {
         if (opt.status == "failed") {
-            AlertDialog.Builder(this)
-                .setTitle("消息发送失败")
-                .setMessage(opt.errorMsg.ifBlank { "网络超时" })
-                .setPositiveButton("立即重试") { _, _ ->
+            ThemeHelper.showConfirmSheet(
+                context = this,
+                title = "消息发送失败",
+                message = opt.errorMsg.ifBlank { "网络超时" },
+                positiveText = "立即重试",
+                neutralText = "放回编辑",
+                negativeText = "删除",
+                onPositive = {
                     ChatSessionStore.retryOptimistic(warmSession, opt.id)
-                }
-                .setNeutralButton("放回编辑") { _, _ ->
+                },
+                onNeutral = {
                     ChatSessionStore.removeOptimistic(warmSession, opt.id)
                     putTextIntoInput(opt.text)
-                }
-                .setNegativeButton("删除") { _, _ ->
+                },
+                onNegative = {
                     ChatSessionStore.removeOptimistic(warmSession, opt.id)
                 }
-                .show()
+            )
         }
     }
 
@@ -371,21 +394,106 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun showSendOptionsDialog(text: String) {
-        val actions = arrayOf(
-            "⚡ 立即引导发送 (Alt+M)",
-            "加入待发送队列（本轮结束后自动发）",
-            "直接发送 (Enter)"
+        ThemeHelper.showActionSheet(
+            context = this,
+            title = "选择发送方式",
+            options = listOf(
+                ThemeHelper.SheetAction("⚡ 立即引导发送 (Alt+M)", "在 AI 当前轮次中立即插话引导") {
+                    sendWithOptionalImages(text, steer = true, enqueue = false)
+                },
+                ThemeHelper.SheetAction("加入待发送队列", "等本轮执行结束后自动发送") {
+                    sendWithOptionalImages(text, steer = false, enqueue = true)
+                },
+                ThemeHelper.SheetAction("直接发送 (Enter)", "立即向终端回车发送") {
+                    sendWithOptionalImages(text, steer = false, enqueue = false)
+                }
+            )
         )
-        AlertDialog.Builder(this)
-            .setTitle("选择发送方式")
-            .setItems(actions) { _, which ->
-                when (which) {
-                    0 -> dispatchTextNow(text, steer = true)
-                    1 -> enqueueText(text)
-                    2 -> dispatchTextNow(text, steer = false)
+    }
+
+    private fun openImagePicker() {
+        if (boundPid <= 0L) {
+            Toast.makeText(this, "请先在电脑终端恢复对话后再发送图片", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (pendingImageUris.size >= maxPendingImages) {
+            Toast.makeText(this, "单条消息最多附加 $maxPendingImages 张图片", Toast.LENGTH_SHORT).show()
+            return
+        }
+        runCatching {
+            pickImagesLauncher.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+            )
+        }.onFailure {
+            Toast.makeText(this, "无法打开图片选择器: ${it.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun renderPendingImagesPanel() {
+        val online = boundPid > 0L
+        val key = "$online|$isSending|${pendingImageUris.joinToString("\u0000")}"
+        if (key == lastPendingImagesKey) return
+        lastPendingImagesKey = key
+
+        if (!online || pendingImageUris.isEmpty()) {
+            binding.panelPendingImages.visibility = View.GONE
+            binding.llPendingImages.removeAllViews()
+            return
+        }
+        binding.panelPendingImages.visibility = View.VISIBLE
+        binding.llPendingImages.removeAllViews()
+        val dp = resources.displayMetrics.density
+        val sizePx = (66 * dp).toInt()
+        val badgePx = (20 * dp).toInt()
+
+        for (uri in pendingImageUris.toList()) {
+            val frame = FrameLayout(this).apply {
+                setBackgroundResource(R.drawable.bg_code_card)
+                clipToOutline = true
+            }
+            val iv = ImageView(this).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                setBackgroundColor(ContextCompat.getColor(this@ChatActivity, R.color.bg_code_header))
+                tag = uri
+            }
+            frame.addView(iv, FrameLayout.LayoutParams(sizePx, sizePx))
+
+            if (!isSending) {
+                val btnDel = TextView(this).apply {
+                    text = "×"
+                    textSize = 12f
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.WHITE)
+                    setBackgroundColor(Color.argb(185, 15, 23, 42))
+                    setOnClickListener {
+                        if (isSending) return@setOnClickListener
+                        pendingImageUris.remove(uri)
+                        renderPendingImagesPanel()
+                        updateActionButton()
+                    }
+                }
+                frame.addView(
+                    btnDel,
+                    FrameLayout.LayoutParams(badgePx, badgePx, Gravity.TOP or Gravity.END)
+                )
+            }
+
+            binding.llPendingImages.addView(
+                frame,
+                LinearLayout.LayoutParams(sizePx, sizePx).apply {
+                    marginEnd = (8 * dp).toInt()
+                }
+            )
+
+            scope.launch {
+                val bmp = withContext(Dispatchers.IO) {
+                    ChatImageHelper.decodeLocalThumbnail(this@ChatActivity, uri, 220)
+                }
+                if (bmp != null && iv.tag == uri && !isFinishing && !isDestroyed) {
+                    iv.setImageBitmap(bmp)
                 }
             }
-            .show()
+        }
     }
 
     private fun setupInsetsAndImeLifting() {
@@ -648,33 +756,39 @@ class ChatActivity : AppCompatActivity() {
         val canPreview = CodeHighlighter.isPreviewableText(fileName) || CodeHighlighter.isImage(fileName)
 
         if (canPreview) {
-            AlertDialog.Builder(this)
-                .setTitle(fileName)
-                .setMessage("电脑路径：$displayPath\n\n支持应用内直接预览（Markdown 渲染 / 语法高亮），也可下载保存到 Download/iFlyTerm/。")
-                .setPositiveButton("应用内预览") { _, _ ->
+            ThemeHelper.showConfirmSheet(
+                context = this,
+                title = fileName,
+                subtitle = "支持应用内直接预览或下载保存",
+                message = "电脑路径：$displayPath\n\n支持应用内直接预览（Markdown 渲染 / 语法高亮 / 表格横滑），也可下载保存到 Download/iFlyTerm/。",
+                positiveText = "应用内预览",
+                neutralText = "下载保存",
+                onPositive = {
                     openInAppPreviewRemote(remotePath, fileName)
-                }
-                .setNeutralButton("下载保存") { _, _ ->
+                },
+                onNeutral = {
                     startDownloadFile(remotePath, fileName)
                 }
-                .setNegativeButton("取消", null)
-                .show()
+            )
             return
         }
 
-        AlertDialog.Builder(this)
-            .setTitle("下载会话文件")
-            .setMessage("文件名：$fileName\n电脑路径：$displayPath\n\n将保存到手机 Download/iFlyTerm/ 目录。")
-            .setPositiveButton("立即下载") { _, _ ->
+        ThemeHelper.showConfirmSheet(
+            context = this,
+            title = "下载会话文件",
+            subtitle = fileName,
+            message = "电脑路径：$displayPath\n\n将保存到手机 Download/iFlyTerm/ 目录。",
+            positiveText = "立即下载",
+            neutralText = "复制路径",
+            onPositive = {
                 startDownloadFile(remotePath, fileName)
-            }
-            .setNeutralButton("复制路径") { _, _ ->
+            },
+            onNeutral = {
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("path", displayPath))
                 Toast.makeText(this, "已复制路径", Toast.LENGTH_SHORT).show()
             }
-            .setNegativeButton("取消", null)
-            .show()
+        )
     }
 
     private fun ensureNotificationPermissionIfNeeded() {
@@ -702,23 +816,24 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun showManualDownloadDialog() {
-        val input = EditText(this).apply {
-            hint = "例如 C:\\workspace\\demo\\report.pdf"
-            setPadding(40, 28, 40, 28)
-        }
-        AlertDialog.Builder(this)
-            .setTitle("下载电脑上的文件")
-            .setMessage("输入电脑上的完整文件路径或 file:/// 链接")
-            .setView(input)
-            .setPositiveButton("下载") { _, _ ->
-                val p = input.text.toString().trim()
-                if (p.isNotEmpty()) {
-                    val name = formatDisplayPath(p).substringAfterLast('\\').substringAfterLast('/')
-                    startDownloadFile(p, name.ifBlank { "file" })
-                }
+        ThemeHelper.showInputSheet(
+            context = this,
+            title = "下载电脑上的文件",
+            subtitle = "输入电脑上的完整文件路径或 file:/// 链接",
+            fields = listOf(
+                ThemeHelper.SheetInputField(
+                    label = "文件路径",
+                    hint = "例如 C:\\workspace\\demo\\report.pdf 或 /Users/me/report.pdf"
+                )
+            ),
+            positiveText = "开始下载"
+        ) { values ->
+            val p = values.firstOrNull().orEmpty().trim()
+            if (p.isNotEmpty()) {
+                val name = formatDisplayPath(p).substringAfterLast('\\').substringAfterLast('/')
+                startDownloadFile(p, name.ifBlank { "file" })
             }
-            .setNegativeButton("取消", null)
-            .show()
+        }
     }
 
     private fun formatDisplayPath(raw: String): String {
@@ -1240,6 +1355,7 @@ class ChatActivity : AppCompatActivity() {
     private fun updateModeBars() {
         val online = boundPid > 0L
         binding.barInput.visibility = if (online) View.VISIBLE else View.GONE
+        renderPendingImagesPanel()
         binding.barResume.visibility = if (!online && conversationId.isNotBlank()) View.VISIBLE else View.GONE
 
         val telemetry = MonitorSheetHelper.formatCompactSubtitleTelemetry(
@@ -1271,12 +1387,24 @@ class ChatActivity : AppCompatActivity() {
 
     private fun updateActionButton() {
         val hasText = binding.etMessage.text.toString().trim().isNotEmpty()
+        val hasImages = pendingImageUris.isNotEmpty()
+        val hasPayload = hasText || hasImages
         val isRunning = runState == "running"
-        val isStopMode = isRunning && !hasText && !isSending
+        val isStopMode = isRunning && !hasPayload && !isSending
 
-        // Show direct Alt+M steer button right next to Send when Agent is busy and user typed text.
-        binding.btnSteerSend.visibility = if (isRunning && hasText && boundPid > 0L) View.VISIBLE else View.GONE
-        binding.etMessage.hint = if (isRunning) "输入追加消息（将进入队列，⚡可立即引导）" else "输入消息..."
+        binding.btnAttachImage.isEnabled = !isSending && boundPid > 0L
+        binding.btnAttachImage.alpha = if (binding.btnAttachImage.isEnabled) 1f else 0.45f
+        binding.etMessage.isEnabled = !isSending
+        renderPendingImagesPanel()
+
+        // Show direct Alt+M steer button right next to Send when Agent is busy and user has text or images.
+        binding.btnSteerSend.visibility = if (isRunning && hasPayload && boundPid > 0L && !isSending) View.VISIBLE else View.GONE
+        binding.etMessage.hint = when {
+            isSending -> "正在上传图片并发送..."
+            hasImages -> "可添加图片说明（直接点发送即可）"
+            isRunning -> "输入追加消息（将进入队列，⚡可立即引导）"
+            else -> "输入消息..."
+        }
 
         when {
             isSending -> {
@@ -1299,7 +1427,7 @@ class ChatActivity : AppCompatActivity() {
                 binding.btnSend.setBackgroundResource(R.drawable.bg_circle_stop)
                 binding.btnSend.contentDescription = "停止生成"
             }
-            hasText -> {
+            hasPayload -> {
                 binding.btnSend.isEnabled = true
                 binding.btnSend.setImageResource(R.drawable.ic_send_up)
                 binding.btnSend.imageTintList = android.content.res.ColorStateList.valueOf(
@@ -1324,29 +1452,93 @@ class ChatActivity : AppCompatActivity() {
 
     private fun onPrimaryActionClicked() {
         val text = binding.etMessage.text.toString().trim()
-        if (runState == "running" && text.isEmpty()) {
+        val hasImages = pendingImageUris.isNotEmpty()
+        if (runState == "running" && text.isEmpty() && !hasImages) {
             binding.btnSend.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
             sendControl("ctrl_c", "已停止当前任务")
             return
         }
-        if (text.isEmpty()) return
+        if (text.isEmpty() && !hasImages) return
         if (boundPid <= 0L) {
             Toast.makeText(this, "当前对话未绑定活跃终端，请先恢复到终端", Toast.LENGTH_SHORT).show()
             return
         }
         binding.btnSend.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
         if (runState == "running") {
-            enqueueText(text)
+            sendWithOptionalImages(text, steer = false, enqueue = true)
         } else {
-            dispatchTextNow(text, steer = false)
+            sendWithOptionalImages(text, steer = false, enqueue = false)
         }
     }
 
     private fun onSteerSendClicked() {
         val text = binding.etMessage.text.toString().trim()
-        if (text.isEmpty() || boundPid <= 0L) return
+        if ((text.isEmpty() && pendingImageUris.isEmpty()) || boundPid <= 0L || isSending) return
         binding.btnSteerSend.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-        dispatchTextNow(text, steer = true)
+        sendWithOptionalImages(text, steer = true, enqueue = false)
+    }
+
+    private fun sendWithOptionalImages(text: String, steer: Boolean, enqueue: Boolean) {
+        if (isSending) return
+        if (pendingImageUris.isEmpty()) {
+            if (text.isEmpty()) return
+            if (enqueue) enqueueText(text) else dispatchTextNow(text, steer = steer)
+            return
+        }
+        val uris = pendingImageUris.toList()
+        val reqTag = HostTag(boundHostId, boundEpoch)
+        isSending = true
+        updateActionButton()
+
+        scope.launch {
+            try {
+                val uploadedPaths = mutableListOf<String>()
+                for ((idx, uri) in uris.withIndex()) {
+                    if (isFinishing || isDestroyed || AgyChatApp.instance.currentHostEpoch() != reqTag.epoch) {
+                        return@launch
+                    }
+                    binding.etMessage.hint = "正在上传图片 (${idx + 1}/${uris.size})..."
+                    val uploaded = withContext(Dispatchers.IO) {
+                        val prepared = ChatImageHelper.prepareImageForUpload(this@ChatActivity, uri)
+                        AgyChatApp.instance.api.uploadImage(
+                            bytes = prepared.bytes,
+                            fileName = prepared.fileName,
+                            mimeType = prepared.mimeType,
+                            hostTag = reqTag
+                        )
+                    }
+                    uploadedPaths.add(uploaded.path)
+                }
+                if (isFinishing || isDestroyed || AgyChatApp.instance.currentHostEpoch() != reqTag.epoch) {
+                    return@launch
+                }
+                val finalPrompt = ChatImageHelper.buildPromptWithImages(uploadedPaths, text)
+                pendingImageUris.clear()
+                renderPendingImagesPanel()
+                isSending = false
+                if (enqueue) {
+                    enqueueText(finalPrompt)
+                } else {
+                    dispatchTextNow(finalPrompt, steer = steer)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                isSending = false
+                if (t !is HostSwitchingException && !isFinishing && !isDestroyed) {
+                    Toast.makeText(
+                        this@ChatActivity,
+                        "图片上传失败（请确认电脑端已升级至 v0.5.0+）：${t.message}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            } finally {
+                isSending = false
+                if (!isFinishing && !isDestroyed) {
+                    updateActionButton()
+                }
+            }
+        }
     }
 
     private fun clearInputAndDraft() {
@@ -1408,42 +1600,24 @@ class ChatActivity : AppCompatActivity() {
 
     private fun showCustomResumeDialog() {
         val app = AgyChatApp.instance
-        val dp = resources.displayMetrics.density
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding((18 * dp).toInt(), (10 * dp).toInt(), (18 * dp).toInt(), (6 * dp).toInt())
+        ThemeHelper.showInputSheet(
+            context = this,
+            title = "自定义命令恢复对话",
+            subtitle = "指定恢复时在目标主机终端运行的 CLI 命令与目录",
+            fields = listOf(
+                ThemeHelper.SheetInputField("启动命令", "例如 claude / codex / pi / agy", app.getLaunchCommand()),
+                ThemeHelper.SheetInputField("附加参数（可选）", "例如 --model ...", app.getLaunchArgs()),
+                ThemeHelper.SheetInputField("工作目录", "目标主机工作目录", cwd)
+            ),
+            positiveText = "恢复对话"
+        ) { values ->
+            val cmd = values.getOrNull(0).orEmpty().trim().ifEmpty { AgyChatApp.DEFAULT_LAUNCH_CMD }
+            val args = values.getOrNull(1).orEmpty().trim()
+            val targetCwd = values.getOrNull(2).orEmpty().trim().ifEmpty { cwd }
+            app.saveLaunchDefaults(cmd, args, targetCwd)
+            cwd = targetCwd
+            resumeConversation(cmd, args, targetCwd)
         }
-        val etCmd = EditText(this).apply {
-            hint = "启动命令，例如 claude / codex / pi / agy"
-            setText(app.getLaunchCommand())
-            isSingleLine = true
-        }
-        val etArgs = EditText(this).apply {
-            hint = "附加参数（可选）"
-            setText(app.getLaunchArgs())
-            isSingleLine = true
-        }
-        val etCwd = EditText(this).apply {
-            hint = "工作目录"
-            setText(cwd)
-            isSingleLine = true
-        }
-        box.addView(etCmd)
-        box.addView(etArgs)
-        box.addView(etCwd)
-        AlertDialog.Builder(this)
-            .setTitle("自定义命令恢复对话")
-            .setView(box)
-            .setPositiveButton("恢复") { _, _ ->
-                val cmd = etCmd.text.toString().trim().ifEmpty { AgyChatApp.DEFAULT_LAUNCH_CMD }
-                val args = etArgs.text.toString().trim()
-                val targetCwd = etCwd.text.toString().trim().ifEmpty { cwd }
-                app.saveLaunchDefaults(cmd, args, targetCwd)
-                cwd = targetCwd
-                resumeConversation(cmd, args, targetCwd)
-            }
-            .setNegativeButton("取消", null)
-            .show()
     }
 
     private fun resumeConversation(command: String, args: String, targetCwd: String) {
@@ -1655,65 +1829,14 @@ object ChatFileExtractor {
     }
 }
 
-object MarkdownCodeExtractor {
-    data class CodeBlock(val lang: String, val code: String)
-
-    sealed class Segment {
-        data class Prose(val markdown: String) : Segment()
-        data class Code(val lang: String, val code: String) : Segment()
-    }
-
-    private val fencedRe = Regex("""```([A-Za-z0-9_+#.-]*)[ \t]*\r?\n([\s\S]*?)```""")
-
-    fun splitSegments(markdown: String): List<Segment> {
-        if (!markdown.contains("```")) {
-            return listOf(Segment.Prose(markdown))
-        }
-        val out = mutableListOf<Segment>()
-        var cursor = 0
-        for (m in fencedRe.findAll(markdown)) {
-            if (m.range.first > cursor) {
-                val prose = markdown.substring(cursor, m.range.first).trim()
-                if (prose.isNotEmpty()) {
-                    out.add(Segment.Prose(prose))
-                }
-            }
-            val lang = m.groupValues[1].trim()
-            val code = m.groupValues[2].trimEnd('\r', '\n')
-            if (code.isNotBlank()) {
-                out.add(Segment.Code(lang, code))
-            }
-            cursor = m.range.last + 1
-        }
-        if (cursor < markdown.length) {
-            val tail = markdown.substring(cursor).trim()
-            if (tail.isNotEmpty()) {
-                out.add(Segment.Prose(tail))
-            }
-        }
-        return if (out.isEmpty()) listOf(Segment.Prose(markdown)) else out
-    }
-
-    fun extract(markdown: String): List<CodeBlock> {
-        if (!markdown.contains("```")) return emptyList()
-        val out = mutableListOf<CodeBlock>()
-        for (m in fencedRe.findAll(markdown)) {
-            val lang = m.groupValues[1].trim()
-            val code = m.groupValues[2].trimEnd('\r', '\n')
-            if (code.isNotBlank()) {
-                out.add(CodeBlock(lang, code))
-            }
-            if (out.size >= 6) break
-        }
-        return out
-    }
-}
-
 class ChatMessageAdapter(
     private val markwon: Markwon,
+    private val scope: CoroutineScope,
+    private val hostTagProvider: () -> HostTag,
     private var expandedToolIds: MutableSet<String>,
     private var expandedThinkingIds: MutableSet<String>,
     private val onDownloadFile: (String) -> Unit,
+    private val onPreviewImage: (String) -> Unit,
     private val onOpenUrl: (String) -> Unit,
     private val onCopyText: (String) -> Unit,
     private val onFreeSelectText: (String, String) -> Unit,
@@ -1996,7 +2119,7 @@ class ChatMessageAdapter(
                 is DisplayRow.Single -> {
                     val item = row.item
                     when (holder) {
-                        is UserVH -> holder.bindReal(item, onOpenUrl, onUserLongPress)
+                        is UserVH -> holder.bindReal(item, scope, hostTagProvider(), onPreviewImage, onOpenUrl, onUserLongPress)
                         is AssistantVH -> holder.bind(item, markwon, expandedThinkingIds, onDownloadFile, onOpenUrl, onCopyText, onFreeSelectText)
                         is ToolVH -> holder.bind(item, expandedToolIds, onCopyText, onFreeSelectText)
                     }
@@ -2006,7 +2129,7 @@ class ChatMessageAdapter(
         }
         p -= displayRows.size
         if (p < optimistic.size) {
-            (holder as UserVH).bindOptimistic(optimistic[p], onOptimisticClick)
+            (holder as UserVH).bindOptimistic(optimistic[p], scope, hostTagProvider(), onPreviewImage, onOptimisticClick)
         }
     }
 
@@ -2014,15 +2137,99 @@ class ChatMessageAdapter(
     class TypingVH(view: View) : RecyclerView.ViewHolder(view)
 
     class UserVH(private val b: ItemChatUserBinding) : RecyclerView.ViewHolder(b.root) {
+        private var boundImageKey: String = ""
+        private var allImagesLoaded: Boolean = false
+
+        private fun bindImageStrip(
+            imagePaths: List<String>,
+            scope: CoroutineScope,
+            hostTag: HostTag,
+            onPreviewImage: (String) -> Unit
+        ) {
+            if (imagePaths.isEmpty()) {
+                boundImageKey = ""
+                allImagesLoaded = false
+                b.scrollUserImages.visibility = View.GONE
+                b.llUserImages.removeAllViews()
+                return
+            }
+            val key = "${hostTag.hostId}|${imagePaths.joinToString("\u0000")}"
+            if (key == boundImageKey && allImagesLoaded && b.scrollUserImages.visibility == View.VISIBLE) {
+                return
+            }
+            boundImageKey = key
+            var missingCount = 0
+            b.scrollUserImages.visibility = View.VISIBLE
+            b.llUserImages.removeAllViews()
+
+            val ctx = b.root.context
+            val dp = ctx.resources.displayMetrics.density
+            val thumbPx = (108 * dp).toInt()
+            for ((idx, remotePath) in imagePaths.withIndex()) {
+                val frame = FrameLayout(ctx).apply {
+                    setBackgroundResource(R.drawable.bg_code_card)
+                    clipToOutline = true
+                    setOnClickListener { onPreviewImage(remotePath) }
+                }
+                val iv = ImageView(ctx).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    setBackgroundColor(ContextCompat.getColor(ctx, R.color.bg_code_header))
+                    tag = remotePath
+                }
+                frame.addView(iv, FrameLayout.LayoutParams(thumbPx, thumbPx))
+                b.llUserImages.addView(
+                    frame,
+                    LinearLayout.LayoutParams(thumbPx, thumbPx).apply {
+                        if (idx > 0) marginStart = (6 * dp).toInt()
+                    }
+                )
+
+                val cached = ChatImageHelper.getCachedThumbnail(hostTag.hostId, remotePath)
+                if (cached != null) {
+                    iv.setImageBitmap(cached)
+                } else {
+                    missingCount++
+                    scope.launch {
+                        val bmp = ChatImageHelper.loadRemoteThumbnail(
+                            AgyChatApp.instance.api,
+                            hostTag,
+                            remotePath
+                        )
+                        if (bmp != null &&
+                            boundImageKey == key &&
+                            iv.tag == remotePath &&
+                            AgyChatApp.instance.currentHostEpoch() == hostTag.epoch
+                        ) {
+                            iv.setImageBitmap(bmp)
+                            if (imagePaths.all { ChatImageHelper.getCachedThumbnail(hostTag.hostId, it) != null }) {
+                                allImagesLoaded = true
+                            }
+                        }
+                    }
+                }
+            }
+            allImagesLoaded = (missingCount == 0)
+        }
+
         fun bindReal(
             item: AgyChatItem,
+            scope: CoroutineScope,
+            hostTag: HostTag,
+            onPreviewImage: (String) -> Unit,
             onOpenUrl: (String) -> Unit,
             onUserLongPress: (AgyChatItem) -> Unit
         ) {
+            val (imagePaths, cleanText) = ChatImageHelper.extractUserImageRefs(item.content)
+            bindImageStrip(imagePaths, scope, hostTag, onPreviewImage)
             b.tvUserContent.alpha = 1f
-            b.tvUserContent.text = item.content
+            if (cleanText.isNotEmpty()) {
+                b.tvUserContent.visibility = View.VISIBLE
+                b.tvUserContent.text = cleanText
+                SelectableLinkMovementMethod.applyTo(b.tvUserContent, onOpenUrl)
+            } else {
+                b.tvUserContent.visibility = View.GONE
+            }
             b.tvUserStatus.visibility = View.GONE
-            SelectableLinkMovementMethod.applyTo(b.tvUserContent, onOpenUrl)
             b.tvUserContent.setOnLongClickListener {
                 onUserLongPress(item)
                 true
@@ -2030,9 +2237,22 @@ class ChatMessageAdapter(
             b.tvUserStatus.setOnClickListener(null)
         }
 
-        fun bindOptimistic(opt: OptimisticPrompt, onOptimisticClick: (OptimisticPrompt) -> Unit) {
+        fun bindOptimistic(
+            opt: OptimisticPrompt,
+            scope: CoroutineScope,
+            hostTag: HostTag,
+            onPreviewImage: (String) -> Unit,
+            onOptimisticClick: (OptimisticPrompt) -> Unit
+        ) {
+            val (imagePaths, cleanText) = ChatImageHelper.extractUserImageRefs(opt.text)
+            bindImageStrip(imagePaths, scope, hostTag, onPreviewImage)
             b.tvUserContent.alpha = if (opt.status == "failed") 0.65f else 0.85f
-            b.tvUserContent.text = opt.text
+            if (cleanText.isNotEmpty()) {
+                b.tvUserContent.visibility = View.VISIBLE
+                b.tvUserContent.text = cleanText
+            } else {
+                b.tvUserContent.visibility = View.GONE
+            }
             b.tvUserStatus.visibility = View.VISIBLE
             when (opt.status) {
                 "sending" -> {
@@ -2109,11 +2329,11 @@ class ChatMessageAdapter(
 
             val ctx = b.root.context
             val dp = ctx.resources.displayMetrics.density
-            val segments = MarkdownCodeExtractor.splitSegments(item.content)
+            val segments = MarkdownRichSegmenter.splitSegments(item.content)
             b.llAssistantBlocks.removeAllViews()
             b.scrollCodeChips.visibility = View.GONE
 
-            if (segments.size == 1 && segments[0] is MarkdownCodeExtractor.Segment.Prose) {
+            if (segments.size == 1 && segments[0] is MarkdownRichSegmenter.Segment.Prose) {
                 b.llAssistantBlocks.visibility = View.GONE
                 b.tvAssistantContent.visibility = View.VISIBLE
                 b.tvAssistantContent.highlightColor = ContextCompat.getColor(ctx, R.color.text_highlight)
@@ -2124,7 +2344,7 @@ class ChatMessageAdapter(
                 b.llAssistantBlocks.visibility = View.VISIBLE
                 segments.forEachIndexed { segIdx, seg ->
                     when (seg) {
-                        is MarkdownCodeExtractor.Segment.Prose -> {
+                        is MarkdownRichSegmenter.Segment.Prose -> {
                             val tv = TextView(ctx).apply {
                                 setTextColor(ContextCompat.getColor(ctx, R.color.text_primary))
                                 highlightColor = ContextCompat.getColor(ctx, R.color.text_highlight)
@@ -2142,7 +2362,24 @@ class ChatMessageAdapter(
                             }
                             b.llAssistantBlocks.addView(tv, lp)
                         }
-                        is MarkdownCodeExtractor.Segment.Code -> {
+                        is MarkdownRichSegmenter.Segment.Table -> {
+                            val tableCard = MarkdownTableRenderer.createTableCard(
+                                context = ctx,
+                                table = seg,
+                                markwon = markwon,
+                                onOpenUrl = onOpenUrl,
+                                onCopyMarkdown = onCopyText
+                            )
+                            val cardLp = LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT
+                            ).apply {
+                                topMargin = if (segIdx > 0) (8 * dp).toInt() else (2 * dp).toInt()
+                                bottomMargin = (2 * dp).toInt()
+                            }
+                            b.llAssistantBlocks.addView(tableCard, cardLp)
+                        }
+                        is MarkdownRichSegmenter.Segment.Code -> {
                             val card = LinearLayout(ctx).apply {
                                 orientation = LinearLayout.VERTICAL
                                 setBackgroundResource(R.drawable.bg_code_card)

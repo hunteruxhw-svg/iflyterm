@@ -9,6 +9,21 @@
     android:paddingTop="5dp"
     android:paddingBottom="5dp">
 
+    <HorizontalScrollView
+        android:id="@+id/scrollUserImages"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="6dp"
+        android:scrollbars="none"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:id="@+id/llUserImages"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal" />
+    </HorizontalScrollView>
+
     <TextView
         android:id="@+id/tvUserContent"
         android:layout_width="wrap_content"

@@ -144,14 +144,11 @@
             android:padding="16dp"
             android:visibility="gone">
 
-            <TextView
-                android:id="@+id/tvMarkdownBody"
+            <LinearLayout
+                android:id="@+id/llMarkdownBlocks"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:lineSpacingMultiplier="1.32"
-                android:textColor="@color/text_primary"
-                android:textIsSelectable="true"
-                android:textSize="14.5sp" />
+                android:orientation="vertical" />
         </ScrollView>
 
         <!-- Code / Highlighted Source View (vertical + horizontal scroll) -->
