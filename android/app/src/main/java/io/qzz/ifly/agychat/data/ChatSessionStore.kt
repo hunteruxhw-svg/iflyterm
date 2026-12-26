@@ -62,6 +62,7 @@ object ChatSessionStore {
         // Per-session unsent draft, local editable queue (while agent is busy), and optimistic in-flight bubbles.
         var draftText: String = ""
         val queuedPrompts = mutableListOf<QueuedPrompt>()
+        var queueExpanded: Boolean = true
         val optimisticPrompts = mutableListOf<OptimisticPrompt>()
         var dispatchingQueue: Boolean = false
 

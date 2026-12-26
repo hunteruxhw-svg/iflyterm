@@ -86,6 +86,7 @@ class ChatActivity : AppCompatActivity() {
     private var hasMoreHistory = false
     private var isLoadingMore = false
     private var suppressDraftSave = false
+    private var lastQueueRenderKey: String = ""
     private val pageSize = 25
 
     private val sessionListener = object : ChatSessionStore.WarmSession.Listener {
@@ -237,6 +238,10 @@ class ChatActivity : AppCompatActivity() {
             currentPendingQuestion = null
         }
         binding.btnQuestionSubmit.setOnClickListener { submitPendingQuestion() }
+        binding.llQueueHeader.setOnClickListener {
+            warmSession.queueExpanded = !warmSession.queueExpanded
+            renderQueuePanel()
+        }
 
         // Restore per-session unsent draft text before attaching TextWatcher.
         if (warmSession.draftText.isNotEmpty()) {
@@ -679,17 +684,57 @@ class ChatActivity : AppCompatActivity() {
         updatePendingQuestionUi(warmSession.pendingQuestion)
     }
 
-    private fun renderQueuePanel() {
+    private fun renderQueuePanel(scrollToNewest: Boolean = false) {
         val queued = warmSession.queuedPrompts
         if (queued.isEmpty() || boundPid <= 0L) {
             binding.panelQueue.visibility = View.GONE
+            lastQueueRenderKey = ""
             return
         }
         binding.panelQueue.visibility = View.VISIBLE
-        binding.tvQueueHeader.text = "待发送队列 (${queued.size}) · 本轮结束后自动发，点 ⚡ 可立即引导"
+        val expanded = warmSession.queueExpanded
+        binding.tvQueueHeader.text = "待发送队列 (${queued.size})"
+        binding.tvQueueToggle.text = if (expanded) "收起 ▾" else "展开 ▸"
+
+        if (!expanded) {
+            binding.scrollQueueItems.visibility = View.GONE
+            lastQueueRenderKey = "collapsed:${queued.size}"
+            return
+        }
+
+        binding.scrollQueueItems.visibility = View.VISIBLE
+        val renderKey = buildString {
+            append("expanded:")
+            for (q in queued) {
+                append(q.id).append(':').append(q.text.hashCode()).append('|')
+            }
+        }
+        if (renderKey == lastQueueRenderKey) {
+            if (scrollToNewest) {
+                binding.scrollQueueItems.post {
+                    binding.scrollQueueItems.smoothScrollTo(0, binding.llQueueItems.bottom)
+                }
+            }
+            return
+        }
+        lastQueueRenderKey = renderKey
+
         val container = binding.llQueueItems
         container.removeAllViews()
         val dp = resources.displayMetrics.density
+
+        // Cap visible height to 3 rows when >3 items are queued so the list scrolls cleanly inside the tray.
+        val maxVisibleRows = 3
+        val scrollLp = binding.scrollQueueItems.layoutParams
+        val targetH = if (queued.size > maxVisibleRows) {
+            (maxVisibleRows * 52 * dp).toInt()
+        } else {
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        }
+        if (scrollLp.height != targetH) {
+            scrollLp.height = targetH
+            binding.scrollQueueItems.layoutParams = scrollLp
+        }
 
         for (q in queued) {
             val row = LinearLayout(this).apply {
@@ -750,6 +795,12 @@ class ChatActivity : AppCompatActivity() {
             row.addView(btnEdit, LinearLayout.LayoutParams(iconSize, iconSize))
             row.addView(btnDel, LinearLayout.LayoutParams(iconSize, iconSize))
             container.addView(row, lp)
+        }
+
+        if (scrollToNewest) {
+            binding.scrollQueueItems.post {
+                binding.scrollQueueItems.smoothScrollTo(0, binding.llQueueItems.bottom)
+            }
         }
     }
 
@@ -1155,8 +1206,7 @@ class ChatActivity : AppCompatActivity() {
     private fun enqueueText(text: String) {
         clearInputAndDraft()
         ChatSessionStore.enqueuePrompt(warmSession, text)
-        renderQueuePanel()
-        Toast.makeText(this, "已加入待发送队列（可编辑/删除或点 ⚡ 立即引导）", Toast.LENGTH_SHORT).show()
+        renderQueuePanel(scrollToNewest = true)
     }
 
     private fun dispatchTextNow(text: String, steer: Boolean) {
