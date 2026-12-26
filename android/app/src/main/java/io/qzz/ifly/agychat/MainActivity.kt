@@ -529,13 +529,20 @@ class MainActivity : AppCompatActivity() {
                         false
                     }
                     "error" -> {
-                        setStatusPill("中转异常", R.color.status_red)
+                        // WeChat-style calm in-place reconnect: warning amber pill only, no intrusive banner.
+                        // Users can tap the status pill anytime to inspect st.lastError and logs.
+                        setStatusPill("重连中...", R.color.status_amber)
                         DiagLogStore.recordFailureSnapshot(this, "relay_state_error:${st.lastError}")
-                        binding.cardAuthBanner.visibility = View.VISIBLE
-                        binding.tvAuthTitle.text = "公网加密中转连接异常"
-                        binding.tvAuthDesc.text = st.lastError.ifBlank { "请检查网络、中转地址或访问令牌" }
-                        binding.btnOpenAuthUrl.isEnabled = false
-                        binding.cardConnecting.visibility = View.GONE
+                        binding.cardAuthBanner.visibility = View.GONE
+                        updateConnectingCard(
+                            show = !lastLoadedOk,
+                            step1 = "⏳  1. 网络波动，正在自动重连公网中转...",
+                            step2 = "○  2. 重建 TLS 1.3 双向钉扎加密隧道",
+                            step3 = "○  3. 同步电脑终端会话列表",
+                            headline = "连接中（自动重试）",
+                            detail = st.lastError.ifBlank { "点击右上角状态胶囊可查看连接详情" },
+                            inProgress = true
+                        )
                         false
                     }
                     else -> {
@@ -591,13 +598,19 @@ class MainActivity : AppCompatActivity() {
                         false
                     }
                     "error" -> {
-                        setStatusPill("连接异常", R.color.status_red)
+                        // Calm in-place reconnect on transient Tailscale hiccups; tap pill to view details.
+                        setStatusPill("重连中...", R.color.status_amber)
                         DiagLogStore.recordFailureSnapshot(this, "tsnet_state_error:${st.lastError}")
-                        binding.cardAuthBanner.visibility = View.VISIBLE
-                        binding.tvAuthTitle.text = "内置 Tailscale 启动异常"
-                        binding.tvAuthDesc.text = st.lastError.ifBlank { "请检查网络或切换公网加密中转/直连模式" }
-                        binding.btnOpenAuthUrl.isEnabled = st.authUrl.isNotBlank()
-                        binding.cardConnecting.visibility = View.GONE
+                        binding.cardAuthBanner.visibility = View.GONE
+                        updateConnectingCard(
+                            show = !lastLoadedOk,
+                            step1 = "⏳  1. 网络波动，正在重连内置 Tailscale...",
+                            step2 = "○  2. 重建 Tailnet 加密隧道",
+                            step3 = "○  3. 同步电脑终端会话列表",
+                            headline = "连接中（自动重试）",
+                            detail = st.lastError.ifBlank { "点击右上角状态胶囊可查看连接详情" },
+                            inProgress = true
+                        )
                         false
                     }
                     else -> {
@@ -659,9 +672,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setStatusPill(text: String, colorRes: Int) {
+        val color = ContextCompat.getColor(this, colorRes)
         binding.tvTsnetStatus.text = text
+        binding.tvTsnetStatus.setTextColor(
+            if (colorRes == R.color.status_amber || colorRes == R.color.status_red) {
+                color
+            } else {
+                ContextCompat.getColor(this, R.color.text_primary)
+            }
+        )
         val dot = binding.viewStatusDot.background as? GradientDrawable
-        dot?.setColor(ContextCompat.getColor(this, colorRes))
+        dot?.setColor(color)
     }
 
     private fun openAuthInBrowser() {
