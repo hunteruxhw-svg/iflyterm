@@ -5,8 +5,13 @@
 }
 -keep class io.qzz.ifly.agychat.tsnet.** { *; }
 
-# Keep Android WebView / ViewBinding classes safely
+# Keep Android WebView / ViewBinding / custom View classes safely
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
+-keep class io.qzz.ifly.agychat.ZoomableImageView {
+    public <init>(android.content.Context);
+    public <init>(android.content.Context, android.util.AttributeSet);
+    public <init>(android.content.Context, android.util.AttributeSet, int);
+}
 
 # OkHttp / Okio optional platform classes
 -dontwarn okhttp3.**

@@ -5,7 +5,6 @@ import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -48,9 +47,10 @@ class FilePreviewActivity : AppCompatActivity() {
         const val EXTRA_REMOTE_PATH = "remote_path"
         const val EXTRA_LOCAL_URI = "local_uri"
         const val EXTRA_FILE_NAME = "file_name"
+        const val EXTRA_FORCE_IMAGE = "force_image"
         private const val MAX_TEXT_PREVIEW_BYTES = 1024 * 1024 // 1 MB cap for smooth mobile rendering
         private const val MAX_IMAGE_PREVIEW_BYTES = 12 * 1024 * 1024 // 12 MB cap for safe image decoding
-        private const val MAX_IMAGE_EDGE_PX = 2048
+        private const val MAX_IMAGE_EDGE_PX = 3072
     }
 
     private data class ReadResult(val bytes: ByteArray, val truncated: Boolean)
@@ -64,6 +64,8 @@ class FilePreviewActivity : AppCompatActivity() {
     private var remotePath: String = ""
     private var localUriStr: String = ""
     private var fileName: String = "文件"
+    private var forceImage: Boolean = false
+    private var imageBaseMeta: String = ""
     private var rawText: String = ""
     private var loadedBytes: ByteArray? = null
     private var loadedTruncated: Boolean = false
@@ -85,6 +87,7 @@ class FilePreviewActivity : AppCompatActivity() {
         val app = AgyChatApp.instance
         remotePath = intent.getStringExtra(EXTRA_REMOTE_PATH).orEmpty()
         localUriStr = intent.getStringExtra(EXTRA_LOCAL_URI).orEmpty()
+        forceImage = intent.getBooleanExtra(EXTRA_FORCE_IMAGE, false)
         if (remotePath.isNotBlank()) {
             boundHostId = intent.getStringExtra(EXTRA_HOST_ID).orEmpty().ifBlank { app.getActiveHostId() }
             boundEpoch = app.currentHostEpoch()
@@ -123,7 +126,8 @@ class FilePreviewActivity : AppCompatActivity() {
         ViewCompat.requestApplyInsets(binding.rootPreview)
 
         fileName = intent.getStringExtra(EXTRA_FILE_NAME).orEmpty().ifBlank {
-            remotePath.substringBefore('#').substringAfterLast('/').substringAfterLast('\\').ifBlank { "文件" }
+            remotePath.substringBefore('#').substringAfterLast('/').substringAfterLast('\\')
+                .ifBlank { if (forceImage) "图片预览" else "文件" }
         }
         isMarkdownFile = CodeHighlighter.isMarkdown(fileName)
 
@@ -197,7 +201,43 @@ class FilePreviewActivity : AppCompatActivity() {
         binding.viewPreviewLoading.visibility = View.VISIBLE
         scope.launch {
             try {
-                val isImg = CodeHighlighter.isImage(fileName)
+                val localMime = if (localUriStr.isNotBlank()) {
+                    runCatching { contentResolver.getType(Uri.parse(localUriStr)) }.getOrNull().orEmpty()
+                } else {
+                    ""
+                }
+                val isImg = forceImage ||
+                    CodeHighlighter.isImage(fileName) ||
+                    localMime.startsWith("image/", ignoreCase = true)
+
+                if (isImg && localUriStr.isNotBlank()) {
+                    val uri = Uri.parse(localUriStr)
+                    val (resolvedName, localSize, bmp) = withContext(Dispatchers.IO) {
+                        val name = if (fileName.isBlank() || fileName == "文件" || fileName == "图片预览") {
+                            ChatImageHelper.queryImageDisplayName(this@FilePreviewActivity, uri)
+                        } else {
+                            fileName
+                        }
+                        val sz = ChatImageHelper.queryUriFileSize(this@FilePreviewActivity, uri)
+                        val decoded = ChatImageHelper.decodeOrientedBitmapFromUri(
+                            this@FilePreviewActivity,
+                            uri,
+                            MAX_IMAGE_EDGE_PX
+                        )
+                        Triple(name, sz, decoded)
+                    }
+                    binding.viewPreviewLoading.visibility = View.GONE
+                    if (resolvedName.isNotBlank() && resolvedName != fileName) {
+                        fileName = resolvedName
+                        binding.tvPreviewTitle.text = fileName
+                    }
+                    if (bmp != null) {
+                        showImageBitmap(bmp, localSize)
+                        return@launch
+                    }
+                    throw IOException("无法解码该本地图片")
+                }
+
                 val maxBytes = if (isImg) MAX_IMAGE_PREVIEW_BYTES else MAX_TEXT_PREVIEW_BYTES
                 val readRes = withContext(Dispatchers.IO) { readFileBytesCapped(maxBytes) }
                 val bytes = readRes.bytes
@@ -210,15 +250,13 @@ class FilePreviewActivity : AppCompatActivity() {
                         throw IOException("图片体积超过 12 MB，请点击右上角下载保存后使用系统相册查看")
                     }
                     val bmp = withContext(Dispatchers.Default) {
-                        decodeSampledBitmap(bytes, MAX_IMAGE_EDGE_PX)
+                        ChatImageHelper.decodeOrientedBitmap(bytes, MAX_IMAGE_EDGE_PX)
                     }
                     if (bmp != null) {
-                        binding.tvPreviewMeta.text =
-                            "${bmp.width}×${bmp.height} · ${formatSize(bytes.size.toLong())}"
-                        binding.btnPreviewCopy.visibility = View.GONE
-                        binding.scrollImage.visibility = View.VISIBLE
-                        binding.ivPreviewImage.setImageBitmap(bmp)
+                        showImageBitmap(bmp, bytes.size.toLong())
                         return@launch
+                    } else if (forceImage || localMime.startsWith("image/", ignoreCase = true)) {
+                        throw IOException("无法解码该图片格式")
                     }
                 }
 
@@ -252,15 +290,23 @@ class FilePreviewActivity : AppCompatActivity() {
 
     private class PreviewCapReachedException : IOException("preview_cap_reached")
 
-    private fun decodeSampledBitmap(bytes: ByteArray, maxEdgePx: Int): android.graphics.Bitmap? {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        var sample = 1
-        while (bounds.outWidth / sample > maxEdgePx || bounds.outHeight / sample > maxEdgePx) {
-            sample *= 2
+    private fun showImageBitmap(bmp: android.graphics.Bitmap, byteSize: Long) {
+        imageBaseMeta = if (byteSize >= 0L) {
+            "${bmp.width}×${bmp.height} · ${formatSize(byteSize)}"
+        } else {
+            "${bmp.width}×${bmp.height}"
         }
-        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        binding.tvPreviewMeta.text = imageBaseMeta
+        binding.btnPreviewCopy.visibility = View.GONE
+        binding.imagePreviewContainer.visibility = View.VISIBLE
+        binding.ivPreviewImage.onScaleChanged = { scale ->
+            binding.tvPreviewMeta.text = if (scale >= 1.05f) {
+                String.format(Locale.US, "%s · %.1f×", imageBaseMeta, scale)
+            } else {
+                imageBaseMeta
+            }
+        }
+        binding.ivPreviewImage.setImageBitmap(bmp)
     }
 
     private fun readFileBytesCapped(maxBytes: Int): ReadResult {
@@ -484,15 +530,15 @@ class FilePreviewActivity : AppCompatActivity() {
         isSharing = true
         binding.btnPreviewShare.isEnabled = false
         val needFullDownload = loadedTruncated || loadedBytes == null
-        if (needFullDownload) {
+        if (needFullDownload && remotePath.isNotBlank()) {
             Toast.makeText(this, "正在准备完整文件用于分享...", Toast.LENGTH_SHORT).show()
         }
         scope.launch {
             try {
                 val outFile = withContext(Dispatchers.IO) { prepareShareFile(needFullDownload) }
-                val ext = CodeHighlighter.extOf(outFile.name).lowercase(Locale.ROOT)
+                val ext = outFile.extension.lowercase(Locale.ROOT)
                 val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: when {
-                    CodeHighlighter.isImage(outFile.name) -> "image/*"
+                    forceImage || CodeHighlighter.isImage(outFile.name) -> "image/*"
                     CodeHighlighter.isPreviewableText(outFile.name) -> "text/plain"
                     else -> "application/octet-stream"
                 }

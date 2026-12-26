@@ -178,21 +178,18 @@
             </HorizontalScrollView>
         </ScrollView>
 
-        <!-- Image Preview -->
-        <ScrollView
-            android:id="@+id/scrollImage"
+        <!-- Image Preview (pinch-to-zoom, double-tap zoom, pan) -->
+        <FrameLayout
+            android:id="@+id/imagePreviewContainer"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
             android:visibility="gone">
 
-            <ImageView
+            <io.qzz.ifly.agychat.ZoomableImageView
                 android:id="@+id/ivPreviewImage"
                 android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:adjustViewBounds="true"
-                android:contentDescription="图片预览"
-                android:padding="12dp"
-                android:scaleType="fitCenter" />
-        </ScrollView>
+                android:layout_height="match_parent"
+                android:contentDescription="图片预览" />
+        </FrameLayout>
     </FrameLayout>
 </LinearLayout>

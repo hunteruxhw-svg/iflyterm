@@ -99,6 +99,7 @@ class ChatActivity : AppCompatActivity() {
     private var suppressDraftSave = false
     private var lastQueueRenderKey: String = ""
     private var lastPendingImagesKey: String = ""
+    private var lastImagePreviewClickMs: Long = 0L
     private var returnedFromTerminal: Boolean = false
     private val pageSize = 25
     private val pendingImageUris = mutableListOf<Uri>()
@@ -454,7 +455,14 @@ class ChatActivity : AppCompatActivity() {
             val iv = ImageView(this).apply {
                 scaleType = ImageView.ScaleType.CENTER_CROP
                 setBackgroundColor(ContextCompat.getColor(this@ChatActivity, R.color.bg_code_header))
+                contentDescription = "预览图片"
                 tag = uri
+                setOnClickListener {
+                    val now = System.currentTimeMillis()
+                    if (now - lastImagePreviewClickMs < 350L) return@setOnClickListener
+                    lastImagePreviewClickMs = now
+                    openInAppPreviewLocal(uri, "", forceImage = true)
+                }
             }
             frame.addView(iv, FrameLayout.LayoutParams(sizePx, sizePx))
 
@@ -743,10 +751,15 @@ class ChatActivity : AppCompatActivity() {
         })
     }
 
-    private fun openInAppPreviewLocal(uri: Uri, fileName: String) {
+    private fun openInAppPreviewLocal(uri: Uri, fileName: String, forceImage: Boolean = false) {
         startActivity(Intent(this, FilePreviewActivity::class.java).apply {
             putExtra(FilePreviewActivity.EXTRA_LOCAL_URI, uri.toString())
-            putExtra(FilePreviewActivity.EXTRA_FILE_NAME, fileName)
+            if (fileName.isNotBlank()) {
+                putExtra(FilePreviewActivity.EXTRA_FILE_NAME, fileName)
+            }
+            putExtra(FilePreviewActivity.EXTRA_FORCE_IMAGE, forceImage)
+            clipData = ClipData.newRawUri(fileName.ifBlank { "image" }, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         })
     }
 

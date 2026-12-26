@@ -11,6 +11,7 @@ import android.util.LruCache
 import io.qzz.ifly.agychat.data.AgyApiClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -205,6 +206,85 @@ object ChatImageHelper {
             }
         }
         return paths to keptLines.joinToString("\n").trim()
+    }
+
+    fun decodeOrientedBitmap(
+        bytes: ByteArray,
+        maxSidePx: Int,
+        maxPixels: Int = 9_000_000
+    ): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (bounds.outWidth / sample > maxSidePx ||
+            bounds.outHeight / sample > maxSidePx ||
+            (bounds.outWidth.toLong() / sample) * (bounds.outHeight.toLong() / sample) > maxPixels
+        ) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+        val orientation = runCatching {
+            ExifInterface(ByteArrayInputStream(bytes)).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+        return applyExifOrientation(decoded, orientation)
+    }
+
+    fun decodeOrientedBitmapFromUri(
+        context: Context,
+        uri: Uri,
+        maxSidePx: Int,
+        maxPixels: Int = 9_000_000
+    ): Bitmap? {
+        return runCatching {
+            val cr = context.contentResolver
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            cr.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            var sample = 1
+            while (bounds.outWidth / sample > maxSidePx ||
+                bounds.outHeight / sample > maxSidePx ||
+                (bounds.outWidth.toLong() / sample) * (bounds.outHeight.toLong() / sample) > maxPixels
+            ) {
+                sample *= 2
+            }
+            val orientation = readExifOrientation(context, uri)
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            val decoded = cr.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, opts)
+            } ?: return null
+            applyExifOrientation(decoded, orientation)
+        }.getOrNull()
+    }
+
+    fun queryUriFileSize(context: Context, uri: Uri): Long {
+        return runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+                if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else -1L
+            } ?: -1L
+        }.getOrDefault(-1L)
+    }
+
+    fun queryImageDisplayName(context: Context, uri: Uri): String {
+        val rawName = queryDisplayName(context, uri).trim()
+        val mime = runCatching { context.contentResolver.getType(uri)?.lowercase(Locale.ROOT).orEmpty() }
+            .getOrDefault("")
+        val extFromMime = when (mime) {
+            "image/png" -> "png"
+            "image/webp" -> "webp"
+            "image/gif" -> "gif"
+            "image/bmp" -> "bmp"
+            "image/heic" -> "heic"
+            "image/heif" -> "heif"
+            "image/avif" -> "avif"
+            else -> "jpg"
+        }
+        if (rawName.isBlank()) return "image.$extFromMime"
+        return if (CodeHighlighter.isImage(rawName)) rawName else "$rawName.$extFromMime"
     }
 
     private fun decodeSampledBitmap(bytes: ByteArray, maxSidePx: Int): Bitmap? {

@@ -56,7 +56,7 @@ object CodeHighlighter {
         "yaml", "yml", "toml", "ini", "conf", "cfg", "properties", "env", "gradle", "sql", "dockerfile"
     )
 
-    private val imageExts = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp")
+    private val imageExts = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "heic", "heif", "avif")
 
     fun isPreviewableText(fileName: String): Boolean {
         val ext = extOf(fileName)
