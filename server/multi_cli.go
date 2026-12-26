@@ -261,6 +261,13 @@ func discoverProviderSessions(provider string, limit int) []discoveredSession {
 	return out
 }
 
+func invalidateDiscoverCache() {
+	discoverCacheMu.Lock()
+	discoverCacheItems = nil
+	discoverCacheAt = time.Time{}
+	discoverCacheMu.Unlock()
+}
+
 func discoverAllSessions(maxTotal int) []discoveredSession {
 	discoverCacheMu.Lock()
 	if len(discoverCacheItems) > 0 && time.Since(discoverCacheAt) < 4*time.Second {

@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 )
 
 func TestCleanUserInputContent(t *testing.T) {
@@ -284,5 +285,130 @@ func TestParseClaudePiCodexJSONL(t *testing.T) {
 	}
 	if cxItems[1].Role != "tool" || cxItems[1].Tools[0].OutputPreview != "diff --git a/a.go" || cxStats.Model != "gpt-5-codex" {
 		t.Fatalf("codex bad tool/stats: tool=%+v stats=%+v", cxItems[1], cxStats)
+	}
+}
+
+func TestTermResetSniffer(t *testing.T) {
+	s := newTermResetSniffer()
+	if s.Feed([]byte("hello world\r")) {
+		t.Fatalf("normal prompt should not trigger reset")
+	}
+	if !s.Feed([]byte("/clear\r")) {
+		t.Fatalf("/clear should trigger reset")
+	}
+	// Bracketed paste + arrow navigation + backspace typo correction.
+	if !s.Feed([]byte("\x1b[200~/cleax\x7fr\x1b[201~\x1b[B\r")) {
+		t.Fatalf("bracketed paste with backspace and arrow should trigger reset")
+	}
+	if !s.Feed([]byte("  /NEW \n")) {
+		t.Fatalf("/NEW with whitespace should trigger reset")
+	}
+	if s.Feed([]byte("/clear\x03\r")) {
+		t.Fatalf("Ctrl+C before Enter must cancel reset line")
+	}
+	if s.Feed([]byte("/clear something\r")) {
+		t.Fatalf("/clear with trailing args should not trigger reset")
+	}
+	// Standalone ESC keypress frame followed by /clear must not swallow '/'.
+	if s.Feed([]byte{0x1b}) {
+		t.Fatalf("standalone ESC should not trigger reset")
+	}
+	if !s.Feed([]byte("/clear\r")) {
+		t.Fatalf("/clear after standalone ESC keypress should trigger reset")
+	}
+	// Multi-byte UTF-8 backspace must remove full rune instead of single byte.
+	if !s.Feed([]byte("中\x7f/clear\r")) {
+		t.Fatalf("UTF-8 backspace before /clear should trigger reset")
+	}
+	// Multi-line bracketed paste containing a /clear line must NOT trigger reset.
+	if s.Feed([]byte("\x1b[200~hello\n/clear\nworld\x1b[201~\r")) {
+		t.Fatalf("multi-line bracketed paste must not falsely trigger reset")
+	}
+	// OSC sequence before /clear must be ignored cleanly.
+	if !s.Feed([]byte("\x1b]0;title\x07/clear\r")) {
+		t.Fatalf("OSC sequence before /clear should not pollute line buffer")
+	}
+}
+
+func TestBindIfStillClearedAtomicity(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("LOCALAPPDATA", tmp)
+	t.Setenv("XDG_STATE_HOME", tmp)
+
+	tabA := uint32(1001)
+	tabB := uint32(1002)
+	convOld := "11111111-1111-4111-8111-111111111111"
+	convB := "22222222-2222-4222-8222-222222222222"
+	convHook := "33333333-3333-4333-8333-333333333333"
+	convAuto := "44444444-4444-4444-8444-444444444444"
+
+	mgr := newAgyManager()
+	mgr.setBinding(agyBinding{WTPID: tabA, ConversationID: convOld, Source: "hook", UpdatedAt: time.Now()})
+	mgr.setBinding(agyBinding{WTPID: tabB, ConversationID: convB, Source: "hook", UpdatedAt: time.Now()})
+	mgr.markTabCleared(tabA)
+
+	mgr.mu.RLock()
+	clearedAt := mgr.bindingsByWT[tabA].ClearedAt
+	mgr.mu.RUnlock()
+
+	// Must refuse to hijack a conversation already bound to another active tab.
+	if mgr.bindIfStillCleared(tabA, clearedAt, agyBinding{ConversationID: convB, Source: "auto", UpdatedAt: time.Now()}) {
+		t.Fatalf("bindIfStillCleared must not steal convB from tabB")
+	}
+	// If a live hook already bound tabA, stale auto-bind with old clearedAt must be rejected.
+	mgr.updateHookState(tabA, 0, convHook, "PreToolUse")
+	if mgr.bindIfStillCleared(tabA, clearedAt, agyBinding{ConversationID: convAuto, Source: "auto", UpdatedAt: time.Now()}) {
+		t.Fatalf("bindIfStillCleared must not overwrite a newer hook binding")
+	}
+	mgr.mu.RLock()
+	got := mgr.bindingsByWT[tabA]
+	mgr.mu.RUnlock()
+	if got.ConversationID != convHook || got.Source != "hook" {
+		t.Fatalf("expected hook binding preserved, got %+v", got)
+	}
+}
+
+func TestMarkTabClearedAndFreshBinding(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", tmp)
+	t.Setenv("LOCALAPPDATA", tmp)
+	t.Setenv("XDG_STATE_HOME", tmp)
+
+	oldConv := "11111111-1111-4111-8111-111111111111"
+	newConv := "22222222-2222-4222-8222-222222222222"
+	mgr := newAgyManager()
+	mgr.setBinding(agyBinding{
+		WTPID:          12345,
+		AgentPID:       54321,
+		ConversationID: oldConv,
+		Source:         "hook",
+		RunState:       "idle",
+		UpdatedAt:      time.Now(),
+	})
+
+	mgr.markTabCleared(12345)
+	mgr.mu.RLock()
+	b := mgr.bindingsByWT[12345]
+	mgr.mu.RUnlock()
+	if !b.Cleared || b.ConversationID != "" || b.PrevConvID != oldConv || b.Source != "clear" {
+		t.Fatalf("unexpected cleared binding: %+v", b)
+	}
+
+	// Delayed Stop hook from the previous conversation right after /clear must be ignored.
+	mgr.updateHookState(12345, 0, oldConv, "Stop")
+	mgr.mu.RLock()
+	b = mgr.bindingsByWT[12345]
+	mgr.mu.RUnlock()
+	if !b.Cleared || b.ConversationID != "" {
+		t.Fatalf("delayed old Stop hook overwrote cleared state: %+v", b)
+	}
+
+	// A genuine new conversation hook must replace the cleared state immediately.
+	mgr.updateHookState(12345, 0, newConv, "SessionStart")
+	mgr.mu.RLock()
+	b = mgr.bindingsByWT[12345]
+	mgr.mu.RUnlock()
+	if b.Cleared || b.ConversationID != newConv || b.Source != "hook" {
+		t.Fatalf("new SessionStart hook did not bind new conversation: %+v", b)
 	}
 }

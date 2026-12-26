@@ -74,7 +74,13 @@ object ChatSessionStore {
     private val draftPrefs: SharedPreferences
         get() = AgyChatApp.instance.getSharedPreferences("agy_chat_drafts", Context.MODE_PRIVATE)
 
-    class WarmSession(val hostId: String, val key: String) {
+    data class PendingReplacement(
+        val newConversationId: String,
+        val newTitle: String,
+        val snapshot: ChatSnapshot
+    )
+
+    class WarmSession(val hostId: String, @Volatile var key: String) {
         var conversationId: String = ""
         var title: String = ""
         var boundPid: Long = 0L
@@ -106,12 +112,14 @@ object ChatSessionStore {
         var wsGeneration: Long = 0L
         var retryDelayMs: Long = 2_000L
         var listener: Listener? = null
+        var pendingReplacement: PendingReplacement? = null
         var idleCloseRunnable: Runnable? = null
         var reconnectRunnable: Runnable? = null
 
         interface Listener {
             fun onSessionUpdated(session: WarmSession, isIncremental: Boolean)
             fun onConnectionStatus(text: String)
+            fun onConversationReplaced(newConversationId: String, newTitle: String, snap: ChatSnapshot) {}
         }
     }
 
@@ -197,34 +205,82 @@ object ChatSessionStore {
         wtPid: Long,
         fallbackTitle: String,
         hostId: String = AgyChatApp.instance.getActiveHostId()
-    ): WarmSession = synchronized(sessionsLock) {
-        val key = sessionKey(hostId, conversationId, wtPid)
-        var s = sessions[key]
-        if (s == null && conversationId.isNotBlank() && wtPid > 0) {
-            val byPid = sessions.remove("$hostId::pid:$wtPid")
-            if (byPid != null) {
-                byPid.conversationId = conversationId
-                sessions[key] = byPid
-                s = byPid
+    ): WarmSession {
+        var wsToClose: WarmSession? = null
+        val result = synchronized(sessionsLock) {
+            val key = sessionKey(hostId, conversationId, wtPid)
+            var s = sessions[key]
+            if (s == null && conversationId.isNotBlank() && wtPid > 0) {
+                val byPid = sessions.remove("$hostId::pid:$wtPid")
+                if (byPid != null) {
+                    byPid.key = key
+                    byPid.conversationId = conversationId
+                    sessions[key] = byPid
+                    s = byPid
+                }
             }
+            if (s == null) {
+                s = WarmSession(hostId, key).apply {
+                    this.conversationId = conversationId
+                    this.boundPid = wtPid
+                    this.title = fallbackTitle
+                    this.draftText = getDraftFor(conversationId, wtPid, hostId)
+                }
+                sessions[key] = s
+            } else {
+                if (wtPid > 0) {
+                    s.boundPid = wtPid
+                } else if (conversationId.isNotBlank() && s.boundPid > 0L) {
+                    // Opening a historical conversation (wtPid == 0) must not inherit a stale tab PID.
+                    s.boundPid = 0L
+                    s.pendingReplacement = null
+                    wsToClose = s
+                }
+                if (s.title.isBlank() && fallbackTitle.isNotBlank()) s.title = fallbackTitle
+                if (s.draftText.isEmpty()) {
+                    val persisted = getDraftFor(s.conversationId, s.boundPid, hostId)
+                    if (persisted.isNotEmpty()) s.draftText = persisted
+                }
+            }
+            s
         }
-        if (s == null) {
-            s = WarmSession(hostId, key).apply {
-                this.conversationId = conversationId
+        wsToClose?.let { closeWsInternal(it) }
+        return result
+    }
+
+    /** Detaches an old session from its previous live terminal tab without mutating its chat history. */
+    fun releaseTabBinding(session: WarmSession, listener: WarmSession.Listener) {
+        if (session.listener === listener) {
+            session.listener = null
+        }
+        session.boundPid = 0L
+        session.pendingReplacement = null
+        session.optimisticPrompts.clear()
+        if (session.runState == "running") {
+            session.runState = "idle"
+        }
+        closeWsInternal(session)
+    }
+
+    /** Creates a brand-new blank WarmSession for a live terminal tab after /clear or /new. */
+    fun resetFreshPidSession(
+        wtPid: Long,
+        fallbackTitle: String = "新对话",
+        hostId: String = AgyChatApp.instance.getActiveHostId()
+    ): WarmSession {
+        var oldToClose: WarmSession? = null
+        val fresh = synchronized(sessionsLock) {
+            val key = sessionKey(hostId, "", wtPid)
+            oldToClose = sessions.remove(key)
+            WarmSession(hostId, key).apply {
+                this.conversationId = ""
                 this.boundPid = wtPid
-                this.title = fallbackTitle
-                this.draftText = getDraftFor(conversationId, wtPid, hostId)
-            }
-            sessions[key] = s
-        } else {
-            if (wtPid > 0) s.boundPid = wtPid
-            if (s.title.isBlank() && fallbackTitle.isNotBlank()) s.title = fallbackTitle
-            if (s.draftText.isEmpty()) {
-                val persisted = getDraftFor(s.conversationId, s.boundPid, hostId)
-                if (persisted.isNotEmpty()) s.draftText = persisted
-            }
+                this.title = fallbackTitle.ifBlank { "新对话" }
+                this.draftText = getDraftFor("", wtPid, hostId)
+            }.also { sessions[key] = it }
         }
-        s
+        oldToClose?.let { closeWsInternal(it) }
+        return fresh
     }
 
     fun onHostSwitched(newHostId: String) {
@@ -338,6 +394,13 @@ object ChatSessionStore {
         session.idleCloseRunnable?.let { mainHandler.removeCallbacks(it) }
         session.idleCloseRunnable = null
         session.listener = listener
+
+        val pending = session.pendingReplacement
+        if (pending != null) {
+            session.pendingReplacement = null
+            listener.onConversationReplaced(pending.newConversationId, pending.newTitle, pending.snapshot)
+            return
+        }
 
         if (session.ws != null && session.wsConnected) {
             return
@@ -474,10 +537,51 @@ object ChatSessionStore {
     }
 
     fun applySnapshot(session: WarmSession, snap: ChatSnapshot) {
-        val convChanged = snap.conversationId.isNotBlank() &&
-            session.conversationId.isNotBlank() &&
-            snap.conversationId != session.conversationId
-        if (snap.conversationId.isNotBlank()) {
+        val snapCleared = snap.type == "snapshot" &&
+            snap.conversationId.isBlank() &&
+            snap.items.isEmpty() &&
+            snap.totalCount == 0
+        val switchedToDifferentConv = session.conversationId.isNotBlank() &&
+            ((snap.conversationId.isNotBlank() && snap.conversationId != session.conversationId) || snapCleared)
+        if (switchedToDifferentConv) {
+            // Preserve the old historical WarmSession intact; hand off to the active UI to switch cleanly.
+            val listener = session.listener
+            val nextTitle = snap.title.ifBlank { if (snap.conversationId.isBlank()) "新对话" else "" }
+            session.boundPid = 0L
+            session.optimisticPrompts.clear()
+            session.runState = "idle"
+            closeWsInternal(session)
+            if (listener != null) {
+                session.pendingReplacement = null
+                listener.onConversationReplaced(snap.conversationId, nextTitle, snap)
+            } else {
+                // Deliver immediately on next attach if the swap arrived while ChatActivity was backgrounded.
+                session.pendingReplacement = PendingReplacement(snap.conversationId, nextTitle, snap)
+            }
+            return
+        }
+
+        val promotedFromBlank = session.conversationId.isBlank() && snap.conversationId.isNotBlank()
+        if (promotedFromBlank) {
+            var displaced: WarmSession? = null
+            synchronized(sessionsLock) {
+                val oldKey = session.key
+                val newKey = sessionKey(session.hostId, snap.conversationId, session.boundPid)
+                if (oldKey != newKey) {
+                    if (sessions[oldKey] === session) {
+                        sessions.remove(oldKey)
+                    }
+                    val existing = sessions[newKey]
+                    if (existing != null && existing !== session) {
+                        displaced = existing
+                    }
+                    session.key = newKey
+                    sessions[newKey] = session
+                }
+            }
+            displaced?.let { closeWsInternal(it) }
+            session.conversationId = snap.conversationId
+        } else if (snap.conversationId.isNotBlank()) {
             session.conversationId = snap.conversationId
         }
         if (snap.boundPid > 0) {
@@ -488,13 +592,18 @@ object ChatSessionStore {
         }
         session.runState = snap.runState
         session.pendingQuestion = snap.pendingQuestion
-        if (snap.context != null && (snap.context.contextUsed > 0 || snap.context.totalSteps > 0)) {
+        if (snapCleared) {
+            session.contextStats = null
+            session.expandedToolIds.clear()
+            session.expandedThinkingIds.clear()
+            session.optimisticPrompts.clear()
+        } else if (snap.context != null && (snap.context.contextUsed > 0 || snap.context.totalSteps > 0)) {
             session.contextStats = snap.context
         }
         session.runningTasksCount = snap.runningTasksCount
 
         val incremental: Boolean
-        if (!session.initialized || convChanged) {
+        if (!session.initialized || snap.type == "snapshot" || promotedFromBlank) {
             session.items.clear()
             session.items.addAll(snap.items)
             session.hasMore = snap.hasMore

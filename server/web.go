@@ -469,6 +469,8 @@ func runWebServer(args []string) int {
 		_ = json.NewEncoder(w).Encode(list)
 	})
 
+	var agyMgr *agyManager
+
 	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
 		if !checkAuth(w, r) {
 			return
@@ -632,6 +634,7 @@ func runWebServer(args []string) int {
 
 		// WebSocket -> Broker input/control.
 		wsReadOnly := readOnly
+		resetSniffer := newTermResetSniffer()
 		for {
 			op, data, err := ws.ReadFrame()
 			if err != nil {
@@ -639,8 +642,13 @@ func runWebServer(args []string) int {
 			}
 			if op == wsOpBinary {
 				if len(data) > 0 {
-					if !wsReadOnly && !brokerRetryCapable {
-						legacyRetry.OnUserInput(chosen.Info.PID, data)
+					if !wsReadOnly {
+						if !brokerRetryCapable {
+							legacyRetry.OnUserInput(chosen.Info.PID, data)
+						}
+						if resetSniffer.Feed(data) && agyMgr != nil {
+							agyMgr.markTabCleared(chosen.Info.PID)
+						}
 					}
 					if err := sendBroker(msgIn, data); err != nil {
 						break
@@ -711,7 +719,7 @@ func runWebServer(args []string) int {
 	rootCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 
-	registerAgyChatRoutes(rootCtx, mux, checkAuth, getCachedTitle)
+	agyMgr = registerAgyChatRoutes(rootCtx, mux, checkAuth, getCachedTitle)
 
 	var addrs []string
 	if explicitBind != "" {

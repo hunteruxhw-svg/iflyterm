@@ -53,6 +53,7 @@ import io.qzz.ifly.agychat.data.AgyChatItem
 import io.qzz.ifly.agychat.data.AgyPendingQuestion
 import io.qzz.ifly.agychat.data.AppUpdateManager
 import io.qzz.ifly.agychat.data.ChatSessionStore
+import io.qzz.ifly.agychat.data.ChatSnapshot
 import io.qzz.ifly.agychat.data.DownloadTaskStore
 import io.qzz.ifly.agychat.data.OptimisticPrompt
 import io.qzz.ifly.agychat.data.SessionNotifier
@@ -101,6 +102,7 @@ class ChatActivity : AppCompatActivity() {
     private var lastPendingImagesKey: String = ""
     private var lastImagePreviewClickMs: Long = 0L
     private var returnedFromTerminal: Boolean = false
+    private var isActivityStarted: Boolean = false
     private val pageSize = 25
     private val pendingImageUris = mutableListOf<Uri>()
     private val maxPendingImages = 4
@@ -135,6 +137,28 @@ class ChatActivity : AppCompatActivity() {
             if (!firstLoadDone) {
                 binding.tvChatSubtitle.text = text
             }
+        }
+
+        override fun onConversationReplaced(
+            newConversationId: String,
+            newTitle: String,
+            snap: ChatSnapshot
+        ) {
+            if (isFinishing || isDestroyed) return
+            if (!isActivityStarted) {
+                warmSession.pendingReplacement = ChatSessionStore.PendingReplacement(
+                    newConversationId = newConversationId,
+                    newTitle = newTitle,
+                    snapshot = snap
+                )
+                return
+            }
+            switchToConversation(
+                newConvId = newConversationId,
+                newTitle = newTitle,
+                initialSnapshot = snap,
+                forceResetBlank = newConversationId.isBlank()
+            )
         }
     }
 
@@ -583,6 +607,7 @@ class ChatActivity : AppCompatActivity() {
             finish()
             return
         }
+        isActivityStarted = true
         SessionNotifier.setActiveChat(boundHostId, conversationId, boundPid)
         app.pokeNetworkAsync()
         ChatSessionStore.attach(warmSession, pageSize, sessionListener)
@@ -605,7 +630,7 @@ class ChatActivity : AppCompatActivity() {
         } else {
             syncFromWarmSession(isIncremental = true)
         }
-        if (returnedFromTerminal && boundPid > 0L) {
+        if ((returnedFromTerminal || warmSession.boundPid == 0L) && boundPid > 0L) {
             returnedFromTerminal = false
             syncTabConversationAfterTerminal()
         }
@@ -614,40 +639,63 @@ class ChatActivity : AppCompatActivity() {
     private fun syncTabConversationAfterTerminal() {
         val pid = boundPid
         if (pid <= 0L) return
+        val expectedSession = warmSession
+        val expectedConvId = conversationId
         val reqTag = HostTag(boundHostId, boundEpoch)
         scope.launch {
             try {
                 val payload = withContext(Dispatchers.IO) {
                     AgyChatApp.instance.api.fetchConversations(hostTag = reqTag)
                 }
-                if (isFinishing || isDestroyed || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) ||
-                    AgyChatApp.instance.currentHostEpoch() != boundEpoch
+                if (isFinishing || isDestroyed || !isActivityStarted ||
+                    AgyChatApp.instance.currentHostEpoch() != boundEpoch ||
+                    warmSession !== expectedSession || conversationId != expectedConvId
                 ) {
                     return@launch
                 }
                 val tab = payload.tabs.firstOrNull { it.wtPid == pid } ?: return@launch
                 val newConvId = tab.conversationId.trim()
+                val tabCleared = tab.bindSource == "clear" && newConvId.isBlank()
                 if (newConvId.isNotBlank() && newConvId != conversationId) {
                     switchToConversation(newConvId, tab.title)
+                } else if (tabCleared &&
+                    warmSession.optimisticPrompts.isEmpty() &&
+                    (conversationId.isNotBlank() || warmSession.items.isNotEmpty())
+                ) {
+                    switchToConversation("", "新对话", forceResetBlank = true)
                 }
             } catch (_: Throwable) {
             }
         }
     }
 
-    private fun switchToConversation(newConvId: String, newTitle: String) {
-        if (isFinishing || isDestroyed || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) || newConvId == conversationId) {
+    private fun switchToConversation(
+        newConvId: String,
+        newTitle: String,
+        initialSnapshot: ChatSnapshot? = null,
+        forceResetBlank: Boolean = false
+    ) {
+        if (isFinishing || isDestroyed || !isActivityStarted) {
+            return
+        }
+        if (!forceResetBlank && newConvId == conversationId) {
             return
         }
         ChatSessionStore.saveDraft(warmSession, binding.etMessage.text.toString())
-        ChatSessionStore.detach(warmSession, sessionListener)
+        ChatSessionStore.releaseTabBinding(warmSession, sessionListener)
 
         conversationId = newConvId
         SessionNotifier.setActiveChat(boundHostId, conversationId, boundPid)
-        val displayTitle = newTitle.ifBlank { newConvId.substringAfter(':').take(8) }
+        val displayTitle = newTitle.ifBlank {
+            if (newConvId.isBlank()) "新对话" else newConvId.substringAfter(':').take(8)
+        }
         binding.tvChatTitle.text = displayTitle
 
-        val nextSession = ChatSessionStore.getOrCreate(conversationId, boundPid, displayTitle, hostId = boundHostId)
+        val nextSession = if (newConvId.isBlank()) {
+            ChatSessionStore.resetFreshPidSession(boundPid, displayTitle, hostId = boundHostId)
+        } else {
+            ChatSessionStore.getOrCreate(conversationId, boundPid, displayTitle, hostId = boundHostId)
+        }
         warmSession = nextSession
         suppressDraftSave = true
         binding.etMessage.setText(nextSession.draftText)
@@ -656,6 +704,10 @@ class ChatActivity : AppCompatActivity() {
 
         firstLoadDone = false
         userScrolledUp = false
+        isLoadingMore = false
+        runState = nextSession.runState
+        hasMoreHistory = nextSession.hasMore
+        binding.btnScrollBottom.visibility = View.GONE
         lastQueueRenderKey = ""
         activeQuestionKey = ""
         currentPendingQuestion = null
@@ -665,7 +717,9 @@ class ChatActivity : AppCompatActivity() {
         adapter.replaceAll(emptyList(), emptyList(), hasMore = false, typing = false)
 
         ChatSessionStore.attach(nextSession, pageSize, sessionListener)
-        if (nextSession.initialized) {
+        if (initialSnapshot != null) {
+            ChatSessionStore.applySnapshot(nextSession, initialSnapshot)
+        } else if (nextSession.initialized) {
             syncFromWarmSession(isIncremental = false, restoringFromCache = true)
         } else {
             updateModeBars()
@@ -689,10 +743,12 @@ class ChatActivity : AppCompatActivity() {
                 }
             }
         }
-        Toast.makeText(this, "已同步终端切换的新会话", Toast.LENGTH_SHORT).show()
+        val toastText = if (newConvId.isBlank()) "已切换为全新对话" else "已同步终端切换的新会话"
+        Toast.makeText(this, toastText, Toast.LENGTH_SHORT).show()
     }
 
     override fun onStop() {
+        isActivityStarted = false
         SessionNotifier.clearActiveChat()
         if (::warmSession.isInitialized && ::binding.isInitialized) {
             // Persist draft unconditionally on exit.
@@ -921,8 +977,9 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun syncFromWarmSession(isIncremental: Boolean, restoringFromCache: Boolean = false) {
-        if (warmSession.conversationId.isNotBlank()) {
+        if (warmSession.conversationId != conversationId) {
             conversationId = warmSession.conversationId
+            SessionNotifier.setActiveChat(boundHostId, conversationId, boundPid)
         }
         if (warmSession.boundPid > 0) {
             boundPid = warmSession.boundPid
