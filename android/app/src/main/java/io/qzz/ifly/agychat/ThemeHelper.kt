@@ -3,6 +3,7 @@ package io.qzz.ifly.agychat
 import android.app.Activity
 import android.content.Context
 import android.content.SharedPreferences
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
@@ -10,14 +11,18 @@ import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
+import com.google.android.material.button.MaterialButton
+import java.util.concurrent.atomic.AtomicBoolean
 
 enum class AppThemeMode(val prefValue: String, val label: String) {
     SYSTEM("system", "跟随系统"),
@@ -30,6 +35,17 @@ enum class AppThemeMode(val prefValue: String, val label: String) {
             "dark" -> DARK
             else -> SYSTEM
         }
+    }
+}
+
+class MaxHeightScrollView(context: Context, private val maxHeightPx: Int) : ScrollView(context) {
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val capped = if (maxHeightPx > 0) {
+            MeasureSpec.makeMeasureSpec(maxHeightPx, MeasureSpec.AT_MOST)
+        } else {
+            heightMeasureSpec
+        }
+        super.onMeasure(widthMeasureSpec, capped)
     }
 }
 
@@ -202,5 +218,394 @@ object ThemeHelper {
         }
         refresh(current)
         return row
+    }
+
+    data class SheetAction(
+        val title: String,
+        val subtitle: String = "",
+        val isDangerous: Boolean = false,
+        val onClick: () -> Unit
+    )
+
+    data class SheetInputField(
+        val label: String,
+        val hint: String,
+        val initialValue: String = "",
+        val singleLine: Boolean = true
+    )
+
+    /**
+     * Unified styled confirmation / notice bottom sheet (replaces native AlertDialog everywhere).
+     */
+    fun showConfirmSheet(
+        context: Context,
+        title: String,
+        message: String,
+        positiveText: String,
+        negativeText: String? = "取消",
+        neutralText: String? = null,
+        subtitle: String = "",
+        isDangerous: Boolean = false,
+        cancelable: Boolean = true,
+        onPositive: () -> Unit,
+        onNeutral: (() -> Unit)? = null,
+        onNegative: (() -> Unit)? = null,
+        onCancel: (() -> Unit)? = null
+    ): BottomSheetDialog {
+        val dp = context.resources.displayMetrics.density
+        val (sheet, root) = createStyledSheet(context)
+        sheet.setCancelable(cancelable)
+        sheet.setCanceledOnTouchOutside(cancelable)
+        root.addView(createSheetHeader(context, title, subtitle))
+
+        if (message.isNotBlank()) {
+            val tvMsg = TextView(context).apply {
+                text = message
+                textSize = 13.5f
+                setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                setLineSpacing(0f, 1.32f)
+                setTextIsSelectable(true)
+                highlightColor = ContextCompat.getColor(context, R.color.text_highlight)
+                setPadding(0, (2 * dp).toInt(), 0, (12 * dp).toInt())
+            }
+            val maxH = (context.resources.displayMetrics.heightPixels * 0.46f).toInt()
+            val scroll = MaxHeightScrollView(context, maxH).apply {
+                isVerticalScrollBarEnabled = true
+                addView(tvMsg)
+            }
+            root.addView(
+                scroll,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            )
+        }
+
+        val resolved = AtomicBoolean(false)
+
+        val btnPrimary = MaterialButton(context).apply {
+            text = positiveText
+            textSize = 14f
+            if (isDangerous) {
+                backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(context, R.color.status_red))
+                setTextColor(Color.WHITE)
+            }
+            setOnClickListener {
+                if (resolved.compareAndSet(false, true)) {
+                    sheet.dismiss()
+                    onPositive()
+                }
+            }
+        }
+        root.addView(
+            btnPrimary,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (4 * dp).toInt()
+            }
+        )
+
+        val secondaryRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, (6 * dp).toInt(), 0, 0)
+        }
+        var hasSecondary = false
+        if (!neutralText.isNullOrBlank()) {
+            hasSecondary = true
+            val btnNeutral = MaterialButton(
+                context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+            ).apply {
+                text = neutralText
+                textSize = 13f
+                setOnClickListener {
+                    if (resolved.compareAndSet(false, true)) {
+                        sheet.dismiss()
+                        onNeutral?.invoke()
+                    }
+                }
+            }
+            secondaryRow.addView(
+                btnNeutral,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (!negativeText.isNullOrBlank()) marginEnd = (8 * dp).toInt()
+                }
+            )
+        }
+        if (!negativeText.isNullOrBlank()) {
+            hasSecondary = true
+            val btnNeg = MaterialButton(
+                context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+            ).apply {
+                text = negativeText
+                textSize = 13f
+                setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                setOnClickListener {
+                    if (resolved.compareAndSet(false, true)) {
+                        sheet.dismiss()
+                        onNegative?.invoke()
+                    }
+                }
+            }
+            secondaryRow.addView(
+                btnNeg,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            )
+        }
+        if (hasSecondary) {
+            root.addView(secondaryRow)
+        }
+
+        // Dismissing via back press / outside tap / programmatic dismiss fires ONLY onCancel
+        // (never silently invoking a destructive onNegative button).
+        sheet.setOnCancelListener {
+            if (resolved.compareAndSet(false, true)) {
+                onCancel?.invoke()
+            }
+        }
+        sheet.setOnDismissListener {
+            if (resolved.compareAndSet(false, true)) {
+                onCancel?.invoke()
+            }
+        }
+        sheet.setContentView(root)
+        sheet.show()
+        return sheet
+    }
+
+    /**
+     * Unified styled action picker sheet (replaces AlertDialog.setItems).
+     */
+    fun showActionSheet(
+        context: Context,
+        title: String,
+        subtitle: String = "",
+        options: List<SheetAction>
+    ): BottomSheetDialog {
+        val dp = context.resources.displayMetrics.density
+        val (sheet, root) = createStyledSheet(context)
+        if (title.isNotBlank() || subtitle.isNotBlank()) {
+            root.addView(createSheetHeader(context, title, subtitle))
+        }
+        val listBox = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        options.forEachIndexed { idx, opt ->
+            val card = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundResource(R.drawable.bg_option_normal)
+                setPadding((14 * dp).toInt(), (11 * dp).toInt(), (14 * dp).toInt(), (11 * dp).toInt())
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    sheet.dismiss()
+                    opt.onClick()
+                }
+            }
+            card.addView(TextView(context).apply {
+                text = opt.title
+                textSize = 14f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(
+                    ContextCompat.getColor(
+                        context,
+                        if (opt.isDangerous) R.color.status_red else R.color.text_primary
+                    )
+                )
+            })
+            if (opt.subtitle.isNotBlank()) {
+                card.addView(TextView(context).apply {
+                    text = opt.subtitle
+                    textSize = 12f
+                    setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                    setPadding(0, (3 * dp).toInt(), 0, 0)
+                })
+            }
+            listBox.addView(
+                card,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    if (idx > 0) topMargin = (8 * dp).toInt()
+                }
+            )
+        }
+        val maxH = (context.resources.displayMetrics.heightPixels * 0.56f).toInt()
+        root.addView(
+            MaxHeightScrollView(context, maxH).apply {
+                isVerticalScrollBarEnabled = true
+                addView(listBox)
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        val btnCancel = MaterialButton(
+            context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = "取消"
+            textSize = 13f
+            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            setOnClickListener { sheet.dismiss() }
+        }
+        root.addView(
+            btnCancel,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (10 * dp).toInt()
+            }
+        )
+        sheet.setContentView(root)
+        sheet.show()
+        return sheet
+    }
+
+    /**
+     * Unified styled input sheet supporting 1..N fields.
+     */
+    fun showInputSheet(
+        context: Context,
+        title: String,
+        subtitle: String = "",
+        fields: List<SheetInputField>,
+        positiveText: String = "确定",
+        negativeText: String = "取消",
+        onSubmit: (List<String>) -> Unit
+    ): BottomSheetDialog {
+        val dp = context.resources.displayMetrics.density
+        val (sheet, root) = createStyledSheet(context)
+        root.addView(createSheetHeader(context, title, subtitle))
+
+        val form = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 0, 0, (8 * dp).toInt())
+        }
+        val edits = mutableListOf<EditText>()
+        for (f in fields) {
+            if (f.label.isNotBlank()) {
+                form.addView(createFieldLabel(context, f.label))
+            }
+            val et = createStyledEditText(context, f.hint, f.initialValue).apply {
+                isSingleLine = f.singleLine
+                if (!f.singleLine) {
+                    maxLines = 4
+                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                }
+            }
+            edits.add(et)
+            form.addView(
+                et,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            )
+        }
+        val maxH = (context.resources.displayMetrics.heightPixels * 0.50f).toInt()
+        val scroll = MaxHeightScrollView(context, maxH).apply {
+            isVerticalScrollBarEnabled = true
+            addView(form)
+        }
+        root.addView(scroll)
+
+        fun hideIme() {
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            val token = sheet.currentFocus?.windowToken ?: root.windowToken
+            imm?.hideSoftInputFromWindow(token, 0)
+        }
+
+        val btnRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, (8 * dp).toInt(), 0, 0)
+        }
+        val btnCancel = MaterialButton(
+            context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = negativeText
+            textSize = 13f
+            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            setOnClickListener {
+                hideIme()
+                sheet.dismiss()
+            }
+        }
+        val btnOk = MaterialButton(context).apply {
+            text = positiveText
+            textSize = 13.5f
+            setOnClickListener {
+                hideIme()
+                val values = edits.map { it.text.toString() }
+                sheet.dismiss()
+                onSubmit(values)
+            }
+        }
+        btnRow.addView(btnCancel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (8 * dp).toInt() })
+        btnRow.addView(btnOk, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f))
+        root.addView(btnRow)
+
+        sheet.setOnDismissListener { hideIme() }
+        sheet.setContentView(root)
+        sheet.show()
+        return sheet
+    }
+
+    /**
+     * Unified styled free-select text viewer sheet (replaces native AlertDialog for text copy).
+     */
+    fun showTextViewerSheet(
+        context: Context,
+        title: String,
+        text: String,
+        monospace: Boolean = true,
+        primaryActionText: String = "复制全部",
+        onPrimaryAction: (() -> Unit)? = null
+    ): BottomSheetDialog {
+        val dp = context.resources.displayMetrics.density
+        val (sheet, root) = createStyledSheet(context)
+        root.addView(createSheetHeader(context, title, "长按任意位置自由划选复制"))
+
+        val tv = TextView(context).apply {
+            this.text = text
+            textSize = 13f
+            if (monospace) typeface = Typeface.MONOSPACE
+            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+            highlightColor = ContextCompat.getColor(context, R.color.text_highlight)
+            setLineSpacing(0f, 1.32f)
+            setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+            setTextIsSelectable(true)
+        }
+        val maxH = (context.resources.displayMetrics.heightPixels * 0.56f).toInt()
+        val scroll = MaxHeightScrollView(context, maxH).apply {
+            setBackgroundResource(R.drawable.bg_code_card)
+            isVerticalScrollBarEnabled = true
+            addView(tv)
+        }
+        root.addView(
+            scroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
+        val btnRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, (10 * dp).toInt(), 0, 0)
+        }
+        val btnClose = MaterialButton(
+            context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            this.text = "关闭"
+            textSize = 13f
+            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            setOnClickListener { sheet.dismiss() }
+        }
+        btnRow.addView(btnClose, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        if (onPrimaryAction != null) {
+            val btnPrimary = MaterialButton(context).apply {
+                this.text = primaryActionText
+                textSize = 13.5f
+                setOnClickListener {
+                    sheet.dismiss()
+                    onPrimaryAction()
+                }
+            }
+            btnRow.addView(
+                btnPrimary,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f).apply {
+                    marginStart = (8 * dp).toInt()
+                }
+            )
+        }
+        root.addView(btnRow)
+
+        sheet.setContentView(root)
+        sheet.show()
+        return sheet
     }
 }

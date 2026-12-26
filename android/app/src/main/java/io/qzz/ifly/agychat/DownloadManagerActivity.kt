@@ -1,25 +1,32 @@
 package io.qzz.ifly.agychat
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import io.qzz.ifly.agychat.data.AppUpdateManager
 import io.qzz.ifly.agychat.data.DownloadTask
 import io.qzz.ifly.agychat.data.DownloadTaskStore
 import io.qzz.ifly.agychat.data.HostStore
 import io.qzz.ifly.agychat.databinding.ActivityDownloadsBinding
 import io.qzz.ifly.agychat.databinding.ItemDownloadTaskBinding
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 
 class DownloadManagerActivity : AppCompatActivity() {
     companion object {
@@ -28,6 +35,7 @@ class DownloadManagerActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityDownloadsBinding
     private lateinit var adapter: DownloadTaskAdapter
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private val storeListener: () -> Unit = {
         if (!isFinishing && !isDestroyed) {
@@ -71,6 +79,7 @@ class DownloadManagerActivity : AppCompatActivity() {
             onResume = { task -> handleResumeClick(task) },
             onPrimaryCompleted = { task -> openCompletedPrimary(task) },
             onOpenExternal = { task -> openExternal(task) },
+            onOpenReleasePage = { task -> openReleasePage(task) },
             onDelete = { task -> confirmDelete(task) }
         )
         binding.rvDownloads.layoutManager = LinearLayoutManager(this)
@@ -79,14 +88,13 @@ class DownloadManagerActivity : AppCompatActivity() {
 
         binding.btnDownloadsBack.setOnClickListener { finish() }
         binding.btnClearCompleted.setOnClickListener {
-            AlertDialog.Builder(this)
-                .setTitle("清理已完成记录？")
-                .setMessage("仅清除列表中的已完成记录，不会删除手机上已保存的文件。")
-                .setPositiveButton("清理记录") { _, _ ->
-                    DownloadTaskStore.clearCompleted(this)
-                }
-                .setNegativeButton("取消", null)
-                .show()
+            ThemeHelper.showConfirmSheet(
+                context = this,
+                title = "清理已完成记录？",
+                message = "仅清除列表中的已完成记录，不会删除手机上已保存的文件。",
+                positiveText = "清理记录",
+                onPositive = { DownloadTaskStore.clearCompleted(this) }
+            )
         }
 
         refreshList()
@@ -101,6 +109,11 @@ class DownloadManagerActivity : AppCompatActivity() {
     override fun onStop() {
         DownloadTaskStore.removeListener(storeListener)
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
     }
 
     private fun refreshList() {
@@ -135,6 +148,40 @@ class DownloadManagerActivity : AppCompatActivity() {
     }
 
     private fun openExternal(task: DownloadTask) {
+        if (task.sourceType == DownloadTask.SOURCE_APP_UPDATE) {
+            verifyAndInstallAppUpdate(task)
+            return
+        }
+        launchOpenUri(task)
+    }
+
+    private fun verifyAndInstallAppUpdate(task: DownloadTask) {
+        val localFile = if (task.localPath.isNotBlank()) File(task.localPath) else null
+        if (localFile == null || !localFile.isFile) {
+            Toast.makeText(this, "更新安装包已失效，请重新下载", Toast.LENGTH_LONG).show()
+            return
+        }
+        val expectedSha = task.updateExpectedSha256.trim()
+        if (expectedSha.length != 64) {
+            Toast.makeText(this, "缺少权威 SHA-256 校验值，已拒绝不安全安装", Toast.LENGTH_LONG).show()
+            return
+        }
+        Toast.makeText(this, "正在复核安装包 SHA-256...", Toast.LENGTH_SHORT).show()
+        scope.launch {
+            val matched = withContext(Dispatchers.IO) {
+                runCatching { AppUpdateManager.sha256File(localFile) }.getOrDefault("")
+                    .equals(expectedSha, ignoreCase = true)
+            }
+            if (isFinishing || isDestroyed) return@launch
+            if (!matched) {
+                Toast.makeText(this@DownloadManagerActivity, "SHA-256 校验失败，安装包可能已被篡改，已阻止安装", Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            AppUpdateManager.launchApkInstaller(this@DownloadManagerActivity, localFile)
+        }
+    }
+
+    private fun launchOpenUri(task: DownloadTask) {
         val uri = DownloadTaskStore.resolveOpenUri(this, task)
         if (uri == null) {
             Toast.makeText(this, "本地文件不存在", Toast.LENGTH_SHORT).show()
@@ -180,7 +227,22 @@ class DownloadManagerActivity : AppCompatActivity() {
         }
     }
 
+    private fun openReleasePage(task: DownloadTask) {
+        val url = task.updateReleasePageUrl.ifBlank {
+            "https://github.com/${AppUpdateManager.REPO_SLUG}/releases"
+        }
+        runCatching {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        }.onFailure {
+            Toast.makeText(this, "无法打开浏览器: ${it.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun handleResumeClick(task: DownloadTask) {
+        if (task.sourceType == DownloadTask.SOURCE_APP_UPDATE) {
+            DownloadTaskStore.resume(this, task.id)
+            return
+        }
         val app = AgyChatApp.instance
         if (task.hostId.isNotBlank() && task.hostId != app.getActiveHostId()) {
             val targetHost = HostStore.getHost(task.hostId)
@@ -192,33 +254,37 @@ class DownloadManagerActivity : AppCompatActivity() {
                 ).show()
                 return
             }
-            AlertDialog.Builder(this)
-                .setTitle("切换到对应主机继续下载？")
-                .setMessage("该文件属于主机「${targetHost.name}」，当前连接的是「${app.getActiveHostName()}」。切换过去后再点击继续即可断点续传。")
-                .setPositiveButton("切换过去") { _, _ ->
+            ThemeHelper.showConfirmSheet(
+                context = this,
+                title = "切换到对应主机继续下载？",
+                message = "该文件属于主机「${targetHost.name}」，当前连接的是「${app.getActiveHostName()}」。切换过去后再点击继续即可断点续传。",
+                positiveText = "切换过去",
+                onPositive = {
                     app.switchActiveHost(targetHost.id)
                     Toast.makeText(this, "已切换到「${targetHost.name}」，待隧道就绪后点继续", Toast.LENGTH_LONG).show()
                 }
-                .setNegativeButton("取消", null)
-                .show()
+            )
             return
         }
         DownloadTaskStore.resume(this, task.id)
     }
 
     private fun confirmDelete(task: DownloadTask) {
-        AlertDialog.Builder(this)
-            .setTitle("删除下载项")
-            .setMessage("确定删除「${task.fileName}」及其已下载的本地文件吗？")
-            .setPositiveButton("删除文件") { _, _ ->
+        ThemeHelper.showConfirmSheet(
+            context = this,
+            title = "删除下载项",
+            message = "确定删除「${task.fileName}」及其已下载的本地文件吗？",
+            positiveText = "删除文件",
+            neutralText = "仅删记录",
+            isDangerous = true,
+            onPositive = {
                 DownloadTaskStore.delete(this, task.id, deleteFile = true)
                 Toast.makeText(this, "已删除 ${task.fileName}", Toast.LENGTH_SHORT).show()
-            }
-            .setNeutralButton("仅删记录") { _, _ ->
+            },
+            onNeutral = {
                 DownloadTaskStore.delete(this, task.id, deleteFile = false)
             }
-            .setNegativeButton("取消", null)
-            .show()
+        )
     }
 }
 
@@ -227,6 +293,7 @@ class DownloadTaskAdapter(
     private val onResume: (DownloadTask) -> Unit,
     private val onPrimaryCompleted: (DownloadTask) -> Unit,
     private val onOpenExternal: (DownloadTask) -> Unit,
+    private val onOpenReleasePage: (DownloadTask) -> Unit,
     private val onDelete: (DownloadTask) -> Unit
 ) : RecyclerView.Adapter<DownloadTaskAdapter.VH>() {
 
@@ -245,7 +312,7 @@ class DownloadTaskAdapter(
     override fun getItemCount(): Int = items.size
 
     override fun onBindViewHolder(holder: VH, position: Int) {
-        holder.bind(items[position], onPause, onResume, onPrimaryCompleted, onOpenExternal, onDelete)
+        holder.bind(items[position], onPause, onResume, onPrimaryCompleted, onOpenExternal, onOpenReleasePage, onDelete)
     }
 
     class VH(private val b: ItemDownloadTaskBinding) : RecyclerView.ViewHolder(b.root) {
@@ -255,10 +322,16 @@ class DownloadTaskAdapter(
             onResume: (DownloadTask) -> Unit,
             onPrimaryCompleted: (DownloadTask) -> Unit,
             onOpenExternal: (DownloadTask) -> Unit,
+            onOpenReleasePage: (DownloadTask) -> Unit,
             onDelete: (DownloadTask) -> Unit
         ) {
             val ctx = b.root.context
-            b.tvDlFileName.text = if (task.hostName.isNotBlank()) "[${task.hostName}] ${task.fileName}" else task.fileName
+            val isUpdate = task.sourceType == DownloadTask.SOURCE_APP_UPDATE
+            b.tvDlFileName.text = when {
+                isUpdate -> "[应用更新] ${task.fileName}"
+                task.hostName.isNotBlank() -> "[${task.hostName}] ${task.fileName}"
+                else -> task.fileName
+            }
 
             val pct = if (task.totalBytes > 0) {
                 ((task.downloadedBytes * 100L) / task.totalBytes).toInt().coerceIn(0, 100)
@@ -272,6 +345,9 @@ class DownloadTaskAdapter(
                     b.pbDlProgress.isIndeterminate = pct < 0
                     if (pct >= 0) b.pbDlProgress.progress = pct
                     b.tvDlMeta.text = buildString {
+                        if (isUpdate && task.activeTierLabel.isNotBlank()) {
+                            append("${task.activeTierLabel} · ")
+                        }
                         append(DownloadTaskStore.formatBytes(task.downloadedBytes))
                         if (task.totalBytes > 0) {
                             append(" / ${DownloadTaskStore.formatBytes(task.totalBytes)}")
@@ -301,7 +377,11 @@ class DownloadTaskAdapter(
                     b.tvDlBadge.text = "已完成"
                     b.tvDlBadge.setTextColor(ContextCompat.getColor(ctx, R.color.status_green))
                     b.pbDlProgress.visibility = View.GONE
-                    b.tvDlMeta.text = "${DownloadTaskStore.formatBytes(task.totalBytes)} · 已保存到 Download/iFlyTerm/"
+                    b.tvDlMeta.text = if (isUpdate) {
+                        "${DownloadTaskStore.formatBytes(task.totalBytes)} · 已通过 SHA-256 安全校验"
+                    } else {
+                        "${DownloadTaskStore.formatBytes(task.totalBytes)} · 已保存到 Download/iFlyTerm/"
+                    }
                     val isApk = task.fileName.endsWith(".apk", ignoreCase = true)
                     val canPreview = CodeHighlighter.isPreviewableText(task.fileName) || CodeHighlighter.isImage(task.fileName)
                     b.btnDlPrimary.text = when {
@@ -326,7 +406,13 @@ class DownloadTaskAdapter(
                     b.tvDlMeta.text = task.errorMsg.ifBlank { "下载中断，点击重试继续" }
                     b.btnDlPrimary.text = "重试"
                     b.btnDlPrimary.setOnClickListener { onResume(task) }
-                    b.btnDlSecondary.visibility = View.GONE
+                    if (isUpdate) {
+                        b.btnDlSecondary.visibility = View.VISIBLE
+                        b.btnDlSecondary.text = "Release 页"
+                        b.btnDlSecondary.setOnClickListener { onOpenReleasePage(task) }
+                    } else {
+                        b.btnDlSecondary.visibility = View.GONE
+                    }
                 }
             }
 

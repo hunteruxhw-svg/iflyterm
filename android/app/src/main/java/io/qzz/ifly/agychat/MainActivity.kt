@@ -23,7 +23,6 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -403,14 +402,16 @@ class MainActivity : AppCompatActivity() {
                 append("新指纹：${fpShort(dupMatch.newPcFp)}\n\n")
                 append("仅在您明确重装了该电脑系统或重置过服务端密钥时才可继续；否则可能存在中间人伪造风险！")
             }
-            AlertDialog.Builder(this)
-                .setTitle("高危：电脑公钥指纹变更")
-                .setMessage(warnMsg)
-                .setPositiveButton("确认覆盖并配对") { _, _ ->
+            ThemeHelper.showConfirmSheet(
+                context = this,
+                title = "高危：电脑公钥指纹变更",
+                message = warnMsg,
+                positiveText = "确认覆盖并配对",
+                isDangerous = true,
+                onPositive = {
                     executeConfirmedPair(parsed, overwriteHostId = oldHost.id)
                 }
-                .setNegativeButton("取消", null)
-                .show()
+            )
             return
         }
 
@@ -450,14 +451,15 @@ class MainActivity : AppCompatActivity() {
             }
         }.trim()
 
-        AlertDialog.Builder(this)
-            .setTitle(title)
-            .setMessage(msg)
-            .setPositiveButton(if (existingToUpdate != null) "确认更新" else "确认添加") { _, _ ->
+        ThemeHelper.showConfirmSheet(
+            context = this,
+            title = title,
+            message = msg,
+            positiveText = if (existingToUpdate != null) "确认更新" else "确认添加",
+            onPositive = {
                 executeConfirmedPair(parsed, overwriteHostId = existingToUpdate?.id)
             }
-            .setNegativeButton("取消", null)
-            .show()
+        )
     }
 
     private fun executeConfirmedPair(parsed: AgyChatApp.ParsedPair, overwriteHostId: String? = null) {
@@ -477,14 +479,16 @@ class MainActivity : AppCompatActivity() {
                                 Toast.LENGTH_LONG
                             ).show()
                         } else {
-                            AlertDialog.Builder(this@MainActivity)
-                                .setTitle("新主机配对成功")
-                                .setMessage("已添加主机「${savedHost.name}」。是否立即切换到该主机？")
-                                .setPositiveButton("立即切换") { _, _ ->
+                            ThemeHelper.showConfirmSheet(
+                                context = this@MainActivity,
+                                title = "新主机配对成功",
+                                message = "已添加主机「${savedHost.name}」。是否立即切换到该主机？",
+                                positiveText = "立即切换",
+                                negativeText = "留在当前",
+                                onPositive = {
                                     app.switchActiveHost(savedHost.id)
                                 }
-                                .setNegativeButton("留在当前", null)
-                                .show()
+                            )
                         }
                     } else {
                         Toast.makeText(
@@ -538,10 +542,13 @@ class MainActivity : AppCompatActivity() {
     private fun confirmCloseTab(tab: AgyTabSummary) {
         val app = AgyChatApp.instance
         val reqTag = app.currentHostTag()
-        AlertDialog.Builder(this)
-            .setTitle("关闭电脑终端标签？")
-            .setMessage("确定要关闭「${tab.title.ifBlank { "PID ${tab.wtPid}" }}」吗？\n历史对话记录仍会保留，之后可随时恢复。")
-            .setPositiveButton("关闭标签") { _, _ ->
+        ThemeHelper.showConfirmSheet(
+            context = this,
+            title = "关闭电脑终端标签？",
+            message = "确定要关闭「${tab.title.ifBlank { "PID ${tab.wtPid}" }}」吗？\n历史对话记录仍会保留，之后可随时恢复。",
+            positiveText = "关闭标签",
+            isDangerous = true,
+            onPositive = {
                 scope.launch {
                     try {
                         withContext(Dispatchers.IO) {
@@ -556,8 +563,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
-            .setNegativeButton("取消", null)
-            .show()
+        )
     }
 
     private fun resolveAppVersion() {
@@ -1099,17 +1105,19 @@ class MainActivity : AppCompatActivity() {
                     isClickable = true
                     isFocusable = true
                     setOnClickListener {
-                        AlertDialog.Builder(this@MainActivity)
-                            .setTitle("删除主机「${h.name}」？")
-                            .setMessage("将清除该主机的连接配置与私有访问令牌（不影响其他主机与电脑端本地文件）。")
-                            .setPositiveButton("删除") { _, _ ->
+                        ThemeHelper.showConfirmSheet(
+                            context = this@MainActivity,
+                            title = "删除主机「${h.name}」？",
+                            message = "将清除该主机的连接配置与私有访问令牌（不影响其他主机与电脑端本地文件）。",
+                            positiveText = "删除",
+                            isDangerous = true,
+                            onPositive = {
                                 sheet.dismiss()
                                 app.deleteHostAsync(h.id)
                                 updateHostHeaderUi()
                                 Toast.makeText(this@MainActivity, "已删除主机：${h.name}", Toast.LENGTH_SHORT).show()
                             }
-                            .setNegativeButton("取消", null)
-                            .show()
+                        )
                     }
                 }
                 card.addView(btnEdit)
@@ -1277,18 +1285,20 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 val relayHosts = app.listHosts().filter { it.mode == ConnectionMode.RELAY }
                 val names = relayHosts.joinToString("、") { it.name }.ifBlank { "无" }
-                AlertDialog.Builder(this@MainActivity)
-                    .setTitle("确认重置全局 E2EE 设备密钥？")
-                    .setMessage("此操作将重新生成本机 Ed25519 公私钥，导致全部 ${relayHosts.size} 台公网中转主机（$names）均需重新扫码配对。")
-                    .setPositiveButton("确认重置") { _, _ ->
+                ThemeHelper.showConfirmSheet(
+                    context = this@MainActivity,
+                    title = "确认重置全局 E2EE 设备密钥？",
+                    message = "此操作将重新生成本机 Ed25519 公私钥，导致全部 ${relayHosts.size} 台公网中转主机（$names）均需重新扫码配对。",
+                    positiveText = "确认重置",
+                    isDangerous = true,
+                    onPositive = {
                         sheet.dismiss()
                         lastLoadedOk = false
                         app.resetRelayIdentityAsync()
                         Toast.makeText(this@MainActivity, "已重置全局设备密钥，请重新配对中转主机", Toast.LENGTH_LONG).show()
                         refreshStatusUi()
                     }
-                    .setNegativeButton("取消", null)
-                    .show()
+                )
             }
         }
         val btnLogoutTs = com.google.android.material.button.MaterialButton(
@@ -1300,18 +1310,20 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 val tsHosts = app.listHosts().filter { it.mode == ConnectionMode.TSNET }
                 val names = tsHosts.joinToString("、") { it.name }.ifBlank { "无" }
-                AlertDialog.Builder(this@MainActivity)
-                    .setTitle("确认注销内置 Tailscale 节点？")
-                    .setMessage("此操作将清除共享的内置 Tailscale 登录状态，影响全部 ${tsHosts.size} 台 Tailscale 主机（$names），注销后需重新浏览器授权。")
-                    .setPositiveButton("确认注销") { _, _ ->
+                ThemeHelper.showConfirmSheet(
+                    context = this@MainActivity,
+                    title = "确认注销内置 Tailscale 节点？",
+                    message = "此操作将清除共享的内置 Tailscale 登录状态，影响全部 ${tsHosts.size} 台 Tailscale 主机（$names），注销后需重新浏览器授权。",
+                    positiveText = "确认注销",
+                    isDangerous = true,
+                    onPositive = {
                         sheet.dismiss()
                         lastLoadedOk = false
                         app.logoutAndRestartTsnetAsync()
                         Toast.makeText(this@MainActivity, "正在后台注销内置 Tailscale...", Toast.LENGTH_SHORT).show()
                         refreshStatusUi()
                     }
-                    .setNegativeButton("取消", null)
-                    .show()
+                )
             }
         }
         dangerRow.addView(btnResetRelay, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (8 * dp).toInt() })

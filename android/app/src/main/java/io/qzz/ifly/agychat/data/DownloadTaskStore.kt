@@ -54,13 +54,22 @@ data class DownloadTask(
     var speedBps: Long = 0L,
     var status: String = STATUS_DOWNLOADING, // downloading | paused | completed | failed
     var errorMsg: String = "",
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val sourceType: String = SOURCE_HOST_FILE, // host_file | app_update
+    var updateRawUrl: String = "",
+    var updateSha256Url: String = "",
+    var updateExpectedSha256: String = "",
+    var updateReleasePageUrl: String = "",
+    var updateVersionTag: String = "",
+    var activeTierLabel: String = ""
 ) {
     companion object {
         const val STATUS_DOWNLOADING = "downloading"
         const val STATUS_PAUSED = "paused"
         const val STATUS_COMPLETED = "completed"
         const val STATUS_FAILED = "failed"
+        const val SOURCE_HOST_FILE = "host_file"
+        const val SOURCE_APP_UPDATE = "app_update"
     }
 }
 
@@ -84,6 +93,15 @@ object DownloadTaskStore {
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(5, TimeUnit.MINUTES)
             .writeTimeout(30, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val updateClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(90, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
             .build()
     }
 
@@ -115,7 +133,11 @@ object DownloadTaskStore {
                     t.speedBps = 0L
                     changed = true
                 }
-                if (t.hostId.isBlank() && t.status != DownloadTask.STATUS_COMPLETED && legacyHostId.isNotBlank()) {
+                if (t.sourceType == DownloadTask.SOURCE_HOST_FILE &&
+                    t.hostId.isBlank() &&
+                    t.status != DownloadTask.STATUS_COMPLETED &&
+                    legacyHostId.isNotBlank()
+                ) {
                     t.hostId = legacyHostId
                     t.hostName = legacyHostName
                     changed = true
@@ -132,8 +154,8 @@ object DownloadTaskStore {
         synchronized(lock) {
             var changed = false
             for (t in tasks) {
-                // Pause all active downloads on host switch OR same-host config restart so none fail on epoch mismatch.
-                if (t.status == DownloadTask.STATUS_DOWNLOADING) {
+                // Only pause host-bound file downloads on host switch; internet app updates keep running.
+                if (t.sourceType == DownloadTask.SOURCE_HOST_FILE && t.status == DownloadTask.STATUS_DOWNLOADING) {
                     t.status = DownloadTask.STATUS_PAUSED
                     t.speedBps = 0L
                     t.errorMsg = if (t.hostId != newHostId) "已切换主机，下载已暂停" else "连接已重建，请点击继续"
@@ -214,6 +236,92 @@ object DownloadTaskStore {
         return task.copy()
     }
 
+    /**
+     * Enqueue an official app self-update APK into the background Download Manager with
+     * multi-tier proxy fallback and Fail-Closed SHA-256 verification.
+     * MUST be called off the main thread because verifying a cached APK hashes the file on disk.
+     * Returns (task, alreadyVerifiedReady).
+     */
+    fun enqueueAppUpdate(context: Context, info: ReleaseUpdateInfo): Pair<DownloadTask, Boolean> {
+        val appCtx = context.applicationContext
+        init(appCtx)
+        val cleanName = sanitizeFileName(info.apkName)
+        val dir = updatesWorkDir(appCtx)
+
+        // Step 1: Inspect existing task under lock WITHOUT doing disk I/O.
+        var candidateTask: DownloadTask? = null
+        synchronized(lock) {
+            val existing = tasks.find {
+                it.sourceType == DownloadTask.SOURCE_APP_UPDATE && it.fileName.equals(cleanName, ignoreCase = true)
+            }
+            if (existing != null) {
+                if (existing.status == DownloadTask.STATUS_DOWNLOADING) {
+                    return existing.copy() to false
+                }
+                if (existing.status == DownloadTask.STATUS_COMPLETED && existing.localPath.isNotBlank()) {
+                    candidateTask = existing.copy()
+                }
+            }
+        }
+
+        // Step 2: Verify cached APK hash strictly off-lock (Fail-Closed, checking info.expectedSha256 too).
+        candidateTask?.let { cand ->
+            val f = File(cand.localPath)
+            val requiredSha = info.expectedSha256.trim().lowercase(Locale.ROOT)
+                .ifBlank { cand.updateExpectedSha256.trim().lowercase(Locale.ROOT) }
+            val infoMatchesCand = info.expectedSha256.isBlank() ||
+                cand.updateExpectedSha256.equals(info.expectedSha256, ignoreCase = true)
+            if (infoMatchesCand && requiredSha.length == 64 && f.isFile && f.length() >= 100_000L) {
+                val actual = runCatching { AppUpdateManager.sha256File(f) }.getOrDefault("")
+                if (actual.equals(requiredSha, ignoreCase = true)) {
+                    return cand to true
+                }
+            }
+        }
+
+        // Step 3: Replace stale entry and enqueue fresh download in private updates dir.
+        val finalFile = File(dir, cleanName)
+        val partFile = File(dir, "$cleanName.part")
+        var stalePartPath = ""
+        val task = DownloadTask(
+            id = UUID.randomUUID().toString(),
+            fileName = cleanName,
+            remotePath = info.apkRawUrl,
+            hostId = "",
+            hostName = "",
+            mimeType = "application/vnd.android.package-archive",
+            localPath = finalFile.absolutePath,
+            partPath = partFile.absolutePath,
+            totalBytes = if (info.apkSizeBytes > 0) info.apkSizeBytes else -1L,
+            status = DownloadTask.STATUS_DOWNLOADING,
+            sourceType = DownloadTask.SOURCE_APP_UPDATE,
+            updateRawUrl = info.apkRawUrl,
+            updateSha256Url = info.sha256RawUrl,
+            updateExpectedSha256 = info.expectedSha256,
+            updateReleasePageUrl = info.releasePageUrl,
+            updateVersionTag = info.versionTag,
+            activeTierLabel = "准备校验 SHA-256"
+        )
+        synchronized(lock) {
+            val existing = tasks.find {
+                it.sourceType == DownloadTask.SOURCE_APP_UPDATE && it.fileName.equals(cleanName, ignoreCase = true)
+            }
+            if (existing != null) {
+                if (existing.status == DownloadTask.STATUS_DOWNLOADING) {
+                    return existing.copy() to false
+                }
+                stalePartPath = existing.partPath
+                tasks.remove(existing)
+            }
+            tasks.add(0, task)
+            saveToPrefsLocked(appCtx)
+        }
+        if (stalePartPath.isNotBlank()) runCatching { File(stalePartPath).delete() }
+        notifyListeners()
+        startWorker(appCtx, task.id)
+        return task.copy() to false
+    }
+
     fun pause(context: Context, taskId: String) {
         val appCtx = context.applicationContext
         pausedFlags[taskId] = true
@@ -290,6 +398,10 @@ object DownloadTaskStore {
                 return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f)
             }
         }
+        // App updates must NEVER fall back to world-writable public MediaStore URIs.
+        if (task.sourceType == DownloadTask.SOURCE_APP_UPDATE) {
+            return null
+        }
         if (task.publicUri.isNotBlank()) {
             return Uri.parse(task.publicUri)
         }
@@ -303,6 +415,11 @@ object DownloadTaskStore {
             if (activeRunTokens[taskId] != runToken || pausedFlags[taskId] == true || deletedFlags[taskId] == true) return@execute
             val snapshot = synchronized(lock) { tasks.find { it.id == taskId }?.copy() } ?: return@execute
             if (snapshot.status != DownloadTask.STATUS_DOWNLOADING) return@execute
+
+            if (snapshot.sourceType == DownloadTask.SOURCE_APP_UPDATE) {
+                runAppUpdateWorker(appCtx, taskId, runToken, snapshot)
+                return@execute
+            }
 
             val partFile = File(snapshot.partPath.ifBlank { "${snapshot.localPath}.part" })
             partFile.parentFile?.mkdirs()
@@ -360,7 +477,8 @@ object DownloadTaskStore {
 
                         val body = resp.body ?: throw IOException("空响应体")
                         val isPartial = resp.code == 206
-                        val appendMode = isPartial && existingBytes > 0L
+                        val rangeStart = parseRangeStart(resp.header("Content-Range"))
+                        val appendMode = isPartial && existingBytes > 0L && (rangeStart == null || rangeStart == existingBytes)
                         val startOffset = if (appendMode) existingBytes else 0L
                         val contentLen = body.contentLength()
                         val totalBytes = parseTotalFromRange(resp.header("Content-Range"))
@@ -482,6 +600,286 @@ object DownloadTaskStore {
         }
     }
 
+    private fun runAppUpdateWorker(
+        appCtx: Context,
+        taskId: String,
+        runToken: String,
+        initialSnap: DownloadTask
+    ) {
+        val partFile = File(initialSnap.partPath.ifBlank { "${initialSnap.localPath}.part" })
+        partFile.parentFile?.mkdirs()
+        var currentCall: Call? = null
+        try {
+            if (!AppUpdateManager.isSafeApkName(initialSnap.fileName) ||
+                !initialSnap.updateRawUrl.startsWith(AppUpdateManager.ALLOWED_DOWNLOAD_PREFIX)
+            ) {
+                throw IOException("更新包元信息校验失败，已中止下载")
+            }
+
+            // 1. Obtain authoritative SHA-256 strictly from trusted tiers (primary CF proxy / direct GitHub).
+            var expectedSha = initialSnap.updateExpectedSha256.trim().lowercase(Locale.ROOT)
+            if (expectedSha.length != 64) {
+                synchronized(lock) {
+                    tasks.find { it.id == taskId }?.activeTierLabel = "正在获取权威 SHA-256"
+                }
+                notifyListeners()
+                val metaInfo = ReleaseUpdateInfo(
+                    versionTag = initialSnap.updateVersionTag,
+                    releaseNotes = "",
+                    apkName = initialSnap.fileName,
+                    apkRawUrl = initialSnap.updateRawUrl,
+                    apkSizeBytes = initialSnap.totalBytes.coerceAtLeast(0L),
+                    sha256RawUrl = initialSnap.updateSha256Url,
+                    expectedSha256 = "",
+                    releasePageUrl = initialSnap.updateReleasePageUrl,
+                    checkedVia = ""
+                )
+                expectedSha = AppUpdateManager.fetchExpectedSha256(appCtx, metaInfo)
+                if (expectedSha.length != 64) {
+                    throw IOException("无法获取权威 SHA-256 校验值，已拒绝不安全下载")
+                }
+                synchronized(lock) {
+                    tasks.find { it.id == taskId }?.let { t ->
+                        t.updateExpectedSha256 = expectedSha
+                        saveToPrefsLocked(appCtx)
+                    }
+                }
+            }
+
+            if (activeRunTokens[taskId] != runToken || pausedFlags[taskId] == true || deletedFlags[taskId] == true) {
+                return
+            }
+
+            // Reuse already verified final APK if present on disk.
+            val existingFinal = File(initialSnap.localPath)
+            if (existingFinal.isFile && existingFinal.length() >= 100_000L) {
+                val existingSha = runCatching { AppUpdateManager.sha256File(existingFinal) }.getOrDefault("")
+                if (existingSha.equals(expectedSha, ignoreCase = true)) {
+                    DiagLogStore.log("Update", "Reusing verified APK in download manager: ${initialSnap.fileName}")
+                    var doneSnap: DownloadTask? = null
+                    synchronized(lock) {
+                        tasks.find { it.id == taskId }?.let { item ->
+                            item.status = DownloadTask.STATUS_COMPLETED
+                            item.downloadedBytes = existingFinal.length()
+                            item.totalBytes = existingFinal.length()
+                            item.speedBps = 0L
+                            item.errorMsg = ""
+                            item.activeTierLabel = ""
+                            saveToPrefsLocked(appCtx)
+                            doneSnap = item.copy()
+                        }
+                    }
+                    cancelNotification(appCtx, taskId)
+                    doneSnap?.let { showCompletedNotification(appCtx, it) }
+                    notifyListeners()
+                    return
+                }
+            }
+
+            val tiers = AppUpdateManager.buildProxyTiers(appCtx)
+            val ua = "iFlyTerm-Android/${io.qzz.ifly.agychat.BuildConfig.VERSION_NAME}"
+            var lastErr: Throwable? = null
+
+            for (tier in tiers) {
+                if (activeRunTokens[taskId] != runToken || pausedFlags[taskId] == true || deletedFlags[taskId] == true) {
+                    return
+                }
+                synchronized(lock) {
+                    tasks.find { it.id == taskId }?.let { t ->
+                        t.activeTierLabel = tier.label
+                        t.speedBps = 0L
+                    }
+                }
+                notifyListeners()
+                val progressSnap = synchronized(lock) { tasks.find { it.id == taskId }?.copy() }
+                if (progressSnap != null) showProgressNotification(appCtx, progressSnap)
+
+                try {
+                    var existingBytes = if (partFile.exists()) partFile.length() else 0L
+                    var retriedRange = false
+                    while (true) {
+                        if (activeRunTokens[taskId] != runToken || pausedFlags[taskId] == true || deletedFlags[taskId] == true) {
+                            return
+                        }
+                        val reqBuilder = Request.Builder()
+                            .url(AppUpdateManager.buildTierUrl(tier.prefix, initialSnap.updateRawUrl))
+                            .header("User-Agent", ua)
+                        if (existingBytes > 0L) {
+                            reqBuilder.header("Range", "bytes=$existingBytes-")
+                        }
+                        val call = updateClient.newCall(reqBuilder.build())
+                        currentCall = call
+                        activeCalls[taskId] = call
+
+                        var retryFromZero = false
+                        var written = 0L
+                        call.execute().use { resp ->
+                            if (resp.code == 416 && existingBytes > 0L && !retriedRange) {
+                                retriedRange = true
+                                runCatching { partFile.delete() }
+                                existingBytes = 0L
+                                retryFromZero = true
+                                return@use
+                            }
+                            if (!resp.isSuccessful && resp.code != 206) {
+                                throw IOException("HTTP ${resp.code}")
+                            }
+                            val body = resp.body ?: throw IOException("空响应体")
+                            val isPartial = resp.code == 206
+                            val rangeStart = parseRangeStart(resp.header("Content-Range"))
+                            val appendMode = isPartial && existingBytes > 0L && rangeStart == existingBytes
+                            val startOffset = if (appendMode) existingBytes else 0L
+                            val contentLen = body.contentLength()
+                            val totalBytes = parseTotalFromRange(resp.header("Content-Range"))
+                                ?: if (contentLen > 0) startOffset + contentLen else initialSnap.totalBytes
+
+                            synchronized(lock) {
+                                tasks.find { it.id == taskId }?.let { t ->
+                                    t.downloadedBytes = startOffset
+                                    if (totalBytes > 0) t.totalBytes = totalBytes
+                                }
+                            }
+
+                            written = startOffset
+                            var windowBytes = 0L
+                            var windowStart = System.currentTimeMillis()
+                            var lastUiEmit = 0L
+                            var lastNotifEmit = 0L
+
+                            FileOutputStream(partFile, appendMode).use { out ->
+                                body.byteStream().use { input ->
+                                    val buf = ByteArray(32 * 1024)
+                                    while (true) {
+                                        if (activeRunTokens[taskId] != runToken || pausedFlags[taskId] == true || deletedFlags[taskId] == true) {
+                                            out.flush()
+                                            return
+                                        }
+                                        val n = input.read(buf)
+                                        if (n <= 0) break
+                                        out.write(buf, 0, n)
+                                        written += n
+                                        windowBytes += n
+
+                                        val now = System.currentTimeMillis()
+                                        val elapsed = (now - windowStart).coerceAtLeast(1L)
+                                        val bps = if (elapsed >= 350L) {
+                                            val rate = (windowBytes * 1000L) / elapsed
+                                            windowBytes = 0L
+                                            windowStart = now
+                                            rate
+                                        } else -1L
+
+                                        if (now - lastUiEmit >= 200L) {
+                                            lastUiEmit = now
+                                            var updatedSnap: DownloadTask? = null
+                                            synchronized(lock) {
+                                                tasks.find { it.id == taskId }?.let { t ->
+                                                    t.downloadedBytes = written
+                                                    if (totalBytes > 0) t.totalBytes = totalBytes
+                                                    if (bps >= 0) t.speedBps = bps
+                                                    updatedSnap = t.copy()
+                                                }
+                                            }
+                                            notifyListeners()
+                                            if (updatedSnap != null && now - lastNotifEmit >= 650L) {
+                                                lastNotifEmit = now
+                                                showProgressNotification(appCtx, updatedSnap!!)
+                                            }
+                                        }
+                                    }
+                                    out.flush()
+                                }
+                            }
+                        }
+                        if (retryFromZero) continue
+
+                        if (activeRunTokens[taskId] != runToken || pausedFlags[taskId] == true || deletedFlags[taskId] == true) {
+                            return
+                        }
+                        if (written < 100_000L) {
+                            runCatching { partFile.delete() }
+                            throw IOException("安装包体积异常 (${written}B)")
+                        }
+                        synchronized(lock) {
+                            tasks.find { it.id == taskId }?.activeTierLabel = "正在校验 SHA-256"
+                        }
+                        notifyListeners()
+                        val actualSha = AppUpdateManager.sha256File(partFile)
+                        if (!actualSha.equals(expectedSha, ignoreCase = true)) {
+                            runCatching { partFile.delete() }
+                            throw IOException("SHA-256 校验不匹配，切换下一通道")
+                        }
+                        DiagLogStore.log(
+                            "Update",
+                            "Verified ${initialSnap.fileName} via ${tier.label} (${written}B, sha=${actualSha.take(12)})"
+                        )
+                        synchronized(lock) {
+                            tasks.find { it.id == taskId }?.activeTierLabel = ""
+                        }
+                        finalizeDownload(
+                            appCtx,
+                            taskId,
+                            partFile,
+                            initialSnap.fileName,
+                            "application/vnd.android.package-archive",
+                            written
+                        )
+                        return
+                    }
+                } catch (t: Throwable) {
+                    currentCall?.let { activeCalls.remove(taskId, it) }
+                    if (activeRunTokens[taskId] != runToken || pausedFlags[taskId] == true || deletedFlags[taskId] == true) {
+                        throw t
+                    }
+                    // Discard partial file before falling back to a different proxy tier to avoid mismatched ranges.
+                    runCatching { partFile.delete() }
+                    lastErr = t
+                    DiagLogStore.log("Update", "Tier ${tier.label} failed: ${t.message}")
+                }
+            }
+            throw lastErr ?: IOException("所有更新下载通道均失败")
+        } catch (t: Throwable) {
+            currentCall?.let { activeCalls.remove(taskId, it) }
+            if (activeRunTokens[taskId] != runToken) return
+            if (deletedFlags[taskId] == true) {
+                deletedFlags.remove(taskId)
+                pausedFlags.remove(taskId)
+                return
+            }
+            if (pausedFlags[taskId] == true) {
+                synchronized(lock) {
+                    tasks.find { it.id == taskId }?.let { item ->
+                        item.status = DownloadTask.STATUS_PAUSED
+                        item.speedBps = 0L
+                        if (partFile.exists()) item.downloadedBytes = partFile.length()
+                        saveToPrefsLocked(appCtx)
+                    }
+                }
+                cancelNotification(appCtx, taskId)
+                notifyListeners()
+                return
+            }
+            val errMsg = t.message ?: "更新下载失败"
+            var failedSnap: DownloadTask? = null
+            synchronized(lock) {
+                tasks.find { it.id == taskId }?.let { item ->
+                    item.status = DownloadTask.STATUS_FAILED
+                    item.errorMsg = errMsg
+                    item.speedBps = 0L
+                    item.activeTierLabel = ""
+                    if (partFile.exists()) item.downloadedBytes = partFile.length()
+                    saveToPrefsLocked(appCtx)
+                    failedSnap = item.copy()
+                }
+            }
+            failedSnap?.let { showFailedNotification(appCtx, it) }
+            notifyListeners()
+        } finally {
+            currentCall?.let { activeCalls.remove(taskId, it) }
+            activeRunTokens.remove(taskId, runToken)
+        }
+    }
+
     private fun finalizeDownload(
         appCtx: Context,
         taskId: String,
@@ -490,16 +888,18 @@ object DownloadTaskStore {
         mimeType: String,
         totalWritten: Long
     ) {
-        val finalFile = File(synchronized(lock) { tasks.find { it.id == taskId }?.localPath } ?: return)
+        val taskSnap = synchronized(lock) { tasks.find { it.id == taskId }?.copy() } ?: return
+        val finalFile = File(taskSnap.localPath)
         if (finalFile.exists()) finalFile.delete()
         if (!partFile.renameTo(finalFile)) {
             partFile.copyTo(finalFile, overwrite = true)
             partFile.delete()
         }
 
-        // Also publish a copy into public Download/iFlyTerm/ via MediaStore on Android 10+ so it appears in system Files app.
+        // Export host-downloaded files into public Download/iFlyTerm/ via MediaStore on Android 10+.
+        // Keep app self-update APKs strictly inside app-private cacheDir/updates to prevent TOCTOU tampering.
         var publicUriStr = ""
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (taskSnap.sourceType != DownloadTask.SOURCE_APP_UPDATE && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             runCatching {
                 val values = ContentValues().apply {
                     put(MediaStore.Downloads.DISPLAY_NAME, finalFile.name)
@@ -548,6 +948,9 @@ object DownloadTaskStore {
         return File(base, "iFlyTerm").apply { mkdirs() }
     }
 
+    private fun updatesWorkDir(ctx: Context): File =
+        File(ctx.cacheDir, "updates").apply { mkdirs() }
+
     /** Strips directory traversal components and OS-illegal filename characters. */
     fun sanitizeFileName(raw: String): String {
         var name = raw.trim().substringAfterLast('/').substringAfterLast('\\')
@@ -588,6 +991,12 @@ object DownloadTaskStore {
         val slash = contentRange.lastIndexOf('/')
         if (slash < 0) return null
         return contentRange.substring(slash + 1).trim().toLongOrNull()
+    }
+
+    private fun parseRangeStart(contentRange: String?): Long? {
+        if (contentRange.isNullOrBlank()) return null
+        val match = Regex("""bytes\s+(\d+)-""", RegexOption.IGNORE_CASE).find(contentRange) ?: return null
+        return match.groupValues[1].toLongOrNull()
     }
 
     private fun parseFileName(disposition: String?, fallback: String): String {
@@ -731,7 +1140,13 @@ object DownloadTaskStore {
                         totalBytes = o.optLong("totalBytes", -1L),
                         status = o.optString("status", DownloadTask.STATUS_PAUSED),
                         errorMsg = o.optString("errorMsg", ""),
-                        createdAt = o.optLong("createdAt", System.currentTimeMillis())
+                        createdAt = o.optLong("createdAt", System.currentTimeMillis()),
+                        sourceType = o.optString("sourceType", DownloadTask.SOURCE_HOST_FILE),
+                        updateRawUrl = o.optString("updateRawUrl", ""),
+                        updateSha256Url = o.optString("updateSha256Url", ""),
+                        updateExpectedSha256 = o.optString("updateExpectedSha256", ""),
+                        updateReleasePageUrl = o.optString("updateReleasePageUrl", ""),
+                        updateVersionTag = o.optString("updateVersionTag", "")
                     )
                 )
             }
@@ -759,6 +1174,12 @@ object DownloadTaskStore {
                     put("status", t.status)
                     put("errorMsg", t.errorMsg)
                     put("createdAt", t.createdAt)
+                    put("sourceType", t.sourceType)
+                    put("updateRawUrl", t.updateRawUrl)
+                    put("updateSha256Url", t.updateSha256Url)
+                    put("updateExpectedSha256", t.updateExpectedSha256)
+                    put("updateReleasePageUrl", t.updateReleasePageUrl)
+                    put("updateVersionTag", t.updateVersionTag)
                 }
             )
         }

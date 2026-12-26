@@ -19,7 +19,6 @@ import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -167,13 +166,16 @@ class TerminalActivity : AppCompatActivity() {
                     result?.cancel()
                     return true
                 }
-                AlertDialog.Builder(this@TerminalActivity)
-                    .setTitle("确认操作")
-                    .setMessage(message.orEmpty())
-                    .setPositiveButton("确定") { _, _ -> result?.confirm() }
-                    .setNegativeButton("取消") { _, _ -> result?.cancel() }
-                    .setOnCancelListener { result?.cancel() }
-                    .show()
+                ThemeHelper.showConfirmSheet(
+                    context = this@TerminalActivity,
+                    title = "确认操作",
+                    message = message.orEmpty(),
+                    positiveText = "确定",
+                    negativeText = "取消",
+                    onPositive = { result?.confirm() },
+                    onNegative = { result?.cancel() },
+                    onCancel = { result?.cancel() }
+                )
                 return true
             }
         }

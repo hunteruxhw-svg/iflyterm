@@ -5,4 +5,5 @@
     <cache-path name="shared_logs" path="shared_logs/" />
     <cache-path name="shared_files" path="shared/" />
     <cache-path name="updates" path="updates/" />
+    <files-path name="files_downloads" path="iFlyTerm/" />
 </paths>

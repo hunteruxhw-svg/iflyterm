@@ -6,36 +6,28 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
-import android.widget.LinearLayout
-import android.widget.ProgressBar
-import android.widget.TextView
+import android.view.View
 import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
-import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
-import androidx.lifecycle.DefaultLifecycleObserver
-import androidx.lifecycle.LifecycleOwner
+import com.google.android.material.snackbar.Snackbar
 import io.qzz.ifly.agychat.BuildConfig
-import io.qzz.ifly.agychat.R
+import io.qzz.ifly.agychat.DownloadManagerActivity
+import io.qzz.ifly.agychat.ThemeHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
-import java.io.FileOutputStream
-import java.io.IOException
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
 
 data class ReleaseUpdateInfo(
     val versionTag: String,
@@ -64,7 +56,7 @@ data class ReleaseUpdateInfo(
 object AppUpdateManager {
     const val REPO_SLUG = "kegechen/iflyterm"
     const val DEFAULT_CF_PROXY = "https://gh.ifly.qzz.io/"
-    private const val ALLOWED_DOWNLOAD_PREFIX = "https://github.com/$REPO_SLUG/releases/download/"
+    internal const val ALLOWED_DOWNLOAD_PREFIX = "https://github.com/$REPO_SLUG/releases/download/"
     private val PUBLIC_GH_PROXIES = listOf(
         "https://gh-proxy.com/",
         "https://ghfast.top/"
@@ -80,21 +72,11 @@ object AppUpdateManager {
     private val apkVersionRe = Regex("""iFlyTerm-(v\d+\.\d+\.\d+)-arm64-release\.apk""", RegexOption.IGNORE_CASE)
 
     private val isChecking = AtomicBoolean(false)
-    private val isDownloading = AtomicBoolean(false)
 
     private val checkClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(12, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .followSslRedirects(true)
-            .build()
-    }
-
-    private val downloadClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(45, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
@@ -142,9 +124,9 @@ object AppUpdateManager {
         return true
     }
 
-    private data class ProxyTier(val prefix: String, val label: String, val trustedForMetadata: Boolean)
+    internal data class ProxyTier(val prefix: String, val label: String, val trustedForMetadata: Boolean)
 
-    private fun buildProxyTiers(context: Context): List<ProxyTier> {
+    internal fun buildProxyTiers(context: Context): List<ProxyTier> {
         val out = mutableListOf<ProxyTier>()
         val seen = mutableSetOf<String>()
         val primary = getPrimaryProxy(context)
@@ -163,11 +145,11 @@ object AppUpdateManager {
         return out
     }
 
-    private fun buildTierUrl(prefix: String, rawGithubUrl: String): String {
+    internal fun buildTierUrl(prefix: String, rawGithubUrl: String): String {
         return if (prefix.isEmpty()) rawGithubUrl else prefix + rawGithubUrl
     }
 
-    private fun isSafeApkName(name: String): Boolean =
+    internal fun isSafeApkName(name: String): Boolean =
         safeApkNameRe.matches(name) && !name.contains("..")
 
     fun isNewerVersion(remoteTag: String, currentVersion: String): Boolean {
@@ -197,10 +179,6 @@ object AppUpdateManager {
         scope: CoroutineScope,
         manual: Boolean
     ) {
-        if (isDownloading.get()) {
-            if (manual) Toast.makeText(activity, "更新正在下载中...", Toast.LENGTH_SHORT).show()
-            return
-        }
         val appCtx = activity.applicationContext
         val p = prefs(appCtx)
         val now = System.currentTimeMillis()
@@ -372,7 +350,7 @@ object AppUpdateManager {
     }
 
     /** Fetch authoritative SHA-256 ONLY from trusted tiers (primary proxy or direct GitHub). */
-    private fun fetchExpectedSha256(context: Context, info: ReleaseUpdateInfo): String {
+    internal fun fetchExpectedSha256(context: Context, info: ReleaseUpdateInfo): String {
         if (info.expectedSha256.length == 64) return info.expectedSha256
         if (!info.sha256RawUrl.startsWith(ALLOWED_DOWNLOAD_PREFIX)) return ""
         val ua = "iFlyTerm-Android/${BuildConfig.VERSION_NAME}"
@@ -401,7 +379,7 @@ object AppUpdateManager {
         return ""
     }
 
-    private fun sha256File(file: File): String {
+    internal fun sha256File(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
         FileInputStream(file).use { input ->
             val buf = ByteArray(32 * 1024)
@@ -424,29 +402,32 @@ object AppUpdateManager {
         } else {
             "未知大小"
         }
-        val notes = info.releaseNotes.ifBlank { "包含体验优化与稳定性修复。" }.take(900)
+        val notes = info.releaseNotes.ifBlank { "包含体验优化与稳定性修复。" }.take(1200)
         val primaryHost = getPrimaryProxy(activity).toHttpUrlOrNull()?.host.orEmpty().ifBlank { "CF 代理" }
         val msg = buildString {
-            append("发现新版本 ${info.versionTag}（当前 v${BuildConfig.VERSION_NAME}）\n")
             append("安装包：${info.apkName} ($sizeText)\n")
-            append("下载策略：优先 $primaryHost 加速，失败自动降级公共代理与 GitHub 直连，安装前强制校验 SHA-256。\n\n")
+            append("下载策略：优先 $primaryHost 加速，失败自动降级公共代理与 GitHub 直连，支持后台下载管理并在安装前强制校验 SHA-256。\n\n")
             append("更新内容：\n")
             append(notes)
         }
-        AlertDialog.Builder(activity)
-            .setTitle("发现新版本 ${info.versionTag}")
-            .setMessage(msg)
-            .setPositiveButton("立即下载更新") { _, _ ->
-                startDownloadAndInstall(activity, scope, info)
-            }
-            .setNeutralButton("忽略此版本") { _, _ ->
+        ThemeHelper.showConfirmSheet(
+            context = activity,
+            title = "发现新版本 ${info.versionTag}",
+            subtitle = "当前版本 v${BuildConfig.VERSION_NAME}",
+            message = msg,
+            positiveText = "后台下载更新",
+            neutralText = "忽略此版本",
+            negativeText = "稍后再说",
+            onPositive = {
+                enqueueUpdateToDownloadManager(activity, scope, info)
+            },
+            onNeutral = {
                 prefs(activity).edit().putString(KEY_SKIPPED_VERSION, info.versionTag).apply()
             }
-            .setNegativeButton("稍后再说", null)
-            .show()
+        )
     }
 
-    private fun startDownloadAndInstall(
+    private fun enqueueUpdateToDownloadManager(
         activity: Activity,
         scope: CoroutineScope,
         info: ReleaseUpdateInfo
@@ -455,219 +436,36 @@ object AppUpdateManager {
             Toast.makeText(activity, "更新包元信息校验失败，已中止下载", Toast.LENGTH_LONG).show()
             return
         }
-        if (!isDownloading.compareAndSet(false, true)) {
-            Toast.makeText(activity, "已有更新任务正在下载", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        val dp = activity.resources.displayMetrics.density
-        val box = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding((20 * dp).toInt(), (14 * dp).toInt(), (20 * dp).toInt(), (8 * dp).toInt())
-        }
-        val tvStatus = TextView(activity).apply {
-            text = "正在获取权威 SHA-256 校验值..."
-            textSize = 13f
-            setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
-        }
-        val pb = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
-            isIndeterminate = true
-            max = 100
-        }
-        box.addView(tvStatus)
-        box.addView(
-            pb,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = (12 * dp).toInt() }
-        )
-
-        val cancelled = AtomicBoolean(false)
-        val activeCall = AtomicReference<Call?>(null)
-        val progressDialog = AlertDialog.Builder(activity)
-            .setTitle("正在下载 ${info.versionTag}")
-            .setView(box)
-            .setCancelable(false)
-            .setNegativeButton("取消") { _, _ ->
-                cancelled.set(true)
-                activeCall.get()?.cancel()
-            }
-            .show()
-
-        val owner = activity as? LifecycleOwner
-        val lifecycleObserver = object : DefaultLifecycleObserver {
-            override fun onDestroy(owner: LifecycleOwner) {
-                cancelled.set(true)
-                activeCall.get()?.cancel()
-                if (progressDialog.isShowing) {
-                    runCatching { progressDialog.dismiss() }
-                }
-            }
-        }
-        owner?.lifecycle?.addObserver(lifecycleObserver)
-        progressDialog.setOnDismissListener {
-            owner?.lifecycle?.removeObserver(lifecycleObserver)
-        }
-
+        val appCtx = activity.applicationContext
         scope.launch {
-            try {
-                val apkFile = withContext(Dispatchers.IO) {
-                    val expectedSha = fetchExpectedSha256(activity.applicationContext, info)
-                    if (expectedSha.length != 64) {
-                        throw IOException("无法获取权威 SHA-256 校验值，已拒绝不安全安装")
-                    }
-
-                    val updatesDir = File(activity.cacheDir, "updates").apply { mkdirs() }
-                    val canonicalDir = updatesDir.canonicalPath
-                    val targetFile = File(updatesDir, info.apkName)
-                    val partFile = File(updatesDir, "${info.apkName}.part")
-                    if (!targetFile.canonicalPath.startsWith(canonicalDir + File.separator) ||
-                        !partFile.canonicalPath.startsWith(canonicalDir + File.separator)
-                    ) {
-                        throw IOException("非法安装包路径")
-                    }
-
-                    updatesDir.listFiles()?.forEach { old ->
-                        if (old.isFile && old.name != info.apkName && old.name != partFile.name) {
-                            runCatching { old.delete() }
-                        }
-                    }
-
-                    // Reuse verified cached APK if user just returned from unknown-sources permission settings.
-                    if (targetFile.isFile && targetFile.length() >= 100_000L) {
-                        val existingSha = runCatching { sha256File(targetFile) }.getOrDefault("")
-                        if (existingSha.equals(expectedSha, ignoreCase = true)) {
-                            DiagLogStore.log("Update", "Reusing verified cached APK ${info.apkName}")
-                            return@withContext targetFile
-                        }
-                        runCatching { targetFile.delete() }
-                    }
-
-                    val tiers = buildProxyTiers(activity.applicationContext)
-                    val ua = "iFlyTerm-Android/${BuildConfig.VERSION_NAME}"
-                    var lastErr: Throwable? = null
-
-                    try {
-                        for (tier in tiers) {
-                            if (cancelled.get()) throw IOException("已取消下载")
-                            withContext(Dispatchers.Main) {
-                                if (progressDialog.isShowing) {
-                                    pb.isIndeterminate = true
-                                    tvStatus.text = "尝试通过 ${tier.label} 下载..."
-                                }
+            val (task, alreadyVerifiedReady) = withContext(Dispatchers.IO) {
+                DownloadTaskStore.enqueueAppUpdate(appCtx, info)
+            }
+            if (activity.isFinishing || activity.isDestroyed) return@launch
+            if (alreadyVerifiedReady && task.localPath.isNotBlank()) {
+                launchApkInstaller(activity, File(task.localPath))
+                return@launch
+            }
+            val anchor: View? = activity.findViewById(android.R.id.content)
+            if (anchor != null) {
+                Snackbar.make(anchor, "已加入后台下载管理：${info.apkName}", Snackbar.LENGTH_LONG)
+                    .setAction("下载管理") {
+                        activity.startActivity(
+                            Intent(activity, DownloadManagerActivity::class.java).apply {
+                                putExtra(DownloadManagerActivity.EXTRA_HIGHLIGHT_TASK_ID, task.id)
                             }
-                            try {
-                                runCatching { partFile.delete() }
-                                val req = Request.Builder()
-                                    .url(buildTierUrl(tier.prefix, info.apkRawUrl))
-                                    .header("User-Agent", ua)
-                                    .build()
-                                val call = downloadClient.newCall(req)
-                                activeCall.set(call)
-                                call.execute().use { resp ->
-                                    if (!resp.isSuccessful) {
-                                        throw IOException("HTTP ${resp.code}")
-                                    }
-                                    val body = resp.body ?: throw IOException("响应体为空")
-                                    val total = body.contentLength().takeIf { it > 0 } ?: info.apkSizeBytes
-                                    val digest = MessageDigest.getInstance("SHA-256")
-                                    var downloaded = 0L
-                                    var lastUiMs = 0L
-                                    body.byteStream().use { input ->
-                                        FileOutputStream(partFile).use { output ->
-                                            val buf = ByteArray(32 * 1024)
-                                            while (true) {
-                                                if (cancelled.get()) throw IOException("已取消下载")
-                                                val n = input.read(buf)
-                                                if (n <= 0) break
-                                                output.write(buf, 0, n)
-                                                digest.update(buf, 0, n)
-                                                downloaded += n
-                                                val now = System.currentTimeMillis()
-                                                if (now - lastUiMs >= 180L) {
-                                                    lastUiMs = now
-                                                    val snapDl = downloaded
-                                                    withContext(Dispatchers.Main) {
-                                                        if (progressDialog.isShowing) {
-                                                            if (total > 0) {
-                                                                pb.isIndeterminate = false
-                                                                pb.progress = ((snapDl * 100L) / total).toInt().coerceIn(0, 100)
-                                                                tvStatus.text = "${tier.label} · ${formatMb(snapDl)} / ${formatMb(total)} (${pb.progress}%)"
-                                                            } else {
-                                                                tvStatus.text = "${tier.label} · 已下载 ${formatMb(snapDl)}"
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if (downloaded < 100_000L) {
-                                        throw IOException("安装包体积异常 (${downloaded}B)")
-                                    }
-                                    val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-                                    if (!actualSha.equals(expectedSha, ignoreCase = true)) {
-                                        runCatching { partFile.delete() }
-                                        throw IOException("SHA-256 校验失败，切换下一通道")
-                                    }
-                                    if (targetFile.exists()) targetFile.delete()
-                                    if (!partFile.renameTo(targetFile)) {
-                                        partFile.copyTo(targetFile, overwrite = true)
-                                        partFile.delete()
-                                    }
-                                    DiagLogStore.log("Update", "Downloaded ${info.apkName} via ${tier.label} (${downloaded}B, sha=${actualSha.take(12)})")
-                                    return@withContext targetFile
-                                }
-                            } catch (t: Throwable) {
-                                runCatching { partFile.delete() }
-                                lastErr = t
-                                DiagLogStore.log("Update", "Tier ${tier.label} failed: ${t.message}")
-                                if (cancelled.get()) throw t
-                            } finally {
-                                activeCall.set(null)
-                            }
-                        }
-                        throw lastErr ?: IOException("所有下载通道均失败")
-                    } finally {
-                        if (cancelled.get()) {
-                            runCatching { partFile.delete() }
-                        }
+                        )
                     }
-                }
-
-                if (progressDialog.isShowing) progressDialog.dismiss()
-                if (!activity.isFinishing && !activity.isDestroyed) {
-                    launchApkInstaller(activity, apkFile)
-                }
-            } catch (ce: CancellationException) {
-                cancelled.set(true)
-                activeCall.get()?.cancel()
-                if (progressDialog.isShowing) runCatching { progressDialog.dismiss() }
-                throw ce
-            } catch (t: Throwable) {
-                if (progressDialog.isShowing) progressDialog.dismiss()
-                if (!cancelled.get() && !activity.isFinishing && !activity.isDestroyed) {
-                    AlertDialog.Builder(activity)
-                        .setTitle("下载更新失败")
-                        .setMessage("错误：${t.message}\n\n也可以直接前往 GitHub Release 页面手动下载。")
-                        .setPositiveButton("浏览器打开 Release") { _, _ ->
-                            runCatching {
-                                activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.releasePageUrl)))
-                            }
-                        }
-                        .setNegativeButton("关闭", null)
-                        .show()
-                }
-            } finally {
-                isDownloading.set(false)
+                    .show()
+            } else {
+                Toast.makeText(activity, "已加入后台下载管理：${info.apkName}", Toast.LENGTH_LONG).show()
             }
         }
     }
 
-    private fun launchApkInstaller(activity: Activity, apkFile: File) {
+    internal fun launchApkInstaller(activity: Activity, apkFile: File) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !activity.packageManager.canRequestPackageInstalls()) {
-            Toast.makeText(activity, "请先允许「安装未知应用」权限，返回后再次点击更新将直接安装", Toast.LENGTH_LONG).show()
+            Toast.makeText(activity, "请先允许「安装未知应用」权限，返回后可在下载管理中一键安装", Toast.LENGTH_LONG).show()
             runCatching {
                 activity.startActivity(
                     Intent(
@@ -694,7 +492,4 @@ object AppUpdateManager {
             Toast.makeText(activity, "无法调起系统安装器：${it.message}", Toast.LENGTH_LONG).show()
         }
     }
-
-    private fun formatMb(bytes: Long): String =
-        String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
 }
