@@ -11,8 +11,8 @@ android {
         applicationId = "io.qzz.ifly.term"
         minSdk = 24
         targetSdk = 35
-        versionCode = 26
-        versionName = "0.3.2"
+        versionCode = 27
+        versionName = "0.3.3"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -93,4 +93,5 @@ dependencies {
     implementation("io.noties.markwon:core:4.6.2")
     implementation("io.noties.markwon:ext-strikethrough:4.6.2")
     implementation("io.noties.markwon:ext-tables:4.6.2")
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
 }

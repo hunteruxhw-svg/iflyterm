@@ -19,3 +19,8 @@
 # Markwon Markdown renderer
 -keep class io.noties.markwon.** { *; }
 -dontwarn io.noties.markwon.**
+
+# ZXing embedded QR scanner
+-keep class com.journeyapps.barcodescanner.** { *; }
+-keep class io.qzz.ifly.agychat.QrScanActivity { *; }
+-dontwarn com.google.zxing.**

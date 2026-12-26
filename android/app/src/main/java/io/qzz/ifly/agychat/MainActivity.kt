@@ -33,8 +33,11 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import io.qzz.ifly.agychat.data.AgyConversationSummary
 import io.qzz.ifly.agychat.data.AgyTabSummary
+import io.qzz.ifly.agychat.data.AppUpdateManager
 import io.qzz.ifly.agychat.data.ChatSessionStore
 import io.qzz.ifly.agychat.data.ConversationsPayload
 import io.qzz.ifly.agychat.data.DiagLogStore
@@ -66,6 +69,33 @@ class MainActivity : AppCompatActivity() {
     private var isFetchingConversations = false
     private var visibleHistoryLimit: Int = 8
     private var lastConsumedPairUri: String = ""
+
+    private val qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
+        val raw = result.contents?.trim().orEmpty()
+        if (raw.isEmpty()) return@registerForActivityResult
+        val parsed = AgyChatApp.instance.parsePairUri(raw)
+        if (parsed == null) {
+            Toast.makeText(
+                this,
+                "未识别到有效的 iFlyTerm 配对二维码（请在电脑运行 wt-mirror pair --relay）",
+                Toast.LENGTH_LONG
+            ).show()
+            return@registerForActivityResult
+        }
+        showConfirmPairDialog(parsed)
+    }
+
+    private fun launchQrScanner() {
+        val opts = ScanOptions().apply {
+            setCaptureActivity(QrScanActivity::class.java)
+            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            setPrompt("对准电脑终端显示的配对二维码")
+            setBeepEnabled(false)
+            setOrientationLocked(true)
+            setBarcodeImageEnabled(false)
+        }
+        qrScanLauncher.launch(opts)
+    }
 
     private val adapter = ConversationListAdapter(
         onClick = { row ->
@@ -168,7 +198,11 @@ class MainActivity : AppCompatActivity() {
         }
         binding.btnTsnetStatus.setOnClickListener { showConnectionDialog() }
         binding.btnAuthSettings.setOnClickListener { showConnectionDialog() }
+        binding.btnConnScanQr.setOnClickListener { launchQrScanner() }
         binding.btnConnSettings.setOnClickListener { showConnectionDialog() }
+        binding.tvAppVersion.setOnClickListener {
+            AppUpdateManager.checkAndPromptIfNeeded(this, scope, manual = true)
+        }
         binding.btnConnDiagLog.setOnClickListener {
             startActivity(Intent(this, DiagLogActivity::class.java))
         }
@@ -206,12 +240,14 @@ class MainActivity : AppCompatActivity() {
             }
         })
         handlePairIntent(intent)
+        AppUpdateManager.checkAndPromptIfNeeded(this, scope, manual = false)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         handlePairIntent(intent)
+        AppUpdateManager.checkAndPromptIfNeeded(this, scope, manual = false)
     }
 
     private fun handlePairIntent(intent: Intent?) {
@@ -417,8 +453,8 @@ class MainActivity : AppCompatActivity() {
             binding.cardAuthBanner.visibility = View.GONE
             updateConnectingCard(
                 show = !lastLoadedOk,
-                step1 = "○  1. 在电脑运行 wt-mirror pair --relay（或 pair）获取配对链接",
-                step2 = "○  2. 点击下方「连接设置」粘贴配对链接并确认指纹",
+                step1 = "○  1. 在电脑运行 wt-mirror pair --relay（或 pair）生成配对二维码",
+                step2 = "○  2. 点击下方「扫码配对」或在「连接设置」粘贴配对链接",
                 step3 = "○  3. 自动建立端到端加密隧道并同步电脑终端会话",
                 headline = "欢迎使用 iFlyTerm · 请先配对电脑",
                 detail = "支持「公网加密中转 (E2EE，免 Tailscale)」「内置 Tailscale SDK」「直连模式」三种连接方式。",
@@ -999,6 +1035,11 @@ class MainActivity : AppCompatActivity() {
         directGroup.addView(etDirectUrl)
 
         val etDefaultCmd = ThemeHelper.createStyledEditText(this, "例如 claude / codex / pi / agy", app.getLaunchCommand())
+        val etUpdateProxy = ThemeHelper.createStyledEditText(
+            this,
+            "默认 ${AppUpdateManager.DEFAULT_CF_PROXY}（失败自动降级公共代理与 GitHub）",
+            AppUpdateManager.getPrimaryProxy(this)
+        )
 
         // Modern 3-mode selector cards
         val modeOptions = listOf(
@@ -1024,10 +1065,18 @@ class MainActivity : AppCompatActivity() {
             directGroup.visibility = if (selectedMode == ConnectionMode.DIRECT) View.VISIBLE else View.GONE
         }
 
+        val btnScanQr = com.google.android.material.button.MaterialButton(this).apply {
+            text = "扫码配对"
+            textSize = 12.5f
+            setOnClickListener {
+                sheet.dismiss()
+                launchQrScanner()
+            }
+        }
         val btnPastePair = com.google.android.material.button.MaterialButton(
             this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
         ).apply {
-            text = "粘贴配对链接"
+            text = "粘贴链接"
             textSize = 12.5f
             setOnClickListener {
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
@@ -1067,6 +1116,24 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this@MainActivity, "已填充配对信息，点「保存并重连」生效", Toast.LENGTH_SHORT).show()
             }
         }
+        quickRow.addView(btnScanQr, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (8 * dp).toInt() })
+        quickRow.addView(btnPastePair, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        box.addView(quickRow)
+
+        val quickRow2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, (4 * dp).toInt(), 0, (4 * dp).toInt())
+        }
+        val btnCheckUpdate = com.google.android.material.button.MaterialButton(
+            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = "检查更新"
+            textSize = 12.5f
+            setOnClickListener {
+                sheet.dismiss()
+                AppUpdateManager.checkAndPromptIfNeeded(this@MainActivity, scope, manual = true)
+            }
+        }
         val btnDiagLog = com.google.android.material.button.MaterialButton(
             this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
         ).apply {
@@ -1077,9 +1144,9 @@ class MainActivity : AppCompatActivity() {
                 startActivity(Intent(this@MainActivity, DiagLogActivity::class.java))
             }
         }
-        quickRow.addView(btnPastePair, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f).apply { marginEnd = (8 * dp).toInt() })
-        quickRow.addView(btnDiagLog, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        box.addView(quickRow)
+        quickRow2.addView(btnCheckUpdate, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (8 * dp).toInt() })
+        quickRow2.addView(btnDiagLog, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        box.addView(quickRow2)
 
         // Theme selector
         box.addView(ThemeHelper.createFieldLabel(this, "外观主题"))
@@ -1135,6 +1202,8 @@ class MainActivity : AppCompatActivity() {
         box.addView(directGroup)
         box.addView(ThemeHelper.createFieldLabel(this, "默认启动 / 恢复命令"))
         box.addView(etDefaultCmd)
+        box.addView(ThemeHelper.createFieldLabel(this, "自升级 GitHub 加速代理（失败自动降级公共代理/直连）"))
+        box.addView(etUpdateProxy)
 
         val scroll = ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
@@ -1191,8 +1260,14 @@ class MainActivity : AppCompatActivity() {
                 val relayNode = etRelayNode.text.toString().trim()
                 val relayFp = etRelayPcFp.text.toString().trim()
                 val relayTokInput = etRelayToken.text.toString().trim()
+                val updateProxyInput = etUpdateProxy.text.toString().trim()
+                if (!AppUpdateManager.isValidCustomProxy(updateProxyInput)) {
+                    Toast.makeText(this@MainActivity, "自升级加速代理仅支持合法的 https:// 地址（留空使用默认代理）", Toast.LENGTH_LONG).show()
+                    return@setOnClickListener
+                }
                 val defaultCmd = etDefaultCmd.text.toString().trim()
                 app.saveLaunchDefaults(defaultCmd, app.getLaunchArgs(), app.getLaunchCwd())
+                AppUpdateManager.setPrimaryProxy(this@MainActivity, updateProxyInput)
                 sheet.dismiss()
                 lastLoadedOk = false
                 lastFetchError = ""
