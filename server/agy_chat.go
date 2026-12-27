@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net"
 	"net/http"
@@ -117,6 +118,8 @@ type cachedMeta struct {
 type cachedTranscript struct {
 	size           int64
 	modNano        int64
+	fullSize       int64
+	fullModNano    int64
 	hasRunningTool bool
 	items          []AgyChatItem
 	runState       string
@@ -283,6 +286,10 @@ func agyBrainDir() string {
 
 func agyTranscriptPath(convID string) string {
 	return filepath.Join(agyBrainDir(), convID, ".system_generated", "logs", "transcript.jsonl")
+}
+
+func agyFullTranscriptPath(convID string) string {
+	return filepath.Join(agyBrainDir(), convID, ".system_generated", "logs", "transcript_full.jsonl")
 }
 
 var validConvIDRe = regexp.MustCompile(`^[a-fA-F0-9-]{8,64}$`)
@@ -1433,16 +1440,201 @@ func extractConvIDFromCmdLine(cmdLine string) string {
 
 // Raw JSONL line format written by Antigravity CLI into transcript.jsonl.
 type rawAgyStep struct {
-	StepIndex int             `json:"step_index"`
-	Source    string          `json:"source"`
-	Type      string          `json:"type"`
-	Status    string          `json:"status"`
-	CreatedAt string          `json:"created_at"`
-	Model     string          `json:"model"`
-	Content   string          `json:"content"`
-	Thinking  string          `json:"thinking"`
-	ExitCode  *int            `json:"exit_code"`
-	ToolCalls []rawAgyToolReq `json:"tool_calls"`
+	StepIndex       int             `json:"step_index"`
+	Source          string          `json:"source"`
+	Type            string          `json:"type"`
+	Status          string          `json:"status"`
+	CreatedAt       string          `json:"created_at"`
+	Model           string          `json:"model"`
+	Content         string          `json:"content"`
+	Thinking        string          `json:"thinking"`
+	ExitCode        *int            `json:"exit_code"`
+	ToolCalls       []rawAgyToolReq `json:"tool_calls"`
+	TruncatedFields []string        `json:"truncated_fields,omitempty"`
+}
+
+var truncatedBytesMarkerRe = regexp.MustCompile(`<truncated \d+ bytes>`)
+
+func stepHasTruncatedContent(st rawAgyStep) bool {
+	hasContentTrunc := false
+	hasThinkingTrunc := false
+	for _, f := range st.TruncatedFields {
+		switch f {
+		case "content":
+			hasContentTrunc = true
+		case "thinking":
+			hasThinkingTrunc = true
+		}
+	}
+	if hasContentTrunc || truncatedBytesMarkerRe.MatchString(st.Content) {
+		return true
+	}
+	// Item thinking is capped at 1200 runes for display; only hydrate thinking-only truncations
+	// when the truncation marker actually falls inside the visible 1200-rune prefix.
+	if hasThinkingTrunc && truncatedBytesMarkerRe.MatchString(truncateRunes(st.Thinking, 1200)) {
+		return true
+	}
+	return false
+}
+
+// extractLeadingStepIndex parses `"step_index":<int>` from the first chunk of a JSONL line
+// without allocating or unmarshaling the whole line (so multi-MB tool output lines cost 0 heap).
+func extractLeadingStepIndex(chunk []byte) (int, bool) {
+	head := chunk
+	if len(head) > 192 {
+		head = head[:192]
+	}
+	const key = `"step_index"`
+	idx := bytes.Index(head, []byte(key))
+	if idx < 0 {
+		return 0, false
+	}
+	p := idx + len(key)
+	for p < len(head) && (head[p] == ' ' || head[p] == '\t' || head[p] == ':') {
+		p++
+	}
+	start := p
+	for p < len(head) && head[p] >= '0' && head[p] <= '9' {
+		p++
+	}
+	// If digits reached the artificial 192-byte boundary, don't return a partial integer.
+	if p == start || p >= len(head) {
+		return 0, false
+	}
+	n, err := strconv.Atoi(string(head[start:p]))
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+type truncatedStepRef struct {
+	itemIdx        int
+	stepIndex      int
+	lineNo         int
+	kind           string // "user" | "planner" | "subagent_sys"
+	isSubagentMode bool
+}
+
+// hydrateTruncatedStepsFromFull streams transcript_full.jsonl once and restores full untruncated
+// content/thinking ONLY for user-facing steps marked truncated in compact transcript.jsonl.
+// Unmatched lines (such as multi-MB GENERIC tool outputs) are skipped via ReadSlice with zero heap growth.
+func hydrateTruncatedStepsFromFull(fullPath string, items []AgyChatItem, refs []truncatedStepRef, lineToSeq map[int]int) {
+	if len(refs) == 0 {
+		return
+	}
+	f, err := os.Open(fullPath)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+
+	refsBySeq := make(map[int][]truncatedStepRef, len(refs))
+	maxLineBySeq := make(map[int]int, len(refs))
+	for _, r := range refs {
+		refsBySeq[r.stepIndex] = append(refsBySeq[r.stepIndex], r)
+		if r.lineNo > maxLineBySeq[r.stepIndex] {
+			maxLineBySeq[r.stepIndex] = r.lineNo
+		}
+	}
+
+	const maxFullStepBytes = 2 * 1024 * 1024 // 2 MiB per hydrated message safety cap
+	reader := bufio.NewReaderSize(f, 64*1024)
+	lineNo := 0
+
+	for len(refsBySeq) > 0 {
+		lineNo++
+		frag, err := reader.ReadSlice('\n')
+		if err != nil && !errors.Is(err, bufio.ErrBufferFull) && !errors.Is(err, io.EOF) {
+			break
+		}
+		if len(frag) == 0 && errors.Is(err, io.EOF) {
+			break
+		}
+
+		seq, hasSeq := extractLeadingStepIndex(frag)
+		_, wantBySeq := refsBySeq[seq]
+		_, wantByLine := lineToSeq[lineNo]
+		want := (hasSeq && wantBySeq) || (!hasSeq && wantByLine)
+
+		if !want {
+			// Drain remainder of unwanted line with zero allocation.
+			for errors.Is(err, bufio.ErrBufferFull) {
+				_, err = reader.ReadSlice('\n')
+			}
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			continue
+		}
+
+		// Accumulate full JSON line up to maxFullStepBytes.
+		var buf []byte
+		tooLarge := false
+		if len(frag) > maxFullStepBytes {
+			tooLarge = true
+		} else {
+			buf = append(buf, frag...)
+		}
+		for errors.Is(err, bufio.ErrBufferFull) {
+			frag, err = reader.ReadSlice('\n')
+			if !tooLarge {
+				if len(buf)+len(frag) > maxFullStepBytes {
+					tooLarge = true
+					buf = nil
+				} else {
+					buf = append(buf, frag...)
+				}
+			}
+		}
+		if !tooLarge {
+			trimmed := bytes.TrimSpace(buf)
+			if len(trimmed) > 0 {
+				var fullSt rawAgyStep
+				if json.Unmarshal(trimmed, &fullSt) == nil {
+					if matchedRefs, ok := refsBySeq[fullSt.StepIndex]; ok {
+						for _, ref := range matchedRefs {
+							if ref.itemIdx < 0 || ref.itemIdx >= len(items) {
+								continue
+							}
+							switch ref.kind {
+							case "user":
+								if txt, isSum := cleanUserInputContent(fullSt.Content); txt != "" {
+									items[ref.itemIdx].Content = txt
+									if isSum {
+										items[ref.itemIdx].Role = "system"
+									} else {
+										items[ref.itemIdx].Role = "user"
+									}
+								}
+							case "planner":
+								if c := strings.TrimSpace(fullSt.Content); c != "" {
+									items[ref.itemIdx].Content = c
+								}
+								if t := strings.TrimSpace(fullSt.Thinking); t != "" {
+									items[ref.itemIdx].Thinking = truncateRunes(t, 1200)
+								}
+							case "subagent_sys":
+								if ref.isSubagentMode {
+									if body := extractInterAgentMessage(fullSt.Content); body != "" {
+										items[ref.itemIdx].Content = body
+									}
+								}
+							}
+						}
+						if lineNo >= maxLineBySeq[fullSt.StepIndex] {
+							delete(refsBySeq, fullSt.StepIndex)
+						}
+					}
+				}
+			}
+		} else if hasSeq && lineNo >= maxLineBySeq[seq] {
+			delete(refsBySeq, seq)
+		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
+	}
 }
 
 type rawAgyToolReq struct {
@@ -1639,8 +1831,12 @@ func parseAgyTranscript(convID string, limit int) ([]AgyChatItem, string, int, e
 	pendingToolSlot := 0
 	firstStepSeen := false
 	isSubagentMode := false
+	lineNo := 0
+	var truncatedRefs []truncatedStepRef
+	truncatedLines := make(map[int]int)
 
 	for scanner.Scan() {
+		lineNo++
 		line := bytes.TrimSpace(scanner.Bytes())
 		if len(line) == 0 {
 			continue
@@ -1662,8 +1858,15 @@ func parseAgyTranscript(convID string, limit int) ([]AgyChatItem, string, int, e
 		switch {
 		case st.Type == "USER_INPUT" && st.Source == "USER_EXPLICIT":
 			text, isSummary := cleanUserInputContent(st.Content)
+			isTrunc := stepHasTruncatedContent(st)
 			if text == "" {
-				continue
+				if !isTrunc {
+					continue
+				}
+				text = strings.TrimSpace(st.Content)
+				if text == "" {
+					continue
+				}
 			}
 			role := "user"
 			if isSummary {
@@ -1677,6 +1880,15 @@ func parseAgyTranscript(convID string, limit int) ([]AgyChatItem, string, int, e
 				Status:    "done",
 				CreatedAt: st.CreatedAt,
 			})
+			if isTrunc {
+				truncatedRefs = append(truncatedRefs, truncatedStepRef{
+					itemIdx:   len(items) - 1,
+					stepIndex: st.StepIndex,
+					lineNo:    lineNo,
+					kind:      "user",
+				})
+				truncatedLines[lineNo] = st.StepIndex
+			}
 			pendingToolIdx = -1
 			pendingToolSlot = 0
 			if !isSummary {
@@ -1711,6 +1923,15 @@ func parseAgyTranscript(convID string, limit int) ([]AgyChatItem, string, int, e
 					Tools:     tools,
 					Questions: askQs,
 				})
+				if stepHasTruncatedContent(st) {
+					truncatedRefs = append(truncatedRefs, truncatedStepRef{
+						itemIdx:   len(items) - 1,
+						stepIndex: st.StepIndex,
+						lineNo:    lineNo,
+						kind:      "planner",
+					})
+					truncatedLines[lineNo] = st.StepIndex
+				}
 				pendingToolIdx = len(items) - 1
 				pendingToolSlot = 0
 				runState = "running"
@@ -1725,6 +1946,15 @@ func parseAgyTranscript(convID string, limit int) ([]AgyChatItem, string, int, e
 					CreatedAt: st.CreatedAt,
 					Model:     st.Model,
 				})
+				if stepHasTruncatedContent(st) {
+					truncatedRefs = append(truncatedRefs, truncatedStepRef{
+						itemIdx:   len(items) - 1,
+						stepIndex: st.StepIndex,
+						lineNo:    lineNo,
+						kind:      "planner",
+					})
+					truncatedLines[lineNo] = st.StepIndex
+				}
 				pendingToolIdx = -1
 				pendingToolSlot = 0
 				if status == "running" {
@@ -1748,6 +1978,16 @@ func parseAgyTranscript(convID string, limit int) ([]AgyChatItem, string, int, e
 						Status:    "done",
 						CreatedAt: st.CreatedAt,
 					})
+					if stepHasTruncatedContent(st) {
+						truncatedRefs = append(truncatedRefs, truncatedStepRef{
+							itemIdx:        len(items) - 1,
+							stepIndex:      st.StepIndex,
+							lineNo:         lineNo,
+							kind:           "subagent_sys",
+							isSubagentMode: true,
+						})
+						truncatedLines[lineNo] = st.StepIndex
+					}
 					pendingToolIdx = -1
 					pendingToolSlot = 0
 				}
@@ -1802,6 +2042,10 @@ func parseAgyTranscript(convID string, limit int) ([]AgyChatItem, string, int, e
 
 	if err := scanner.Err(); err != nil {
 		return items, runState, lastSeq, err
+	}
+
+	if len(truncatedRefs) > 0 {
+		hydrateTruncatedStepsFromFull(agyFullTranscriptPath(convID), items, truncatedRefs, truncatedLines)
 	}
 
 	// Allow longer silence (up to 10 min) when a tool call is still active (e.g. remote builds);
@@ -1878,9 +2122,19 @@ func (m *agyManager) getParsedTranscript(convID string) (cachedTranscript, error
 	}
 	size := fi.Size()
 	modNano := fi.ModTime().UnixNano()
+	var fullSize, fullModNano int64
+	if prov == providerAgy {
+		_, rawID := splitConvID(convID)
+		if ffi, ferr := os.Stat(agyFullTranscriptPath(rawID)); ferr == nil {
+			fullSize = ffi.Size()
+			fullModNano = ffi.ModTime().UnixNano()
+		}
+	}
 
 	m.mu.RLock()
-	if c, ok := m.transcriptCache[convID]; ok && c.size == size && c.modNano == modNano {
+	if c, ok := m.transcriptCache[convID]; ok &&
+		c.size == size && c.modNano == modNano &&
+		c.fullSize == fullSize && c.fullModNano == fullModNano {
 		c.runState = applyTranscriptIdleCutoff(c.runState, fi.ModTime(), c.hasRunningTool)
 		m.mu.RUnlock()
 		return c, nil
@@ -1898,6 +2152,8 @@ func (m *agyManager) getParsedTranscript(convID string) (cachedTranscript, error
 	entry := cachedTranscript{
 		size:           size,
 		modNano:        modNano,
+		fullSize:       fullSize,
+		fullModNano:    fullModNano,
 		hasRunningTool: runningTool,
 		items:          items,
 		runState:       runState,
@@ -3968,7 +4224,14 @@ func registerAgyChatRoutes(
 			}
 			customTitle := mgr.getCustomTitle(cid)
 			convSwitched := sentInitial && (cid != lastSentConvID || lastSentEmpty)
-			sig := fmt.Sprintf("%s:%d:%d:%s:%s:%d", cid, fi.Size(), fi.ModTime().UnixNano(), titleHint, customTitle, qRev)
+			var fullSigSize int64
+			if prov == providerAgy {
+				_, rawID := splitConvID(cid)
+				if ffi, ferr := os.Stat(agyFullTranscriptPath(rawID)); ferr == nil {
+					fullSigSize = ffi.Size()
+				}
+			}
+			sig := fmt.Sprintf("%s:%d:%d:%d:%s:%s:%d", cid, fi.Size(), fi.ModTime().UnixNano(), fullSigSize, titleHint, customTitle, qRev)
 			mayHaveTimedOut := lastSentRun == "running" && time.Since(fi.ModTime()) > runningThinkingIdleCutoff
 			if !force && !convSwitched && !mayHaveTimedOut && sig == lastSig && bpid == lastSentBound && (hookRun == "" || hookRun == lastSentRun) {
 				return true

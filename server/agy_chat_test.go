@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -789,4 +790,77 @@ func TestUnifiedRunStateThinkingAndCacheConsistency(t *testing.T) {
 	if meta.RunState != "idle" {
 		t.Fatalf("aged cached meta should match idle, got %q", meta.RunState)
 	}
+}
+
+func TestParseAgyTranscriptHydratesTruncatedFullContent(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", tmp)
+
+	convID := "22222222-3333-4444-5555-666666666666"
+	compactPath := agyTranscriptPath(convID)
+	fullPath := agyFullTranscriptPath(convID)
+	if err := os.MkdirAll(filepath.Dir(compactPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fullUserReq := "请帮我完整分析以下长需求\n第二行关键细节"
+	truncUserRaw := "<USER_REQUEST>\n请帮我<truncated 200 bytes>"
+	fullUserRaw := "<USER_REQUEST>\n" + fullUserReq + "\n</USER_REQUEST>"
+
+	fullTable := "| 层次 | 能做到什么 | 技术路线 |\n|---|---|---|\n| L1 | 实时只读同步 | 复用 Codex JSONL |\n| L2 | 终端接管续聊 | acode resume |\n| L3 | 直接操控 GUI | app-server |"
+	truncatedTable := "| 层次 | 能做到什么 | 技术路线 |\n|---|---|---|\n| L1 | 实<truncated 571 bytes> | app-server |"
+
+	compactLines := []string{
+		`{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","truncated_fields":["content"],"content":` + mustJSONQuote(t, truncUserRaw) + `}`,
+		`{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"huge tool output..."}`,
+		`{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","truncated_fields":["content"],"content":` + mustJSONQuote(t, truncatedTable) + `}`,
+		`{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","truncated_fields":["content"],"content":"oversized <truncated 9999999 bytes>"}`,
+	}
+	// Include a >1MB unrelated GENERIC line, an oversized >2MiB truncated step (safely skipped),
+	// and omit trailing newline on the final line to cover EOF-without-LF handling.
+	giantToolContent := strings.Repeat("X", 1200*1024)
+	oversizedReply := strings.Repeat("Y", 2200*1024)
+	fullLines := []string{
+		`{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":` + mustJSONQuote(t, fullUserRaw) + `}`,
+		`{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"` + giantToolContent + `"}`,
+		`{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":` + mustJSONQuote(t, fullTable) + `}`,
+		`{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"` + oversizedReply + `"}`,
+	}
+	if err := os.WriteFile(compactPath, []byte(strings.Join(compactLines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fullPath, []byte(strings.Join(fullLines, "\n")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	items, runState, lastSeq, err := parseAgyTranscript(convID, 0)
+	if err != nil {
+		t.Fatalf("parseAgyTranscript failed: %v", err)
+	}
+	if runState != "idle" || lastSeq != 4 || len(items) != 3 {
+		t.Fatalf("unexpected parse result: runState=%q lastSeq=%d items=%d", runState, lastSeq, len(items))
+	}
+	if items[0].Role != "user" || items[0].Content != fullUserReq {
+		t.Fatalf("truncated USER_INPUT not hydrated: role=%q content=%q", items[0].Role, items[0].Content)
+	}
+	got := items[1].Content
+	if strings.Contains(got, "<truncated") {
+		t.Fatalf("expected hydrated full table without <truncated>, got: %q", got)
+	}
+	if got != fullTable {
+		t.Fatalf("hydrated content mismatch:\ngot:  %q\nwant: %q", got, fullTable)
+	}
+	// Step 4 exceeds 2 MiB safety cap so it must degrade gracefully to compact text without panicking/OOM.
+	if !strings.Contains(items[2].Content, "oversized") {
+		t.Fatalf("expected oversized step to preserve compact fallback, got %q", items[2].Content)
+	}
+}
+
+func mustJSONQuote(t *testing.T, s string) string {
+	t.Helper()
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }
