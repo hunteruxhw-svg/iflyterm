@@ -26,9 +26,10 @@ data class OptimisticPrompt(
     val id: String = "opt-${System.currentTimeMillis()}-${(100..999).random()}",
     val text: String,
     val createdAt: Long = System.currentTimeMillis(),
-    var status: String = "sending", // sending | sent | failed
+    var status: String = "sending", // sending | sent | unconfirmed | failed
     var errorMsg: String = "",
-    var isSteer: Boolean = false
+    var isSteer: Boolean = false,
+    var sentAt: Long = 0L
 )
 
 /**
@@ -41,10 +42,16 @@ object ChatSessionStore {
     private const val WARM_WS_TTL_MS = 60_000L
     private const val MAX_QUEUE_ITEMS = 30
     private const val MAX_QUEUE_TEXT_CHARS = 65536
+    private const val OPTIMISTIC_RECONCILE_DELAY_MS = 12_000L
+    private const val OPTIMISTIC_RUNNING_GRACE_MS = 22_000L
+    private const val MAX_OPTIMISTIC_RECONCILE_RETRIES = 2
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val sendExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "agy-send-queue").apply { isDaemon = true }
+    }
+    private val reconcileExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "agy-opt-reconcile").apply { isDaemon = true }
     }
 
     private val cachedConversationsByHost = ConcurrentHashMap<String, ConversationsPayload>()
@@ -121,6 +128,11 @@ object ChatSessionStore {
         @Volatile
         var flushingDeletes: Boolean = false
         val optimisticPrompts = mutableListOf<OptimisticPrompt>()
+        var optimisticRunning: Boolean = false
+        var optimisticReconcileRunnable: Runnable? = null
+        var optimisticReconcileRetries: Int = 0
+        @Volatile
+        var reconcilingOptimistic: Boolean = false
         var dispatchingQueue: Boolean = false
 
         var savedFirstPos: Int = -1
@@ -405,6 +417,8 @@ object ChatSessionStore {
         session.boundPid = 0L
         session.pendingReplacement = null
         session.optimisticPrompts.clear()
+        session.optimisticRunning = false
+        cancelOptimisticReconcile(session)
         if (session.runState == "running") {
             session.runState = "idle"
         }
@@ -582,8 +596,12 @@ object ChatSessionStore {
         session.pendingDeleteQueueIds.add(id)
         persistPendingDeletes(session)
         persistQueue(session)
+        val wasIdle = session.runState != "running"
         val opt = OptimisticPrompt(text = item.text, status = "sending", isSteer = true)
         session.optimisticPrompts.add(opt)
+        if (wasIdle) {
+            session.optimisticRunning = true
+        }
         session.runState = "running"
         session.listener?.onSessionUpdated(session, isIncremental = true)
 
@@ -599,7 +617,12 @@ object ChatSessionStore {
                 mainHandler.post {
                     session.pendingDeleteQueueIds.remove(id)
                     persistPendingDeletes(session)
-                    opt.status = "sent"
+                    if (session.optimisticPrompts.any { it.id == opt.id }) {
+                        opt.status = "sent"
+                        opt.sentAt = System.currentTimeMillis()
+                        session.optimisticReconcileRetries = 0
+                        scheduleOptimisticReconcile(session)
+                    }
                     if (app.getActiveHostId() == expectedHostId && app.currentHostEpoch() == expectedEpoch) {
                         reconcileServerQueueLocked(session, serverList)
                     }
@@ -615,6 +638,12 @@ object ChatSessionStore {
                     // Always remove the temporary optimistic bubble; on non-404 failure restore item back
                     // into the queue so there is a single source of truth with zero double-send risk.
                     session.optimisticPrompts.remove(opt)
+                    if (session.optimisticRunning && session.runState == "running" &&
+                        session.optimisticPrompts.none { it.status == "sending" || it.status == "sent" }
+                    ) {
+                        session.runState = "idle"
+                        session.optimisticRunning = false
+                    }
                     if (!alreadyGone && session.queuedPrompts.none { it.id == item.id }) {
                         session.queuedPrompts.add(0, item)
                         persistQueue(session)
@@ -741,6 +770,9 @@ object ChatSessionStore {
         val wasIdle = prevRunState != "running"
         val opt = OptimisticPrompt(text = text, status = "sending", isSteer = steer)
         session.optimisticPrompts.add(opt)
+        if (wasIdle) {
+            session.optimisticRunning = true
+        }
         session.runState = "running"
         if (wasIdle && !text.trim().startsWith("/")) {
             val sKey = baseSessionKey(session.conversationId, session.boundPid)
@@ -764,18 +796,24 @@ object ChatSessionStore {
                     hostTag = tag
                 )
                 mainHandler.post {
+                    if (session.optimisticPrompts.none { it.id == opt.id }) return@post
                     opt.status = "sent"
+                    opt.sentAt = System.currentTimeMillis()
+                    session.optimisticReconcileRetries = 0
+                    scheduleOptimisticReconcile(session)
                     session.listener?.onSessionUpdated(session, isIncremental = true)
                 }
             } catch (t: Throwable) {
                 val msg = t.message ?: "发送失败"
                 mainHandler.post {
+                    if (session.optimisticPrompts.none { it.id == opt.id }) return@post
                     opt.status = "failed"
                     opt.errorMsg = msg
-                    if (wasIdle && session.runState == "running" &&
-                        session.optimisticPrompts.none { it.status == "sending" }
+                    if (session.optimisticRunning && session.runState == "running" &&
+                        session.optimisticPrompts.none { it.status == "sending" || it.status == "sent" }
                     ) {
-                        session.runState = prevRunState
+                        session.runState = "idle"
+                        session.optimisticRunning = false
                     }
                     session.listener?.onSessionUpdated(session, isIncremental = true)
                     onError?.invoke(msg)
@@ -795,7 +833,121 @@ object ChatSessionStore {
         val idx = session.optimisticPrompts.indexOfFirst { it.id == optId }
         if (idx >= 0) {
             session.optimisticPrompts.removeAt(idx)
+            if (session.optimisticPrompts.none { it.status == "sending" || it.status == "sent" }) {
+                cancelOptimisticReconcile(session)
+                if (session.optimisticRunning && session.runState == "running") {
+                    session.runState = "idle"
+                    session.optimisticRunning = false
+                }
+            }
             session.listener?.onSessionUpdated(session, isIncremental = true)
+        }
+    }
+
+    private fun normalizePromptForMatch(text: String): String {
+        return text.replace("\r\n", "\n").replace("\r", "\n").trim()
+    }
+
+    private fun cancelOptimisticReconcile(session: WarmSession) {
+        session.optimisticReconcileRunnable?.let { mainHandler.removeCallbacks(it) }
+        session.optimisticReconcileRunnable = null
+    }
+
+    private fun scheduleOptimisticReconcile(session: WarmSession) {
+        cancelOptimisticReconcile(session)
+        val sentOpts = session.optimisticPrompts.filter { it.status == "sent" }
+        if (sentOpts.isEmpty()) return
+        val confirmedRunning = session.runState == "running" && !session.optimisticRunning
+        val timeoutMs = if (confirmedRunning) OPTIMISTIC_RUNNING_GRACE_MS else OPTIMISTIC_RECONCILE_DELAY_MS
+        val now = System.currentTimeMillis()
+        val earliestTarget = sentOpts.minOf { opt ->
+            val base = if (opt.sentAt > 0L) opt.sentAt else opt.createdAt
+            base + timeoutMs
+        }
+        val delayMs = (earliestTarget - now).coerceAtLeast(500L)
+        val runnable = Runnable {
+            session.optimisticReconcileRunnable = null
+            reconcileOptimisticNow(session)
+        }
+        session.optimisticReconcileRunnable = runnable
+        mainHandler.postDelayed(runnable, delayMs)
+    }
+
+    private fun reconcileOptimisticNow(session: WarmSession) {
+        val app = AgyChatApp.instance
+        if (session.hostId != app.getActiveHostId()) return
+        if (session.optimisticPrompts.none { it.status == "sent" }) return
+        if (session.reconcilingOptimistic) return
+        val expectedHostId = session.hostId
+        val expectedEpoch = app.currentHostEpoch()
+        val expectedWsGen = session.wsGeneration
+        val expectedConvId = session.conversationId
+        val expectedPid = session.boundPid
+        if (expectedConvId.isBlank() && expectedPid <= 0L) return
+
+        session.reconcilingOptimistic = true
+        reconcileExecutor.execute {
+            var posted = false
+            try {
+                if (app.getActiveHostId() != expectedHostId || app.currentHostEpoch() != expectedEpoch) {
+                    return@execute
+                }
+                val fresh = app.api.fetchChat(
+                    conversationId = expectedConvId,
+                    wtPid = expectedPid,
+                    limit = 25,
+                    beforeSeq = 0,
+                    hostTag = HostTag(expectedHostId, expectedEpoch)
+                )
+                posted = true
+                mainHandler.post {
+                    session.reconcilingOptimistic = false
+                    if (app.getActiveHostId() != expectedHostId || app.currentHostEpoch() != expectedEpoch) return@post
+                    val stillTracked = synchronized(sessionsLock) { sessions[session.key] === session }
+                    if (!stillTracked) return@post
+                    if (session.wsGeneration != expectedWsGen ||
+                        session.conversationId != expectedConvId ||
+                        session.boundPid != expectedPid
+                    ) {
+                        return@post
+                    }
+                    if (session.optimisticPrompts.none { it.status == "sent" }) return@post
+                    session.optimisticReconcileRetries = 0
+                    applySnapshot(session, fresh, fromReconcile = true)
+                }
+            } catch (_: Throwable) {
+                posted = true
+                mainHandler.post {
+                    session.reconcilingOptimistic = false
+                    if (app.getActiveHostId() != expectedHostId || app.currentHostEpoch() != expectedEpoch) return@post
+                    val stillTracked = synchronized(sessionsLock) { sessions[session.key] === session }
+                    if (!stillTracked) return@post
+                    if (session.wsGeneration != expectedWsGen ||
+                        session.conversationId != expectedConvId ||
+                        session.boundPid != expectedPid
+                    ) {
+                        return@post
+                    }
+                    // If WS is still alive and an optimistic prompt remains unconfirmed, retry up to a fixed cap.
+                    if (session.wsConnected &&
+                        session.optimisticPrompts.any { it.status == "sent" } &&
+                        session.optimisticReconcileRetries < MAX_OPTIMISTIC_RECONCILE_RETRIES
+                    ) {
+                        session.optimisticReconcileRetries++
+                        cancelOptimisticReconcile(session)
+                        val retry = Runnable {
+                            session.optimisticReconcileRunnable = null
+                            reconcileOptimisticNow(session)
+                        }
+                        session.optimisticReconcileRunnable = retry
+                        mainHandler.postDelayed(retry, 5_000L)
+                    }
+                }
+            } finally {
+                if (!posted) {
+                    mainHandler.post { session.reconcilingOptimistic = false }
+                }
+            }
         }
     }
 
@@ -837,6 +989,9 @@ object ChatSessionStore {
         }
 
         if (session.ws != null && session.wsConnected) {
+            if (session.optimisticPrompts.any { it.status == "sent" }) {
+                scheduleOptimisticReconcile(session)
+            }
             return
         }
         ensureConnected(session, pageSize)
@@ -972,7 +1127,7 @@ object ChatSessionStore {
         }
     }
 
-    fun applySnapshot(session: WarmSession, snap: ChatSnapshot) {
+    fun applySnapshot(session: WarmSession, snap: ChatSnapshot, fromReconcile: Boolean = false) {
         val snapCleared = snap.type == "snapshot" &&
             snap.conversationId.isBlank() &&
             snap.items.isEmpty() &&
@@ -985,6 +1140,8 @@ object ChatSessionStore {
             val nextTitle = snap.title.ifBlank { if (snap.conversationId.isBlank()) "新对话" else "" }
             session.boundPid = 0L
             session.optimisticPrompts.clear()
+            session.optimisticRunning = false
+            cancelOptimisticReconcile(session)
             session.runState = "idle"
             closeWsInternal(session)
             if (listener != null) {
@@ -1047,8 +1204,10 @@ object ChatSessionStore {
         val wasInitialized = session.initialized
         val wasResyncing = session.needsStateResync
         val prevRunState = session.runState
+        val wasOptimisticOnlyRunning = session.optimisticRunning
         val prevPendingQuestion = session.pendingQuestion
         session.runState = snap.runState
+        session.optimisticRunning = false
         session.pendingQuestion = snap.pendingQuestion
         session.runningSubagentsCount = snap.runningSubagentsCount
         if (snap.type == "snapshot") {
@@ -1066,7 +1225,7 @@ object ChatSessionStore {
                 prevRunState != "error" && snap.runState == "error" -> {
                     SoundEffectManager.onSessionEvent(app, session.hostId, sKey, SoundEffectManager.CAT_ERROR)
                 }
-                prevRunState == "running" && snap.runState == "idle" -> {
+                prevRunState == "running" && !wasOptimisticOnlyRunning && snap.runState == "idle" -> {
                     SoundEffectManager.onSessionEvent(app, session.hostId, sKey, SoundEffectManager.CAT_COMPLETE)
                 }
                 prevRunState != "running" && snap.runState == "running" -> {
@@ -1085,7 +1244,7 @@ object ChatSessionStore {
         session.runningTasksCount = snap.runningTasksCount
 
         val incremental: Boolean
-        if (!session.initialized || snap.type == "snapshot" || promotedFromBlank) {
+        if (!session.initialized || (snap.type == "snapshot" && !fromReconcile) || promotedFromBlank || snapCleared) {
             session.items.clear()
             session.items.addAll(snap.items)
             session.hasMore = snap.hasMore
@@ -1113,15 +1272,40 @@ object ChatSessionStore {
         if (session.optimisticPrompts.isNotEmpty()) {
             val recentUserTexts = session.items.takeLast(8)
                 .filter { it.role == "user" }
-                .map { it.content.trim() }
+                .map { normalizePromptForMatch(it.content) }
                 .toSet()
             val now = System.currentTimeMillis()
-            session.optimisticPrompts.removeAll { opt ->
-                opt.status != "failed" && (
-                    recentUserTexts.contains(opt.text.trim()) ||
-                        (opt.status == "sent" && now - opt.createdAt > 15_000L)
-                    )
+            val it = session.optimisticPrompts.iterator()
+            while (it.hasNext()) {
+                val opt = it.next()
+                if (opt.status == "failed") continue
+                val normOpt = normalizePromptForMatch(opt.text)
+                if (recentUserTexts.contains(normOpt)) {
+                    it.remove()
+                    continue
+                }
+                if (opt.status == "sent") {
+                    val sentBase = if (opt.sentAt > 0L) opt.sentAt else opt.createdAt
+                    val elapsed = now - sentBase
+                    if (snap.runState == "running") {
+                        if (elapsed >= OPTIMISTIC_RUNNING_GRACE_MS) {
+                            it.remove()
+                        }
+                    } else if (elapsed >= OPTIMISTIC_RECONCILE_DELAY_MS) {
+                        if (normOpt.startsWith("/")) {
+                            it.remove()
+                        } else {
+                            opt.status = "unconfirmed"
+                            opt.errorMsg = "终端未确认收到该消息，请检查终端状态或点击重发"
+                        }
+                    }
+                }
             }
+        }
+        if (session.optimisticPrompts.any { it.status == "sent" }) {
+            scheduleOptimisticReconcile(session)
+        } else {
+            cancelOptimisticReconcile(session)
         }
 
         if (snap.queuedPrompts != null) {
@@ -1157,6 +1341,8 @@ object ChatSessionStore {
         session.idleCloseRunnable = null
         session.reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
         session.reconnectRunnable = null
+        cancelOptimisticReconcile(session)
+        session.optimisticReconcileRetries = 0
         val old = session.ws
         session.ws = null
         session.wsConnected = false

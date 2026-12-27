@@ -488,26 +488,45 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun handleOptimisticTap(opt: OptimisticPrompt) {
-        if (opt.status == "failed") {
-            ThemeHelper.showConfirmSheet(
-                context = this,
-                title = "消息发送失败",
-                message = opt.errorMsg.ifBlank { "网络超时" },
-                positiveText = "立即重试",
-                neutralText = "放回编辑",
-                negativeText = "删除",
-                onPositive = {
-                    ChatSessionStore.retryOptimistic(warmSession, opt.id)
-                },
-                onNeutral = {
-                    ChatSessionStore.removeOptimistic(warmSession, opt.id)
-                    putTextIntoInput(opt.text)
-                },
-                onNegative = {
-                    ChatSessionStore.removeOptimistic(warmSession, opt.id)
-                }
+        val (title, message, positiveText, negativeText) = when (opt.status) {
+            "failed" -> arrayOf(
+                "消息发送失败",
+                opt.errorMsg.ifBlank { "网络超时" },
+                "立即重试",
+                "删除"
             )
+            "unconfirmed" -> arrayOf(
+                "终端未确认收到",
+                opt.errorMsg.ifBlank { "终端仍为空闲且未记录该消息，可能被终端吞掉。可立即重发或放回编辑。" },
+                "立即重发",
+                "删除"
+            )
+            "sent" -> arrayOf(
+                "等待终端响应",
+                "消息已发送到终端，但暂未收到对话更新。你可以立即重发、放回编辑或移除提示。",
+                "立即重发",
+                "移除提示"
+            )
+            else -> return
         }
+        ThemeHelper.showConfirmSheet(
+            context = this,
+            title = title,
+            message = message,
+            positiveText = positiveText,
+            neutralText = "放回编辑",
+            negativeText = negativeText,
+            onPositive = {
+                ChatSessionStore.retryOptimistic(warmSession, opt.id)
+            },
+            onNeutral = {
+                ChatSessionStore.removeOptimistic(warmSession, opt.id)
+                putTextIntoInput(opt.text)
+            },
+            onNegative = {
+                ChatSessionStore.removeOptimistic(warmSession, opt.id)
+            }
+        )
     }
 
     private fun putTextIntoInput(text: String) {
@@ -3147,7 +3166,7 @@ class ChatMessageAdapter(
         items.addAll(newItems)
         displayRows = buildDisplayRows(items)
         optimistic.clear()
-        optimistic.addAll(newOptimistic)
+        optimistic.addAll(newOptimistic.map { it.copy() })
         showHeader = hasMore
         loadingMore = false
         showTypingFooter = typing
@@ -3217,13 +3236,15 @@ class ChatMessageAdapter(
         }
 
         val optChanged = optimistic.size != newOptimistic.size ||
-            optimistic.zip(newOptimistic).any { (a, b) -> a.id != b.id || a.status != b.status }
+            optimistic.zip(newOptimistic).any { (a, b) ->
+                a.id != b.id || a.status != b.status || a.errorMsg != b.errorMsg
+            }
         val typingChanged = showTypingFooter != typing
         if (optChanged || typingChanged) {
             val tailStart = (if (showHeader) 1 else 0) + displayRows.size
             val oldTailCount = optimistic.size + (if (showTypingFooter) 1 else 0)
             optimistic.clear()
-            optimistic.addAll(newOptimistic)
+            optimistic.addAll(newOptimistic.map { it.copy() })
             showTypingFooter = typing
             val newTailCount = optimistic.size + (if (showTypingFooter) 1 else 0)
             val common = minOf(oldTailCount, newTailCount)
@@ -3458,7 +3479,11 @@ class ChatMessageAdapter(
         ) {
             val (imagePaths, cleanText) = ChatImageHelper.extractUserImageRefs(opt.text)
             bindImageStrip(imagePaths, scope, hostTag, onPreviewImage)
-            b.tvUserContent.alpha = if (opt.status == "failed") 0.65f else 0.85f
+            b.tvUserContent.alpha = when (opt.status) {
+                "failed" -> 0.65f
+                "unconfirmed" -> 0.72f
+                else -> 0.85f
+            }
             if (cleanText.isNotEmpty()) {
                 b.tvUserContent.visibility = View.VISIBLE
                 b.tvUserContent.text = cleanText
@@ -3475,6 +3500,10 @@ class ChatMessageAdapter(
                     b.tvUserStatus.text = if (opt.isSteer) "⚡ 已引导发送 · 等待响应" else "已发出 · 等待响应"
                     b.tvUserStatus.setTextColor(ContextCompat.getColor(b.root.context, R.color.accent_blue))
                 }
+                "unconfirmed" -> {
+                    b.tvUserStatus.text = "终端未确认收到 · 点此重发或编辑"
+                    b.tvUserStatus.setTextColor(ContextCompat.getColor(b.root.context, R.color.status_amber))
+                }
                 else -> {
                     b.tvUserStatus.text = "发送失败 · 点此重试或编辑"
                     b.tvUserStatus.setTextColor(ContextCompat.getColor(b.root.context, R.color.status_red))
@@ -3483,7 +3512,7 @@ class ChatMessageAdapter(
             b.tvUserContent.setOnLongClickListener(null)
             b.tvUserStatus.setOnClickListener { onOptimisticClick(opt) }
             b.tvUserContent.setOnClickListener {
-                if (opt.status == "failed") onOptimisticClick(opt)
+                if (opt.status == "failed" || opt.status == "unconfirmed") onOptimisticClick(opt)
             }
         }
     }
