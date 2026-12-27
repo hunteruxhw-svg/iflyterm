@@ -66,13 +66,13 @@ func snapshotProcesses() map[uint32]procEntry {
 	return out
 }
 
-func queryProcessCommandLineNative(pid uint32) string {
+func queryProcessCommandArgsNative(pid uint32) ([]string, bool) {
 	if pid == 0 {
-		return ""
+		return nil, true
 	}
 	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
 	if err != nil || len(raw) == 0 {
-		return ""
+		return nil, true
 	}
 	parts := bytes.Split(raw, []byte{0})
 	var args []string
@@ -81,7 +81,27 @@ func queryProcessCommandLineNative(pid uint32) string {
 			args = append(args, string(p))
 		}
 	}
+	return args, true
+}
+
+func queryProcessCommandLineNative(pid uint32) string {
+	args, _ := queryProcessCommandArgsNative(pid)
 	return strings.Join(args, " ")
+}
+
+func queryProcessNameNative(pid uint32) string {
+	if pid == 0 {
+		return ""
+	}
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return ""
+	}
+	comm, _, _, ok := parseLinuxProcStat(raw)
+	if !ok {
+		return ""
+	}
+	return strings.ToLower(comm)
 }
 
 func queryProcessCwd(pid uint32) string {

@@ -121,6 +121,50 @@ func queryProcessCommandLineNative(pid uint32) string {
 	return strings.TrimSpace(string(out))
 }
 
+func queryProcessCommandArgsNative(pid uint32) ([]string, bool) {
+	cl := queryProcessCommandLineNative(pid)
+	if cl == "" {
+		return nil, false
+	}
+	// macOS `ps -o args=` joins argv with spaces and drops quotes; never treat apostrophes in prompts
+	// as opening shell quotes, and keep the executable path intact when comm contains spaces.
+	if name := queryProcessNameNative(pid); name != "" {
+		lowerCL := strings.ToLower(cl)
+		needle := "/" + name
+		if idx := strings.Index(lowerCL, needle); idx >= 0 {
+			end := idx + len(needle)
+			if end == len(cl) || cl[end] == ' ' || cl[end] == '\t' {
+				rest := strings.Fields(strings.TrimSpace(cl[end:]))
+				out := make([]string, 0, 1+len(rest))
+				out = append(out, strings.TrimSpace(cl[:end]))
+				out = append(out, rest...)
+				return out, false
+			}
+		}
+	}
+	return strings.Fields(cl), false
+}
+
+func queryProcessNameNative(pid uint32) string {
+	if pid == 0 || pid > math.MaxInt32 {
+		return ""
+	}
+	if p, ok := snapshotProcesses()[pid]; ok && p.Name != "" {
+		return p.Name
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ps", "-ww", "-p", strconv.FormatUint(uint64(pid), 10), "-o", "comm=").Output()
+	if err != nil {
+		return ""
+	}
+	comm := strings.TrimSpace(string(out))
+	if comm == "" {
+		return ""
+	}
+	return strings.ToLower(filepath.Base(comm))
+}
+
 func queryProcessCwd(pid uint32) string {
 	if pid == 0 || pid > math.MaxInt32 {
 		return ""

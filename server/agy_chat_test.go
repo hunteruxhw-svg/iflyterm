@@ -411,14 +411,15 @@ func TestFreshNewTabDoesNotGraftOldConversation(t *testing.T) {
 		t.Fatalf("fresh new tab must NOT bind 2-hour-old historical chat, got (%q, %v)", cid, ok)
 	}
 
-	// Now simulate the user sending their first message: a brand-new transcript appears with ModTime > ClearedAt.
+	// Now simulate the user sending their first message: a brand-new transcript appears with ModTime > ClearedAt
+	// AND its step-0 created_at is after ClearedAt.
 	newConv := "66666666-6666-4666-8666-666666666666"
 	newDir := filepath.Join(tmp, "brain", newConv, ".system_generated", "logs")
 	if err := os.MkdirAll(newDir, 0755); err != nil {
 		t.Fatal(err)
 	}
 	newPath := filepath.Join(newDir, "transcript.jsonl")
-	newLine := `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-27T07:05:00Z","content":"<USER_REQUEST>\nbrand new chat\n</USER_REQUEST>"}` + "\n"
+	newLine := `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"` + time.Now().UTC().Format(time.RFC3339) + `","content":"<USER_REQUEST>\nbrand new chat\n</USER_REQUEST>"}` + "\n"
 	if err := os.WriteFile(newPath, []byte(newLine), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -430,6 +431,257 @@ func TestFreshNewTabDoesNotGraftOldConversation(t *testing.T) {
 	cid, ok := mgr.tryBindFreshAfterClear(49052, b)
 	if !ok || cid != newConv {
 		t.Fatalf("fresh new tab should bind newly created transcript %q, got (%q, %v)", newConv, cid, ok)
+	}
+}
+
+func TestFreshNewTabRejectsOldConversationWithFreshModTime(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", tmp)
+	t.Setenv("CLAUDE_PROJECTS_DIR", filepath.Join(tmp, "claude"))
+	t.Setenv("CODEX_SESSIONS_DIR", filepath.Join(tmp, "codex"))
+	t.Setenv("PI_SESSIONS_DIR", filepath.Join(tmp, "pi"))
+	t.Setenv("LOCALAPPDATA", tmp)
+	t.Setenv("XDG_STATE_HOME", tmp)
+	t.Cleanup(invalidateDiscoverCache)
+
+	// Simulate an hours-old historical conversation that just got appended by a background task
+	// so its ModTime is NOW (> ClearedAt), while its initial step-0 created_at is 4 hours ago.
+	oldActiveConv := "99999999-9999-4999-8999-999999999991"
+	oldDir := filepath.Join(tmp, "brain", oldActiveConv, ".system_generated", "logs")
+	if err := os.MkdirAll(oldDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	oldPath := filepath.Join(oldDir, "transcript.jsonl")
+	createdFourHoursAgo := time.Now().Add(-4 * time.Hour).UTC().Format(time.RFC3339)
+	nowRFC := time.Now().UTC().Format(time.RFC3339)
+	body := `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"` + createdFourHoursAgo + `","content":"<USER_REQUEST>\nold session\n</USER_REQUEST>"}` + "\n" +
+		`{"step_index":718,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"` + nowRFC + `","content":"bg task woke up"}` + "\n"
+	if err := os.WriteFile(oldPath, []byte(body), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := newAgyManager()
+	tabStart := time.Now()
+	mgr.markTabFresh(7760, tabStart, providerAgy)
+	mgr.mu.Lock()
+	b := mgr.bindingsByWT[7760]
+	b.ClearedAt = tabStart.Add(-2 * time.Second)
+	mgr.bindingsByWT[7760] = b
+	mgr.mu.Unlock()
+
+	if cid, ok := mgr.tryBindFreshAfterClear(7760, b); ok || cid != "" {
+		t.Fatalf("fresh new tab must NOT hijack hours-old conversation whose ModTime just refreshed, got (%q, %v)", cid, ok)
+	}
+}
+
+func TestNonInteractiveAgentCmdAndPrimarySelection(t *testing.T) {
+	nonInteractive := []struct {
+		prov string
+		cmd  string
+	}{
+		{providerAgy, `"C:\Users\dev\AppData\Local\agy\bin\agy.exe" usage --json`},
+		{providerAgy, `agy.exe -p "/usage" --output-format json`},
+		{providerAgy, `agy.exe --version`},
+		{providerAgy, `agy --help`},
+		{providerAgy, `agy login`},
+		{providerClaude, `claude -p "summarize"`},
+		{providerClaude, `claude -c -p "summarize"`},
+		{providerClaude, `node /usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js --print "hi"`},
+		{providerCodex, `codex exec "review diff"`},
+		{providerPi, `pi --version`},
+		{providerPi, `pi -c -p "hi"`},
+	}
+	for _, tc := range nonInteractive {
+		if !isNonInteractiveAgentCmd(tc.prov, tc.cmd) {
+			t.Fatalf("expected non-interactive for (%s, %q)", tc.prov, tc.cmd)
+		}
+	}
+
+	interactive := []struct {
+		prov string
+		cmd  string
+	}{
+		{providerAgy, `"C:\Users\dev\AppData\Local\agy\bin\agy.exe" --dangerously-skip-permissions`},
+		{providerAgy, `agy.exe --conversation 12345678-1234-4123-8123-1234567890ab`},
+		{providerAgy, `agy.exe "help me fix build"`},
+		{providerClaude, `claude --resume 12345678-1234-4123-8123-123456789abc`},
+		{providerClaude, `claude --agent doctor`},
+		{providerCodex, `codex resume 12345678-1234-4123-8123-123456789abc`},
+		{providerCodex, `codex -p cloud`},
+		{providerPi, `node /home/dev/.pi/agent/pi.js --session 12345678`},
+	}
+	for _, tc := range interactive {
+		if isNonInteractiveAgentCmd(tc.prov, tc.cmd) {
+			t.Fatalf("expected interactive for (%s, %q)", tc.prov, tc.cmd)
+		}
+	}
+
+	// Lossy argv platforms (macOS `ps -o args=`) must not misclassify multi-word prompts as helper subcommands.
+	if isNonInteractiveAgentCmdArgs(providerAgy, []string{"/Applications/My Tools/agy", "help", "me", "fix", "build"}, false) {
+		t.Fatalf("lossy argv multi-word prompt must stay interactive")
+	}
+	if isNonInteractiveAgentCmdArgs(providerClaude, []string{"claude", "fix", "--help"}, false) {
+		t.Fatalf("lossy argv trailing --help inside prompt must stay interactive")
+	}
+	if !isNonInteractiveAgentCmdArgs(providerCodex, []string{"codex", "exec", "review", "diff"}, false) {
+		t.Fatalf("lossy argv codex exec should still be detected as non-interactive")
+	}
+
+	// Statusline/title helper scripts under .gemini/antigravity-cli/ must never classify as agy agent.
+	if got := classifyAgentFromCmd("node.exe", `node --no-warnings C:/Users/dev/.gemini/antigravity-cli/statusline.mjs`); got != "" {
+		t.Fatalf("statusline.mjs should not classify as agent, got %q", got)
+	}
+	if got := classifyAgentFromCmd("node.exe", `node --no-warnings C:/Users/dev/.gemini/antigravity-cli/title.mjs`); got != "" {
+		t.Fatalf("title.mjs should not classify as agent, got %q", got)
+	}
+
+	// Primary selection: preferred bound PID wins, and otherwise older/shallower main process beats later sibling.
+	tOld := time.Now().Add(-3 * time.Hour)
+	tNew := time.Now().Add(-2 * time.Second)
+	cands := []agentProcCandidate{
+		{PID: 46300, Provider: providerAgy, Direct: true, Depth: 3, StartedAt: tNew},
+		{PID: 19476, Provider: providerAgy, Direct: true, Depth: 3, StartedAt: tOld},
+	}
+	got, ok := selectPrimaryAgentCandidate(cands, 19476)
+	if !ok || got.PID != 19476 {
+		t.Fatalf("expected preferred PID 19476 to win, got %+v (ok=%v)", got, ok)
+	}
+	gotNoPref, ok := selectPrimaryAgentCandidate(cands, 0)
+	if !ok || gotNoPref.PID != 19476 {
+		t.Fatalf("expected earlier-started PID 19476 to win without pref, got %+v (ok=%v)", gotNoPref, ok)
+	}
+	// Reversed slice order must produce identical deterministic winner.
+	candsRev := []agentProcCandidate{cands[1], cands[0]}
+	gotRev, ok := selectPrimaryAgentCandidate(candsRev, 0)
+	if !ok || gotRev.PID != 19476 {
+		t.Fatalf("expected deterministic winner 19476 regardless of order, got %+v (ok=%v)", gotRev, ok)
+	}
+	// Strict weak ordering when one candidate has zero StartedAt (e.g. just-exited helper with smaller PID).
+	a := agentProcCandidate{PID: 100, Provider: providerAgy, Direct: true, Depth: 3, StartedAt: tNew}
+	bZero := agentProcCandidate{PID: 200, Provider: providerAgy, Direct: true, Depth: 3}
+	cOld := agentProcCandidate{PID: 300, Provider: providerAgy, Direct: true, Depth: 3, StartedAt: tOld}
+	for _, perm := range [][]agentProcCandidate{
+		{a, bZero, cOld},
+		{cOld, a, bZero},
+		{bZero, a, cOld},
+		{bZero, cOld, a},
+	} {
+		w, ok := selectPrimaryAgentCandidate(perm, 0)
+		if !ok || w.PID != 300 {
+			t.Fatalf("expected non-zero earliest candidate 300 across all permutations, got %+v", w)
+		}
+	}
+}
+
+func TestUpdateHookStateRevertsStolenAutoTabToCleared(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", tmp)
+	t.Setenv("LOCALAPPDATA", tmp)
+	t.Setenv("XDG_STATE_HOME", tmp)
+
+	convMain := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	mainDir := filepath.Join(tmp, "brain", convMain, ".system_generated", "logs")
+	if err := os.MkdirAll(mainDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	line := `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"` + time.Now().UTC().Format(time.RFC3339) + `","content":"<USER_REQUEST>\nhi\n</USER_REQUEST>"}` + "\n"
+	if err := os.WriteFile(filepath.Join(mainDir, "transcript.jsonl"), []byte(line), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := newAgyManager()
+	// Simulate tab 7760 having auto-bound convMain before tab 31412's real hook arrives.
+	mgr.setBinding(agyBinding{
+		WTPID:          7760,
+		AgentPID:       51376,
+		Provider:       providerAgy,
+		ConversationID: convMain,
+		Source:         "auto",
+		UpdatedAt:      time.Now(),
+	})
+
+	mgr.updateHookState(31412, 0, convMain, "PreToolUse")
+
+	mgr.mu.RLock()
+	bReal := mgr.bindingsByWT[31412]
+	bOther, hasOther := mgr.bindingsByWT[7760]
+	mgr.mu.RUnlock()
+
+	if bReal.ConversationID != convMain || bReal.Source != "hook" {
+		t.Fatalf("expected tab 31412 to own convMain via hook, got %+v", bReal)
+	}
+	if !hasOther || !bOther.Cleared || bOther.ConversationID != "" || bOther.PrevConvID != convMain || bOther.AgentPID != 51376 {
+		t.Fatalf("expected auto-bound tab 7760 reverted cleanly to Cleared state, got has=%v binding=%+v", hasOther, bOther)
+	}
+
+	// setBinding and bindCmdlineIfAllowed must apply the same Cleared revert policy to conflicting auto tabs.
+	convOther := "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+	mgr.setBinding(agyBinding{WTPID: 8801, AgentPID: 60001, Provider: providerAgy, ConversationID: convOther, Source: "auto", UpdatedAt: time.Now()})
+	mgr.setBinding(agyBinding{WTPID: 8802, AgentPID: 60002, Provider: providerAgy, ConversationID: convOther, Source: "manual", UpdatedAt: time.Now()})
+	mgr.mu.RLock()
+	b8801, has8801 := mgr.bindingsByWT[8801]
+	mgr.mu.RUnlock()
+	if !has8801 || !b8801.Cleared || b8801.ConversationID != "" || b8801.PrevConvID != convOther {
+		t.Fatalf("setBinding should revert conflicting auto tab cleanly to Cleared, got has=%v binding=%+v", has8801, b8801)
+	}
+
+	// backfillClearedAgent must refresh UpdatedAt and record AgentStartedAt so delayed CLI launch (>5s) is never misflagged as PID reuse.
+	oldMark := time.Now().Add(-10 * time.Second)
+	mgr.markTabFresh(9901, oldMark, providerAgy)
+	mgr.mu.Lock()
+	b9901 := mgr.bindingsByWT[9901]
+	b9901.UpdatedAt = oldMark
+	b9901.ClearedAt = oldMark
+	mgr.bindingsByWT[9901] = b9901
+	mgr.mu.Unlock()
+	selfPID := uint32(os.Getpid())
+	mgr.backfillClearedAgent(9901, oldMark, selfPID, providerAgy)
+	mgr.mu.RLock()
+	after9901 := mgr.bindingsByWT[9901]
+	mgr.mu.RUnlock()
+	if after9901.AgentPID != selfPID || after9901.AgentStartedAt.IsZero() || !after9901.UpdatedAt.After(oldMark) {
+		t.Fatalf("backfillClearedAgent did not populate AgentStartedAt/UpdatedAt: %+v", after9901)
+	}
+}
+
+func TestParseFirstTranscriptTimestampMultiProvider(t *testing.T) {
+	tmp := t.TempDir()
+	// Claude format: leading metadata lines without timestamp, then user line with timestamp.
+	claudePath := filepath.Join(tmp, "claude.jsonl")
+	claudeBody := "{\"type\":\"last-prompt\",\"leafUuid\":\"x\"}\n" +
+		"{\"type\":\"mode\",\"mode\":\"normal\"}\n" +
+		"{\"type\":\"user\",\"timestamp\":\"2026-12-27T11:16:42.500Z\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n"
+	if err := os.WriteFile(claudePath, []byte(claudeBody), 0644); err != nil {
+		t.Fatal(err)
+	}
+	ts := parseFirstTranscriptTimestamp(claudePath)
+	want := time.Date(2026, 12, 27, 11, 16, 42, 500000000, time.UTC)
+	if !ts.Equal(want) {
+		t.Fatalf("claude first timestamp = %v, want %v", ts, want)
+	}
+
+	// Claude file-history-snapshot format with nested snapshot.timestamp.
+	snapPath := filepath.Join(tmp, "claude-snap.jsonl")
+	snapBody := "{\"type\":\"file-history-snapshot\",\"snapshot\":{\"timestamp\":\"2026-12-27T09:30:00Z\"}}\n"
+	if err := os.WriteFile(snapPath, []byte(snapBody), 0644); err != nil {
+		t.Fatal(err)
+	}
+	tsSnap := parseFirstTranscriptTimestamp(snapPath)
+	wantSnap := time.Date(2026, 12, 27, 9, 30, 0, 0, time.UTC)
+	if !tsSnap.Equal(wantSnap) {
+		t.Fatalf("claude snapshot timestamp = %v, want %v", tsSnap, wantSnap)
+	}
+
+	// Codex format: nested payload.timestamp or top-level timestamp.
+	codexPath := filepath.Join(tmp, "codex.jsonl")
+	codexBody := "{\"type\":\"session_meta\",\"payload\":{\"timestamp\":\"2026-12-22T13:57:49Z\"}}\n"
+	if err := os.WriteFile(codexPath, []byte(codexBody), 0644); err != nil {
+		t.Fatal(err)
+	}
+	tsCodex := parseFirstTranscriptTimestamp(codexPath)
+	wantCodex := time.Date(2026, 12, 22, 13, 57, 49, 0, time.UTC)
+	if !tsCodex.Equal(wantCodex) {
+		t.Fatalf("codex first timestamp = %v, want %v", tsCodex, wantCodex)
 	}
 }
 

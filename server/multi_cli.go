@@ -266,6 +266,9 @@ func invalidateDiscoverCache() {
 	discoverCacheItems = nil
 	discoverCacheAt = time.Time{}
 	discoverCacheMu.Unlock()
+	convCreatedCacheMu.Lock()
+	convCreatedCache = make(map[string]time.Time)
+	convCreatedCacheMu.Unlock()
 }
 
 func discoverAllSessions(maxTotal int) []discoveredSession {
@@ -357,11 +360,257 @@ func classifyAgentFromCmd(procName, cmdLine string) string {
 		strings.Contains(lowerCmd, "/bin/pi") {
 		return providerPi
 	}
-	if strings.Contains(lowerCmd, "/antigravity-cli/") ||
+	if strings.Contains(lowerCmd, "/antigravity-cli/bin/") ||
 		strings.Contains(lowerCmd, "/bin/agy") {
 		return providerAgy
 	}
 	return ""
+}
+
+// splitCmdLineTokens splits a Windows/POSIX command line into argument tokens while preserving
+// quoted paths and Windows backslashes (only escaping \" inside double quotes).
+func splitCmdLineTokens(cmdLine string) []string {
+	var out []string
+	var cur strings.Builder
+	var quote byte
+	inTok := false
+	for i := 0; i < len(cmdLine); i++ {
+		ch := cmdLine[i]
+		if quote != 0 {
+			if ch == '\\' && quote == '"' && i+1 < len(cmdLine) && cmdLine[i+1] == '"' {
+				cur.WriteByte('"')
+				i++
+				continue
+			}
+			if ch == quote {
+				quote = 0
+				continue
+			}
+			cur.WriteByte(ch)
+			continue
+		}
+		switch ch {
+		case '"', '\'':
+			quote = ch
+			inTok = true
+		case ' ', '\t', '\r', '\n':
+			if inTok {
+				out = append(out, cur.String())
+				cur.Reset()
+				inTok = false
+			}
+		default:
+			cur.WriteByte(ch)
+			inTok = true
+		}
+	}
+	if inTok {
+		out = append(out, cur.String())
+	}
+	return out
+}
+
+func providerFlagsWithValue(provider string) map[string]bool {
+	switch provider {
+	case providerAgy:
+		return map[string]bool{
+			"--conversation": true, "--resume": true, "-r": true,
+			"--model": true, "-m": true, "--cwd": true, "--dir": true,
+			"--config": true, "--profile": true, "--output-format": true,
+			"--log-file": true, "--agent": true, "--settings": true,
+			"--permission-mode": true, "--approval-mode": true,
+		}
+	case providerClaude:
+		return map[string]bool{
+			"--resume": true, "-r": true, "--model": true, "-m": true,
+			"--output-format": true, "--input-format": true, "--permission-mode": true,
+			"--settings": true, "--setting-sources": true, "--agent": true, "--agents": true,
+			"--append-system-prompt": true, "--system-prompt": true, "--add-dir": true,
+			"--mcp-config": true, "--session-id": true, "--fallback-model": true,
+			"--max-turns": true, "--allowedtools": true, "--disallowedtools": true,
+		}
+	case providerCodex:
+		return map[string]bool{
+			"--model": true, "-m": true, "--profile": true, "-p": true,
+			"--config": true, "-c": true, "--cd": true, "--sandbox": true, "-s": true,
+			"--ask-for-approval": true, "-a": true, "--add-dir": true,
+			"--image": true, "-i": true, "--output-last-message": true, "-o": true,
+		}
+	case providerPi:
+		return map[string]bool{
+			"--session": true, "--model": true, "--provider": true,
+			"--cwd": true, "--dir": true, "--config": true, "--mode": true,
+			"--tools": true, "--thinking": true, "--system-prompt": true,
+			"--append-system-prompt": true,
+		}
+	default:
+		return map[string]bool{
+			"--conversation": true, "--resume": true, "--session": true,
+			"--model": true, "--cwd": true, "--dir": true, "--config": true,
+		}
+	}
+}
+
+// isNonInteractiveAgentCmdArgs reports whether a detected agent process's argv represents a
+// short-lived non-interactive helper command (e.g. `agy usage --json`, `agy --version`,
+// `agy -p /usage`, `codex exec`) rather than a long-lived interactive CLI chat session.
+// When losslessArgv is false (e.g. macOS `ps -o args=`, which drops quotes), multi-word
+// positional text after a subcommand keyword is treated conservatively as an interactive prompt.
+func isNonInteractiveAgentCmdArgs(provider string, tokens []string, losslessArgv bool) bool {
+	if len(tokens) <= 1 {
+		return false
+	}
+	args := tokens[1:]
+	// If launched through a runtime wrapper (node/bun/deno/python), skip runtime flags and script path.
+	switch stripExeSuffix(tokens[0]) {
+	case "node", "bun", "deno", "python", "python3":
+		idx := 0
+		for idx < len(args) && strings.HasPrefix(args[idx], "-") {
+			flag := strings.ToLower(args[idx])
+			idx++
+			// Runtime flags that take a separate value argument.
+			if flag == "-r" || flag == "--require" || flag == "--import" || flag == "-e" || flag == "-m" || flag == "-c" {
+				if idx < len(args) && !strings.HasPrefix(args[idx], "-") {
+					idx++
+				}
+			}
+		}
+		if idx < len(args) {
+			idx++ // skip wrapper script path (e.g. cli.js / codex.js)
+		}
+		if idx >= len(args) {
+			return false
+		}
+		args = args[idx:]
+	}
+
+	flagsWithValue := providerFlagsWithValue(provider)
+	var positionals []string
+	for i := 0; i < len(args); i++ {
+		rawTok := strings.TrimSpace(args[i])
+		tok := strings.ToLower(rawTok)
+		if tok == "" {
+			continue
+		}
+		if tok == "--" {
+			break
+		}
+		// Only recognize --version/-v/--help/-h when losslessArgv or before any positional prompt text,
+		// so a lossy macOS prompt like `claude fix --help` is not misclassified as non-interactive.
+		if (losslessArgv || len(positionals) == 0) &&
+			(tok == "--version" || tok == "-v" || tok == "--help" || tok == "-h") {
+			return true
+		}
+		if (provider == providerAgy || provider == providerClaude || provider == providerPi) &&
+			(losslessArgv || len(positionals) == 0) &&
+			(tok == "-p" || tok == "--print" || strings.HasPrefix(tok, "--print=")) {
+			return true
+		}
+		if strings.HasPrefix(tok, "-") {
+			// Match exact case for short flags like `-C` (codex) while lowercasing long flags.
+			takesVal := flagsWithValue[tok] || (provider == providerCodex && rawTok == "-C")
+			if takesVal && i+1 < len(args) && !strings.HasPrefix(strings.TrimSpace(args[i+1]), "-") {
+				i++
+			}
+			continue
+		}
+		positionals = append(positionals, tok)
+	}
+
+	if len(positionals) == 0 {
+		return false
+	}
+	firstPositional := positionals[0]
+	// On lossy argv platforms (macOS `ps -o args=`), an interactive prompt like `agy "help me fix build"`
+	// loses quotes and splits into multiple positional words. Be conservative for words that commonly
+	// open natural-language prompts when extra free-text positionals follow (except `codex exec`).
+	if !losslessArgv && len(positionals) > 1 {
+		if provider == providerCodex && (firstPositional == "exec" || firstPositional == "e") {
+			return true
+		}
+		return false
+	}
+	if firstPositional == "help" || firstPositional == "version" {
+		return true
+	}
+	switch provider {
+	case providerAgy:
+		switch firstPositional {
+		case "usage", "quota", "login", "logout", "auth", "update", "upgrade", "mcp", "doctor", "config", "install", "uninstall", "status":
+			return true
+		}
+	case providerClaude:
+		switch firstPositional {
+		case "usage", "login", "logout", "auth", "update", "upgrade", "mcp", "doctor", "config", "install", "uninstall", "setup-token":
+			return true
+		}
+	case providerCodex:
+		switch firstPositional {
+		case "login", "logout", "auth", "exec", "e", "mcp", "mcp-server", "app-server", "completion", "features", "sandbox", "apply", "cloud":
+			return true
+		}
+	case providerPi:
+		switch firstPositional {
+		case "usage", "login", "logout", "auth", "update", "upgrade", "install", "uninstall", "config", "models":
+			return true
+		}
+	}
+	return false
+}
+
+// isNonInteractiveAgentCmd parses a quoted command line and delegates to isNonInteractiveAgentCmdArgs.
+func isNonInteractiveAgentCmd(provider, cmdLine string) bool {
+	tokens := splitCmdLineTokens(strings.TrimSpace(cmdLine))
+	return isNonInteractiveAgentCmdArgs(provider, tokens, true)
+}
+
+type agentProcCandidate struct {
+	PID       uint32
+	Provider  string
+	CmdLine   string
+	Direct    bool
+	Depth     int
+	StartedAt time.Time
+}
+
+func isBetterAgentCandidate(cand, best agentProcCandidate, preferredPID uint32) bool {
+	if preferredPID != 0 {
+		candPref := cand.PID == preferredPID
+		bestPref := best.PID == preferredPID
+		if candPref != bestPref {
+			return candPref
+		}
+	}
+	if cand.Direct != best.Direct {
+		return cand.Direct
+	}
+	if cand.Depth != best.Depth {
+		return cand.Depth < best.Depth
+	}
+	if cand.StartedAt.IsZero() != best.StartedAt.IsZero() {
+		return !cand.StartedAt.IsZero()
+	}
+	if !cand.StartedAt.IsZero() && !cand.StartedAt.Equal(best.StartedAt) {
+		return cand.StartedAt.Before(best.StartedAt)
+	}
+	return cand.PID < best.PID
+}
+
+func selectPrimaryAgentCandidate(cands []agentProcCandidate, preferredPID uint32) (detectedAgentProc, bool) {
+	if len(cands) == 0 {
+		return detectedAgentProc{}, false
+	}
+	best := cands[0]
+	for _, c := range cands[1:] {
+		if isBetterAgentCandidate(c, best, preferredPID) {
+			best = c
+		}
+	}
+	return detectedAgentProc{
+		PID:      best.PID,
+		Provider: best.Provider,
+		CmdLine:  best.CmdLine,
+	}, true
 }
 
 func isDirectAgentBinary(procName string) bool {
@@ -382,11 +631,16 @@ func isAgentCandidateProc(procName string) bool {
 }
 
 // mapAgentPIDsToWT detects agy / claude / codex / pi child processes under live tailterm/wt-mirror tabs.
-func (m *agyManager) mapAgentPIDsToWT(liveSessions []liveSession) map[uint32]detectedAgentProc {
+// preferredByWT optionally supplies the currently bound AgentPID per tab so a live main CLI process
+// is never displaced by a sibling helper process (e.g. `agy usage --json`).
+func (m *agyManager) mapAgentPIDsToWT(liveSessions []liveSession, preferredByWT map[uint32]uint32) map[uint32]detectedAgentProc {
 	if len(liveSessions) == 0 {
 		return make(map[uint32]detectedAgentProc)
 	}
 	procs := snapshotProcesses()
+	if len(procs) == 0 {
+		return make(map[uint32]detectedAgentProc)
+	}
 	wtSet := make(map[uint32]bool, len(liveSessions))
 	for _, s := range liveSessions {
 		wtSet[s.Info.PID] = true
@@ -403,6 +657,7 @@ func (m *agyManager) mapAgentPIDsToWT(liveSessions []liveSession) map[uint32]det
 
 	type cand struct {
 		wtPID uint32
+		depth int
 		proc  procEntry
 	}
 	var cands []cand
@@ -427,7 +682,7 @@ func (m *agyManager) mapAgentPIDsToWT(liveSessions []liveSession) map[uint32]det
 				}
 				visited[ch.PID] = true
 				if isAgentCandidateProc(ch.Name) {
-					cands = append(cands, cand{wtPID: wtPID, proc: ch})
+					cands = append(cands, cand{wtPID: wtPID, depth: cur.depth + 1, proc: ch})
 					needCmdPIDs = append(needCmdPIDs, ch.PID)
 				}
 				queue = append(queue, node{pid: ch.PID, depth: cur.depth + 1})
@@ -435,42 +690,69 @@ func (m *agyManager) mapAgentPIDsToWT(liveSessions []liveSession) map[uint32]det
 		}
 	}
 
-	cmdMap := m.getProcCmdLinesCached(needCmdPIDs)
-	res := make(map[uint32]detectedAgentProc)
-	bestDirect := make(map[uint32]bool)
+	cmdMap, argsMap := m.getProcCmdDetailsCached(needCmdPIDs)
+	byWT := make(map[uint32][]agentProcCandidate)
 	for _, c := range cands {
 		cl := cmdMap[c.proc.PID]
-		prov := classifyAgentFromCmd(c.proc.Name, cl)
-		if prov == "" {
+		argEntry := argsMap[c.proc.PID]
+		// Drop short-lived helper processes that already exited between snapshotProcesses()
+		// and cmdline inspection so they cannot slip past isNonInteractiveAgentCmdArgs().
+		if cl == "" && len(argEntry.args) == 0 && !isProcessAlive(c.proc.PID) {
 			continue
 		}
-		direct := isDirectAgentBinary(c.proc.Name)
-		// Prefer direct binary over generic wrapper (node/bun/python) if multiple match.
-		if prev, exists := res[c.wtPID]; !exists || prev.Provider == "" || (direct && !bestDirect[c.wtPID]) || stripExeSuffix(c.proc.Name) == "agy" {
-			res[c.wtPID] = detectedAgentProc{
-				PID:      c.proc.PID,
-				Provider: prov,
-				CmdLine:  cl,
+		prov := classifyAgentFromCmd(c.proc.Name, cl)
+		if prov == "" || isNonInteractiveAgentCmdArgs(prov, argEntry.args, argEntry.lossless) {
+			continue
+		}
+		byWT[c.wtPID] = append(byWT[c.wtPID], agentProcCandidate{
+			PID:      c.proc.PID,
+			Provider: prov,
+			CmdLine:  cl,
+			Direct:   isDirectAgentBinary(c.proc.Name),
+			Depth:    c.depth,
+		})
+	}
+
+	res := make(map[uint32]detectedAgentProc, len(byWT))
+	for wtPID, list := range byWT {
+		if len(list) > 1 {
+			for i := range list {
+				list[i].StartedAt = queryProcessStartTime(list[i].PID)
 			}
-			bestDirect[c.wtPID] = direct
+		}
+		var pref uint32
+		if preferredByWT != nil {
+			pref = preferredByWT[wtPID]
+		}
+		if chosen, ok := selectPrimaryAgentCandidate(list, pref); ok {
+			res[wtPID] = chosen
 		}
 	}
 	return res
 }
 
-func (m *agyManager) getProcCmdLinesCached(pids []uint32) map[uint32]string {
+type cachedProcArgs struct {
+	args     []string
+	lossless bool
+}
+
+func (m *agyManager) getProcCmdDetailsCached(pids []uint32) (map[uint32]string, map[uint32]cachedProcArgs) {
 	if len(pids) == 0 {
-		return nil
+		return nil, nil
 	}
 	result := make(map[uint32]string, len(pids))
+	resultArgs := make(map[uint32]cachedProcArgs, len(pids))
 	var missing []uint32
 
 	m.mu.RLock()
 	expired := time.Since(m.cmdCacheAt) >= 30*time.Second
 	if !expired {
 		for _, pid := range pids {
-			if cl, ok := m.cmdCache[pid]; ok {
+			cl, okCL := m.cmdCache[pid]
+			ag, okAg := m.cmdArgsCache[pid]
+			if okCL && okAg {
 				result[pid] = cl
+				resultArgs[pid] = ag
 			} else {
 				missing = append(missing, pid)
 			}
@@ -481,26 +763,44 @@ func (m *agyManager) getProcCmdLinesCached(pids []uint32) map[uint32]string {
 	m.mu.RUnlock()
 
 	if len(missing) == 0 {
-		return result
+		return result, resultArgs
 	}
 
 	queried := make(map[uint32]string, len(missing))
+	queriedArgs := make(map[uint32]cachedProcArgs, len(missing))
 	for _, pid := range missing {
-		// Always store entry (including empty string for exited/inaccessible PIDs) to avoid hot re-queries.
-		queried[pid] = queryProcessCommandLineNative(pid)
-		result[pid] = queried[pid]
+		// Always store entry (including empty for exited/inaccessible PIDs) to avoid hot re-queries.
+		args, lossless := queryProcessCommandArgsNative(pid)
+		cl := strings.Join(args, " ")
+		if cl == "" {
+			cl = queryProcessCommandLineNative(pid)
+		}
+		queried[pid] = cl
+		queriedArgs[pid] = cachedProcArgs{args: args, lossless: lossless}
+		result[pid] = cl
+		resultArgs[pid] = queriedArgs[pid]
 	}
 
 	m.mu.Lock()
 	if expired || len(m.cmdCache) > 256 {
 		m.cmdCache = make(map[uint32]string, len(queried))
+		m.cmdArgsCache = make(map[uint32]cachedProcArgs, len(queriedArgs))
 		m.cmdCacheAt = time.Now()
+	}
+	if m.cmdArgsCache == nil {
+		m.cmdArgsCache = make(map[uint32]cachedProcArgs, len(queriedArgs))
 	}
 	for pid, cl := range queried {
 		m.cmdCache[pid] = cl
+		m.cmdArgsCache[pid] = queriedArgs[pid]
 	}
 	m.mu.Unlock()
-	return result
+	return result, resultArgs
+}
+
+func (m *agyManager) getProcCmdLinesCached(pids []uint32) map[uint32]string {
+	clMap, _ := m.getProcCmdDetailsCached(pids)
+	return clMap
 }
 
 var sessionFlagRe = regexp.MustCompile(`(?:--conversation|--resume|--session|-r)(?:=|\s+)([^\s"']+)`)

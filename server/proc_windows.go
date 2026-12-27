@@ -58,6 +58,22 @@ func queryProcessCommandLineNative(pid uint32) string {
 	return ""
 }
 
+func queryProcessCommandArgsNative(pid uint32) ([]string, bool) {
+	cl := queryProcessCommandLineNative(pid)
+	if strings.TrimSpace(cl) == "" {
+		return nil, true
+	}
+	return splitCmdLineTokens(cl), true
+}
+
+func queryProcessNameNative(pid uint32) string {
+	args, _ := queryProcessCommandArgsNative(pid)
+	if len(args) > 0 {
+		return strings.ToLower(baseNameAnyOS(args[0]))
+	}
+	return ""
+}
+
 func snapshotProcesses() map[uint32]procEntry {
 	out := make(map[uint32]procEntry)
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
