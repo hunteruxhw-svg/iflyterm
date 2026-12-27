@@ -87,8 +87,7 @@ class MainActivity : AppCompatActivity() {
     private var searchQuery: String = ""
     private var isFetchingConversations = false
     private var fetchSeq = 0L
-    private var visibleHistoryLimit: Int = 8
-    private var showHiddenHistory: Boolean = false
+    private var extraHistoryShown: Int = 0
     private var lastConsumedPairUri: String = ""
 
     private val hostSwitchListener = object : HostSwitchListener {
@@ -102,8 +101,7 @@ class MainActivity : AppCompatActivity() {
             lastFetchRttMs = 0
             latestPayload = null
             currentAuthUrl = ""
-            visibleHistoryLimit = 8
-            showHiddenHistory = false
+            extraHistoryShown = 0
             adapter.closeOpenSwipe(animate = false)
             binding.swipeRefresh.isEnabled = true
             binding.swipeRefresh.isRefreshing = false
@@ -179,11 +177,11 @@ class MainActivity : AppCompatActivity() {
                     openHistoryConversation(row.conv)
                 }
                 is ListRow.LoadMoreHistory -> {
-                    visibleHistoryLimit += 12
-                    latestPayload?.let { renderPayload(it) }
-                }
-                is ListRow.ToggleHiddenHistory -> {
-                    showHiddenHistory = !showHiddenHistory
+                    if (row.remaining > 0) {
+                        extraHistoryShown += 12
+                    } else {
+                        extraHistoryShown = 0
+                    }
                     latestPayload?.let { renderPayload(it) }
                 }
                 else -> Unit
@@ -193,7 +191,11 @@ class MainActivity : AppCompatActivity() {
             when (row) {
                 is ListRow.TabRow -> confirmCloseTab(row.tab)
                 is ListRow.HistoryRow -> showHistoryActionSheet(row.conv, row.isHidden)
-                is ListRow.ToggleHiddenHistory -> confirmRestoreAllHiddenHistory(row.hiddenCount)
+                is ListRow.LoadMoreHistory -> {
+                    if (row.hiddenCount > 0) {
+                        confirmRestoreAllHiddenHistory(row.hiddenCount)
+                    }
+                }
                 else -> Unit
             }
         },
@@ -1368,7 +1370,7 @@ class MainActivity : AppCompatActivity() {
         ThemeHelper.showActionSheet(
             context = this,
             title = displayTitle,
-            subtitle = if (isHidden) "已隐藏的历史对话 · ${conv.messageCount} 条记录" else "历史对话 · ${conv.messageCount} 条记录",
+            subtitle = if (isHidden) "已完成的历史对话 · ${conv.messageCount} 条记录" else "历史对话 · ${conv.messageCount} 条记录",
             options = options
         )
     }
@@ -1380,7 +1382,7 @@ class MainActivity : AppCompatActivity() {
         ChatSessionStore.hideHistoryConversation(hostId, conv.conversationId)
         latestPayload?.let { renderPayload(it) }
         val displayTitle = conv.title.ifBlank { conv.conversationId.substringAfter(':').take(8) }.take(24)
-        Snackbar.make(binding.rootMain, "已隐藏「$displayTitle」到更多历史对话", Snackbar.LENGTH_LONG)
+        Snackbar.make(binding.rootMain, "已标记完成「$displayTitle」，已移入更多历史对话", Snackbar.LENGTH_LONG)
             .setBackgroundTint(ContextCompat.getColor(this, R.color.bg_card))
             .setTextColor(ContextCompat.getColor(this, R.color.text_primary))
             .setActionTextColor(ContextCompat.getColor(this, R.color.accent_blue))
@@ -1418,12 +1420,12 @@ class MainActivity : AppCompatActivity() {
         if (hostId.isBlank() || count <= 0) return
         ThemeHelper.showConfirmSheet(
             context = this,
-            title = "恢复全部已隐藏的历史对话？",
-            message = "将把当前主机的全部 $count 条已完成/已隐藏历史对话重新放回主列表。",
+            title = "恢复全部已完成的历史对话？",
+            message = "将把当前主机的全部 $count 条已完成历史对话重新放回主列表。",
             positiveText = "全部恢复",
             onPositive = {
                 ChatSessionStore.clearHiddenHistory(hostId)
-                showHiddenHistory = false
+                extraHistoryShown = 0
                 latestPayload?.let { renderPayload(it) }
                 Toast.makeText(this, "已恢复全部 $count 条历史对话", Toast.LENGTH_SHORT).show()
             }
@@ -1467,9 +1469,6 @@ class MainActivity : AppCompatActivity() {
         val hiddenIds = ChatSessionStore.getHiddenHistoryIds(hostId)
         val visibleHistory = history.filter { it.conversationId !in hiddenIds }
         val hiddenHistory = history.filter { it.conversationId in hiddenIds }
-        if (q.isEmpty() && hiddenHistory.isEmpty()) {
-            showHiddenHistory = false
-        }
 
         if (q.isNotEmpty()) {
             if (visibleHistory.isNotEmpty()) {
@@ -1480,36 +1479,45 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             if (hiddenHistory.isNotEmpty()) {
-                rows.add(ListRow.Header("hidden_search", "更多历史对话 · 已隐藏（匹配 ${hiddenHistory.size} 条）"))
+                rows.add(ListRow.Header("hidden_search", "已完成历史对话（匹配 ${hiddenHistory.size} 条）"))
                 hiddenHistory.forEach { c ->
                     val draft = ChatSessionStore.getDraftFor(c.conversationId, c.boundPid).trim()
                     rows.add(ListRow.HistoryRow(c, isHidden = true, draftPreview = draft))
                 }
             }
         } else if (visibleHistory.isNotEmpty() || hiddenHistory.isNotEmpty()) {
+            val initialLimit = 8
+            val primaryHistory = visibleHistory.take(initialLimit)
+            val morePool = buildList<Pair<AgyConversationSummary, Boolean>> {
+                visibleHistory.drop(initialLimit).forEach { add(it to false) }
+                hiddenHistory.forEach { add(it to true) }
+            }
+            extraHistoryShown = extraHistoryShown.coerceAtMost(morePool.size)
+            val remainingMore = (morePool.size - extraHistoryShown).coerceAtLeast(0)
+
             val headerTitle = when {
-                visibleHistory.isEmpty() -> "历史对话（已全部隐藏 · 共 ${hiddenHistory.size} 条）"
-                hiddenHistory.isNotEmpty() -> "历史对话（${visibleHistory.size} 条 · 已隐藏 ${hiddenHistory.size} 条）"
-                else -> "历史对话（共 ${visibleHistory.size} 条 · 右滑完成 · 长按隐藏）"
+                visibleHistory.isEmpty() && remainingMore == 0 -> "历史对话（均已完成 · 共 ${hiddenHistory.size} 条）"
+                visibleHistory.isEmpty() -> "历史对话（均已完成 · 可在下方展开）"
+                else -> "历史对话（共 ${visibleHistory.size} 条）"
             }
             rows.add(ListRow.Header("history", headerTitle))
-            visibleHistory.take(visibleHistoryLimit).forEach { c ->
+            primaryHistory.forEach { c ->
                 val draft = ChatSessionStore.getDraftFor(c.conversationId, c.boundPid).trim()
                 rows.add(ListRow.HistoryRow(c, isHidden = false, draftPreview = draft))
             }
-            val remaining = visibleHistory.size - visibleHistoryLimit
-            if (remaining > 0) {
-                rows.add(ListRow.LoadMoreHistory(remaining))
-            }
-            if (hiddenHistory.isNotEmpty()) {
-                rows.add(ListRow.ToggleHiddenHistory(hiddenHistory.size, showHiddenHistory))
-                if (showHiddenHistory) {
-                    hiddenHistory.forEach { c ->
-                        val draft = ChatSessionStore.getDraftFor(c.conversationId, c.boundPid).trim()
-                        rows.add(ListRow.HistoryRow(c, isHidden = true, draftPreview = draft))
-                    }
+            if (extraHistoryShown > 0 && morePool.isNotEmpty()) {
+                morePool.take(extraHistoryShown).forEach { (c, isHidden) ->
+                    val draft = ChatSessionStore.getDraftFor(c.conversationId, c.boundPid).trim()
+                    rows.add(ListRow.HistoryRow(c, isHidden = isHidden, draftPreview = draft))
                 }
             }
+            if (remainingMore > 0) {
+                rows.add(ListRow.LoadMoreHistory(remaining = remainingMore, hiddenCount = hiddenHistory.size))
+            } else if (extraHistoryShown > 0 && morePool.isNotEmpty()) {
+                rows.add(ListRow.LoadMoreHistory(remaining = 0, hiddenCount = hiddenHistory.size))
+            }
+        } else {
+            extraHistoryShown = 0
         }
 
         adapter.submit(rows)
@@ -2489,11 +2497,8 @@ sealed class ListRow {
     data class HistoryRow(val conv: AgyConversationSummary, val isHidden: Boolean, val draftPreview: String) : ListRow() {
         override val stableKey: String get() = "hist:${conv.conversationId}"
     }
-    data class LoadMoreHistory(val remaining: Int) : ListRow() {
+    data class LoadMoreHistory(val remaining: Int, val hiddenCount: Int = 0) : ListRow() {
         override val stableKey: String get() = "load_more_history"
-    }
-    data class ToggleHiddenHistory(val hiddenCount: Int, val expanded: Boolean) : ListRow() {
-        override val stableKey: String get() = "toggle_hidden_history"
     }
 }
 
@@ -2558,7 +2563,6 @@ class ConversationListAdapter(
     override fun getItemViewType(position: Int): Int = when (rows[position]) {
         is ListRow.Header -> 0
         is ListRow.LoadMoreHistory -> 2
-        is ListRow.ToggleHiddenHistory -> 3
         else -> 1
     }
 
@@ -2569,7 +2573,7 @@ class ConversationListAdapter(
                 val v = inf.inflate(R.layout.item_section_header, parent, false) as TextView
                 HeaderVH(v)
             }
-            2, 3 -> {
+            2 -> {
                 val ctx = parent.context
                 val dp = ctx.resources.displayMetrics.density
                 val box = LinearLayout(ctx).apply {
@@ -2578,13 +2582,13 @@ class ConversationListAdapter(
                         ViewGroup.LayoutParams.WRAP_CONTENT
                     )
                     gravity = Gravity.CENTER
-                    setPadding((16 * dp).toInt(), (8 * dp).toInt(), (16 * dp).toInt(), (10 * dp).toInt())
+                    setPadding((16 * dp).toInt(), (10 * dp).toInt(), (16 * dp).toInt(), (14 * dp).toInt())
                 }
                 val btn = TextView(ctx).apply {
-                    textSize = 12.5f
-                    setTextColor(ContextCompat.getColor(ctx, if (viewType == 2) R.color.accent_blue else R.color.text_secondary))
+                    textSize = 13f
+                    setTextColor(ContextCompat.getColor(ctx, R.color.accent_blue))
                     setBackgroundResource(R.drawable.bg_pill)
-                    setPadding((16 * dp).toInt(), (8 * dp).toInt(), (16 * dp).toInt(), (8 * dp).toInt())
+                    setPadding((18 * dp).toInt(), (9 * dp).toInt(), (18 * dp).toInt(), (9 * dp).toInt())
                     isClickable = true
                     isFocusable = true
                 }
@@ -2644,28 +2648,27 @@ class ConversationListAdapter(
             )
             is ListRow.LoadMoreHistory -> {
                 val vh = holder as LoadMoreVH
-                vh.btn.text = "加载更多历史对话（还有 ${row.remaining} 条） ▾"
-                vh.btn.setOnClickListener {
-                    closeOpenSwipe(animate = true)
-                    onClick(row)
-                }
-                vh.btn.setOnLongClickListener(null)
-            }
-            is ListRow.ToggleHiddenHistory -> {
-                val vh = holder as LoadMoreVH
-                vh.btn.text = if (row.expanded) {
-                    "收起更多历史对话（已隐藏 ${row.hiddenCount} 条） ▴"
+                val ctx = vh.btn.context
+                if (row.remaining > 0) {
+                    vh.btn.text = "更多历史对话（还有 ${row.remaining} 条） ▾"
+                    vh.btn.setTextColor(ContextCompat.getColor(ctx, R.color.accent_blue))
                 } else {
-                    "更多历史对话 · 已隐藏 ${row.hiddenCount} 条 ▾"
+                    vh.btn.text = "收起更多历史对话 ▴"
+                    vh.btn.setTextColor(ContextCompat.getColor(ctx, R.color.text_secondary))
                 }
                 vh.btn.setOnClickListener {
                     closeOpenSwipe(animate = true)
                     onClick(row)
                 }
-                vh.btn.setOnLongClickListener {
-                    closeOpenSwipe(animate = true)
-                    onLongClick(row)
-                    true
+                if (row.hiddenCount > 0) {
+                    vh.btn.setOnLongClickListener {
+                        closeOpenSwipe(animate = true)
+                        onLongClick(row)
+                        true
+                    }
+                } else {
+                    vh.btn.setOnLongClickListener(null)
+                    vh.btn.isLongClickable = false
                 }
             }
         }
