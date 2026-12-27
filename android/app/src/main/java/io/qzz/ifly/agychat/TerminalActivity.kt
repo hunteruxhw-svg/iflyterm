@@ -208,6 +208,7 @@ class TerminalActivity : AppCompatActivity() {
     private fun configureWebView() {
         val wv = binding.webViewTerminal
         wv.setBackgroundColor(Color.parseColor("#0C0C0C"))
+        wv.overScrollMode = View.OVER_SCROLL_NEVER
         wv.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -463,7 +464,8 @@ class TerminalActivity : AppCompatActivity() {
     private fun scheduleWebImeSettled() {
         if (!::binding.isInitialized || webViewDestroyed || isFinishing || isDestroyed) return
         binding.webViewTerminal.removeCallbacks(imeSettledRunnable)
-        binding.webViewTerminal.post(imeSettledRunnable)
+        // Wait one animation frame after rootTerminal padding change so WebView has its new layout height.
+        binding.webViewTerminal.postOnAnimation(imeSettledRunnable)
     }
 
     private fun notifyWebImePrepare() {
