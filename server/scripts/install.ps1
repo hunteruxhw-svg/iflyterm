@@ -18,6 +18,7 @@
 param(
     [string]$BinaryPath = '',
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'iFlyTerm'),
+    [ValidateRange(1, 65535)]
     [int]$Port = 7681,
     [string]$DefaultCwd = '',
     [switch]$UseHttps,
@@ -53,19 +54,32 @@ if ($SkipTailscale) {
 } elseif (-not $tsCmd) {
     Write-Ok "未安装 Tailscale（完全不影响使用！推荐使用零信任公网加密中转：iflyterm pair --relay）。"
 } else {
+    $rawSt = $null
+    $tsStatusRc = 1
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
     try {
         $rawSt = & tailscale status --json 2>$null
-        $st = $rawSt | ConvertFrom-Json
-        if ($st.BackendState -eq 'Running') {
-            $tsReady = $true
-            $tsDns = ($st.Self.DNSName -replace '\.$', '')
-            $tsIp = @($st.Self.TailscaleIPs | Where-Object { $_ -match '^\d+\.\d+\.\d+\.\d+$' })[0]
-            Write-Ok "检测到 Tailscale 运行正常：IP=$tsIp  MagicDNS=$tsDns（同时兼容公网加密中转模式）"
-        } else {
-            Write-Warn "检测到 Tailscale 但尚未登录（状态: $($st.BackendState)），将跳过 Tailscale 配置，直接使用公网加密中转/本地模式。"
+        $tsStatusRc = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEAP
+    }
+    if ($tsStatusRc -eq 0 -and $rawSt) {
+        try {
+            $st = ($rawSt -join "`n") | ConvertFrom-Json -ErrorAction Stop
+            if ($st.BackendState -eq 'Running') {
+                $tsReady = $true
+                $tsDns = ($st.Self.DNSName -replace '\.$', '')
+                $tsIp = @($st.Self.TailscaleIPs | Where-Object { $_ -match '^\d+\.\d+\.\d+\.\d+$' })[0]
+                Write-Ok "检测到 Tailscale 运行正常：IP=$tsIp  MagicDNS=$tsDns（同时兼容公网加密中转模式）"
+            } else {
+                Write-Warn "检测到 Tailscale 但尚未登录（状态: $($st.BackendState)），将跳过 Tailscale 配置，直接使用公网加密中转/本地模式。"
+            }
+        } catch {
+            Write-Warn "解析 tailscale status 失败，将跳过 Tailscale 配置，继续安装。"
         }
-    } catch {
-        Write-Warn "读取 tailscale status 失败，将跳过 Tailscale 配置，继续安装。"
+    } else {
+        Write-Warn "读取 tailscale status 失败（服务未就绪），将跳过 Tailscale 配置，继续安装。"
     }
 }
 
@@ -92,8 +106,15 @@ if (-not $BinaryPath -or -not (Test-Path $BinaryPath)) {
         Write-Host "  未找到预编译 iflyterm.exe，尝试从源码构建..."
         if (-not $DryRun) {
             $builtExe = Join-Path $repoRoot 'iflyterm.exe'
-            & go -C $repoRoot build -trimpath -ldflags '-s -w' -o $builtExe .
-            if ($LASTEXITCODE -ne 0) { throw "go build 失败" }
+            $prevEAP = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                & go -C $repoRoot build -trimpath -ldflags '-s -w' -o $builtExe .
+                $goBuildRc = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevEAP
+            }
+            if ($goBuildRc -ne 0) { throw "go build 失败 (exit=$goBuildRc)" }
             $BinaryPath = $builtExe
         } else {
             $BinaryPath = Join-Path $repoRoot 'iflyterm.exe'
@@ -104,24 +125,41 @@ if (-not $BinaryPath -or -not (Test-Path $BinaryPath)) {
 }
 
 $installedExe = Join-Path $InstallDir 'iflyterm.exe'
+$resolvedBinaryPath = [System.IO.Path]::GetFullPath($BinaryPath)
+$resolvedInstalledExe = [System.IO.Path]::GetFullPath($installedExe)
+$isSameBinary = ($resolvedBinaryPath -ieq $resolvedInstalledExe)
 if (-not $DryRun) {
+    # Pre-install smoke test: refuse to overwrite working binary with a broken executable.
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $smokeOut = & $resolvedBinaryPath --version 2>&1
+        $smokeRc = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEAP
+    }
+    if ($smokeRc -ne 0) {
+        throw "待安装的二进制启动自检失败 (exit=$smokeRc): $smokeOut"
+    }
+
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-    # Stop existing web daemon cleanly before replacing binary (including legacy names).
+    # Stop ONLY existing web daemon processes cleanly before replacing binary (NEVER kill active `run` tabs!).
+    $webCmdRe = '^(?i)(?:"[^"]*\\|[^"\s]*\\)?(?:iflyterm|tailterm|wt-mirror)(?:\.exe)?"?\s+web(?:\s|$)'
     $webProcs = Get-CimInstance Win32_Process -Filter "Name='iflyterm.exe' OR Name='tailterm.exe' OR Name='wt-mirror.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -match '\sweb(\s|$)' }
+        Where-Object { $_.CommandLine -match $webCmdRe }
     foreach ($p in $webProcs) {
         Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
     }
     Start-Sleep -Milliseconds 400
-    if ((Test-Path $installedExe) -and ($BinaryPath -ne $installedExe)) {
+    if ((Test-Path $installedExe) -and (-not $isSameBinary)) {
         try {
             Remove-Item $installedExe -Force -ErrorAction Stop
         } catch {
             Rename-Item $installedExe "$installedExe.old.$(Get-Date -Format 'yyyyMMddHHmmss')" -Force
         }
     }
-    if ($BinaryPath -ne $installedExe) {
-        Copy-Item $BinaryPath $installedExe -Force
+    if (-not $isSameBinary) {
+        Copy-Item $resolvedBinaryPath $installedExe -Force
     }
     # Add InstallDir to User PATH idempotently (and clean legacy TailTerm path when migrating).
     $legacyDir = Join-Path $env:LOCALAPPDATA 'TailTerm'
@@ -208,6 +246,7 @@ if ($SkipTerminalConfig) {
                         Copy-Item $wtSettings $bakPath -Force
                         $prof.commandline = $wrappedCmd
                         ($cfg | ConvertTo-Json -Depth 20) | Set-Content -Path $wtSettings -Encoding UTF8
+                        ($manifest | ConvertTo-Json -Depth 8) | Set-Content -Path $manifestPath -Encoding UTF8
                         Write-Ok "已将旧版包装迁移为 $installedExe（原配置已备份至 $bakPath）"
                     } else {
                         Write-Ok "[DryRun] 将迁移 $wtSettings -> $wrappedCmd"
@@ -228,6 +267,7 @@ if ($SkipTerminalConfig) {
                             $prof | Add-Member -NotePropertyName 'commandline' -NotePropertyValue $wrappedCmd
                         }
                         ($cfg | ConvertTo-Json -Depth 20) | Set-Content -Path $wtSettings -Encoding UTF8
+                        ($manifest | ConvertTo-Json -Depth 8) | Set-Content -Path $manifestPath -Encoding UTF8
                         Write-Ok "已备份至 $bakPath 并更新默认 Profile"
                     } else {
                         Write-Ok "[DryRun] 将更新 $wtSettings (guid=$($prof.guid)) -> $wrappedCmd"
@@ -256,8 +296,9 @@ if (-not $DryRun) {
             Write-Ok "已清理旧版计划任务 $oldTask"
         }
     }
+    $taskUserId = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
     $action = New-ScheduledTaskAction -Execute $installedExe -Argument $webArgs
-    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $taskUserId
     $settings = New-ScheduledTaskSettingsSet `
         -AllowStartIfOnBatteries `
         -DontStopIfGoingOnBatteries `
@@ -265,7 +306,7 @@ if (-not $DryRun) {
         -RestartCount 3 `
         -RestartInterval (New-TimeSpan -Minutes 1) `
         -MultipleInstances IgnoreNew
-    $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+    $principal = New-ScheduledTaskPrincipal -UserId $taskUserId -LogonType Interactive -RunLevel Limited
     Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
     Start-ScheduledTask -TaskName $taskName
     Start-Sleep -Seconds 2
@@ -354,14 +395,27 @@ $serveFlag = if ($UseHttps) { "--https=$Port" } else { "--http=$Port" }
 $pairSchemeFlag = if ($UseHttps) { "--https" } else { "--http" }
 if ($tsReady -and -not $SkipTailscale) {
     if (-not $DryRun) {
-        & tailscale serve --bg $serveFlag "http://127.0.0.1:$Port"
-        if ($LASTEXITCODE -eq 0) {
+        $prevEAP = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & tailscale serve --bg $serveFlag "http://127.0.0.1:$Port" 2>$null
+            $tsServeRc = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEAP
+        }
+        if ($tsServeRc -eq 0) {
             $protoLabel = if ($UseHttps) { "https://${tsDns}:${Port}" } else { "http://${tsIp}:${Port}" }
             Write-Ok "已配置可选 Tailscale Serve：$protoLabel -> http://127.0.0.1:$Port"
         } else {
             Write-Warn "tailscale serve 执行返回非零，可跳过或手动运行：tailscale serve --bg $serveFlag http://127.0.0.1:$Port"
         }
-        & $installedExe pair --port $Port $pairSchemeFlag
+        $prevEAP = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & $installedExe pair --port $Port $pairSchemeFlag
+        } finally {
+            $ErrorActionPreference = $prevEAP
+        }
     } else {
         Write-Ok "[DryRun] 将执行：tailscale serve --bg $serveFlag http://127.0.0.1:$Port"
     }

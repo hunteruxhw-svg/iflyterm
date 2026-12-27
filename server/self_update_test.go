@@ -529,7 +529,7 @@ func TestStagedVerificationInstallAndLock(t *testing.T) {
 }
 
 func TestAutoApplyCommandFilterEnvAndRestartArgs(t *testing.T) {
-	for _, skip := range []string{"", "upgrade", "update", "version", "-v", "--version", "help", "hook", "mcp", "mcp-diag"} {
+	for _, skip := range []string{"", "upgrade", "update", "rollback", "version", "-v", "--version", "help", "hook", "mcp", "mcp-diag"} {
 		if shouldAutoApplyOnCommand(skip) {
 			t.Fatalf("shouldAutoApplyOnCommand(%q) must be false", skip)
 		}

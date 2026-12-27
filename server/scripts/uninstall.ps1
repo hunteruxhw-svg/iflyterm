@@ -56,8 +56,9 @@ foreach ($tn in $taskNames) {
     }
 }
 if (-not $DryRun) {
+    $webCmdRe = '^(?i)(?:"[^"]*\\|[^"\s]*\\)?(?:iflyterm|tailterm|wt-mirror)(?:\.exe)?"?\s+web(?:\s|$)'
     $webProcs = Get-CimInstance Win32_Process -Filter "Name='iflyterm.exe' OR Name='tailterm.exe' OR Name='wt-mirror.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -match '\sweb(\s|$)' }
+        Where-Object { $_.CommandLine -match $webCmdRe }
     foreach ($p in $webProcs) {
         Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
     }
@@ -67,18 +68,36 @@ if (-not $DryRun) {
 Write-Step "2/5 撤回 Tailscale Serve 端口 :$Port"
 if (Get-Command tailscale -ErrorAction SilentlyContinue) {
     if (-not $DryRun) {
-        & tailscale serve --http=$Port off 2>$null | Out-Null
-        & tailscale serve --https=$Port off 2>$null | Out-Null
+        $prevEAP = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & tailscale serve --http=$Port off 2>$null | Out-Null
+            $rcHttp = $LASTEXITCODE
+            & tailscale serve --https=$Port off 2>$null | Out-Null
+            $rcHttps = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEAP
+        }
+        if ($rcHttp -eq 0 -or $rcHttps -eq 0) {
+            Write-Ok "已撤回 tailscale serve :$Port (http/https)"
+        } else {
+            Write-Ok "未检测到 :$Port 的 tailscale serve 映射，跳过"
+        }
+    } else {
+        Write-Ok "[DryRun] 将尝试撤回 tailscale serve :$Port (http/https)"
     }
-    Write-Ok "已撤回 tailscale serve :$Port (http/https)"
 } else {
     Write-Ok "未检测到 Tailscale，跳过"
 }
 
 # 3. Restore Windows Terminal settings.json
 Write-Step "3/5 还原 Windows Terminal 配置"
-$wtSettings = if ($manifest -and $manifest.wt_settings -and (Test-Path $manifest.wt_settings)) {
-    [string]$manifest.wt_settings
+$localAppRoot = [System.IO.Path]::GetFullPath($env:LOCALAPPDATA).TrimEnd('\') + '\'
+$manifestWtPath = if ($manifest -and $manifest.wt_settings) {
+    try { [System.IO.Path]::GetFullPath([string]$manifest.wt_settings) } catch { '' }
+} else { '' }
+$wtSettings = if ($manifestWtPath -and $manifestWtPath.StartsWith($localAppRoot, [System.StringComparison]::OrdinalIgnoreCase) -and (Test-Path $manifestWtPath)) {
+    $manifestWtPath
 } else {
     @(
         (Join-Path $env:LOCALAPPDATA 'Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json'),
@@ -125,7 +144,15 @@ if ($wtSettings) {
 
 # 4. Remove injected Antigravity hook entries
 Write-Step "4/5 清理 Antigravity Hook 条目"
-$hooksJson = if ($manifest -and $manifest.hooks_json) { [string]$manifest.hooks_json } else { Join-Path $env:USERPROFILE '.gemini\antigravity-cli\hooks.json' }
+$geminiRoot = [System.IO.Path]::GetFullPath((Join-Path $env:USERPROFILE '.gemini')).TrimEnd('\') + '\'
+$manifestHooksPath = if ($manifest -and $manifest.hooks_json) {
+    try { [System.IO.Path]::GetFullPath([string]$manifest.hooks_json) } catch { '' }
+} else { '' }
+$hooksJson = if ($manifestHooksPath -and $manifestHooksPath.StartsWith($geminiRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+    $manifestHooksPath
+} else {
+    Join-Path $env:USERPROFILE '.gemini\antigravity-cli\hooks.json'
+}
 if (Test-Path $hooksJson) {
     try {
         $hooksObj = (Get-Content $hooksJson -Raw -Encoding UTF8) | ConvertFrom-Json
@@ -165,11 +192,25 @@ if (-not $DryRun) {
     [Environment]::SetEnvironmentVariable('WT_MIRROR_DEFAULT_CWD', $null, 'User')
 
     if (Test-Path $InstallDir) {
-        try {
-            Remove-Item $InstallDir -Recurse -Force -ErrorAction Stop
-            Write-Ok "已删除安装目录 $InstallDir"
-        } catch {
-            Write-Warn "部分文件正被活跃终端占用，请关闭所有旧终端标签后手动删除 $InstallDir"
+        $resolvedInstallDir = [System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
+        $rawUnsafe = @(
+            [System.IO.Path]::GetPathRoot($resolvedInstallDir),
+            $env:USERPROFILE,
+            $env:LOCALAPPDATA,
+            $env:APPDATA,
+            $env:SystemRoot,
+            $env:ProgramFiles
+        ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+        $unsafeDirs = @($rawUnsafe | ForEach-Object { [System.IO.Path]::GetFullPath($_).TrimEnd('\') })
+        if ($unsafeDirs | Where-Object { $_ -ieq $resolvedInstallDir }) {
+            Write-Warn "安全拦截：拒绝递归删除系统或用户根目录 $resolvedInstallDir"
+        } else {
+            try {
+                Remove-Item $resolvedInstallDir -Recurse -Force -ErrorAction Stop
+                Write-Ok "已删除安装目录 $resolvedInstallDir"
+            } catch {
+                Write-Warn "部分文件正被活跃终端占用，请关闭所有旧终端标签后手动删除 $resolvedInstallDir"
+            }
         }
     }
     if ($PurgeState) {

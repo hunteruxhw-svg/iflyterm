@@ -318,15 +318,18 @@ func enterRawConsole() (restore func(), isConsole bool) {
 	procSetConsoleCP.Call(65001)
 	procSetConsoleOutCP.Call(65001)
 
+	var restoreOnce sync.Once
 	return func() {
-		_ = windows.SetConsoleMode(inH, origIn)
-		_ = windows.SetConsoleMode(outH, origOut)
-		if origInCP != 0 {
-			procSetConsoleCP.Call(origInCP)
-		}
-		if origOutCP != 0 {
-			procSetConsoleOutCP.Call(origOutCP)
-		}
+		restoreOnce.Do(func() {
+			_ = windows.SetConsoleMode(inH, origIn)
+			_ = windows.SetConsoleMode(outH, origOut)
+			if origInCP != 0 {
+				procSetConsoleCP.Call(origInCP)
+			}
+			if origOutCP != 0 {
+				procSetConsoleOutCP.Call(origOutCP)
+			}
+		})
 	}, true
 }
 

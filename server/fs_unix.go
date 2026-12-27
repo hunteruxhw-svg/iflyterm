@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -27,10 +28,14 @@ func stateRootDir() string {
 	}
 	home, _ := os.UserHomeDir()
 	if strings.TrimSpace(home) == "" {
-		home = os.TempDir()
+		if u, err := user.Current(); err == nil && strings.TrimSpace(u.HomeDir) != "" {
+			home = u.HomeDir
+		}
 	}
 	var base string
-	if runtime.GOOS == "darwin" {
+	if strings.TrimSpace(home) == "" {
+		base = filepath.Join(os.TempDir(), fmt.Sprintf("iflyterm-%d", os.Geteuid()))
+	} else if runtime.GOOS == "darwin" {
 		base = filepath.Join(home, "Library", "Application Support", "iFlyTerm")
 	} else {
 		if xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdg != "" && filepath.IsAbs(xdg) {

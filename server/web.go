@@ -210,7 +210,24 @@ func resolveSpawnCwd(cwd string) string {
 	return "."
 }
 
-func runWebServer(args []string) int {
+func runWebServer(args []string) (exitCode int) {
+	defer func() {
+		if r := recover(); r != nil {
+			rolledTo, _ := recordRuntimeCrashAndMaybeRollback("web", fmt.Sprintf("panic: %v", r))
+			fmt.Fprintf(os.Stderr, "[iFlyTerm] web 服务发生未捕获异常 (%v)", r)
+			if rolledTo != "" {
+				fmt.Fprintf(os.Stderr, "，已主动冻结当前版本并自动回退至 %s", rolledTo)
+			}
+			fmt.Fprintln(os.Stderr, "。")
+			exitCode = 1
+		}
+	}()
+	defer func() {
+		if exitCode == 0 {
+			unregisterCurrentBootPID()
+		}
+	}()
+
 	port := 7681
 	explicitBind := ""
 	noAuth := false
@@ -743,6 +760,12 @@ func runWebServer(args []string) int {
 	}
 	if len(listeners) == 0 {
 		fmt.Fprintln(os.Stderr, "没有任何地址监听成功，退出。")
+		// Only record as a wrapper crash if no other healthy web daemon is already holding the port.
+		if existing, running := readRunningWebDaemonInfo(); !running || existing.PID == uint32(os.Getpid()) {
+			_, _ = recordRuntimeCrashAndMaybeRollback("web", "all listeners failed to bind")
+		} else {
+			unregisterCurrentBootPID()
+		}
 		return 1
 	}
 
@@ -759,7 +782,7 @@ func runWebServer(args []string) int {
 	}
 	webJSONPath := filepath.Join(stateRootDir(), "web.json")
 	if b, err := json.MarshalIndent(webInfo, "", "  "); err == nil {
-		_ = os.WriteFile(webJSONPath, b, 0600)
+		_ = atomicWriteFile(webJSONPath, b)
 	}
 	defer func() {
 		if raw, err := os.ReadFile(webJSONPath); err == nil {
@@ -773,6 +796,15 @@ func runWebServer(args []string) int {
 	}()
 
 	fmt.Printf("iFlyTerm %s Web 终端服务已启动（仅限本机与 Tailscale 网段访问）：\n", currentVersion())
+	// Confirm upgrade trial healthy once web server stays alive past trialConfirmDelay.
+	go func() {
+		select {
+		case <-rootCtx.Done():
+			return
+		case <-time.After(trialConfirmDelay):
+			confirmCurrentVersionHealthy()
+		}
+	}()
 	for _, a := range addrs {
 		if noAuth {
 			fmt.Printf("  http://%s/\n", a)
@@ -849,6 +881,7 @@ func runWebServer(args []string) int {
 	case err := <-errCh:
 		if err != nil && err != http.ErrServerClosed {
 			fmt.Fprintf(os.Stderr, "Web 服务异常退出: %v\n", err)
+			_, _ = recordRuntimeCrashAndMaybeRollback("web", "http serve: "+err.Error())
 			return 1
 		}
 		return 0

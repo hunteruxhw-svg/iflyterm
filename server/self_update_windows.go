@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -35,7 +36,37 @@ func tryAcquireOSFileLock(lockPath string) (func(), bool) {
 	}, true
 }
 
+func configureSmokeTestCmd(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: windows.CREATE_NO_WINDOW,
+	}
+}
+
+func verifySecureUpdatesDir(dir string) error {
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("更新目录异常（非普通目录）: %s", dir)
+	}
+	return nil
+}
+
 func reexecUpdatedBinary(targetExe string, args []string) (int, bool) {
+	return reexecBinaryWithGuard(targetExe, args, updateReexecGuardEnv)
+}
+
+func reexecBinaryWithGuard(targetExe string, args []string, guardEnvKey string) (int, bool) {
+	code, _, ok := reexecSupervisedChild(targetExe, args, guardEnvKey, nil)
+	return code, ok
+}
+
+// reexecSupervisedChild spawns targetExe with stdio attached, notifies onStart(childPID)
+// immediately after Start() succeeds so trial tracking covers even pre-main crashes,
+// and waits for completion while ignoring Ctrl+C in the wrapper parent.
+func reexecSupervisedChild(targetExe string, args []string, guardEnvKey string, onStart func(pid uint32)) (exitCode int, childPID uint32, started bool) {
 	var subArgs []string
 	if len(args) > 1 {
 		subArgs = args[1:]
@@ -44,23 +75,55 @@ func reexecUpdatedBinary(targetExe string, args []string) (int, bool) {
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	cmd.Env = envWithSetVar(os.Environ(), updateReexecGuardEnv, "1")
+	cmd.Env = envWithSetVar(os.Environ(), guardEnvKey, "1")
 
-	// Ignore Ctrl+C in the short-lived wrapper parent so the child handles interrupts cleanly
-	// and the parent always waits to forward the child's true exit code.
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt)
 	defer signal.Stop(sigCh)
 
-	if err := cmd.Run(); err != nil {
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "[update] 切换进程失败: %v\n", err)
+		return 1, 0, false
+	}
+	if cmd.Process != nil {
+		childPID = uint32(cmd.Process.Pid)
+		if onStart != nil {
+			onStart(childPID)
+		}
+	}
+	if err := cmd.Wait(); err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
-			return exitErr.ExitCode(), true
+			return exitErr.ExitCode(), childPID, true
 		}
-		fmt.Fprintf(os.Stderr, "[update] 切换到新版本进程失败: %v\n", err)
-		return 1, false
+		return 1, childPID, true
 	}
-	return 0, true
+	return 0, childPID, true
+}
+
+func execRawShellPassthroughPlatform(cmdArgs []string, cwd string) int {
+	c := exec.Command(cmdArgs[0], cmdArgs[1:]...)
+	if cwd != "" {
+		c.Dir = cwd
+	}
+	c.Stdin = os.Stdin
+	c.Stdout = os.Stdout
+	c.Stderr = os.Stderr
+
+	// Ignore Ctrl+C in the passthrough parent so interrupting a child command does not kill the tab.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt)
+	defer signal.Stop(sigCh)
+
+	if err := c.Run(); err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			return ee.ExitCode()
+		}
+		fmt.Fprintf(os.Stderr, "[iFlyTerm] 降级启动原始终端失败: %v\n", err)
+		return 1
+	}
+	return 0
 }
 
 func restartRunningManagedWebServiceDirect(oldPID uint32, targetExe string) (bool, string) {

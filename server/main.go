@@ -20,10 +20,11 @@ func main() {
 		printUsage()
 		os.Exit(0)
 	}
+	guardDecision := evaluateStartupGuard(os.Args)
 	maybeApplyStagedUpdateAndReexec(os.Args)
 	switch os.Args[1] {
 	case "run":
-		os.Exit(runMirror(os.Args[2:]))
+		os.Exit(runMirror(os.Args[2:], guardDecision))
 	case "list", "ls":
 		printSessionList(listLiveSessions())
 	case "attach", "a":
@@ -42,6 +43,8 @@ func main() {
 		os.Exit(runHookCLI(os.Args[2:]))
 	case "upgrade", "update":
 		os.Exit(runUpgradeCLI(os.Args[2:]))
+	case "rollback":
+		os.Exit(runRollbackCLI(os.Args[2:]))
 	case "version", "-v", "--version":
 		os.Exit(runVersionCLI())
 	case "mcp", "mcp-diag":
@@ -74,11 +77,12 @@ func printUsage() {
   iflyterm relay status|config                                            查看或配置公网中转服务端
   iflyterm hook install|uninstall [--port 7681]                           安装或移除 CLI 生命周期 Hook
   iflyterm upgrade [--check] [--stage-only] [--force] [--no-restart]      检查并升级服务端到最新正式版本
+  iflyterm rollback [--no-restart] [--no-freeze]                          回退到升级前自动备份的上一个稳定版本
   iflyterm version | --version | -v                                       查看当前服务端版本与待切换更新
 `, shellHint)
 }
 
-func runMirror(args []string) int {
+func runMirror(args []string, guardDecision startupGuardDecision) (exitCode int) {
 	title := ""
 	headless := false
 	explicitCwd := ""
@@ -112,23 +116,23 @@ func runMirror(args []string) int {
 
 	// Prevent accidental nested wt-mirror loops (except explicit --headless spawns).
 	if !headless && os.Getenv("WT_MIRROR_ACTIVE") == "1" {
-		c := exec.Command(cmdArgs[0], cmdArgs[1:]...)
-		c.Stdin = os.Stdin
-		c.Stdout = os.Stdout
-		c.Stderr = os.Stderr
-		if err := c.Run(); err != nil {
-			if ee, ok := err.(*exec.ExitError); ok {
-				return ee.ExitCode()
-			}
-			return 1
-		}
-		return 0
+		unregisterCurrentBootPID()
+		return execRawShellPassthrough(cmdArgs, explicitCwd)
 	}
 
 	cwd := explicitCwd
 	if cwd == "" {
 		cwd, _ = os.Getwd()
 	}
+
+	// Circuit-breaker fallback: if the wrapper version was frozen due to crash loops and
+	// could not roll back, bypass wrapping directly into the user's raw shell so tabs never break.
+	if guardDecision == guardActionBypassToRawShell && !headless {
+		unregisterCurrentBootPID()
+		fmt.Fprintf(os.Stderr, "[iFlyTerm] 当前版本已触发熔断冻结，已自动降级直连原始终端（%s），确保会话可用。\n", filepath.Base(cmdArgs[0]))
+		return execRawShellPassthrough(cmdArgs, cwd)
+	}
+
 	shellName := filepath.Base(cmdArgs[0])
 	if title == "" {
 		title = shellName
@@ -146,10 +150,54 @@ func runMirror(args []string) int {
 		}
 	}
 
+	done := make(chan struct{})
+	var closeDoneOnce sync.Once
+	closeDone := func() {
+		closeDoneOnce.Do(func() { close(done) })
+	}
+	defer closeDone()
+
+	// Panic safety net: stop health timer first, record crash, auto-freeze/rollback if threshold hit,
+	// and fall back to raw shell so the terminal tab remains usable.
+	defer func() {
+		if r := recover(); r != nil {
+			closeDone()
+			restoreConsole()
+			reason := fmt.Sprintf("panic: %v", r)
+			rolledTo, frozen := recordRuntimeCrashAndMaybeRollback("run", reason)
+			fmt.Fprintf(os.Stderr, "\r\n[iFlyTerm] 镜像层发生未捕获异常 (%v)", r)
+			if rolledTo != "" {
+				fmt.Fprintf(os.Stderr, "，已自动冻结当前版本并回退至 %s", rolledTo)
+			} else if frozen {
+				fmt.Fprintf(os.Stderr, "，已触发崩溃熔断冻结")
+			}
+			fmt.Fprintln(os.Stderr, "。")
+			if !headless {
+				fmt.Fprintln(os.Stderr, "[iFlyTerm] 正在降级启动原始终端，确保会话可用...")
+				exitCode = execRawShellPassthrough(cmdArgs, cwd)
+				return
+			}
+			exitCode = 1
+		}
+	}()
+
 	pty, err := startTerminalPTY(cmdArgs, cwd, cols, rows)
 	if err != nil {
 		restoreConsole()
+		if isUserCommandOrCwdError(cmdArgs, explicitCwd, err) {
+			unregisterCurrentBootPID()
+			fmt.Fprintf(os.Stderr, "[iFlyTerm] 启动命令或工作目录无效: %v\n", err)
+			return 1
+		}
+		rolledTo, _ := recordRuntimeCrashAndMaybeRollback("run", "startTerminalPTY: "+err.Error())
 		fmt.Fprintf(os.Stderr, "[iFlyTerm] 启动终端 PTY 失败: %v\n", err)
+		if rolledTo != "" {
+			fmt.Fprintf(os.Stderr, "[iFlyTerm] 已自动冻结异常版本并回退至 %s。\n", rolledTo)
+		}
+		if !headless {
+			fmt.Fprintln(os.Stderr, "[iFlyTerm] 已自动降级直连原始终端，确保会话可用。")
+			return execRawShellPassthrough(cmdArgs, cwd)
+		}
 		return 1
 	}
 	defer func() { _ = pty.Close() }()
@@ -157,12 +205,29 @@ func runMirror(args []string) int {
 	broker, err := newSessionBroker(pty, title, shellName, cwd, cols, rows)
 	if err != nil {
 		restoreConsole()
+		_ = pty.Close()
+		rolledTo, _ := recordRuntimeCrashAndMaybeRollback("run", "newSessionBroker: "+err.Error())
 		fmt.Fprintf(os.Stderr, "[iFlyTerm] 启动镜像服务失败: %v\n", err)
+		if rolledTo != "" {
+			fmt.Fprintf(os.Stderr, "[iFlyTerm] 已自动冻结异常版本并回退至 %s。\n", rolledTo)
+		}
+		if !headless {
+			fmt.Fprintln(os.Stderr, "[iFlyTerm] 已自动降级直连原始终端，确保会话可用。")
+			return execRawShellPassthrough(cmdArgs, cwd)
+		}
 		return 1
 	}
 	defer broker.Close()
 
-	done := make(chan struct{})
+	// Confirm upgrade trial healthy once PTY + broker stay alive past trialConfirmDelay.
+	go func() {
+		select {
+		case <-done:
+			return
+		case <-time.After(trialConfirmDelay):
+			confirmCurrentVersionHealthy()
+		}
+	}()
 	sigCh := make(chan os.Signal, 2)
 	notifyTerminateSignals(sigCh)
 	defer signal.Stop(sigCh)
@@ -238,13 +303,19 @@ func runMirror(args []string) int {
 		})
 	}
 
-	exitCode := pty.WaitExit()
-	close(done)
+	exitCode = pty.WaitExit()
+	closeDone()
 	_ = pty.Close()
 	// Give output drainer a brief window to flush final bytes cleanly.
 	select {
 	case <-outDone:
 	case <-time.After(300 * time.Millisecond):
+	}
+	// Normal shell exit (PTY + broker worked cleanly): never count as wrapper crash.
+	if exitCode == 0 {
+		confirmCurrentVersionHealthy()
+	} else {
+		unregisterCurrentBootPID()
 	}
 	return exitCode
 }

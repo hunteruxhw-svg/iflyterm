@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -55,15 +56,18 @@ var (
 
 	stagedAPICacheMu sync.Mutex
 	stagedAPICache   struct {
-		metaPath    string
-		metaModNano int64
-		metaSize    int64
-		binPath     string
-		binModNano  int64
-		binSize     int64
-		binSHA256   string
-		curVer      string
-		resultVer   string
+		metaPath     string
+		metaModNano  int64
+		metaSize     int64
+		guardExists  bool
+		guardModNano int64
+		guardSize    int64
+		binPath      string
+		binModNano   int64
+		binSize      int64
+		binSHA256    string
+		curVer       string
+		resultVer    string
 	}
 )
 
@@ -354,7 +358,12 @@ func stateRootDirReadOnly() string {
 	}
 	home, _ := os.UserHomeDir()
 	if strings.TrimSpace(home) == "" {
-		home = os.TempDir()
+		if u, err := user.Current(); err == nil && strings.TrimSpace(u.HomeDir) != "" {
+			home = u.HomeDir
+		}
+	}
+	if strings.TrimSpace(home) == "" {
+		return filepath.Join(os.TempDir(), fmt.Sprintf("iflyterm-%d", os.Geteuid()))
 	}
 	if runtime.GOOS == "darwin" {
 		return filepath.Join(home, "Library", "Application Support", "iFlyTerm")
@@ -376,6 +385,7 @@ func stagedMetaPathReadOnly() string {
 func updatesDir() string {
 	d := filepath.Join(stateRootDir(), "updates")
 	_ = os.MkdirAll(d, 0700)
+	_ = os.Chmod(d, 0700)
 	return d
 }
 
@@ -473,7 +483,11 @@ func verifyStagedBinary(meta stagedUpdateMeta) bool {
 	if !isSafeReleaseTag(meta.Version) || meta.BinaryPath == "" || !isValidHexSHA256(meta.BinarySHA256) {
 		return false
 	}
-	if !isDirectChildOfDir(meta.BinaryPath, updatesDirReadOnly()) {
+	updDir := updatesDirReadOnly()
+	if verifySecureUpdatesDir(updDir) != nil {
+		return false
+	}
+	if !isDirectChildOfDir(meta.BinaryPath, updDir) {
 		return false
 	}
 	fi, err := os.Lstat(meta.BinaryPath)
@@ -859,8 +873,8 @@ func writeExtractedBinary(src io.Reader, destPath string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// downloadAndStageRelease downloads, SHA256-verifies, extracts, and atomically stages a release.
-// Caller MUST hold updateUnifiedLockName.
+// downloadAndStageRelease downloads, SHA256-verifies, extracts, smoke-tests, and atomically stages a release.
+// Caller MUST hold downloadLockName.
 func downloadAndStageRelease(ctx context.Context, rel *releaseAssetInfo, tiers []updateProxyTier, progress func(string)) (stagedUpdateMeta, string, error) {
 	if !isSafeReleaseTag(rel.VersionTag) {
 		return stagedUpdateMeta{}, "", fmt.Errorf("无效的发布版本号: %q", rel.VersionTag)
@@ -870,6 +884,9 @@ func downloadAndStageRelease(ctx context.Context, rel *releaseAssetInfo, tiers [
 		return stagedUpdateMeta{}, "", err
 	}
 	updDir := updatesDir()
+	if err := verifySecureUpdatesDir(updDir); err != nil {
+		return stagedUpdateMeta{}, "", err
+	}
 	ext := ""
 	if runtime.GOOS == "windows" {
 		ext = ".exe"
@@ -902,8 +919,20 @@ func downloadAndStageRelease(ctx context.Context, rel *releaseAssetInfo, tiers [
 		_ = os.Remove(stagedBinPath)
 		return stagedUpdateMeta{}, "", err
 	}
+	if err := smokeTestBinaryFn(stagedBinPath, rel.VersionTag); err != nil {
+		_ = os.Remove(stagedBinPath)
+		return stagedUpdateMeta{}, "", err
+	}
 
-	// Clean any older staged binaries before writing new staged.json.
+	// Briefly acquire guardLockName when committing staged.json and pruning older staged binaries
+	// so we never race with concurrent install/rollback or stage a version that was just frozen.
+	gUnlock, gLocked := acquireGuardLockWithRetry(guardLockTimeout)
+	if !gLocked {
+		_ = os.Remove(stagedBinPath)
+		return stagedUpdateMeta{}, "", errors.New("无法获取升级守护锁以提交暂存版本")
+	}
+	defer gUnlock()
+
 	if prev, ok := loadStagedMeta(); ok && prev.BinaryPath != stagedBinPath && isDirectChildOfDir(prev.BinaryPath, updDir) {
 		_ = os.Remove(prev.BinaryPath)
 	}
@@ -962,22 +991,44 @@ func envWithSetVar(env []string, key, val string) []string {
 	return append(out, prefix+val)
 }
 
-// installBinaryOverTarget copies stagedBin into targetExe's directory while re-verifying its
-// SHA-256 against expectedSHA256 (eliminating TOCTOU between verify and install), then swaps atomically.
-func installBinaryOverTarget(stagedBin, expectedSHA256, targetExe string) error {
-	if !isValidHexSHA256(expectedSHA256) {
-		return errors.New("缺少合法的二进制 SHA-256 摘要")
+func renameWithRetry(oldPath, newPath string) error {
+	var err error
+	delays := []time.Duration{0}
+	if runtime.GOOS == "windows" {
+		delays = []time.Duration{50 * time.Millisecond, 100 * time.Millisecond, 150 * time.Millisecond, 200 * time.Millisecond, 300 * time.Millisecond}
 	}
-	targetDir := filepath.Dir(targetExe)
-	tmpPath := filepath.Join(targetDir, fmt.Sprintf(".iflyterm-upd-%s.tmp", randomShortHex(6)))
-	in, err := os.Open(stagedBin)
+	for i, d := range delays {
+		err = os.Rename(oldPath, newPath)
+		if err == nil {
+			return nil
+		}
+		if i+1 < len(delays) && d > 0 {
+			time.Sleep(d)
+		}
+	}
+	return err
+}
+
+// copyVerifiedBinaryToTemp copies srcBin into targetDir as a new temp file while verifying
+// its SHA-256 against expectedSHA256 (eliminating TOCTOU between verify/smoke-test and install).
+func copyVerifiedBinaryToTemp(srcBin, expectedSHA256, targetDir string) (string, error) {
+	if !isValidHexSHA256(expectedSHA256) {
+		return "", errors.New("缺少合法的二进制 SHA-256 摘要")
+	}
+	suffix := ".tmp"
+	if runtime.GOOS == "windows" {
+		// Use .exe suffix on Windows so Defender/EDR/AppLocker allow running smokeTestBinaryFn.
+		suffix = ".tmp.exe"
+	}
+	tmpPath := filepath.Join(targetDir, fmt.Sprintf(".iflyterm-upd-%s%s", randomShortHex(6), suffix))
+	in, err := os.Open(srcBin)
 	if err != nil {
-		return err
+		return "", err
 	}
 	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0755)
 	if err != nil {
 		_ = in.Close()
-		return fmt.Errorf("无法写入目标目录 %s（请检查权限）: %w", targetDir, err)
+		return "", fmt.Errorf("无法写入目标目录 %s（请检查权限）: %w", targetDir, err)
 	}
 	h := sha256.New()
 	n, copyErr := io.Copy(io.MultiWriter(out, h), io.LimitReader(in, maxExtractedBinarySize+1))
@@ -987,44 +1038,60 @@ func installBinaryOverTarget(stagedBin, expectedSHA256, targetExe string) error 
 	if copyErr != nil || syncErr != nil || closeErr != nil || n == 0 || n > maxExtractedBinarySize {
 		_ = os.Remove(tmpPath)
 		if copyErr != nil {
-			return copyErr
+			return "", copyErr
 		}
 		if syncErr != nil {
-			return syncErr
+			return "", syncErr
 		}
 		if closeErr != nil {
-			return closeErr
+			return "", closeErr
 		}
-		return errors.New("复制新版本二进制体积异常")
+		return "", errors.New("复制新版本二进制体积异常")
 	}
 	gotSHA := hex.EncodeToString(h.Sum(nil))
 	if subtle.ConstantTimeCompare([]byte(strings.ToLower(gotSHA)), []byte(strings.ToLower(expectedSHA256))) != 1 {
 		_ = os.Remove(tmpPath)
-		return fmt.Errorf("安装前 SHA-256 复核失败（期望 %s，实际 %s）", expectedSHA256[:12], gotSHA[:12])
+		return "", fmt.Errorf("安装前 SHA-256 复核失败（期望 %s，实际 %s）", expectedSHA256[:12], gotSHA[:12])
 	}
 	_ = os.Chmod(tmpPath, 0755)
+	return tmpPath, nil
+}
 
+// swapTempBinaryOverTarget atomically replaces targetExe with an already-verified tmpPath
+// inside targetExe's directory. On Windows, renames locked targetExe out of the way with retry.
+func swapTempBinaryOverTarget(tmpPath, targetExe string) error {
 	if runtime.GOOS != "windows" {
 		if err := os.Rename(tmpPath, targetExe); err != nil {
-			_ = os.Remove(tmpPath)
 			return err
 		}
 		return nil
 	}
 
 	backupPath := fmt.Sprintf("%s.old.%s-%s", targetExe, time.Now().Format("20060102-150405"), randomShortHex(2))
-	if err := os.Rename(targetExe, backupPath); err != nil {
-		_ = os.Remove(tmpPath)
+	if err := renameWithRetry(targetExe, backupPath); err != nil {
 		return fmt.Errorf("重命名当前可执行文件失败: %w", err)
 	}
-	if err := os.Rename(tmpPath, targetExe); err != nil {
+	if err := renameWithRetry(tmpPath, targetExe); err != nil {
 		// Roll back immediately so targetExe is never missing.
-		_ = os.Rename(backupPath, targetExe)
-		_ = os.Remove(tmpPath)
+		_ = renameWithRetry(backupPath, targetExe)
 		return fmt.Errorf("替换可执行文件失败（已回滚）: %w", err)
 	}
 	// Best-effort cleanup of the old file (succeeds if not locked by other running tabs).
 	_ = os.Remove(backupPath)
+	return nil
+}
+
+// installBinaryOverTarget copies stagedBin into targetExe's directory while re-verifying its
+// SHA-256 against expectedSHA256 (eliminating TOCTOU between verify and install), then swaps atomically.
+func installBinaryOverTarget(stagedBin, expectedSHA256, targetExe string) error {
+	tmpPath, err := copyVerifiedBinaryToTemp(stagedBin, expectedSHA256, filepath.Dir(targetExe))
+	if err != nil {
+		return err
+	}
+	if err := swapTempBinaryOverTarget(tmpPath, targetExe); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
 	return nil
 }
 
@@ -1051,7 +1118,7 @@ func cleanupOldBackupBinaries(targetExe string) {
 
 func shouldAutoApplyOnCommand(cmd string) bool {
 	switch strings.ToLower(strings.TrimSpace(cmd)) {
-	case "", "upgrade", "update", "version", "-v", "--version", "help", "-h", "--help", "hook", "mcp", "mcp-diag":
+	case "", "upgrade", "update", "rollback", "version", "-v", "--version", "help", "-h", "--help", "hook", "mcp", "mcp-diag":
 		return false
 	default:
 		return true
@@ -1087,7 +1154,7 @@ func maybeApplyStagedUpdateAndReexec(args []string) {
 		return
 	}
 
-	unlock, locked := acquireUpdateLock(updateUnifiedLockName)
+	unlock, locked := acquireGuardLockWithRetry(guardLockTimeout)
 	if !locked {
 		return
 	}
@@ -1107,31 +1174,62 @@ func maybeApplyStagedUpdateAndReexec(args []string) {
 		unlock()
 		return
 	}
+	if info, frozen := isVersionFrozen(meta.Version); frozen {
+		clearStagedUpdateLocked()
+		unlock()
+		fmt.Fprintf(os.Stderr, "[update] 已跳过冻结版本 %s (%s)，继续使用当前版本 (%s)。\n", meta.Version, info.Reason, currentVersion())
+		return
+	}
 
 	targetExe, err := resolveCurrentExecutable()
 	if err != nil {
 		unlock()
 		return
 	}
-	if err := installBinaryOverTarget(meta.BinaryPath, meta.BinarySHA256, targetExe); err != nil {
+	curVer := currentVersion()
+	if err := installWithSafetyNetLocked(targetExe, meta.BinaryPath, meta.BinarySHA256, curVer, meta.Version); err != nil {
+		clearStagedUpdateLocked()
 		unlock()
-		fmt.Fprintf(os.Stderr, "[update] 自动切换到 %s 失败，继续使用当前版本 (%s): %v\n", meta.Version, currentVersion(), err)
+		fmt.Fprintf(os.Stderr, "[update] 自动切换到 %s 未通过安全检查，已保留当前版本 (%s): %v\n", meta.Version, curVer, err)
 		return
 	}
-	clearStagedUpdateLocked()
-	cleanupOldBackupBinaries(targetExe)
 	unlock()
 
-	fmt.Fprintf(os.Stderr, "[iFlyTerm] 已自动升级: %s -> %s\n", currentVersion(), meta.Version)
-	if code, ok := reexecUpdatedBinary(targetExe, args); ok {
-		os.Exit(code)
+	cmdName := strings.ToLower(strings.TrimSpace(args[1]))
+	fmt.Fprintf(os.Stderr, "[iFlyTerm] 已自动升级: %s -> %s（已备份 %s 支持自动回退）\n", curVer, meta.Version, curVer)
+	startTime := time.Now()
+	code, childPID, started := reexecSupervisedChild(targetExe, args, updateReexecGuardEnv, func(pid uint32) {
+		registerTrialBootPID(meta.Version, pid, cmdName)
+	})
+	if !started {
+		// Child process failed to even launch: immediately roll back and freeze bad version,
+		// then seamlessly continue executing this known-good binary.
+		reason := fmt.Sprintf("升级后进程无法启动 (%s)", meta.Version)
+		if toVer, rbErr := rollbackAndFreezeNow(targetExe, meta.Version, reason); rbErr == nil {
+			fmt.Fprintf(os.Stderr, "[iFlyTerm] 新版本 %s 无法启动，已主动冻结并自动回退至 %s。\n", meta.Version, toVer)
+		}
+		return
 	}
+	// Only treat early non-zero exit as a wrapper crash if this is a tracked runtime command (run/web)
+	// AND the child's PID is STILL in PendingTrial.ActiveBoots (meaning it crashed abruptly without
+	// cleanly unregistering its boot PID — never misclassify normal user non-zero shell commands!).
+	if code != 0 && shouldTrackTrialBootOnCommand(cmdName) && time.Since(startTime) < trialConfirmDelay {
+		if isBootPIDStillActiveInTrial(meta.Version, childPID) {
+			reason := fmt.Sprintf("升级后立即异常退出 (exit=%d)", code)
+			if toVer, rbErr := rollbackAndFreezeNow(targetExe, meta.Version, reason); rbErr == nil {
+				fmt.Fprintf(os.Stderr, "[iFlyTerm] 检测到新版本 %s 刚启动即崩溃 (exit=%d)，已主动冻结并自动回退至 %s！\n", meta.Version, code, toVer)
+				// Continue executing in this known-good process so the user's terminal tab stays alive.
+				return
+			}
+		}
+	}
+	os.Exit(code)
 }
 
 // startAutoUpdateLoop runs inside the long-lived `web` daemon to periodically check GitHub Releases
 // and silently stage verified updates for automatic switching on next startup.
 func startAutoUpdateLoop(ctx context.Context) {
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" && loadGuardState().PendingTrial == nil {
 		if targetExe, err := resolveCurrentExecutable(); err == nil {
 			cleanupOldBackupBinaries(targetExe)
 		}
@@ -1145,17 +1243,26 @@ func startAutoUpdateLoop(ctx context.Context) {
 	}
 
 	runOnce := func() {
+		guardSt := loadGuardState()
+		if !guardSt.AutoUpdatePausedUntil.IsZero() && time.Now().UTC().Before(guardSt.AutoUpdatePausedUntil) {
+			return
+		}
 		st := loadCheckState()
 		if !st.LastCheckedAt.IsZero() && time.Since(st.LastCheckedAt) < updateCheckInterval {
 			return
 		}
-		unlock, locked := acquireUpdateLock(updateUnifiedLockName)
+		// Use dedicated downloadLockName so long HTTP downloads never block guard.lock / rollback!
+		unlock, locked := acquireUpdateLock(downloadLockName)
 		if !locked {
 			return
 		}
 		defer unlock()
 
-		// Re-check timestamp under lock.
+		// Re-check pause and timestamp under lock.
+		guardSt = loadGuardState()
+		if !guardSt.AutoUpdatePausedUntil.IsZero() && time.Now().UTC().Before(guardSt.AutoUpdatePausedUntil) {
+			return
+		}
 		st = loadCheckState()
 		if !st.LastCheckedAt.IsZero() && time.Since(st.LastCheckedAt) < updateCheckInterval {
 			return
@@ -1182,6 +1289,10 @@ func startAutoUpdateLoop(ctx context.Context) {
 		if !isNewerSemver(rel.VersionTag, currentVersion()) && !forceOnDev {
 			return
 		}
+		if info, frozen := isVersionFrozenInState(guardSt, rel.VersionTag); frozen {
+			fmt.Printf("[update] 跳过已冻结版本 %s（原因: %s）。\n", rel.VersionTag, info.Reason)
+			return
+		}
 		if existing, ok := loadStagedMeta(); ok &&
 			strings.EqualFold(existing.Version, rel.VersionTag) &&
 			strings.EqualFold(existing.AssetSHA256, rel.ExpectedSHA256) &&
@@ -1192,6 +1303,15 @@ func startAutoUpdateLoop(ctx context.Context) {
 		if err != nil {
 			st.LastError = err.Error()
 			saveCheckState(st)
+			return
+		}
+		// Re-check frozen status in case this version was frozen while downloading.
+		if info, frozen := isVersionFrozen(meta.Version); frozen {
+			if gu, gl := acquireGuardLockWithRetry(guardLockTimeout); gl {
+				clearStagedUpdateLocked()
+				gu()
+			}
+			fmt.Printf("[update] 下载完成后检测到版本 %s 已被冻结（%s），已放弃暂存。\n", meta.Version, info.Reason)
 			return
 		}
 		fmt.Printf("[update] 已后台下载并校验新版本 %s -> %s（来源: %s），下次启动或执行 iflyterm upgrade 时自动切换。\n", currentVersion(), meta.Version, via)
@@ -1227,11 +1347,21 @@ func stagedUpdateVersionForAPI() string {
 		return ""
 	}
 	curVer := currentVersion()
+	var guardExists bool
+	var guardModNano, guardSize int64
+	if gfi, gerr := os.Stat(guardStatePathReadOnly()); gerr == nil {
+		guardExists = true
+		guardModNano = gfi.ModTime().UnixNano()
+		guardSize = gfi.Size()
+	}
 
 	stagedAPICacheMu.Lock()
 	if stagedAPICache.metaPath == metaPath &&
 		stagedAPICache.metaModNano == mfi.ModTime().UnixNano() &&
 		stagedAPICache.metaSize == mfi.Size() &&
+		stagedAPICache.guardExists == guardExists &&
+		stagedAPICache.guardModNano == guardModNano &&
+		stagedAPICache.guardSize == guardSize &&
 		stagedAPICache.curVer == curVer {
 		if stagedAPICache.resultVer == "" {
 			stagedAPICacheMu.Unlock()
@@ -1252,10 +1382,12 @@ func stagedUpdateVersionForAPI() string {
 	resVer := ""
 	var binModNano, binSize int64
 	if ok && isNewerSemver(meta.Version, curVer) && verifyStagedBinary(meta) {
-		if bfi, berr := os.Lstat(meta.BinaryPath); berr == nil && bfi.Mode().IsRegular() {
-			resVer = meta.Version
-			binModNano = bfi.ModTime().UnixNano()
-			binSize = bfi.Size()
+		if _, frozen := isVersionFrozen(meta.Version); !frozen {
+			if bfi, berr := os.Lstat(meta.BinaryPath); berr == nil && bfi.Mode().IsRegular() {
+				resVer = meta.Version
+				binModNano = bfi.ModTime().UnixNano()
+				binSize = bfi.Size()
+			}
 		}
 	}
 
@@ -1263,6 +1395,9 @@ func stagedUpdateVersionForAPI() string {
 	stagedAPICache.metaPath = metaPath
 	stagedAPICache.metaModNano = mfi.ModTime().UnixNano()
 	stagedAPICache.metaSize = mfi.Size()
+	stagedAPICache.guardExists = guardExists
+	stagedAPICache.guardModNano = guardModNano
+	stagedAPICache.guardSize = guardSize
 	stagedAPICache.binPath = meta.BinaryPath
 	stagedAPICache.binModNano = binModNano
 	stagedAPICache.binSize = binSize
@@ -1281,7 +1416,23 @@ func runVersionCLI() int {
 		fmt.Printf("iFlyTerm %s (%s/%s)\n", ver, runtime.GOOS, runtime.GOARCH)
 	}
 	if meta, ok := loadStagedMeta(); ok && isNewerSemver(meta.Version, ver) && verifyStagedBinary(meta) {
-		fmt.Printf("已暂存待切换新版本: %s -> %s（下次启动自动生效，或运行 iflyterm upgrade 立即生效）\n", ver, meta.Version)
+		if _, frozen := isVersionFrozen(meta.Version); !frozen {
+			fmt.Printf("已暂存待切换新版本: %s -> %s（下次启动自动生效，或运行 iflyterm upgrade 立即生效）\n", ver, meta.Version)
+		}
+	}
+	if lkg, ok := loadLKGMeta(); ok && verifyLKGBinary(lkg) {
+		fmt.Printf("可用回退备份 (LKG): %s（运行 iflyterm rollback 可立即回退）\n", lkg.Version)
+	}
+	guardSt := loadGuardState()
+	if len(guardSt.FrozenVersions) > 0 {
+		var list []string
+		for _, fv := range guardSt.FrozenVersions {
+			list = append(list, fmt.Sprintf("%s (%s)", fv.Version, fv.Reason))
+		}
+		fmt.Printf("已冻结问题版本: %s（运行 iflyterm upgrade --unfreeze all 可解冻）\n", strings.Join(list, "; "))
+	}
+	if guardSt.LastRollback != nil {
+		fmt.Printf("最近一次自动/手动回退: %s -> %s (%s)\n", guardSt.LastRollback.FromVersion, guardSt.LastRollback.ToVersion, guardSt.LastRollback.Reason)
 	}
 	return 0
 }
@@ -1291,6 +1442,9 @@ func runUpgradeCLI(args []string) int {
 	stageOnly := false
 	force := false
 	noRestart := false
+	doRollback := false
+	doUnfreeze := false
+	unfreezeTarget := ""
 	customProxy := ""
 
 	for i := 0; i < len(args); i++ {
@@ -1303,6 +1457,16 @@ func runUpgradeCLI(args []string) int {
 			force = true
 		case "--no-restart":
 			noRestart = true
+		case "--rollback":
+			doRollback = true
+		case "--unfreeze":
+			doUnfreeze = true
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				i++
+				unfreezeTarget = args[i]
+			} else {
+				unfreezeTarget = "all"
+			}
 		case "--proxy":
 			if i+1 >= len(args) {
 				fmt.Fprintln(os.Stderr, "错误: --proxy 缺少 HTTPS 代理地址")
@@ -1314,16 +1478,28 @@ func runUpgradeCLI(args []string) int {
 			fmt.Println(`用法: iflyterm upgrade [选项]
 
 选项:
-  --check, -c       仅检查最新版本，不下载也不安装
-  --stage-only      仅下载并校验暂存，下次启动时自动切换
-  --force, -f       即使当前已是同版本或开发版也强制重新下载安装
-  --no-restart      替换可执行文件后不自动重启运行中的 web 守护进程
-  --proxy <url>     临时指定 HTTPS 加速代理（或 "direct" 直连 GitHub）`)
+  --check, -c           仅检查最新版本，不下载也不安装
+  --stage-only          仅下载并校验暂存，下次启动时自动切换
+  --force, -f           即使当前已是同版本/开发版/已冻结版本也强制重新安装
+  --no-restart          替换可执行文件后不自动重启运行中的 web 守护进程
+  --rollback            立即回退到升级前自动备份的上一个稳定版本 (LKG)
+  --unfreeze [ver|all]  解除指定版本（或全部）崩溃冻结状态
+  --proxy <url>         临时指定 HTTPS 加速代理（或 "direct" 直连 GitHub）`)
 			return 0
 		default:
 			fmt.Fprintf(os.Stderr, "未知选项: %s\n", args[i])
 			return 2
 		}
+	}
+	if doRollback {
+		var rbArgs []string
+		if noRestart {
+			rbArgs = append(rbArgs, "--no-restart")
+		}
+		return runRollbackCLI(rbArgs)
+	}
+	if doUnfreeze {
+		return unfreezeVersionsCLI(unfreezeTarget)
 	}
 
 	tiers, err := buildUpdateProxyTiers(customProxy)
@@ -1358,6 +1534,11 @@ func runUpgradeCLI(args []string) int {
 	}
 
 	fmt.Printf("发现新版本: %s -> %s（检查来源: %s，安装包: %s）\n", curVer, rel.VersionTag, rel.CheckedVia, rel.AssetName)
+	if info, frozen := isVersionFrozen(rel.VersionTag); frozen && !force {
+		fmt.Fprintf(os.Stderr, "版本 %s 因先前异常已被主动冻结（原因: %s）。\n", rel.VersionTag, info.Reason)
+		fmt.Fprintf(os.Stderr, "为防止破坏终端会话已拒绝自动安装；如需强行安装，请加 --force 或先执行 iflyterm upgrade --unfreeze %s。\n", rel.VersionTag)
+		return 1
+	}
 	if checkOnly {
 		if meta, ok := loadStagedMeta(); ok && strings.EqualFold(meta.Version, rel.VersionTag) && verifyStagedBinary(meta) {
 			fmt.Println("该版本已后台下载并校验就绪，下次启动自动切换，或运行 `iflyterm upgrade` 立即生效。")
@@ -1367,21 +1548,21 @@ func runUpgradeCLI(args []string) int {
 		return 0
 	}
 
-	unlock, locked := acquireUpdateLock(updateUnifiedLockName)
-	if !locked {
-		fmt.Fprintln(os.Stderr, "另一个升级任务正在进行中，请稍后再试。")
+	dlUnlock, dlLocked := acquireUpdateLock(downloadLockName)
+	if !dlLocked {
+		fmt.Fprintln(os.Stderr, "另一个下载/升级任务正在进行中，请稍后再试。")
 		return 1
 	}
-	defer unlock()
 
 	meta, via, err := downloadAndStageRelease(ctx, rel, tiers, func(msg string) {
 		fmt.Println(" ", msg)
 	})
+	dlUnlock()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "下载或校验失败: %v\n", err)
 		return 1
 	}
-	fmt.Printf("已准备版本 %s（下载来源: %s）。\n", meta.Version, via)
+	fmt.Printf("已准备版本 %s（下载来源: %s，启动自检已通过）。\n", meta.Version, via)
 
 	if stageOnly {
 		fmt.Println("已暂存更新包，下次启动终端或 web 服务时将自动切换到新版本。")
@@ -1393,16 +1574,44 @@ func runUpgradeCLI(args []string) int {
 		fmt.Fprintf(os.Stderr, "无法定位当前可执行文件: %v\n", err)
 		return 1
 	}
-	if err := installBinaryOverTarget(meta.BinaryPath, meta.BinarySHA256, targetExe); err != nil {
+
+	unlock, locked := acquireGuardLockWithRetry(guardLockTimeout)
+	if !locked {
+		fmt.Fprintln(os.Stderr, "另一个升级守护操作正在进行中，请稍后再试。")
+		return 1
+	}
+	if force {
+		st := loadGuardState()
+		key := normalizeVersionKey(rel.VersionTag)
+		if st.FrozenVersions != nil {
+			if _, ok := st.FrozenVersions[key]; ok {
+				delete(st.FrozenVersions, key)
+				st.AutoUpdatePausedUntil = time.Time{}
+				saveGuardStateLocked(st)
+			}
+		}
+	}
+	if err := installWithSafetyNetLocked(targetExe, meta.BinaryPath, meta.BinarySHA256, curVer, rel.VersionTag); err != nil {
+		unlock()
 		fmt.Fprintf(os.Stderr, "安装新版本失败: %v\n", err)
 		return 1
 	}
-	clearStagedUpdateLocked()
-	cleanupOldBackupBinaries(targetExe)
-	fmt.Printf("已替换可执行文件: %s (%s -> %s)\n", targetExe, curVer, rel.VersionTag)
+	unlock()
+	fmt.Printf("已替换可执行文件: %s (%s -> %s，已自动备份 %s 作为回退版本)\n", targetExe, curVer, rel.VersionTag, curVer)
 
 	if !noRestart {
-		restartWebDaemonIfRunning(targetExe)
+		wasRunning, startedOK, prevInfo, managedBySvc := restartWebDaemonIfRunning(targetExe)
+		if wasRunning && !startedOK {
+			fmt.Fprintf(os.Stderr, "[警告] 新版 %s web 守护进程启动失败，正在自动冻结并回退至稳定版本...\n", rel.VersionTag)
+			if rolledTo, rbErr := rollbackAndFreezeNow(targetExe, rel.VersionTag, "升级后 web 守护进程未能健康启动"); rbErr == nil {
+				fmt.Fprintf(os.Stderr, "[iFlyTerm] 已自动回退至 %s 并冻结 %s，正在重新拉起 web 服务...\n", rolledTo, rel.VersionTag)
+				restartWebDaemonWithFallback(targetExe, prevInfo, managedBySvc)
+				return 1
+			} else {
+				fmt.Fprintf(os.Stderr, "[警告] 自动回退失败: %v（请检查 web.log 或运行 iflyterm rollback）\n", rbErr)
+				return 1
+			}
+		}
 	}
 	fmt.Printf("升级完成: %s -> %s\n", curVer, rel.VersionTag)
 	return 0
@@ -1478,10 +1687,10 @@ func waitForNewWebDaemon(oldPID uint32, timeout time.Duration) (uint32, bool) {
 	return 0, false
 }
 
-func restartWebDaemonIfRunning(targetExe string) {
+func restartWebDaemonIfRunning(targetExe string) (wasRunning bool, startedOK bool, prevInfo savedWebDaemonInfo, managedBySvc bool) {
 	info, running := readRunningWebDaemonInfo()
 	if !running {
-		return
+		return false, false, info, false
 	}
 	fmt.Printf("检测到 web 守护进程正在运行 (PID=%d)，正在无缝重启以应用新版本（不影响活跃终端页签）...\n", info.PID)
 
@@ -1490,34 +1699,65 @@ func restartWebDaemonIfRunning(targetExe string) {
 	if handled, desc := restartRunningManagedWebServiceDirect(info.PID, targetExe); handled {
 		if newPID, ok := waitForNewWebDaemon(info.PID, 6*time.Second); ok {
 			fmt.Printf("已通过 %s 重启新版 web 守护进程 (PID=%d)。\n", desc, newPID)
-		} else {
-			fmt.Printf("已通过 %s 触发新版 web 守护进程重启。\n", desc)
+			return true, true, info, true
 		}
-		return
+		fmt.Fprintf(os.Stderr, "[警告] 已通过 %s 触发重启，但未在 6s 内检测到新版 web 守护进程就绪。\n", desc)
+		return true, false, info, true
 	}
 
 	if !stopRunningWebDaemon(info.PID) {
-		fmt.Fprintln(os.Stderr, "[警告] 旧 web 守护进程未能及时退出，请手动重启 web 服务。")
-		return
+		fmt.Fprintln(os.Stderr, "[警告] 旧 web 守护进程未能及时退出，请手动重启 web 服务（不触发回退）。")
+		return true, true, info, false
 	}
 	_ = os.Remove(filepath.Join(stateRootDirReadOnly(), "web.json"))
 	_ = os.Remove(relayAdminInfoPath())
 
 	if restarted, desc := startManagedWebServiceAfterStop(targetExe); restarted {
-		if newPID, ok := waitForNewWebDaemon(info.PID, 5*time.Second); ok {
+		if newPID, ok := waitForNewWebDaemon(info.PID, 6*time.Second); ok {
 			fmt.Printf("已通过 %s 重新拉起新版 web 守护进程 (PID=%d)。\n", desc, newPID)
-			return
+			return true, true, info, true
 		}
+		// Do not blindly spawn an unmanaged orphan process when a managed service already failed to come up.
+		fmt.Fprintf(os.Stderr, "[警告] 已通过 %s 启动，但未在 6s 内检测到新版 web 守护进程就绪。\n", desc)
+		return true, false, info, true
 	}
 
 	restartArgs := append([]string{"start"}, buildWebRestartArgs(info)...)
 	if err := spawnDetachedWebStart(targetExe, restartArgs); err != nil {
 		fmt.Fprintf(os.Stderr, "[警告] 自动重启 web 守护进程失败: %v（请手动执行 web-daemon start）\n", err)
-		return
+		return true, false, info, false
 	}
-	if newPID, ok := waitForNewWebDaemon(info.PID, 4*time.Second); ok {
+	if newPID, ok := waitForNewWebDaemon(info.PID, 5*time.Second); ok {
 		fmt.Printf("新版 web 守护进程已启动 (PID=%d)。\n", newPID)
+		return true, true, info, false
+	}
+	fmt.Fprintln(os.Stderr, "[警告] 未在超时内检测到新版 web 守护进程就绪。")
+	return true, false, info, false
+}
+
+func restartWebDaemonWithFallback(targetExe string, prevInfo savedWebDaemonInfo, managedBySvc bool) {
+	// Ensure any lingering failed new daemon process is stopped before restarting LKG.
+	if curInfo, alive := readRunningWebDaemonInfo(); alive && curInfo.PID != 0 {
+		_ = stopRunningWebDaemon(curInfo.PID)
+		_ = os.Remove(filepath.Join(stateRootDirReadOnly(), "web.json"))
+		_ = os.Remove(relayAdminInfoPath())
+	}
+	if restarted, desc := startManagedWebServiceAfterStop(targetExe); restarted {
+		if newPID, ok := waitForNewWebDaemon(0, 6*time.Second); ok {
+			fmt.Printf("已通过 %s 重新拉起回退版本 web 守护进程 (PID=%d)。\n", desc, newPID)
+			return
+		}
+		if managedBySvc {
+			fmt.Fprintf(os.Stderr, "[警告] 已通过 %s 触发回退版本重启，请稍后执行 iflyterm web-daemon status 确认。\n", desc)
+			return
+		}
+	}
+	restartArgs := append([]string{"start"}, buildWebRestartArgs(prevInfo)...)
+	if err := spawnDetachedWebStart(targetExe, restartArgs); err != nil {
+		fmt.Fprintf(os.Stderr, "[警告] 重新拉起回退版本 web 守护进程失败: %v\n", err)
 		return
 	}
-	fmt.Println("已触发新版 web 守护进程启动，可稍后执行 `iflyterm web-daemon status` 确认。")
+	if newPID, ok := waitForNewWebDaemon(0, 5*time.Second); ok {
+		fmt.Printf("回退版本 web 守护进程已恢复运行 (PID=%d)。\n", newPID)
+	}
 }
