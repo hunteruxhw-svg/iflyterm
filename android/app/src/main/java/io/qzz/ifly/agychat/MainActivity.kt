@@ -30,8 +30,10 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import com.google.android.material.snackbar.Snackbar
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import io.qzz.ifly.agychat.data.AgyConversationSummary
@@ -86,6 +88,7 @@ class MainActivity : AppCompatActivity() {
     private var isFetchingConversations = false
     private var fetchSeq = 0L
     private var visibleHistoryLimit: Int = 8
+    private var showHiddenHistory: Boolean = false
     private var lastConsumedPairUri: String = ""
 
     private val hostSwitchListener = object : HostSwitchListener {
@@ -100,6 +103,9 @@ class MainActivity : AppCompatActivity() {
             latestPayload = null
             currentAuthUrl = ""
             visibleHistoryLimit = 8
+            showHiddenHistory = false
+            adapter.closeOpenSwipe(animate = false)
+            binding.swipeRefresh.isEnabled = true
             binding.swipeRefresh.isRefreshing = false
 
             updateHostHeaderUi()
@@ -170,26 +176,36 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 is ListRow.HistoryRow -> {
-                    val intent = Intent(this, ChatActivity::class.java).apply {
-                        putExtra(ChatActivity.EXTRA_HOST_ID, curHostId)
-                        putExtra(ChatActivity.EXTRA_CONV_ID, row.conv.conversationId)
-                        putExtra(ChatActivity.EXTRA_WT_PID, row.conv.boundPid)
-                        putExtra(ChatActivity.EXTRA_TITLE, row.conv.title)
-                        putExtra(ChatActivity.EXTRA_CWD, AgyChatApp.instance.getLaunchCwd())
-                    }
-                    startActivity(intent)
+                    openHistoryConversation(row.conv)
                 }
                 is ListRow.LoadMoreHistory -> {
                     visibleHistoryLimit += 12
+                    latestPayload?.let { renderPayload(it) }
+                }
+                is ListRow.ToggleHiddenHistory -> {
+                    showHiddenHistory = !showHiddenHistory
                     latestPayload?.let { renderPayload(it) }
                 }
                 else -> Unit
             }
         },
         onLongClick = { row ->
-            if (row is ListRow.TabRow) {
-                confirmCloseTab(row.tab)
+            when (row) {
+                is ListRow.TabRow -> confirmCloseTab(row.tab)
+                is ListRow.HistoryRow -> showHistoryActionSheet(row.conv, row.isHidden)
+                is ListRow.ToggleHiddenHistory -> confirmRestoreAllHiddenHistory(row.hiddenCount)
+                else -> Unit
             }
+        },
+        onSwipeAction = { row ->
+            if (row.isHidden) {
+                unhideHistoryConversationWithUndo(row.conv)
+            } else {
+                hideHistoryConversationWithUndo(row.conv)
+            }
+        },
+        onSwipeDraggingChanged = { dragging ->
+            binding.swipeRefresh.isEnabled = !dragging
         }
     )
 
@@ -224,6 +240,13 @@ class MainActivity : AppCompatActivity() {
 
         binding.rvConversations.layoutManager = LinearLayoutManager(this)
         binding.rvConversations.adapter = adapter
+        binding.rvConversations.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
+                if (newState == RecyclerView.SCROLL_STATE_DRAGGING) {
+                    adapter.closeOpenSwipe(animate = true)
+                }
+            }
+        })
 
         resolveAppVersion()
         updateHostHeaderUi()
@@ -249,6 +272,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.swipeRefresh.setOnRefreshListener {
+            adapter.closeOpenSwipe(animate = true)
             app.pokeNetworkAsync()
             loadConversations(showErrors = true)
         }
@@ -635,6 +659,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        binding.swipeRefresh.isEnabled = true
         updateHostHeaderUi()
         AgyChatApp.instance.pokeNetworkAsync()
         latestPayload?.let { renderPayload(it) }
@@ -1293,8 +1318,121 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun openHistoryConversation(conv: AgyConversationSummary) {
+        val curHostId = AgyChatApp.instance.getActiveHostId()
+        startActivity(
+            Intent(this, ChatActivity::class.java).apply {
+                putExtra(ChatActivity.EXTRA_HOST_ID, curHostId)
+                putExtra(ChatActivity.EXTRA_CONV_ID, conv.conversationId)
+                putExtra(ChatActivity.EXTRA_WT_PID, conv.boundPid)
+                putExtra(ChatActivity.EXTRA_TITLE, conv.title)
+                putExtra(ChatActivity.EXTRA_CWD, AgyChatApp.instance.getLaunchCwd())
+            }
+        )
+    }
+
+    private fun showHistoryActionSheet(conv: AgyConversationSummary, isHidden: Boolean) {
+        adapter.closeOpenSwipe(animate = true)
+        val displayTitle = conv.title.ifBlank { conv.conversationId.substringAfter(':').take(8) }
+        val options = if (isHidden) {
+            listOf(
+                ThemeHelper.SheetAction(
+                    title = "恢复显示到历史对话",
+                    subtitle = "重新显示在主列表「历史对话」中"
+                ) {
+                    unhideHistoryConversationWithUndo(conv)
+                },
+                ThemeHelper.SheetAction(
+                    title = "打开历史对话",
+                    subtitle = "查看历史消息或继续恢复到终端"
+                ) {
+                    openHistoryConversation(conv)
+                }
+            )
+        } else {
+            listOf(
+                ThemeHelper.SheetAction(
+                    title = "不显示（标记完成）",
+                    subtitle = "移入底部「更多历史对话」，随时可查看或恢复"
+                ) {
+                    hideHistoryConversationWithUndo(conv)
+                },
+                ThemeHelper.SheetAction(
+                    title = "打开历史对话",
+                    subtitle = "查看历史消息或继续恢复到终端"
+                ) {
+                    openHistoryConversation(conv)
+                }
+            )
+        }
+        ThemeHelper.showActionSheet(
+            context = this,
+            title = displayTitle,
+            subtitle = if (isHidden) "已隐藏的历史对话 · ${conv.messageCount} 条记录" else "历史对话 · ${conv.messageCount} 条记录",
+            options = options
+        )
+    }
+
+    private fun hideHistoryConversationWithUndo(conv: AgyConversationSummary) {
+        val hostId = AgyChatApp.instance.getActiveHostId()
+        if (hostId.isBlank()) return
+        adapter.closeOpenSwipe(animate = false)
+        ChatSessionStore.hideHistoryConversation(hostId, conv.conversationId)
+        latestPayload?.let { renderPayload(it) }
+        val displayTitle = conv.title.ifBlank { conv.conversationId.substringAfter(':').take(8) }.take(24)
+        Snackbar.make(binding.rootMain, "已隐藏「$displayTitle」到更多历史对话", Snackbar.LENGTH_LONG)
+            .setBackgroundTint(ContextCompat.getColor(this, R.color.bg_card))
+            .setTextColor(ContextCompat.getColor(this, R.color.text_primary))
+            .setActionTextColor(ContextCompat.getColor(this, R.color.accent_blue))
+            .setAction("撤销") {
+                if (AgyChatApp.instance.getActiveHostId() == hostId) {
+                    ChatSessionStore.unhideHistoryConversation(hostId, conv.conversationId)
+                    latestPayload?.let { renderPayload(it) }
+                }
+            }
+            .show()
+    }
+
+    private fun unhideHistoryConversationWithUndo(conv: AgyConversationSummary) {
+        val hostId = AgyChatApp.instance.getActiveHostId()
+        if (hostId.isBlank()) return
+        adapter.closeOpenSwipe(animate = false)
+        ChatSessionStore.unhideHistoryConversation(hostId, conv.conversationId)
+        latestPayload?.let { renderPayload(it) }
+        val displayTitle = conv.title.ifBlank { conv.conversationId.substringAfter(':').take(8) }.take(24)
+        Snackbar.make(binding.rootMain, "已恢复「$displayTitle」到历史对话", Snackbar.LENGTH_LONG)
+            .setBackgroundTint(ContextCompat.getColor(this, R.color.bg_card))
+            .setTextColor(ContextCompat.getColor(this, R.color.text_primary))
+            .setActionTextColor(ContextCompat.getColor(this, R.color.accent_blue))
+            .setAction("撤销") {
+                if (AgyChatApp.instance.getActiveHostId() == hostId) {
+                    ChatSessionStore.hideHistoryConversation(hostId, conv.conversationId)
+                    latestPayload?.let { renderPayload(it) }
+                }
+            }
+            .show()
+    }
+
+    private fun confirmRestoreAllHiddenHistory(count: Int) {
+        val hostId = AgyChatApp.instance.getActiveHostId()
+        if (hostId.isBlank() || count <= 0) return
+        ThemeHelper.showConfirmSheet(
+            context = this,
+            title = "恢复全部已隐藏的历史对话？",
+            message = "将把当前主机的全部 $count 条已完成/已隐藏历史对话重新放回主列表。",
+            positiveText = "全部恢复",
+            onPositive = {
+                ChatSessionStore.clearHiddenHistory(hostId)
+                showHiddenHistory = false
+                latestPayload?.let { renderPayload(it) }
+                Toast.makeText(this, "已恢复全部 $count 条历史对话", Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+
     private fun renderPayload(payload: ConversationsPayload) {
         latestPayload = payload
+        val hostId = AgyChatApp.instance.getActiveHostId()
         val q = searchQuery.lowercase(Locale.ROOT)
         val rows = mutableListOf<ListRow>()
         val chatTabs = payload.tabs.filter { t ->
@@ -1305,8 +1443,11 @@ class MainActivity : AppCompatActivity() {
                 t.cwd.lowercase(Locale.ROOT).contains(q))
         }
         if (chatTabs.isNotEmpty()) {
-            rows.add(ListRow.Header("活跃对话终端（长按可关闭标签）"))
-            chatTabs.forEach { rows.add(ListRow.TabRow(it)) }
+            rows.add(ListRow.Header("chat_tabs", "活跃对话终端（长按可关闭标签）"))
+            chatTabs.forEach { t ->
+                val draft = ChatSessionStore.getDraftFor(t.conversationId, t.wtPid).trim()
+                rows.add(ListRow.TabRow(t, draft))
+            }
         }
         val otherTabs = payload.tabs.filter { t ->
             !t.hasAgy && (q.isEmpty() ||
@@ -1314,8 +1455,8 @@ class MainActivity : AppCompatActivity() {
                 t.cwd.lowercase(Locale.ROOT).contains(q))
         }
         if (otherTabs.isNotEmpty()) {
-            rows.add(ListRow.Header("其他活跃终端（点击直达终端 · 长按可关闭）"))
-            otherTabs.forEach { rows.add(ListRow.TabRow(it)) }
+            rows.add(ListRow.Header("other_tabs", "其他活跃终端（点击直达终端 · 长按可关闭）"))
+            otherTabs.forEach { t -> rows.add(ListRow.TabRow(t, "")) }
         }
         val history = payload.conversations.filter { c ->
             c.boundPid == 0L && (q.isEmpty() ||
@@ -1323,18 +1464,54 @@ class MainActivity : AppCompatActivity() {
                 c.provider.lowercase(Locale.ROOT).contains(q) ||
                 c.preview.lowercase(Locale.ROOT).contains(q))
         }
-        if (history.isNotEmpty()) {
-            rows.add(ListRow.Header("历史对话（共 ${history.size} 条 · 可浏览或恢复）"))
-            if (q.isNotEmpty()) {
-                history.forEach { rows.add(ListRow.HistoryRow(it)) }
-            } else {
-                history.take(visibleHistoryLimit).forEach { rows.add(ListRow.HistoryRow(it)) }
-                val remaining = history.size - visibleHistoryLimit
-                if (remaining > 0) {
-                    rows.add(ListRow.LoadMoreHistory(remaining))
+        val hiddenIds = ChatSessionStore.getHiddenHistoryIds(hostId)
+        val visibleHistory = history.filter { it.conversationId !in hiddenIds }
+        val hiddenHistory = history.filter { it.conversationId in hiddenIds }
+        if (q.isEmpty() && hiddenHistory.isEmpty()) {
+            showHiddenHistory = false
+        }
+
+        if (q.isNotEmpty()) {
+            if (visibleHistory.isNotEmpty()) {
+                rows.add(ListRow.Header("history_search", "历史对话（匹配 ${visibleHistory.size} 条）"))
+                visibleHistory.forEach { c ->
+                    val draft = ChatSessionStore.getDraftFor(c.conversationId, c.boundPid).trim()
+                    rows.add(ListRow.HistoryRow(c, isHidden = false, draftPreview = draft))
+                }
+            }
+            if (hiddenHistory.isNotEmpty()) {
+                rows.add(ListRow.Header("hidden_search", "更多历史对话 · 已隐藏（匹配 ${hiddenHistory.size} 条）"))
+                hiddenHistory.forEach { c ->
+                    val draft = ChatSessionStore.getDraftFor(c.conversationId, c.boundPid).trim()
+                    rows.add(ListRow.HistoryRow(c, isHidden = true, draftPreview = draft))
+                }
+            }
+        } else if (visibleHistory.isNotEmpty() || hiddenHistory.isNotEmpty()) {
+            val headerTitle = when {
+                visibleHistory.isEmpty() -> "历史对话（已全部隐藏 · 共 ${hiddenHistory.size} 条）"
+                hiddenHistory.isNotEmpty() -> "历史对话（${visibleHistory.size} 条 · 已隐藏 ${hiddenHistory.size} 条）"
+                else -> "历史对话（共 ${visibleHistory.size} 条 · 右滑完成 · 长按隐藏）"
+            }
+            rows.add(ListRow.Header("history", headerTitle))
+            visibleHistory.take(visibleHistoryLimit).forEach { c ->
+                val draft = ChatSessionStore.getDraftFor(c.conversationId, c.boundPid).trim()
+                rows.add(ListRow.HistoryRow(c, isHidden = false, draftPreview = draft))
+            }
+            val remaining = visibleHistory.size - visibleHistoryLimit
+            if (remaining > 0) {
+                rows.add(ListRow.LoadMoreHistory(remaining))
+            }
+            if (hiddenHistory.isNotEmpty()) {
+                rows.add(ListRow.ToggleHiddenHistory(hiddenHistory.size, showHiddenHistory))
+                if (showHiddenHistory) {
+                    hiddenHistory.forEach { c ->
+                        val draft = ChatSessionStore.getDraftFor(c.conversationId, c.boundPid).trim()
+                        rows.add(ListRow.HistoryRow(c, isHidden = true, draftPreview = draft))
+                    }
                 }
             }
         }
+
         adapter.submit(rows)
         binding.tvEmptyHint.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
         if (rows.isEmpty()) {
@@ -2302,27 +2479,86 @@ class MainActivity : AppCompatActivity() {
 }
 
 sealed class ListRow {
-    data class Header(val title: String) : ListRow()
-    data class TabRow(val tab: AgyTabSummary) : ListRow()
-    data class HistoryRow(val conv: AgyConversationSummary) : ListRow()
-    data class LoadMoreHistory(val remaining: Int) : ListRow()
+    abstract val stableKey: String
+    data class Header(val id: String, val title: String) : ListRow() {
+        override val stableKey: String get() = "hdr:$id"
+    }
+    data class TabRow(val tab: AgyTabSummary, val draftPreview: String) : ListRow() {
+        override val stableKey: String get() = "tab:${tab.wtPid}"
+    }
+    data class HistoryRow(val conv: AgyConversationSummary, val isHidden: Boolean, val draftPreview: String) : ListRow() {
+        override val stableKey: String get() = "hist:${conv.conversationId}"
+    }
+    data class LoadMoreHistory(val remaining: Int) : ListRow() {
+        override val stableKey: String get() = "load_more_history"
+    }
+    data class ToggleHiddenHistory(val hiddenCount: Int, val expanded: Boolean) : ListRow() {
+        override val stableKey: String get() = "toggle_hidden_history"
+    }
 }
 
 class ConversationListAdapter(
     private val onClick: (ListRow) -> Unit,
-    private val onLongClick: (ListRow) -> Unit
+    private val onLongClick: (ListRow) -> Unit,
+    private val onSwipeAction: (ListRow.HistoryRow) -> Unit,
+    private val onSwipeDraggingChanged: (Boolean) -> Unit
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
     private var rows: List<ListRow> = emptyList()
+    private var openedSwipeKey: String? = null
+    private var attachedRv: RecyclerView? = null
+
+    override fun onAttachedToRecyclerView(recyclerView: RecyclerView) {
+        super.onAttachedToRecyclerView(recyclerView)
+        attachedRv = recyclerView
+    }
+
+    override fun onDetachedFromRecyclerView(recyclerView: RecyclerView) {
+        if (attachedRv === recyclerView) attachedRv = null
+        super.onDetachedFromRecyclerView(recyclerView)
+    }
+
+    override fun onViewAttachedToWindow(holder: RecyclerView.ViewHolder) {
+        super.onViewAttachedToWindow(holder)
+        if (holder is ItemVH) {
+            holder.syncRevealed(openedSwipeKey != null && openedSwipeKey == holder.boundRowKey)
+        }
+    }
+
+    fun closeOpenSwipe(animate: Boolean = true, exceptKey: String? = null) {
+        val currentOpen = openedSwipeKey
+        if (currentOpen != null && currentOpen != exceptKey) {
+            openedSwipeKey = null
+        }
+        val rv = attachedRv ?: return
+        for (i in 0 until rv.childCount) {
+            val vh = rv.getChildViewHolder(rv.getChildAt(i)) as? ItemVH ?: continue
+            if (exceptKey != null && vh.boundRowKey == exceptKey) continue
+            vh.closeSwipe(animate)
+        }
+    }
 
     fun submit(newRows: List<ListRow>) {
+        if (openedSwipeKey != null && newRows.none { it.stableKey == openedSwipeKey }) {
+            openedSwipeKey = null
+        }
+        val oldRows = rows
+        val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
+            override fun getOldListSize(): Int = oldRows.size
+            override fun getNewListSize(): Int = newRows.size
+            override fun areItemsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean =
+                oldRows[oldItemPosition].stableKey == newRows[newItemPosition].stableKey
+            override fun areContentsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean =
+                oldRows[oldItemPosition] == newRows[newItemPosition]
+        }, false)
         rows = newRows
-        notifyDataSetChanged()
+        diff.dispatchUpdatesTo(this)
     }
 
     override fun getItemViewType(position: Int): Int = when (rows[position]) {
         is ListRow.Header -> 0
         is ListRow.LoadMoreHistory -> 2
+        is ListRow.ToggleHiddenHistory -> 3
         else -> 1
     }
 
@@ -2333,7 +2569,7 @@ class ConversationListAdapter(
                 val v = inf.inflate(R.layout.item_section_header, parent, false) as TextView
                 HeaderVH(v)
             }
-            2 -> {
+            2, 3 -> {
                 val ctx = parent.context
                 val dp = ctx.resources.displayMetrics.density
                 val box = LinearLayout(ctx).apply {
@@ -2342,13 +2578,13 @@ class ConversationListAdapter(
                         ViewGroup.LayoutParams.WRAP_CONTENT
                     )
                     gravity = Gravity.CENTER
-                    setPadding((16 * dp).toInt(), (10 * dp).toInt(), (16 * dp).toInt(), (14 * dp).toInt())
+                    setPadding((16 * dp).toInt(), (8 * dp).toInt(), (16 * dp).toInt(), (10 * dp).toInt())
                 }
                 val btn = TextView(ctx).apply {
-                    textSize = 13f
-                    setTextColor(ContextCompat.getColor(ctx, R.color.accent_blue))
+                    textSize = 12.5f
+                    setTextColor(ContextCompat.getColor(ctx, if (viewType == 2) R.color.accent_blue else R.color.text_secondary))
                     setBackgroundResource(R.drawable.bg_pill)
-                    setPadding((18 * dp).toInt(), (9 * dp).toInt(), (18 * dp).toInt(), (9 * dp).toInt())
+                    setPadding((16 * dp).toInt(), (8 * dp).toInt(), (16 * dp).toInt(), (8 * dp).toInt())
                     isClickable = true
                     isFocusable = true
                 }
@@ -2367,12 +2603,70 @@ class ConversationListAdapter(
     override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
         when (val row = rows[position]) {
             is ListRow.Header -> (holder as HeaderVH).tv.text = row.title
-            is ListRow.TabRow -> (holder as ItemVH).bindTab(row.tab, { onClick(row) }, { onLongClick(row) })
-            is ListRow.HistoryRow -> (holder as ItemVH).bindHistory(row.conv) { onClick(row) }
+            is ListRow.TabRow -> (holder as ItemVH).bindTab(
+                row = row,
+                click = {
+                    if (openedSwipeKey != null) {
+                        closeOpenSwipe(animate = true)
+                    } else {
+                        onClick(row)
+                    }
+                },
+                longClick = {
+                    closeOpenSwipe(animate = true)
+                    onLongClick(row)
+                }
+            )
+            is ListRow.HistoryRow -> (holder as ItemVH).bindHistory(
+                row = row,
+                initiallyOpen = (openedSwipeKey == row.stableKey),
+                onSwipeStart = { closeOpenSwipe(animate = true, exceptKey = row.stableKey) },
+                onDraggingStateChanged = onSwipeDraggingChanged,
+                onOpenStateChanged = { isOpen ->
+                    if (isOpen) {
+                        openedSwipeKey = row.stableKey
+                    } else if (openedSwipeKey == row.stableKey) {
+                        openedSwipeKey = null
+                    }
+                },
+                onSwipeAction = { onSwipeAction(row) },
+                click = {
+                    if (openedSwipeKey != null) {
+                        closeOpenSwipe(animate = true)
+                    } else {
+                        onClick(row)
+                    }
+                },
+                longClick = {
+                    closeOpenSwipe(animate = true)
+                    onLongClick(row)
+                }
+            )
             is ListRow.LoadMoreHistory -> {
                 val vh = holder as LoadMoreVH
                 vh.btn.text = "加载更多历史对话（还有 ${row.remaining} 条） ▾"
-                vh.btn.setOnClickListener { onClick(row) }
+                vh.btn.setOnClickListener {
+                    closeOpenSwipe(animate = true)
+                    onClick(row)
+                }
+                vh.btn.setOnLongClickListener(null)
+            }
+            is ListRow.ToggleHiddenHistory -> {
+                val vh = holder as LoadMoreVH
+                vh.btn.text = if (row.expanded) {
+                    "收起更多历史对话（已隐藏 ${row.hiddenCount} 条） ▴"
+                } else {
+                    "更多历史对话 · 已隐藏 ${row.hiddenCount} 条 ▾"
+                }
+                vh.btn.setOnClickListener {
+                    closeOpenSwipe(animate = true)
+                    onClick(row)
+                }
+                vh.btn.setOnLongClickListener {
+                    closeOpenSwipe(animate = true)
+                    onLongClick(row)
+                    true
+                }
             }
         }
     }
@@ -2381,6 +2675,17 @@ class ConversationListAdapter(
     class LoadMoreVH(view: View, val btn: TextView) : RecyclerView.ViewHolder(view)
 
     class ItemVH(private val b: ItemConversationBinding) : RecyclerView.ViewHolder(b.root) {
+        var boundRowKey: String = ""
+            private set
+
+        fun closeSwipe(animate: Boolean) {
+            b.swipeRow.close(animate)
+        }
+
+        fun syncRevealed(open: Boolean) {
+            b.swipeRow.setRevealedImmediate(open)
+        }
+
         private fun formatTitleWithProvider(provider: String, rawTitle: String): CharSequence {
             val (tag, colorHex) = when (provider.lowercase(Locale.US)) {
                 "claude" -> "[Claude] " to "#D97706"
@@ -2395,14 +2700,22 @@ class ConversationListAdapter(
             return sb
         }
 
-        fun bindTab(tab: AgyTabSummary, click: () -> Unit, longClick: () -> Unit) {
+        fun bindTab(row: ListRow.TabRow, click: () -> Unit, longClick: () -> Unit) {
+            val tab = row.tab
+            boundRowKey = row.stableKey
+            b.swipeRow.swipeEnabled = false
+            b.swipeRow.onSwipeStart = null
+            b.swipeRow.onOpenStateChanged = null
+            b.swipeRow.onDraggingStateChanged = null
+            b.btnSwipeAction.setOnClickListener(null)
+            b.cardContent.alpha = 1f
+
             val baseTitle = tab.title.ifBlank { "终端会话 (PID ${tab.wtPid})" }
             b.tvTitle.text = if (tab.hasAgy) formatTitleWithProvider(tab.provider, baseTitle) else baseTitle
-            val draft = if (tab.hasAgy) ChatSessionStore.getDraftFor(tab.conversationId, tab.wtPid).trim() else ""
-            if (draft.isNotEmpty()) {
+            if (row.draftPreview.isNotEmpty()) {
                 val sb = SpannableStringBuilder("[草稿] ")
                 sb.setSpan(ForegroundColorSpan(Color.parseColor("#F87171")), 0, 4, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                sb.append(draft.replace('\n', ' '))
+                sb.append(row.draftPreview.replace('\n', ' '))
                 b.tvPreview.text = sb
             } else if (!tab.hasAgy) {
                 b.tvPreview.text = "点击直接进入应用内实时终端..."
@@ -2426,33 +2739,74 @@ class ConversationListAdapter(
             val color = ContextCompat.getColor(b.root.context, colorRes)
             b.tvBadge.setTextColor(color)
             (b.viewDot.background as? GradientDrawable)?.setColor(color)
-            b.root.setOnClickListener { click() }
-            b.root.setOnLongClickListener {
+            b.cardContent.setOnClickListener { click() }
+            b.cardContent.setOnLongClickListener {
                 longClick()
                 true
             }
         }
 
-        fun bindHistory(conv: AgyConversationSummary, click: () -> Unit) {
+        fun bindHistory(
+            row: ListRow.HistoryRow,
+            initiallyOpen: Boolean,
+            onSwipeStart: () -> Unit,
+            onDraggingStateChanged: (Boolean) -> Unit,
+            onOpenStateChanged: (Boolean) -> Unit,
+            onSwipeAction: () -> Unit,
+            click: () -> Unit,
+            longClick: () -> Unit
+        ) {
+            val conv = row.conv
+            boundRowKey = row.stableKey
+            b.swipeRow.swipeEnabled = true
+            b.swipeRow.onSwipeStart = onSwipeStart
+            b.swipeRow.onDraggingStateChanged = onDraggingStateChanged
+            b.swipeRow.onOpenStateChanged = onOpenStateChanged
+            b.swipeRow.setRevealedImmediate(initiallyOpen)
+
+            if (row.isHidden) {
+                b.btnSwipeAction.setBackgroundResource(R.drawable.bg_swipe_restore)
+                b.tvSwipeActionIcon.text = "↩"
+                b.tvSwipeActionLabel.text = "恢复"
+                b.cardContent.alpha = 0.84f
+            } else {
+                b.btnSwipeAction.setBackgroundResource(R.drawable.bg_swipe_done)
+                b.tvSwipeActionIcon.text = "✓"
+                b.tvSwipeActionLabel.text = "完成"
+                b.cardContent.alpha = 1f
+            }
+            b.btnSwipeAction.setOnClickListener { onSwipeAction() }
+
             val baseTitle = conv.title.ifBlank { conv.conversationId.substringAfter(':').take(8) }
             b.tvTitle.text = formatTitleWithProvider(conv.provider, baseTitle)
-            val draft = ChatSessionStore.getDraftFor(conv.conversationId, conv.boundPid).trim()
-            if (draft.isNotEmpty()) {
+            if (row.draftPreview.isNotEmpty()) {
                 val sb = SpannableStringBuilder("[草稿] ")
                 sb.setSpan(ForegroundColorSpan(Color.parseColor("#F87171")), 0, 4, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                sb.append(draft.replace('\n', ' '))
+                sb.append(row.draftPreview.replace('\n', ' '))
                 b.tvPreview.text = sb
             } else {
                 b.tvPreview.text = conv.preview.ifBlank { "${conv.messageCount} 条记录" }
             }
             val rel = formatRelativeTime(conv.updatedAt)
             b.tvMeta.text = "${conv.messageCount} 条记录 · ${rel.ifBlank { conv.updatedAt.take(16).replace('T', ' ') }}"
-            b.tvBadge.text = "历史"
-            val color = ContextCompat.getColor(b.root.context, R.color.text_muted)
-            b.tvBadge.setTextColor(color)
-            (b.viewDot.background as? GradientDrawable)?.setColor(color)
-            b.root.setOnClickListener { click() }
-            b.root.setOnLongClickListener(null)
+            if (row.isHidden) {
+                b.tvBadge.text = "✓ 已完成"
+                b.tvBadge.setTypeface(null, Typeface.NORMAL)
+                val color = ContextCompat.getColor(b.root.context, R.color.status_green)
+                b.tvBadge.setTextColor(color)
+                (b.viewDot.background as? GradientDrawable)?.setColor(color)
+            } else {
+                b.tvBadge.text = "历史"
+                b.tvBadge.setTypeface(null, Typeface.NORMAL)
+                val color = ContextCompat.getColor(b.root.context, R.color.text_muted)
+                b.tvBadge.setTextColor(color)
+                (b.viewDot.background as? GradientDrawable)?.setColor(color)
+            }
+            b.cardContent.setOnClickListener { click() }
+            b.cardContent.setOnLongClickListener {
+                longClick()
+                true
+            }
         }
     }
 }

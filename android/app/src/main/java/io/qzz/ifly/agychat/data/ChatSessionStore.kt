@@ -55,6 +55,74 @@ object ChatSessionStore {
     }
 
     private val cachedConversationsByHost = ConcurrentHashMap<String, ConversationsPayload>()
+    private val hiddenHistoryLock = Any()
+    private val hiddenHistoryByHost = HashMap<String, LinkedHashSet<String>>()
+
+    fun getHiddenHistoryIds(hostId: String = AgyChatApp.instance.getActiveHostId()): Set<String> {
+        if (hostId.isBlank()) return emptySet()
+        synchronized(hiddenHistoryLock) {
+            return loadHiddenHistoryLocked(hostId).toSet()
+        }
+    }
+
+    fun hideHistoryConversation(hostId: String, conversationId: String) {
+        if (hostId.isBlank() || conversationId.isBlank()) return
+        synchronized(hiddenHistoryLock) {
+            val set = loadHiddenHistoryLocked(hostId)
+            set.remove(conversationId)
+            set.add(conversationId)
+            while (set.size > 1000) {
+                val first = set.firstOrNull() ?: break
+                set.remove(first)
+            }
+            saveHiddenHistoryLocked(hostId, set)
+        }
+    }
+
+    fun unhideHistoryConversation(hostId: String, conversationId: String) {
+        if (hostId.isBlank() || conversationId.isBlank()) return
+        synchronized(hiddenHistoryLock) {
+            val set = loadHiddenHistoryLocked(hostId)
+            if (set.remove(conversationId)) {
+                saveHiddenHistoryLocked(hostId, set)
+            }
+        }
+    }
+
+    fun clearHiddenHistory(hostId: String) {
+        if (hostId.isBlank()) return
+        synchronized(hiddenHistoryLock) {
+            hiddenHistoryByHost[hostId] = LinkedHashSet()
+            draftPrefs.edit().remove("hidden_history::$hostId").apply()
+        }
+    }
+
+    private fun loadHiddenHistoryLocked(hostId: String): LinkedHashSet<String> {
+        hiddenHistoryByHost[hostId]?.let { return it }
+        val loaded = LinkedHashSet<String>()
+        val raw = draftPrefs.getString("hidden_history::$hostId", "").orEmpty()
+        if (raw.isNotBlank()) {
+            runCatching {
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val id = arr.optString(i, "").trim()
+                    if (id.isNotEmpty()) loaded.add(id)
+                }
+            }
+        }
+        hiddenHistoryByHost[hostId] = loaded
+        return loaded
+    }
+
+    private fun saveHiddenHistoryLocked(hostId: String, set: LinkedHashSet<String>) {
+        if (set.isEmpty()) {
+            draftPrefs.edit().remove("hidden_history::$hostId").apply()
+            return
+        }
+        val arr = JSONArray()
+        for (id in set) arr.put(id)
+        draftPrefs.edit().putString("hidden_history::$hostId", arr.toString()).apply()
+    }
 
     fun getCachedConversations(hostId: String = AgyChatApp.instance.getActiveHostId()): ConversationsPayload? {
         if (hostId.isBlank()) return null
@@ -81,6 +149,10 @@ object ChatSessionStore {
             }
         }
         toClose.forEach { closeWsInternal(it) }
+        synchronized(hiddenHistoryLock) {
+            hiddenHistoryByHost.remove(hostId)
+            draftPrefs.edit().remove("hidden_history::$hostId").apply()
+        }
         val ed = draftPrefs.edit()
         val p1 = "$hostId::"
         val p2 = "queue::$hostId::"
