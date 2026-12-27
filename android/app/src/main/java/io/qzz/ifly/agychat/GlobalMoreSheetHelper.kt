@@ -1,0 +1,560 @@
+package io.qzz.ifly.agychat
+
+import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
+import android.net.Uri
+import android.os.Build
+import android.text.TextUtils
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+import com.google.android.material.bottomsheet.BottomSheetBehavior
+import com.google.android.material.bottomsheet.BottomSheetDialog
+import io.qzz.ifly.agychat.data.AppUpdateManager
+import kotlinx.coroutines.CoroutineScope
+
+/**
+ * Unified WeChat-Settings style categorized "更多" sheet + "关于 iFlyTerm" sheet.
+ * Every Activity mounts the top-right "更多" entry and passes its page-specific groups,
+ * while shared groups (外观与显示 / 文件与下载 / 系统与关于) stay consistent app-wide.
+ */
+object GlobalMoreSheetHelper {
+
+    private const val OFFICIAL_WEBSITE_URL = "https://term.ifly.qzz.io/"
+    private const val GITHUB_REPO_URL = "https://github.com/${AppUpdateManager.REPO_SLUG}"
+
+    data class MenuGroup(
+        val title: String,
+        val items: List<MenuItem>
+    )
+
+    sealed class MenuItem {
+        data class Action(
+            val title: String,
+            val value: String = "",
+            val subtitle: String = "",
+            val isDangerous: Boolean = false,
+            val showChevron: Boolean = true,
+            val dismissOnClick: Boolean = true,
+            val onClick: (() -> Unit)? = null
+        ) : MenuItem()
+
+        data object ThemeSelector : MenuItem()
+
+        data class QuickKeyChips(
+            val keys: List<Pair<String, () -> Unit>>
+        ) : MenuItem()
+    }
+
+    fun show(
+        context: Activity,
+        scope: CoroutineScope,
+        pageSubtitle: String,
+        pageGroups: List<MenuGroup>,
+        includeDownloadsShortcut: Boolean = true,
+        includeDiagShortcut: Boolean = true,
+        includeUpdateShortcut: Boolean = true
+    ) {
+        val (sheet, root) = createSettingsSheet(context)
+        root.addView(ThemeHelper.createSheetHeader(context, "更多", pageSubtitle))
+
+        val allGroups = mutableListOf<MenuGroup>()
+        for (g in pageGroups) {
+            if (g.items.isNotEmpty()) allGroups.add(g)
+        }
+
+        if (includeDownloadsShortcut) {
+            allGroups.add(
+                MenuGroup(
+                    title = "文件与下载",
+                    items = listOf(
+                        MenuItem.Action(
+                            title = "下载管理",
+                            subtitle = "查看下载进度与 Download/iFlyTerm/ 本地文件"
+                        ) {
+                            context.startActivity(
+                                Intent(context, DownloadManagerActivity::class.java).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                                }
+                            )
+                        }
+                    )
+                )
+            )
+        }
+
+        allGroups.add(
+            MenuGroup(
+                title = "外观与显示",
+                items = listOf(MenuItem.ThemeSelector)
+            )
+        )
+
+        val sysItems = mutableListOf<MenuItem>()
+        if (includeDiagShortcut) {
+            sysItems.add(
+                MenuItem.Action(
+                    title = "连接诊断日志",
+                    subtitle = "查看、复制或上传实时隧道诊断信息"
+                ) {
+                    context.startActivity(
+                        Intent(context, DiagLogActivity::class.java).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        }
+                    )
+                }
+            )
+        }
+        if (includeUpdateShortcut) {
+            sysItems.add(
+                MenuItem.Action(
+                    title = "检查应用更新",
+                    value = "v${BuildConfig.VERSION_NAME}"
+                ) {
+                    AppUpdateManager.checkAndPromptIfNeeded(context, scope, manual = true)
+                }
+            )
+        }
+        sysItems.add(
+            MenuItem.Action(
+                title = "关于 iFlyTerm",
+                value = "v${BuildConfig.VERSION_NAME}"
+            ) {
+                showAboutSheet(context, scope)
+            }
+        )
+        allGroups.add(MenuGroup(title = "系统与关于", items = sysItems))
+
+        val body = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        allGroups.forEachIndexed { idx, group ->
+            body.addView(buildGroupSection(context, sheet, group, isFirst = idx == 0))
+        }
+
+        val maxH = (context.resources.displayMetrics.heightPixels * 0.76f).toInt()
+        val scroll = MaxHeightScrollView(context, maxH).apply {
+            isVerticalScrollBarEnabled = false
+            addView(body)
+        }
+        root.addView(
+            scroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
+        attachLifecycleAndShow(context, sheet, root)
+    }
+
+    fun showAboutSheet(context: Activity, scope: CoroutineScope) {
+        val dp = context.resources.displayMetrics.density
+        val (sheet, root) = createSettingsSheet(context)
+
+        // Centered app hero section (WeChat About style)
+        val hero = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(0, (6 * dp).toInt(), 0, (14 * dp).toInt())
+        }
+        val icon = ImageView(context).apply {
+            setImageResource(R.drawable.ic_launcher_foreground)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        hero.addView(icon, LinearLayout.LayoutParams((56 * dp).toInt(), (56 * dp).toInt()))
+        hero.addView(TextView(context).apply {
+            text = "iFlyTerm"
+            textSize = 18.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+            setPadding(0, (8 * dp).toInt(), 0, 0)
+        })
+        hero.addView(TextView(context).apply {
+            text = "Version ${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})"
+            textSize = 12.5f
+            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            setPadding(0, (3 * dp).toInt(), 0, 0)
+        })
+        hero.addView(TextView(context).apply {
+            text = "安全、低延迟的跨端 AI 终端远程协作工具"
+            textSize = 12f
+            gravity = Gravity.CENTER
+            setTextColor(ContextCompat.getColor(context, R.color.text_muted))
+            setPadding(0, (4 * dp).toInt(), 0, 0)
+        })
+        root.addView(hero)
+
+        val versionCopyText = "iFlyTerm v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE}) / Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})"
+
+        val body = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(
+            buildGroupSection(
+                context = context,
+                sheet = sheet,
+                group = MenuGroup(
+                    title = "项目与版本",
+                    items = listOf(
+                        MenuItem.Action(
+                            title = "检查新版本",
+                            value = "v${BuildConfig.VERSION_NAME}"
+                        ) {
+                            AppUpdateManager.checkAndPromptIfNeeded(context, scope, manual = true)
+                        },
+                        MenuItem.Action(
+                            title = "官方网站",
+                            value = "term.ifly.qzz.io"
+                        ) {
+                            openExternalUrl(context, OFFICIAL_WEBSITE_URL)
+                        },
+                        MenuItem.Action(
+                            title = "GitHub 开源仓库",
+                            value = AppUpdateManager.REPO_SLUG
+                        ) {
+                            openExternalUrl(context, GITHUB_REPO_URL)
+                        },
+                        MenuItem.Action(
+                            title = "开源协议",
+                            value = "MIT License",
+                            showChevron = false,
+                            dismissOnClick = false,
+                            onClick = null
+                        )
+                    )
+                ),
+                isFirst = true
+            )
+        )
+        val supportItems = mutableListOf<MenuItem>(
+            MenuItem.Action(
+                title = "复制版本与设备信息",
+                value = "Android ${Build.VERSION.RELEASE}",
+                dismissOnClick = false
+            ) {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("iflyterm_version", versionCopyText))
+                Toast.makeText(context, "已复制版本信息", Toast.LENGTH_SHORT).show()
+            }
+        )
+        if (context !is DiagLogActivity) {
+            supportItems.add(
+                MenuItem.Action(
+                    title = "连接诊断日志",
+                    subtitle = "排查隧道连接与网络异常"
+                ) {
+                    context.startActivity(
+                        Intent(context, DiagLogActivity::class.java).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        }
+                    )
+                }
+            )
+        }
+        body.addView(
+            buildGroupSection(
+                context = context,
+                sheet = sheet,
+                group = MenuGroup(
+                    title = "设备与支持",
+                    items = supportItems
+                ),
+                isFirst = false
+            )
+        )
+
+        val footer = TextView(context).apply {
+            text = "端到端加密中转 · 多主机热切换 · 开源透明"
+            textSize = 11f
+            gravity = Gravity.CENTER
+            setTextColor(ContextCompat.getColor(context, R.color.text_muted))
+            setPadding(0, (12 * dp).toInt(), 0, (4 * dp).toInt())
+        }
+        body.addView(footer)
+
+        val maxH = (context.resources.displayMetrics.heightPixels * 0.62f).toInt()
+        val scroll = MaxHeightScrollView(context, maxH).apply {
+            isVerticalScrollBarEnabled = false
+            addView(body)
+        }
+        root.addView(
+            scroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
+        attachLifecycleAndShow(context, sheet, root)
+    }
+
+    fun openExternalUrl(context: Activity, url: String) {
+        val trimmed = url.trim()
+        if (!AgyChatApp.isValidHttpOrHttpsUrl(trimmed)) {
+            Toast.makeText(context, "已拦截不支持的链接协议", Toast.LENGTH_SHORT).show()
+            return
+        }
+        runCatching {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(trimmed)))
+        }.onFailure {
+            Toast.makeText(context, "无法打开链接: ${it.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun createSettingsSheet(context: Context): Pair<BottomSheetDialog, LinearLayout> {
+        val dp = context.resources.displayMetrics.density
+        val dialog = BottomSheetDialog(context, R.style.ThemeOverlay_TailTerm_BottomSheet)
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.bg_settings_sheet)
+            setPadding((14 * dp).toInt(), (10 * dp).toInt(), (14 * dp).toInt(), (16 * dp).toInt())
+        }
+        val handle = View(context).apply {
+            setBackgroundResource(R.drawable.bg_sheet_handle)
+        }
+        root.addView(
+            handle,
+            LinearLayout.LayoutParams((38 * dp).toInt(), (4 * dp).toInt()).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = (10 * dp).toInt()
+            }
+        )
+        dialog.setOnShowListener {
+            val bs = dialog.findViewById<View>(com.google.android.material.R.id.design_bottom_sheet)
+            if (bs != null) {
+                bs.setBackgroundColor(Color.TRANSPARENT)
+                BottomSheetBehavior.from(bs).apply {
+                    state = BottomSheetBehavior.STATE_EXPANDED
+                    skipCollapsed = true
+                }
+            }
+        }
+        return dialog to root
+    }
+
+    private fun buildGroupSection(
+        context: Context,
+        sheet: BottomSheetDialog,
+        group: MenuGroup,
+        isFirst: Boolean
+    ): LinearLayout {
+        val dp = context.resources.displayMetrics.density
+        val section = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, if (isFirst) (2 * dp).toInt() else (12 * dp).toInt(), 0, 0)
+        }
+
+        if (group.title.isNotBlank()) {
+            section.addView(TextView(context).apply {
+                text = group.title
+                textSize = 12f
+                setTextColor(ContextCompat.getColor(context, R.color.text_muted))
+                setPadding((8 * dp).toInt(), 0, (8 * dp).toInt(), (5 * dp).toInt())
+            })
+        }
+
+        val card = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.bg_settings_group)
+            clipToOutline = true
+        }
+
+        group.items.forEachIndexed { idx, item ->
+            if (idx > 0) {
+                val divider = View(context).apply {
+                    setBackgroundColor(ContextCompat.getColor(context, R.color.border_subtle))
+                }
+                card.addView(
+                    divider,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, maxOf(1, (0.6f * dp).toInt())).apply {
+                        marginStart = (14 * dp).toInt()
+                    }
+                )
+            }
+            when (item) {
+                is MenuItem.Action -> card.addView(buildActionRow(context, sheet, item))
+                is MenuItem.ThemeSelector -> {
+                    val wrap = LinearLayout(context).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding((14 * dp).toInt(), (10 * dp).toInt(), (14 * dp).toInt(), (10 * dp).toInt())
+                    }
+                    wrap.addView(TextView(context).apply {
+                        text = "界面主题"
+                        textSize = 13.5f
+                        setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+                        setPadding(0, 0, 0, (4 * dp).toInt())
+                    })
+                    wrap.addView(ThemeHelper.createThemeSelectorRow(context, AgyChatApp.instance.prefs) {
+                        sheet.dismiss()
+                    })
+                    card.addView(wrap)
+                }
+                is MenuItem.QuickKeyChips -> {
+                    val wrap = LinearLayout(context).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+                    }
+                    wrap.addView(TextView(context).apply {
+                        text = "终端快捷键"
+                        textSize = 12.5f
+                        setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                        setPadding((2 * dp).toInt(), 0, 0, (6 * dp).toInt())
+                    })
+                    val chipRow = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                    }
+                    item.keys.forEachIndexed { kIdx, (label, action) ->
+                        val chip = TextView(context).apply {
+                            text = label
+                            textSize = 11.5f
+                            maxLines = 1
+                            isSingleLine = true
+                            ellipsize = TextUtils.TruncateAt.END
+                            gravity = Gravity.CENTER
+                            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+                            setBackgroundResource(R.drawable.bg_pill)
+                            setPadding((4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt())
+                            isClickable = true
+                            isFocusable = true
+                            setOnClickListener {
+                                sheet.dismiss()
+                                action()
+                            }
+                        }
+                        chipRow.addView(
+                            chip,
+                            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                                if (kIdx > 0) marginStart = (6 * dp).toInt()
+                            }
+                        )
+                    }
+                    wrap.addView(chipRow)
+                    card.addView(wrap)
+                }
+            }
+        }
+
+        section.addView(card)
+        return section
+    }
+
+    private fun buildActionRow(
+        context: Context,
+        sheet: BottomSheetDialog,
+        item: MenuItem.Action
+    ): LinearLayout {
+        val dp = context.resources.displayMetrics.density
+        val outVal = TypedValue()
+        context.theme.resolveAttribute(android.R.attr.selectableItemBackground, outVal, true)
+
+        val clickable = item.onClick != null
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = (48 * dp).toInt()
+            if (clickable) {
+                setBackgroundResource(outVal.resourceId)
+            }
+            setPadding((14 * dp).toInt(), (11 * dp).toInt(), (12 * dp).toInt(), (11 * dp).toInt())
+            isClickable = clickable
+            isFocusable = clickable
+            if (clickable) {
+                setOnClickListener {
+                    if (item.dismissOnClick) sheet.dismiss()
+                    item.onClick?.invoke()
+                }
+            }
+        }
+
+        val leftCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        leftCol.addView(TextView(context).apply {
+            text = item.title
+            textSize = 14.5f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextColor(
+                ContextCompat.getColor(
+                    context,
+                    if (item.isDangerous) R.color.status_red else R.color.text_primary
+                )
+            )
+        })
+        if (item.subtitle.isNotBlank()) {
+            leftCol.addView(TextView(context).apply {
+                text = item.subtitle
+                textSize = 11.5f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setTextColor(ContextCompat.getColor(context, R.color.text_muted))
+                setPadding(0, (2 * dp).toInt(), 0, 0)
+            })
+        }
+        row.addView(leftCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        if (item.value.isNotBlank()) {
+            row.addView(TextView(context).apply {
+                text = item.value
+                textSize = 12.5f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                maxWidth = (130 * dp).toInt()
+                setTextColor(ContextCompat.getColor(context, R.color.text_muted))
+                setPadding((8 * dp).toInt(), 0, (4 * dp).toInt(), 0)
+            })
+        }
+
+        if (item.showChevron) {
+            row.addView(TextView(context).apply {
+                text = "›"
+                textSize = 19f
+                setTextColor(ContextCompat.getColor(context, R.color.text_muted))
+                setPadding((4 * dp).toInt(), 0, (2 * dp).toInt(), (1 * dp).toInt())
+            })
+        }
+
+        return row
+    }
+
+    private fun attachLifecycleAndShow(
+        activity: Activity,
+        dialog: BottomSheetDialog,
+        root: LinearLayout
+    ) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        dialog.setContentView(root)
+        val app = AgyChatApp.instance
+        val switchListener = object : HostSwitchListener {
+            override fun onHostSwitched(newHostId: String, newEpoch: Long) {
+                if (dialog.isShowing) runCatching { dialog.dismiss() }
+            }
+        }
+        val owner = activity as? LifecycleOwner
+        val observer = owner?.let {
+            object : DefaultLifecycleObserver {
+                override fun onDestroy(owner: LifecycleOwner) {
+                    if (dialog.isShowing) runCatching { dialog.dismiss() }
+                }
+            }
+        }
+        val cleanup = {
+            app.removeHostSwitchListener(switchListener)
+            if (owner != null && observer != null) {
+                owner.lifecycle.removeObserver(observer)
+            }
+        }
+        app.addHostSwitchListener(switchListener)
+        if (owner != null && observer != null) {
+            owner.lifecycle.addObserver(observer)
+        }
+        dialog.setOnDismissListener { cleanup() }
+        runCatching { dialog.show() }.onFailure { cleanup() }
+    }
+}

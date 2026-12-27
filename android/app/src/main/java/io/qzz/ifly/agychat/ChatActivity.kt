@@ -53,7 +53,6 @@ import io.qzz.ifly.agychat.data.AgyAnswerItem
 import io.qzz.ifly.agychat.data.AgyChatItem
 import io.qzz.ifly.agychat.data.AgyPendingQuestion
 import io.qzz.ifly.agychat.data.AgySessionEntry
-import io.qzz.ifly.agychat.data.AppUpdateManager
 import io.qzz.ifly.agychat.data.ChatSessionStore
 import io.qzz.ifly.agychat.data.ChatSnapshot
 import io.qzz.ifly.agychat.data.DownloadTaskStore
@@ -322,9 +321,6 @@ class ChatActivity : AppCompatActivity() {
         binding.btnChatMonitor.setOnClickListener { openMonitorSheet() }
         binding.btnSwitchSideSession.setOnClickListener { openMonitorSheet(MonitorSheetHelper.TAB_SESSIONS) }
         binding.btnReturnMainSession.setOnClickListener { returnToMainSession() }
-        binding.btnChatDownloads.setOnClickListener {
-            startActivity(Intent(this, DownloadManagerActivity::class.java))
-        }
         binding.btnMoreActions.setOnClickListener { showControlsMenu() }
         binding.btnQuestionCancel.setOnClickListener {
             sendControl("esc", "已发送跳过 (Esc)")
@@ -2141,120 +2137,92 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun showControlsMenu() {
-        val dp = resources.displayMetrics.density
-        val (sheet, root) = ThemeHelper.createStyledSheet(this)
-        root.addView(ThemeHelper.createSheetHeader(this, "更多", "视图、外观与终端控制"))
+        val groups = mutableListOf<GlobalMoreSheetHelper.MenuGroup>()
 
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-
-        // Theme selector
-        box.addView(ThemeHelper.createFieldLabel(this, "外观主题"))
-        box.addView(ThemeHelper.createThemeSelectorRow(this, AgyChatApp.instance.prefs) {
-            sheet.dismiss()
-        })
-
-        // Helper to build a sleek sheet action row
-        fun addRow(title: String, subtitle: String = "", onClick: () -> Unit) {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setBackgroundResource(R.drawable.bg_option_normal)
-                setPadding((14 * dp).toInt(), (11 * dp).toInt(), (14 * dp).toInt(), (11 * dp).toInt())
-                isClickable = true
-                isFocusable = true
-                setOnClickListener {
-                    sheet.dismiss()
-                    onClick()
-                }
-            }
-            row.addView(TextView(this).apply {
-                text = title
-                textSize = 14f
-                setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_primary))
-            })
-            if (subtitle.isNotBlank()) {
-                row.addView(TextView(this).apply {
-                    text = subtitle
-                    textSize = 11.5f
-                    setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_muted))
-                    setPadding(0, (2 * dp).toInt(), 0, 0)
-                })
-            }
-            box.addView(
-                row,
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = (7 * dp).toInt()
-                }
-            )
-        }
-
-        box.addView(ThemeHelper.createFieldLabel(this, "常用功能"))
+        // 1. 当前会话
+        val sessionItems = mutableListOf<GlobalMoreSheetHelper.MenuItem>()
         if (activeSessionKind == "main" && conversationId.isNotBlank()) {
-            addRow("修改 / 自动更新标题", "自定义对话名称，或按最新话题自动提炼") { showEditTitleSheet() }
-        }
-        addRow("切换应用内终端视图", "直达实时 ConPTY 原始终端") { openEmbeddedTerminal() }
-        addRow("会话与任务监控", "快速切换子 Agent / /btw，查看 Task 与 Context") { openMonitorSheet() }
-        addRow("下载管理", "查看断点下载进度与本地文件") {
-            startActivity(Intent(this, DownloadManagerActivity::class.java))
-        }
-        addRow("下载电脑文件", "输入绝对路径从电脑拉取文件") { showManualDownloadDialog() }
-        addRow("连接诊断日志", "查看、复制或上传当前连接日志") {
-            startActivity(Intent(this, DiagLogActivity::class.java))
-        }
-        addRow("检查应用更新", "当前 v${BuildConfig.VERSION_NAME} · 支持代理加速升级") {
-            AppUpdateManager.checkAndPromptIfNeeded(this, scope, manual = true)
-        }
-
-        // Terminal quick keys row
-        box.addView(ThemeHelper.createFieldLabel(this, "终端快捷键"))
-        val keyRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, (4 * dp).toInt(), 0, (6 * dp).toInt())
-        }
-        val keys = listOf(
-            "Ctrl+C" to ("ctrl_c" to "已发送 Ctrl+C"),
-            "允许 y" to ("yes" to "已发送 y"),
-            "拒绝 n" to ("no" to "已发送 n"),
-            "回车" to ("enter" to "已发送回车"),
-            "Esc" to ("esc" to "已发送 Esc")
-        )
-        keys.forEachIndexed { idx, (label, pair) ->
-            val chip = TextView(this).apply {
-                text = label
-                textSize = 12f
-                gravity = android.view.Gravity.CENTER
-                setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_primary))
-                setBackgroundResource(R.drawable.bg_pill)
-                setPadding((8 * dp).toInt(), (8 * dp).toInt(), (8 * dp).toInt(), (8 * dp).toInt())
-                isClickable = true
-                isFocusable = true
-                setOnClickListener {
-                    sheet.dismiss()
-                    sendControl(pair.first, pair.second)
-                }
-            }
-            keyRow.addView(
-                chip,
-                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    if (idx > 0) marginStart = (6 * dp).toInt()
-                }
+            sessionItems.add(
+                GlobalMoreSheetHelper.MenuItem.Action(
+                    title = "修改 / 自动更新标题",
+                    subtitle = "自定义对话名称，或按最新话题自动提炼"
+                ) { showEditTitleSheet() }
             )
         }
-        box.addView(keyRow)
+        sessionItems.add(
+            GlobalMoreSheetHelper.MenuItem.Action(
+                title = "会话与任务监控",
+                value = "会话 / Task / Context",
+                subtitle = "快速切换子 Agent、/btw，查看构建任务与用量"
+            ) { openMonitorSheet() }
+        )
+        sessionItems.add(
+            GlobalMoreSheetHelper.MenuItem.Action(
+                title = "切换应用内终端视图",
+                subtitle = "直达实时 ConPTY 原始终端"
+            ) { openEmbeddedTerminal() }
+        )
+        groups.add(GlobalMoreSheetHelper.MenuGroup(title = "当前会话", items = sessionItems))
 
+        // 2. 终端控制
+        val ctrlItems = mutableListOf<GlobalMoreSheetHelper.MenuItem>()
+        if (rootBoundPid > 0L || boundPid > 0L) {
+            ctrlItems.add(
+                GlobalMoreSheetHelper.MenuItem.QuickKeyChips(
+                    keys = listOf(
+                        "Ctrl+C" to { sendControl("ctrl_c", "已发送 Ctrl+C") },
+                        "允许 y" to { sendControl("yes", "已发送 y") },
+                        "拒绝 n" to { sendControl("no", "已发送 n") },
+                        "回车" to { sendControl("enter", "已发送回车") },
+                        "Esc" to { sendControl("esc", "已发送 Esc") }
+                    )
+                )
+            )
+        }
         val directUrl = AgyChatApp.instance.getDirectBaseUrl()
-        if (directUrl.isNotBlank()) {
-            addRow("在外部浏览器打开终端", directUrl) {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(directUrl)))
-            }
+        if (AgyChatApp.isValidHttpOrHttpsUrl(directUrl)) {
+            ctrlItems.add(
+                GlobalMoreSheetHelper.MenuItem.Action(
+                    title = "在外部浏览器打开终端",
+                    subtitle = directUrl
+                ) { GlobalMoreSheetHelper.openExternalUrl(this, directUrl) }
+            )
+        }
+        if (ctrlItems.isNotEmpty()) {
+            groups.add(GlobalMoreSheetHelper.MenuGroup(title = "终端控制", items = ctrlItems))
         }
 
-        val scroll = android.widget.ScrollView(this).apply {
-            isVerticalScrollBarEnabled = false
-            addView(box)
+        // 3. 文件与下载
+        groups.add(
+            GlobalMoreSheetHelper.MenuGroup(
+                title = "文件与下载",
+                items = listOf(
+                    GlobalMoreSheetHelper.MenuItem.Action(
+                        title = "下载管理",
+                        subtitle = "查看断点下载进度与 Download/iFlyTerm/ 文件"
+                    ) {
+                        startActivity(Intent(this, DownloadManagerActivity::class.java))
+                    },
+                    GlobalMoreSheetHelper.MenuItem.Action(
+                        title = "下载电脑文件",
+                        subtitle = "输入电脑绝对路径直接拉取"
+                    ) { showManualDownloadDialog() }
+                )
+            )
+        )
+
+        val subtitle = when (activeSessionKind) {
+            "subagent" -> "子 Agent 会话 · 只读同步"
+            "btw" -> "/btw 旁路对话 · 只读"
+            else -> "当前对话 · 会话与终端控制"
         }
-        root.addView(scroll)
-        sheet.setContentView(root)
-        sheet.show()
+        GlobalMoreSheetHelper.show(
+            context = this,
+            scope = scope,
+            pageSubtitle = subtitle,
+            pageGroups = groups,
+            includeDownloadsShortcut = false
+        )
     }
 }
 

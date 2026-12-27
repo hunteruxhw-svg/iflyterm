@@ -135,8 +135,7 @@ class FilePreviewActivity : AppCompatActivity() {
         binding.btnPreviewBack.setOnClickListener { finish() }
         binding.btnPreviewCopy.setOnClickListener { copyFullText() }
         binding.btnPreviewShare.setOnClickListener { shareCurrentFile() }
-        binding.btnPreviewDownload.visibility = if (remotePath.isNotBlank()) View.VISIBLE else View.GONE
-        binding.btnPreviewDownload.setOnClickListener { saveRemoteFileToDownloads() }
+        binding.btnPreviewMore.setOnClickListener { showPreviewMoreMenu() }
         binding.btnToggleMode.setOnClickListener {
             showMarkdownRendered = !showMarkdownRendered
             renderTextContent()
@@ -611,6 +610,48 @@ class FilePreviewActivity : AppCompatActivity() {
             return outFile
         }
         throw IOException("无可用文件源")
+    }
+
+    private fun showPreviewMoreMenu() {
+        val fileItems = mutableListOf<GlobalMoreSheetHelper.MenuItem>()
+        if (remotePath.isNotBlank()) {
+            fileItems.add(
+                GlobalMoreSheetHelper.MenuItem.Action(
+                    title = "保存到下载目录",
+                    subtitle = "保存至手机 Download/iFlyTerm/"
+                ) { saveRemoteFileToDownloads() }
+            )
+        }
+        if (rawText.isNotEmpty()) {
+            fileItems.add(
+                GlobalMoreSheetHelper.MenuItem.Action(
+                    title = "复制全文内容"
+                ) { copyFullText() }
+            )
+        }
+        fileItems.add(
+            GlobalMoreSheetHelper.MenuItem.Action(
+                title = "分享文件"
+            ) { shareCurrentFile() }
+        )
+        fileItems.add(
+            GlobalMoreSheetHelper.MenuItem.Action(
+                title = "下载管理",
+                subtitle = "查看断点下载进度与本地文件"
+            ) {
+                startActivity(Intent(this, DownloadManagerActivity::class.java))
+            }
+        )
+
+        GlobalMoreSheetHelper.show(
+            context = this,
+            scope = scope,
+            pageSubtitle = "文件预览 · $fileName",
+            pageGroups = listOf(
+                GlobalMoreSheetHelper.MenuGroup(title = "当前文件", items = fileItems)
+            ),
+            includeDownloadsShortcut = false
+        )
     }
 
     private fun saveRemoteFileToDownloads() {

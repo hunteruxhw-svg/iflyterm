@@ -77,31 +77,21 @@
 
         <ImageButton
             android:id="@+id/btnChatMonitor"
-            android:layout_width="34dp"
-            android:layout_height="34dp"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
             android:background="?attr/selectableItemBackgroundBorderless"
             android:contentDescription="会话与构建监控"
-            android:padding="6dp"
+            android:padding="7dp"
             android:scaleType="centerInside"
             android:src="@drawable/ic_monitor" />
 
         <ImageButton
-            android:id="@+id/btnChatDownloads"
-            android:layout_width="34dp"
-            android:layout_height="34dp"
-            android:background="?attr/selectableItemBackgroundBorderless"
-            android:contentDescription="下载管理"
-            android:padding="6dp"
-            android:scaleType="centerInside"
-            android:src="@drawable/ic_downloads_toolbar" />
-
-        <ImageButton
             android:id="@+id/btnMoreActions"
-            android:layout_width="34dp"
-            android:layout_height="34dp"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
             android:background="?attr/selectableItemBackgroundBorderless"
-            android:contentDescription="更多控制"
-            android:padding="6dp"
+            android:contentDescription="更多"
+            android:padding="7dp"
             android:scaleType="centerInside"
             android:src="@drawable/ic_more_vert" />
     </LinearLayout>

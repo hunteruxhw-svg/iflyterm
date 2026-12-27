@@ -276,10 +276,8 @@ class MainActivity : AppCompatActivity() {
         binding.btnMainMonitor.setOnClickListener {
             MonitorSheetHelper.show(context = this, scope = scope)
         }
-        binding.btnMainDownloads.setOnClickListener {
-            startActivity(Intent(this, DownloadManagerActivity::class.java))
-        }
         binding.btnNewChat.setOnClickListener { showNewChatDialog() }
+        binding.btnMainMore.setOnClickListener { showMainMoreMenu() }
         binding.btnMainTerminal.setOnClickListener {
             startActivity(
                 Intent(this, TerminalActivity::class.java).apply {
@@ -311,6 +309,65 @@ class MainActivity : AppCompatActivity() {
         setIntent(intent)
         handlePairIntent(intent)
         handleNotificationRoute(intent)
+    }
+
+    private fun showMainMoreMenu() {
+        val app = AgyChatApp.instance
+        val active = app.getActiveHost()
+        val hostCount = app.listHosts().size
+
+        val hostItems = mutableListOf<GlobalMoreSheetHelper.MenuItem>(
+            GlobalMoreSheetHelper.MenuItem.Action(
+                title = "主机管理与切换",
+                value = if (active != null) "${active.name} ($hostCount)" else "未配置"
+            ) { showHostManagerSheet() }
+        )
+        if (active != null) {
+            hostItems.add(
+                GlobalMoreSheetHelper.MenuItem.Action(
+                    title = "当前主机连接设置",
+                    value = active.mode.displayName
+                ) { showHostEditorSheet(active) }
+            )
+        }
+        hostItems.add(
+            GlobalMoreSheetHelper.MenuItem.Action(
+                title = "扫码配对新主机",
+                subtitle = "扫描电脑端 iflyterm pair 二维码"
+            ) { launchQrScanner() }
+        )
+
+        val toolItems = listOf(
+            GlobalMoreSheetHelper.MenuItem.Action(
+                title = "构建与任务监控",
+                subtitle = "查看本机与 rbuild / winbuild 构建状态"
+            ) { MonitorSheetHelper.show(context = this, scope = scope) },
+            GlobalMoreSheetHelper.MenuItem.Action(
+                title = "新建终端对话",
+                subtitle = "在当前主机启动新的 AI 终端标签"
+            ) { showNewChatDialog() },
+            GlobalMoreSheetHelper.MenuItem.Action(
+                title = "打开原始终端视图",
+                subtitle = "直达实时 ConPTY Web 终端"
+            ) {
+                startActivity(
+                    Intent(this, TerminalActivity::class.java).apply {
+                        putExtra(TerminalActivity.EXTRA_HOST_ID, app.getActiveHostId())
+                        putExtra(TerminalActivity.EXTRA_TITLE, "${app.getActiveHostName()} · 实时终端")
+                    }
+                )
+            }
+        )
+
+        GlobalMoreSheetHelper.show(
+            context = this,
+            scope = scope,
+            pageSubtitle = if (active != null) "首页 · ${active.name}" else "首页 · 主机与系统设置",
+            pageGroups = listOf(
+                GlobalMoreSheetHelper.MenuGroup(title = "主机与连接", items = hostItems),
+                GlobalMoreSheetHelper.MenuGroup(title = "常用功能", items = toolItems)
+            )
+        )
     }
 
     private fun updateHostHeaderUi() {

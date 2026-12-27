@@ -88,16 +88,39 @@ class DownloadManagerActivity : AppCompatActivity() {
 
         binding.btnDownloadsBack.setOnClickListener { finish() }
         binding.btnClearCompleted.setOnClickListener {
-            ThemeHelper.showConfirmSheet(
+            confirmClearCompleted()
+        }
+        binding.btnDownloadsMore.setOnClickListener {
+            GlobalMoreSheetHelper.show(
                 context = this,
-                title = "清理已完成记录？",
-                message = "仅清除列表中的已完成记录，不会删除手机上已保存的文件。",
-                positiveText = "清理记录",
-                onPositive = { DownloadTaskStore.clearCompleted(this) }
+                scope = scope,
+                pageSubtitle = "下载管理 · 本地文件与设置",
+                pageGroups = listOf(
+                    GlobalMoreSheetHelper.MenuGroup(
+                        title = "下载管理",
+                        items = listOf(
+                            GlobalMoreSheetHelper.MenuItem.Action(
+                                title = "清理已完成记录",
+                                subtitle = "仅清除列表记录，不删除本地文件"
+                            ) { confirmClearCompleted() }
+                        )
+                    )
+                ),
+                includeDownloadsShortcut = false
             )
         }
 
         refreshList()
+    }
+
+    private fun confirmClearCompleted() {
+        ThemeHelper.showConfirmSheet(
+            context = this,
+            title = "清理已完成记录？",
+            message = "仅清除列表中的已完成记录，不会删除手机上已保存的文件。",
+            positiveText = "清理记录",
+            onPositive = { DownloadTaskStore.clearCompleted(this) }
+        )
     }
 
     override fun onStart() {

@@ -26,6 +26,10 @@ import androidx.core.view.WindowInsetsAnimationCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import io.qzz.ifly.agychat.databinding.ActivityTerminalBinding
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 
 /**
  * In-app raw Windows Terminal WebView powered by the embedded tsnet local proxy
@@ -39,6 +43,7 @@ class TerminalActivity : AppCompatActivity() {
     }
 
     private lateinit var binding: ActivityTerminalBinding
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var boundHostId: String = ""
     private var boundEpoch: Long = 0L
     private var wtPid: Long = 0L
@@ -84,6 +89,7 @@ class TerminalActivity : AppCompatActivity() {
             AgyChatApp.instance.pokeNetworkAsync()
             loadTerminalPage()
         }
+        binding.btnTermMore.setOnClickListener { showTerminalMoreMenu() }
 
         app.addHostSwitchListener(hostSwitchListener)
         configureWebView()
@@ -111,6 +117,7 @@ class TerminalActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         AgyChatApp.instance.removeHostSwitchListener(hostSwitchListener)
+        scope.cancel()
         if (!::binding.isInitialized) {
             super.onDestroy()
             return
@@ -133,6 +140,49 @@ class TerminalActivity : AppCompatActivity() {
         binding.webViewTerminal.removeAllViews()
         binding.webViewTerminal.destroy()
         super.onDestroy()
+    }
+
+    private fun showTerminalMoreMenu() {
+        val termItems = mutableListOf<GlobalMoreSheetHelper.MenuItem>(
+            GlobalMoreSheetHelper.MenuItem.Action(
+                title = "刷新终端连接",
+                subtitle = "探测隧道并重新加载 ConPTY 终端"
+            ) {
+                AgyChatApp.instance.pokeNetworkAsync()
+                loadTerminalPage()
+            },
+            GlobalMoreSheetHelper.MenuItem.Action(
+                title = "构建与任务监控",
+                subtitle = "查看后台 Task、本机与远端构建状态"
+            ) {
+                MonitorSheetHelper.show(
+                    context = this,
+                    scope = scope,
+                    wtPid = wtPid,
+                    initialTab = MonitorSheetHelper.TAB_TASKS
+                )
+            },
+            GlobalMoreSheetHelper.MenuItem.Action(
+                title = "返回对话视图"
+            ) { finish() }
+        )
+        val directUrl = AgyChatApp.instance.getDirectBaseUrl()
+        if (AgyChatApp.isValidHttpOrHttpsUrl(directUrl)) {
+            termItems.add(
+                GlobalMoreSheetHelper.MenuItem.Action(
+                    title = "在外部浏览器打开",
+                    subtitle = directUrl
+                ) { GlobalMoreSheetHelper.openExternalUrl(this, directUrl) }
+            )
+        }
+        GlobalMoreSheetHelper.show(
+            context = this,
+            scope = scope,
+            pageSubtitle = "原始终端 · 视图与连接",
+            pageGroups = listOf(
+                GlobalMoreSheetHelper.MenuGroup(title = "终端操作", items = termItems)
+            )
+        )
     }
 
     @SuppressLint("SetJavaScriptEnabled")

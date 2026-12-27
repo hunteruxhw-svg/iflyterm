@@ -67,6 +67,32 @@ class DiagLogActivity : AppCompatActivity() {
             refreshReport()
             Toast.makeText(this, "已清空日志", Toast.LENGTH_SHORT).show()
         }
+        binding.btnDiagMore.setOnClickListener {
+            GlobalMoreSheetHelper.show(
+                context = this,
+                scope = scope,
+                pageSubtitle = "连接诊断 · 日志与工具",
+                pageGroups = listOf(
+                    GlobalMoreSheetHelper.MenuGroup(
+                        title = "诊断日志",
+                        items = listOf(
+                            GlobalMoreSheetHelper.MenuItem.Action(title = "刷新日志") { refreshReport() },
+                            GlobalMoreSheetHelper.MenuItem.Action(title = "上传到电脑") { uploadReportToPc() },
+                            GlobalMoreSheetHelper.MenuItem.Action(title = "分享日志文件") { shareReportFile() },
+                            GlobalMoreSheetHelper.MenuItem.Action(
+                                title = "清空日志",
+                                isDangerous = true
+                            ) {
+                                DiagLogStore.clear()
+                                refreshReport()
+                                Toast.makeText(this, "已清空日志", Toast.LENGTH_SHORT).show()
+                            }
+                        )
+                    )
+                ),
+                includeDiagShortcut = false
+            )
+        }
         binding.btnDiagCopy.setOnClickListener {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             cm.setPrimaryClip(ClipData.newPlainText("iflyterm_diag_log", currentReport))

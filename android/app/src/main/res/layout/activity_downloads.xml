@@ -65,6 +65,16 @@
             android:text="清理记录"
             android:textColor="@color/text_secondary"
             android:textSize="12sp" />
+
+        <ImageButton
+            android:id="@+id/btnDownloadsMore"
+            android:layout_width="38dp"
+            android:layout_height="38dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="更多"
+            android:padding="8dp"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_more_vert" />
     </LinearLayout>
 
     <FrameLayout
