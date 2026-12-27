@@ -1156,11 +1156,11 @@ const webIndexHTML = `<!DOCTYPE html>
     pointer-events: auto;
     z-index: 1;
   }
-  .xterm { height: 100%; }
+  .xterm { height: 100%; touch-action: none; }
   .xterm-viewport {
     background-color: var(--bg) !important;
     overflow-y: auto !important;
-    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
   }
   .xterm-rows {
     -webkit-font-smoothing: antialiased;
@@ -1442,8 +1442,12 @@ function getOrCreatePane(pid) {
     stickBottomUntil: 0,
     resizeGuardTimer: null,
     resizeUnlockRaf: null,
+    autoScrollUnlockRaf: null,
     stickScrollTimer: null,
+    stickScrollTimer2: null,
     stickScrollRaf: null,
+    ptyResizeTimer: null,
+    lastTouchDragEndAt: 0,
     lastCols: 0,
     lastRows: 0,
     statusText: '连接中...',
@@ -1451,32 +1455,96 @@ function getOrCreatePane(pid) {
   };
 
   const vpEl = el.querySelector('.xterm-viewport');
+
+  // Smooth rAF + kinetic momentum single-finger touch scroller (replaces xterm.js's jerky synchronous
+  // handleTouchMove that drops frames and lacks inertia on high-refresh-rate mobile WebViews).
+  const touchState = {
+    active: false,
+    dragging: false,
+    startX: 0,
+    startY: 0,
+    lastY: 0,
+    lastTime: 0,
+    velocity: 0,
+    pendingDelta: 0,
+    virtualScrollTop: 0,
+    dragRaf: null,
+    momentumRaf: null
+  };
+
+  const stopTouchMomentum = () => {
+    if (touchState.dragRaf) { cancelAnimationFrame(touchState.dragRaf); touchState.dragRaf = null; }
+    if (touchState.momentumRaf) { cancelAnimationFrame(touchState.momentumRaf); touchState.momentumRaf = null; }
+    touchState.pendingDelta = 0;
+    touchState.velocity = 0;
+  };
+  pane.stopTouchMomentum = stopTouchMomentum;
+  pane.isTouchDragging = () => touchState.dragging;
+
+  const applyTouchPixelDelta = deltaPx => {
+    if (!vpEl || !deltaPx) return false;
+    const maxScroll = Math.max(0, vpEl.scrollHeight - vpEl.clientHeight);
+    if (maxScroll <= 0) return true;
+    const next = Math.max(0, Math.min(maxScroll, touchState.virtualScrollTop + deltaPx));
+    touchState.virtualScrollTop = next;
+    vpEl.scrollTop = Math.round(next);
+    return (deltaPx < 0 && next <= 0.5) || (deltaPx > 0 && next >= maxScroll - 0.5);
+  };
+
   const scrollPaneToBottom = () => {
     if (tabPanes.get(pid) !== pane) return;
+    stopTouchMomentum();
     pane.isAutoScrolling = true;
     try {
       term.scrollToBottom();
-      if (vpEl) vpEl.scrollTop = vpEl.scrollHeight;
-      el.scrollTop = el.scrollHeight;
+      const buf = term.buffer && term.buffer.active;
+      if (vpEl) {
+        const maxScroll = Math.max(0, vpEl.scrollHeight - vpEl.clientHeight);
+        if (buf && buf.viewportY >= buf.baseY && maxScroll - vpEl.scrollTop > 2) {
+          vpEl.scrollTop = maxScroll;
+        }
+        touchState.virtualScrollTop = Math.max(vpEl.scrollTop, maxScroll);
+      }
+      if (el.scrollTop !== 0) el.scrollTop = 0;
       if (document.documentElement.scrollTop !== 0) document.documentElement.scrollTop = 0;
       if (document.body.scrollTop !== 0) document.body.scrollTop = 0;
     } finally {
-      pane.isAutoScrolling = false;
+      if (pane.autoScrollUnlockRaf) cancelAnimationFrame(pane.autoScrollUnlockRaf);
+      pane.autoScrollUnlockRaf = requestAnimationFrame(() => {
+        pane.autoScrollUnlockRaf = null;
+        try {
+          if (tabPanes.get(pid) !== pane) return;
+          if (pane.followBottom || Date.now() < pane.stickBottomUntil) {
+            const buf = term.buffer && term.buffer.active;
+            if (buf && buf.baseY > buf.viewportY) {
+              term.scrollToBottom();
+            }
+            if (vpEl) {
+              const maxScroll = Math.max(0, vpEl.scrollHeight - vpEl.clientHeight);
+              if (maxScroll - vpEl.scrollTop > 2) {
+                vpEl.scrollTop = maxScroll;
+              }
+              touchState.virtualScrollTop = vpEl.scrollTop;
+            }
+            if (document.documentElement.scrollTop !== 0) document.documentElement.scrollTop = 0;
+            if (document.body.scrollTop !== 0) document.body.scrollTop = 0;
+          }
+        } finally {
+          pane.isAutoScrolling = false;
+        }
+      });
     }
   };
   pane.scrollToBottom = scrollPaneToBottom;
 
   const isNearBottom = () => {
     const buf = term.buffer && term.buffer.active;
-    if (!buf) return true;
-    const innerAtBottom = (buf.baseY - buf.viewportY) <= 1;
-    const vpAtBottom = !vpEl || (vpEl.scrollHeight - vpEl.clientHeight - vpEl.scrollTop) <= 8;
-    const outerAtBottom = (el.scrollHeight - el.clientHeight - el.scrollTop) <= 4;
-    return innerAtBottom && vpAtBottom && outerAtBottom;
+    if (!buf || buf.baseY <= 0) return true;
+    return (buf.baseY - buf.viewportY) <= 1;
   };
 
   const updateFollow = () => {
-    if (pane.isResizing || pane.isAutoScrolling || tabPanes.get(pid) !== pane) return;
+    if (pane.isResizing || pane.isAutoScrolling || touchState.dragging || tabPanes.get(pid) !== pane) return;
     if (Date.now() < pane.stickBottomUntil) {
       pane.followBottom = true;
       if (!isNearBottom()) {
@@ -1497,8 +1565,11 @@ function getOrCreatePane(pid) {
   const cancelStickyBottomForUserScroll = () => {
     pane.stickBottomUntil = 0;
     pane.isResizing = false;
+    pane.isAutoScrolling = false;
     pane.followBottom = false;
+    if (pane.autoScrollUnlockRaf) { cancelAnimationFrame(pane.autoScrollUnlockRaf); pane.autoScrollUnlockRaf = null; }
     if (pane.stickScrollTimer) { clearTimeout(pane.stickScrollTimer); pane.stickScrollTimer = null; }
+    if (pane.stickScrollTimer2) { clearTimeout(pane.stickScrollTimer2); pane.stickScrollTimer2 = null; }
     if (pane.stickScrollRaf) { cancelAnimationFrame(pane.stickScrollRaf); pane.stickScrollRaf = null; }
     if (pane.resizeGuardTimer) { clearTimeout(pane.resizeGuardTimer); pane.resizeGuardTimer = null; }
     if (pane.resizeUnlockRaf) { cancelAnimationFrame(pane.resizeUnlockRaf); pane.resizeUnlockRaf = null; }
@@ -1507,43 +1578,146 @@ function getOrCreatePane(pid) {
     }
   };
 
-  // Release sticky-bottom lock immediately when the user intentionally scrolls up via touch or wheel.
-  let touchStartY = null;
+  const canCustomTouchScroll = () => {
+    if (!vpEl) return false;
+    if (term.modes && term.modes.mouseTrackingMode && term.modes.mouseTrackingMode !== 'none') return false;
+    if (term.hasSelection && term.hasSelection()) return false;
+    const buf = term.buffer && term.buffer.active;
+    return !!(buf && buf.baseY > 0);
+  };
+
   el.addEventListener('touchstart', e => {
-    if (e.touches && e.touches.length === 1) touchStartY = e.touches[0].clientY;
-  }, { passive: true });
+    if (touchState.momentumRaf !== null) {
+      // Tapping to brake kinetic momentum must not immediately pop up the soft keyboard.
+      pane.lastTouchDragEndAt = performance.now();
+    }
+    stopTouchMomentum();
+    if (!e.touches || e.touches.length !== 1 || !canCustomTouchScroll()) {
+      touchState.active = false;
+      touchState.dragging = false;
+      return;
+    }
+    const t = e.touches[0];
+    touchState.active = true;
+    touchState.dragging = false;
+    touchState.startX = t.clientX;
+    touchState.startY = t.clientY;
+    touchState.lastY = t.clientY;
+    touchState.lastTime = performance.now();
+    touchState.velocity = 0;
+    touchState.pendingDelta = 0;
+    touchState.virtualScrollTop = vpEl ? vpEl.scrollTop : 0;
+  }, { capture: true, passive: true });
+
   el.addEventListener('touchmove', e => {
-    if (touchStartY !== null && e.touches && e.touches.length === 1) {
-      // Swiping finger down moves the viewport up into older scrollback.
-      if (e.touches[0].clientY - touchStartY > 12) {
+    if (!touchState.active || !e.touches || e.touches.length !== 1 || !canCustomTouchScroll()) return;
+    const t = e.touches[0];
+    if (!touchState.dragging) {
+      const dx = Math.abs(t.clientX - touchState.startX);
+      const dy = Math.abs(t.clientY - touchState.startY);
+      if (dy < 5 && dx < 5) {
+        // Prevent xterm.js built-in handleTouchMove from sneaking in during the 5px touch-slop deadzone.
+        e.stopImmediatePropagation();
+        return;
+      }
+      if (dx > dy * 1.25) {
+        touchState.active = false;
+        e.stopImmediatePropagation();
+        return;
+      }
+      touchState.dragging = true;
+      pane.lastTouchDragEndAt = performance.now();
+      if (t.clientY - touchState.startY > 0) {
         cancelStickyBottomForUserScroll();
       }
+      touchState.virtualScrollTop = vpEl.scrollTop;
+      touchState.lastY = t.clientY;
+      touchState.lastTime = performance.now();
     }
-  }, { passive: true });
-  el.addEventListener('touchend', () => { touchStartY = null; }, { passive: true });
-  el.addEventListener('touchcancel', () => { touchStartY = null; }, { passive: true });
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const now = performance.now();
+    const deltaY = touchState.lastY - t.clientY;
+    if (deltaY < 0) {
+      cancelStickyBottomForUserScroll();
+    }
+    pane.lastTouchDragEndAt = now;
+    const dt = Math.max(1, now - touchState.lastTime);
+    const instV = deltaY / dt;
+    touchState.velocity = Math.max(-6, Math.min(6, touchState.velocity * 0.35 + instV * 0.65));
+    touchState.lastY = t.clientY;
+    touchState.lastTime = now;
+    touchState.pendingDelta += deltaY;
+    if (!touchState.dragRaf) {
+      touchState.dragRaf = requestAnimationFrame(() => {
+        touchState.dragRaf = null;
+        if (tabPanes.get(pid) !== pane) return;
+        const d = touchState.pendingDelta;
+        touchState.pendingDelta = 0;
+        if (d !== 0) {
+          applyTouchPixelDelta(d);
+        }
+      });
+    }
+  }, { capture: true, passive: false });
+
+  const finishTouchScroll = (cancelled = false) => {
+    if (!touchState.active && !touchState.dragging) return;
+    const wasDragging = touchState.dragging;
+    touchState.active = false;
+    touchState.dragging = false;
+    if (touchState.dragRaf) {
+      cancelAnimationFrame(touchState.dragRaf);
+      touchState.dragRaf = null;
+    }
+    if (!cancelled && touchState.pendingDelta !== 0) {
+      applyTouchPixelDelta(touchState.pendingDelta);
+    }
+    touchState.pendingDelta = 0;
+    if (!wasDragging) return;
+    pane.lastTouchDragEndAt = performance.now();
+    // Never launch kinetic momentum if interrupted by touchcancel or if finger paused before lifting.
+    if (cancelled || performance.now() - touchState.lastTime > 80 || Math.abs(touchState.velocity) < 0.12) {
+      touchState.velocity = 0;
+      updateFollow();
+      return;
+    }
+    let prevTs = performance.now();
+    const stepMomentum = ts => {
+      if (tabPanes.get(pid) !== pane) {
+        touchState.momentumRaf = null;
+        return;
+      }
+      const dt = Math.min(48, Math.max(1, ts - prevTs));
+      prevTs = ts;
+      const hitEdge = applyTouchPixelDelta(touchState.velocity * dt);
+      touchState.velocity *= Math.pow(0.945, dt / 16.67);
+      if (hitEdge || Math.abs(touchState.velocity) < 0.04) {
+        touchState.momentumRaf = null;
+        touchState.velocity = 0;
+        updateFollow();
+        return;
+      }
+      touchState.momentumRaf = requestAnimationFrame(stepMomentum);
+    };
+    touchState.momentumRaf = requestAnimationFrame(stepMomentum);
+  };
+  el.addEventListener('touchend', () => finishTouchScroll(false), { capture: true, passive: true });
+  el.addEventListener('touchcancel', () => finishTouchScroll(true), { capture: true, passive: true });
   el.addEventListener('wheel', e => {
     if (e.deltaY < 0) {
       cancelStickyBottomForUserScroll();
     }
   }, { passive: true });
 
-  el.addEventListener('focusin', () => {
-    if (pane.followBottom) {
-      pane.stickBottomUntil = Math.max(pane.stickBottomUntil, Date.now() + 900);
-      scrollPaneToBottom();
-    }
-  });
-  el.addEventListener('focusout', () => {
-    if (pane.followBottom) {
-      pane.stickBottomUntil = Math.max(pane.stickBottomUntil, Date.now() + 700);
-    }
-  });
-
   term.onScroll(updateFollow);
-  el.addEventListener('scroll', updateFollow, { passive: true });
   if (vpEl) {
-    // DOM scroll events do not bubble: listen directly on .xterm-viewport so scrolling up is always detected.
+    vpEl.addEventListener('pointerdown', e => {
+      // Desktop user grabbing the scrollbar track/thumb must immediately release sticky-bottom.
+      if (e.offsetX > vpEl.clientWidth) {
+        cancelStickyBottomForUserScroll();
+      }
+    }, { passive: true });
     vpEl.addEventListener('scroll', updateFollow, { passive: true });
   }
   term.onWriteParsed(() => {
@@ -1601,11 +1775,15 @@ function disposePane(pid) {
   pid = String(pid);
   const p = tabPanes.get(pid);
   if (!p) return;
+  if (p.stopTouchMomentum) p.stopTouchMomentum();
   if (p.reconnectTimer) { clearTimeout(p.reconnectTimer); p.reconnectTimer = null; }
   if (p.resizeGuardTimer) { clearTimeout(p.resizeGuardTimer); p.resizeGuardTimer = null; }
   if (p.resizeUnlockRaf) { cancelAnimationFrame(p.resizeUnlockRaf); p.resizeUnlockRaf = null; }
+  if (p.autoScrollUnlockRaf) { cancelAnimationFrame(p.autoScrollUnlockRaf); p.autoScrollUnlockRaf = null; }
   if (p.stickScrollTimer) { clearTimeout(p.stickScrollTimer); p.stickScrollTimer = null; }
+  if (p.stickScrollTimer2) { clearTimeout(p.stickScrollTimer2); p.stickScrollTimer2 = null; }
   if (p.stickScrollRaf) { cancelAnimationFrame(p.stickScrollRaf); p.stickScrollRaf = null; }
+  if (p.ptyResizeTimer) { clearTimeout(p.ptyResizeTimer); p.ptyResizeTimer = null; }
   if (p.ws) { try { p.ws.onclose = null; p.ws.close(); } catch {} p.ws = null; }
   tabPanes.delete(pid);
   try { p.term.dispose(); } catch {}
@@ -1626,6 +1804,9 @@ termWrap.addEventListener('pointerup', e => {
   }
   const p = activePane();
   if (!p) return;
+  if ((p.isTouchDragging && p.isTouchDragging()) || performance.now() - (p.lastTouchDragEndAt || 0) < 350) {
+    return;
+  }
   const sel = window.getSelection ? window.getSelection().toString() : '';
   if (!sel && !p.term.hasSelection()) {
     p.term.focus();
@@ -1742,16 +1923,18 @@ function renderTabs() {
   updateMetaBar();
 }
 
-let resizeDebounce = null;
-function markResizeStart() {
+function markResizeStart(stickyMs = 1500) {
   const p = activePane();
   if (!p) return;
+  if (p.stopTouchMomentum) p.stopTouchMomentum();
   // Cancel any pending unlock rAF from an earlier resize so it cannot unlock this new cycle early.
   if (p.resizeUnlockRaf) { cancelAnimationFrame(p.resizeUnlockRaf); p.resizeUnlockRaf = null; }
   // Lock followBottom BEFORE container shrink fires DOM scroll events that would falsely clear it.
   p.isResizing = true;
   if (p.followBottom || Date.now() < p.stickBottomUntil) {
-    p.stickBottomUntil = Math.max(p.stickBottomUntil, Date.now() + 900);
+    p.followBottom = true;
+    p.stickBottomUntil = Math.max(p.stickBottomUntil, Date.now() + stickyMs);
+    p.scrollToBottom();
   }
   if (p.resizeGuardTimer) clearTimeout(p.resizeGuardTimer);
   p.resizeGuardTimer = setTimeout(() => {
@@ -1762,34 +1945,51 @@ function markResizeStart() {
       p.scrollToBottom();
     }
     p.updateFollow();
-  }, 500);
+  }, 600);
 }
-function applyResize(forceSend = false) {
+function sendPtyResizeNow(p, forceSend = false) {
+  if (!p || tabPanes.get(p.pid) !== p || String(currentPid) !== p.pid) return;
+  if (p.ptyResizeTimer) { clearTimeout(p.ptyResizeTimer); p.ptyResizeTimer = null; }
+  const dimsChanged = forceSend || p.lastCols !== p.term.cols || p.lastRows !== p.term.rows;
+  if (dimsChanged && p.term.cols > 0 && p.term.rows > 0 && p.ws && p.ws.readyState === WebSocket.OPEN) {
+    p.ws.send(JSON.stringify({ type: 'resize', cols: p.term.cols, rows: p.term.rows }));
+    p.lastCols = p.term.cols;
+    p.lastRows = p.term.rows;
+  }
+}
+function applyResize(forceSend = false, stickyMs = 1500, debouncePtyMs = 0) {
   const p = activePane();
   if (!p || tabPanes.get(p.pid) !== p) return;
+  // Guard against transient 0x0 / tiny container sizes (e.g. minimized window or split-screen IME)
+  // because FitAddon clamps 0x0 to 2x1 and would reflow all scrollback into 2 columns.
+  if (!p.el || p.el.clientWidth < 32 || p.el.clientHeight < 20) return;
+  if (p.stopTouchMomentum) p.stopTouchMomentum();
   const shouldStayBottom = p.followBottom || (Date.now() < p.stickBottomUntil);
   const buf = p.term.buffer && p.term.buffer.active;
-  const savedViewportY = (!shouldStayBottom && buf) ? buf.viewportY : -1;
+  const savedDistFromBottom = (!shouldStayBottom && buf) ? Math.max(0, buf.baseY - buf.viewportY) : -1;
 
   if (p.resizeUnlockRaf) { cancelAnimationFrame(p.resizeUnlockRaf); p.resizeUnlockRaf = null; }
   if (p.stickScrollRaf) { cancelAnimationFrame(p.stickScrollRaf); p.stickScrollRaf = null; }
   if (p.stickScrollTimer) { clearTimeout(p.stickScrollTimer); p.stickScrollTimer = null; }
+  if (p.stickScrollTimer2) { clearTimeout(p.stickScrollTimer2); p.stickScrollTimer2 = null; }
 
   p.isResizing = true;
   try {
-    const prevCols = p.term.cols;
-    const prevRows = p.term.rows;
+    // Fit xterm canvas immediately in the current layout frame so shrinking the viewport
+    // never briefly clips to the top rows of the previous taller canvas.
     p.fitAddon.fit();
-    const dimsChanged = forceSend || p.term.cols !== prevCols || p.term.rows !== prevRows ||
-      p.lastCols !== p.term.cols || p.lastRows !== p.term.rows;
-    if (dimsChanged && p.term.cols > 0 && p.term.rows > 0 && p.ws && p.ws.readyState === WebSocket.OPEN) {
-      p.ws.send(JSON.stringify({ type: 'resize', cols: p.term.cols, rows: p.term.rows }));
-      p.lastCols = p.term.cols;
-      p.lastRows = p.term.rows;
+    if (debouncePtyMs > 0 && !forceSend) {
+      if (p.ptyResizeTimer) clearTimeout(p.ptyResizeTimer);
+      p.ptyResizeTimer = setTimeout(() => {
+        p.ptyResizeTimer = null;
+        sendPtyResizeNow(p, false);
+      }, debouncePtyMs);
+    } else {
+      sendPtyResizeNow(p, forceSend);
     }
     if (shouldStayBottom) {
       p.followBottom = true;
-      p.stickBottomUntil = Math.max(p.stickBottomUntil, Date.now() + 750);
+      p.stickBottomUntil = Math.max(p.stickBottomUntil, Date.now() + stickyMs);
       p.scrollToBottom();
       p.stickScrollRaf = requestAnimationFrame(() => {
         p.stickScrollRaf = null;
@@ -1800,10 +2000,15 @@ function applyResize(forceSend = false) {
         p.stickScrollTimer = null;
         if (tabPanes.get(p.pid) !== p) return;
         if (p.followBottom || Date.now() < p.stickBottomUntil) p.scrollToBottom();
-      }, 200);
-    } else if (savedViewportY >= 0 && p.term.buffer && p.term.buffer.active) {
-      const maxY = p.term.buffer.active.baseY;
-      p.term.scrollToLine(Math.min(savedViewportY, maxY));
+      }, 160);
+      p.stickScrollTimer2 = setTimeout(() => {
+        p.stickScrollTimer2 = null;
+        if (tabPanes.get(p.pid) !== p) return;
+        if (p.followBottom || Date.now() < p.stickBottomUntil) p.scrollToBottom();
+      }, 450);
+    } else if (savedDistFromBottom >= 0 && p.term.buffer && p.term.buffer.active) {
+      const targetLine = Math.max(0, p.term.buffer.active.baseY - savedDistFromBottom);
+      p.term.scrollToLine(targetLine);
     }
   } finally {
     if (p.resizeGuardTimer) { clearTimeout(p.resizeGuardTimer); p.resizeGuardTimer = null; }
@@ -1813,28 +2018,42 @@ function applyResize(forceSend = false) {
       p.isResizing = false;
       if (p.followBottom || Date.now() < p.stickBottomUntil) {
         p.scrollToBottom();
+      } else if (savedDistFromBottom >= 0 && p.term.buffer && p.term.buffer.active) {
+        const targetLine = Math.max(0, p.term.buffer.active.baseY - savedDistFromBottom);
+        if (Math.abs(p.term.buffer.active.viewportY - targetLine) > 1) {
+          p.term.scrollToLine(targetLine);
+        }
       }
       p.updateFollow();
     });
   }
 }
 function scheduleResize() {
-  markResizeStart();
-  if (resizeDebounce) clearTimeout(resizeDebounce);
-  resizeDebounce = setTimeout(() => {
-    resizeDebounce = null;
-    applyResize();
-  }, 120);
+  // Fit locally immediately (0ms visual lag) while debouncing the ConPTY resize frame by 80ms.
+  applyResize(false, 1500, 80);
 }
 window.wtMirrorPrepareIme = function() {
-  markResizeStart();
+  markResizeStart(2000);
 };
 window.wtMirrorOnImeSettled = function() {
-  scheduleResize();
+  applyResize(false, 2000, 0);
 };
+window.addEventListener('scroll', () => {
+  if (window.scrollY !== 0 || window.scrollX !== 0) {
+    window.scrollTo(0, 0);
+  }
+}, { passive: true });
 window.addEventListener('resize', () => { syncMobileLayoutClass(); scheduleResize(); });
 if (window.visualViewport) {
   window.visualViewport.addEventListener('resize', scheduleResize);
+  window.visualViewport.addEventListener('scroll', () => {
+    if (document.documentElement.scrollTop !== 0) document.documentElement.scrollTop = 0;
+    if (document.body.scrollTop !== 0) document.body.scrollTop = 0;
+    const p = activePane();
+    if (p && (p.followBottom || Date.now() < p.stickBottomUntil)) {
+      p.scrollToBottom();
+    }
+  });
 }
 if (typeof ResizeObserver !== 'undefined') {
   new ResizeObserver(scheduleResize).observe(termWrap);
@@ -1857,9 +2076,13 @@ window.addEventListener('pagehide', window.wtMirrorRelease);
 function switchTab(pid) {
   pid = String(pid);
   const prevPane = activePane();
-  if (prevPane && prevPane.pid !== pid && prevPane.ws && prevPane.ws.readyState === WebSocket.OPEN) {
-    // Release resize lock on the tab we are leaving so office WT restores it immediately.
-    prevPane.ws.send(JSON.stringify({ type: 'restore_size' }));
+  if (prevPane && prevPane.pid !== pid) {
+    if (prevPane.ptyResizeTimer) { clearTimeout(prevPane.ptyResizeTimer); prevPane.ptyResizeTimer = null; }
+    if (prevPane.stopTouchMomentum) prevPane.stopTouchMomentum();
+    if (prevPane.ws && prevPane.ws.readyState === WebSocket.OPEN) {
+      // Release resize lock on the tab we are leaving so office WT restores it immediately.
+      prevPane.ws.send(JSON.stringify({ type: 'restore_size' }));
+    }
   }
   currentPid = pid;
   const pane = getOrCreatePane(pid);
@@ -2180,15 +2403,22 @@ btnRetryCancel.onclick = () => {
   focusActiveTerm();
 };
 
-btnBottom.onclick = () => {
+btnBottom.onclick = e => {
+  if (e) e.preventDefault();
   btnBottom.blur();
   const p = activePane();
   if (p) {
+    if (p.stopTouchMomentum) p.stopTouchMomentum();
+    p.isResizing = false;
     p.followBottom = true;
-    p.stickBottomUntil = Date.now() + 400;
+    p.stickBottomUntil = Date.now() + 900;
     p.scrollToBottom();
     btnBottom.classList.remove('active');
-    p.term.focus();
+    // Avoid calling p.term.focus() on mobile/embedded: focusing xterm's hidden textarea
+    // pops up the soft keyboard and causes an immediate IME resize/scroll jump.
+    if (!isMobile) {
+      p.term.focus();
+    }
   }
 };
 document.getElementById('btnRefresh').onclick = e => { e.currentTarget.blur(); refreshSessions(false); focusActiveTerm(); };
@@ -2240,8 +2470,8 @@ document.getElementById('btnSendLine').onclick = e => {
 };
 imeInput.addEventListener('focus', () => {
   const p = activePane();
-  if (p && p.followBottom) {
-    p.stickBottomUntil = Math.max(p.stickBottomUntil, Date.now() + 1000);
+  if (p && (p.followBottom || Date.now() < p.stickBottomUntil)) {
+    p.stickBottomUntil = Math.max(p.stickBottomUntil, Date.now() + 2000);
     p.scrollToBottom();
   }
   if (document.documentElement.scrollTop !== 0) document.documentElement.scrollTop = 0;
@@ -2249,8 +2479,8 @@ imeInput.addEventListener('focus', () => {
 });
 imeInput.addEventListener('blur', () => {
   const p = activePane();
-  if (p && p.followBottom) {
-    p.stickBottomUntil = Math.max(p.stickBottomUntil, Date.now() + 750);
+  if (p && (p.followBottom || Date.now() < p.stickBottomUntil)) {
+    p.stickBottomUntil = Math.max(p.stickBottomUntil, Date.now() + 1400);
   }
 });
 imeInput.addEventListener('keydown', e => {
