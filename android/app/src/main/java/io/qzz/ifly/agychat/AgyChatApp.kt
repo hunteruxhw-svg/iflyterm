@@ -507,6 +507,7 @@ class AgyChatApp : Application() {
         switchToIt: Boolean = true
     ): HostProfile {
         val saved = HostStore.upsertHost(profile, relayTokenUpdate)
+        SlashCompletionHelper.clearHostCache(saved.id)
         DiagLogStore.log(
             "HostStore",
             "upsert id=${saved.id} name=${saved.name} mode=${saved.mode.prefValue} switch=$switchToIt"
@@ -527,6 +528,7 @@ class AgyChatApp : Application() {
             .apply()
         ChatSessionStore.clearHostCache(hostId)
         ChatImageHelper.clearHostThumbnails(hostId)
+        SlashCompletionHelper.clearHostCache(hostId)
         DiagLogStore.clearHostOfflineErrors(hostId)
         DiagLogStore.log("HostStore", "deleted host=$hostId wasActive=$wasActive nextActive=$nextActiveId")
         if (wasActive) {

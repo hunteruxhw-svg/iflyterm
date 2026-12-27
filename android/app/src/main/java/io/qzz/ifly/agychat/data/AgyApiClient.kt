@@ -492,6 +492,34 @@ class AgyApiClient(
         }
     }
 
+    fun fetchSlashCommands(
+        provider: String = "agy",
+        cwd: String = "",
+        refresh: Boolean = false,
+        hostTag: HostTag
+    ): List<AgySlashCommand> {
+        val base = requireBaseUrl()
+        val parts = mutableListOf<String>()
+        if (provider.isNotBlank()) {
+            parts.add("provider=${URLEncoder.encode(provider, "UTF-8")}")
+        }
+        if (cwd.isNotBlank()) {
+            parts.add("cwd=${URLEncoder.encode(cwd, "UTF-8")}")
+        }
+        if (refresh) {
+            parts.add("refresh=1")
+        }
+        val qs = if (parts.isEmpty()) "" else "?" + parts.joinToString("&")
+        val req = newReq("$base/api/agy/commands$qs", hostTag).get().build()
+        client.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}: ${body.take(160)}")
+            }
+            return AgyJsonParser.parseSlashCommands(body)
+        }
+    }
+
     private fun postJson(url: String, body: JSONObject, hostTag: HostTag): String {
         val req = newReq(url, hostTag)
             .post(body.toString().toRequestBody(jsonMedia))

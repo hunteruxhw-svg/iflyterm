@@ -1,0 +1,569 @@
+package io.qzz.ifly.agychat
+
+import android.app.Activity
+import android.graphics.Typeface
+import android.text.Editable
+import android.text.TextUtils
+import android.text.TextWatcher
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+import io.qzz.ifly.agychat.data.AgySlashArgOption
+import io.qzz.ifly.agychat.data.AgySlashCommand
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Multi-stage real-time "/" slash command, skill, and argument autocomplete helper.
+ *
+ * Supports:
+ * - Stage 1: "/" + command/skill prefix, substring, or Chinese keyword filtering
+ * - Stage 2: command subcommands/arguments (e.g. "/mcp restart", "/mcp disable", "/rbuild status")
+ * - Stage 3: chained argument targets (e.g. "/mcp restart <server-name>")
+ */
+object SlashCompletionHelper {
+
+    private const val CACHE_TTL_MS = 60_000L
+    private const val MAX_CACHE_ENTRIES = 32
+
+    private data class CachedCatalog(
+        val items: List<AgySlashCommand>,
+        val fetchedAtMs: Long
+    )
+
+    private val catalogCache = ConcurrentHashMap<String, CachedCatalog>()
+
+    fun clearHostCache(hostId: String) {
+        if (hostId.isBlank()) return
+        val prefix = "$hostId::"
+        catalogCache.keys.removeAll { it.startsWith(prefix) }
+    }
+
+    fun getCachedCatalog(hostId: String, provider: String, cwd: String): List<AgySlashCommand>? {
+        val key = "$hostId::${provider.lowercase(Locale.US)}::${cwd.trim()}"
+        val entry = catalogCache[key] ?: return null
+        if (System.currentTimeMillis() - entry.fetchedAtMs > CACHE_TTL_MS) return null
+        return entry.items
+    }
+
+    fun putCachedCatalog(hostId: String, provider: String, cwd: String, items: List<AgySlashCommand>) {
+        if (hostId.isBlank()) return
+        if (catalogCache.size >= MAX_CACHE_ENTRIES) {
+            val now = System.currentTimeMillis()
+            catalogCache.entries.removeIf { now - it.value.fetchedAtMs > CACHE_TTL_MS }
+            if (catalogCache.size >= MAX_CACHE_ENTRIES) {
+                catalogCache.clear()
+            }
+        }
+        val key = "$hostId::${provider.lowercase(Locale.US)}::${cwd.trim()}"
+        catalogCache[key] = CachedCatalog(items = items, fetchedAtMs = System.currentTimeMillis())
+    }
+
+    fun defaultLocalCatalog(provider: String = "agy"): List<AgySlashCommand> {
+        val mcpArgs = listOf(
+            AgySlashArgOption("status", "查看状态", "查看全部 MCP 服务连接与工具状态"),
+            AgySlashArgOption("list", "列出服务", "列出已配置的 MCP Server 列表"),
+            AgySlashArgOption("restart", "重启服务", "重启指定 MCP Server 进程"),
+            AgySlashArgOption("disable", "禁用服务", "临时禁用指定 MCP Server"),
+            AgySlashArgOption("enable", "启用服务", "重新启用指定 MCP Server"),
+            AgySlashArgOption("reconnect", "重新连接", "重连断开的 MCP Server"),
+            AgySlashArgOption("auth", "重新授权", "刷新 MCP Server 凭证授权")
+        )
+        return when (provider.lowercase(Locale.US)) {
+            "claude" -> listOf(
+                AgySlashCommand("/mcp", "mcp", "MCP 服务管理", "查看、重启、启用或禁用 MCP Server", "builtin", "claude", needsArgs = true, args = mcpArgs),
+                AgySlashCommand("/plan", "plan", "规划模式", "先制定分步计划再执行改动", "builtin", "claude", needsArgs = true),
+                AgySlashCommand("/compact", "compact", "压缩上下文", "总结当前会话以释放上下文窗口", "builtin", "claude"),
+                AgySlashCommand("/clear", "clear", "清空对话", "清理当前上下文重新开始对话", "builtin", "claude", confirm = true),
+                AgySlashCommand("/context", "context", "上下文用量", "查看当前会话 Token 与上下文分布", "builtin", "claude"),
+                AgySlashCommand("/cost", "cost", "费用统计", "查看本次会话的 Token 消耗与费用", "builtin", "claude"),
+                AgySlashCommand("/model", "model", "切换模型", "查看或切换当前使用的模型", "builtin", "claude", needsArgs = true),
+                AgySlashCommand("/review", "review", "代码评审", "对当前改动或 PR 进行代码审查", "builtin", "claude", needsArgs = true),
+                AgySlashCommand("/rename", "rename", "自定义 / 更新标题", "修改当前对话名称，或按最新话题自动更新", "builtin", "app")
+            )
+            "codex" -> listOf(
+                AgySlashCommand("/new", "new", "新建对话", "开启一个全新的空白会话", "builtin", "codex", confirm = true),
+                AgySlashCommand("/clear", "clear", "清空对话", "清理当前上下文重新开始", "builtin", "codex", confirm = true),
+                AgySlashCommand("/compact", "compact", "压缩上下文", "总结历史消息释放上下文窗口", "builtin", "codex"),
+                AgySlashCommand("/diff", "diff", "查看 Git Diff", "展示当前工作区未提交的改动差异", "builtin", "codex"),
+                AgySlashCommand("/review", "review", "代码评审", "审查当前分支或工作区改动", "builtin", "codex", needsArgs = true),
+                AgySlashCommand("/model", "model", "切换模型", "切换推理模型与思考强度", "builtin", "codex"),
+                AgySlashCommand("/rename", "rename", "自定义 / 更新标题", "修改当前对话名称，或按最新话题自动更新", "builtin", "app")
+            )
+            "pi" -> listOf(
+                AgySlashCommand("/new", "new", "新建对话", "开启全新空白会话", "builtin", "pi", confirm = true),
+                AgySlashCommand("/compact", "compact", "压缩上下文", "压缩当前上下文历史", "builtin", "pi"),
+                AgySlashCommand("/model", "model", "切换模型", "查看或切换当前模型", "builtin", "pi"),
+                AgySlashCommand("/session", "session", "会话信息", "查看当前会话路径与统计信息", "builtin", "pi"),
+                AgySlashCommand("/tree", "tree", "会话分支树", "浏览并切换会话分支树", "builtin", "pi"),
+                AgySlashCommand("/fork", "fork", "分叉会话", "从当前节点分叉出新会话", "builtin", "pi"),
+                AgySlashCommand("/rename", "rename", "自定义 / 更新标题", "修改当前对话名称，或按最新话题自动更新", "builtin", "app")
+            )
+            else -> listOf(
+                AgySlashCommand("/btw", "btw", "旁路提问", "不打断当前主线，开启旁路快速提问", "builtin", "agy", needsArgs = true),
+                AgySlashCommand("/mcp", "mcp", "MCP 服务管理", "查看、重启、启用或禁用 MCP Server", "builtin", "agy", needsArgs = true, args = mcpArgs),
+                AgySlashCommand("/plan", "plan", "规划模式", "复杂任务先做分步方案设计再执行", "builtin", "agy", needsArgs = true),
+                AgySlashCommand("/boost", "boost", "深度模式", "深度思考、多视角分析与严格验证", "builtin", "agy", needsArgs = true),
+                AgySlashCommand("/grill-me", "grill-me", "需求澄清", "通过交互式追问对齐关键设计决策", "builtin", "agy", needsArgs = true),
+                AgySlashCommand("/goal", "goal", "长程目标模式", "持续推进直至目标彻底完成", "builtin", "agy", needsArgs = true),
+                AgySlashCommand("/compact", "compact", "压缩上下文", "总结历史上下文以释放窗口空间", "builtin", "agy"),
+                AgySlashCommand("/new", "new", "新建对话", "在当前终端开启全新空白对话", "builtin", "agy", confirm = true),
+                AgySlashCommand("/clear", "clear", "清空对话", "清理当前会话上下文重新开始", "builtin", "agy", confirm = true),
+                AgySlashCommand("/schedule", "schedule", "定时与周期任务", "设置一次性定时器或周期巡检计划", "builtin", "agy", needsArgs = true),
+                AgySlashCommand("/browser", "browser", "浏览器模式", "搜索网页或自动化交互 Web 应用", "builtin", "agy", needsArgs = true),
+                AgySlashCommand("/teamwork", "teamwork", "团队多代理模式", "大型任务拆分给多个自治代理协同完成", "builtin", "agy", needsArgs = true),
+                AgySlashCommand("/learn", "learn", "沉淀规则经验", "把刚解决的偏好或规则持久化到记忆中", "builtin", "agy", needsArgs = true),
+                AgySlashCommand("/rename", "rename", "自定义 / 更新标题", "修改当前对话名称，或按最新话题自动更新", "builtin", "app")
+            )
+        }
+    }
+
+    data class SuggestionRow(
+        val primary: String,
+        val badge: String,
+        val title: String,
+        val description: String,
+        val replacementText: String,
+        val hasNextStage: Boolean = false,
+        val isRenameAction: Boolean = false
+    )
+
+    data class SuggestionResult(
+        val headerTitle: String,
+        val rows: List<SuggestionRow>
+    )
+
+    /**
+     * Resolves real-time inline suggestions for the current composer text.
+     * Returns null when the input is not in a slash command / argument completion state.
+     */
+    fun resolveSuggestions(rawText: String, catalog: List<AgySlashCommand>): SuggestionResult? {
+        if (rawText.isEmpty() || rawText.contains('\n')) return null
+        val trimmedStart = rawText.trimStart()
+        if (!trimmedStart.startsWith("/")) return null
+        if (catalog.isEmpty()) return null
+
+        val endsWithSpace = trimmedStart.last().isWhitespace()
+        val tokens = trimmedStart.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) return null
+
+        // Stage 1: completing the "/command" token itself (no trailing space yet).
+        if (tokens.size == 1 && !endsWithSpace) {
+            val q = tokens[0].removePrefix("/").lowercase(Locale.ROOT)
+            val ranked = catalog.mapNotNull { cmd ->
+                val n = cmd.name.lowercase(Locale.ROOT)
+                val t = cmd.title.lowercase(Locale.ROOT)
+                val d = cmd.description.lowercase(Locale.ROOT)
+                val matchTier = when {
+                    q.isEmpty() -> 0
+                    n == q -> 0
+                    n.startsWith(q) -> 1
+                    n.contains(q) -> 2
+                    t.contains(q) || d.contains(q) -> 3
+                    else -> return@mapNotNull null
+                }
+                val catTier = when {
+                    cmd.category == "builtin" -> 0
+                    cmd.source == "workspace" -> 1
+                    cmd.source == "user" -> 2
+                    else -> 3
+                }
+                Triple(matchTier * 10 + catTier, n, cmd)
+            }.sortedWith(compareBy<Triple<Int, String, AgySlashCommand>>({ it.first }, { it.second }))
+                .take(14)
+                .map { it.third }
+
+            if (ranked.isEmpty()) return null
+            val rows = ranked.map { cmd ->
+                val badge = when {
+                    cmd.category == "builtin" && cmd.args.isNotEmpty() -> "内置 · +参数"
+                    cmd.category == "builtin" -> "内置"
+                    cmd.source == "workspace" -> "工作区"
+                    cmd.category == "command" -> "命令"
+                    cmd.source == "builtin" -> "内置 Skill"
+                    else -> "Skill"
+                }
+                val insert = if (cmd.needsArgs || cmd.args.isNotEmpty()) "${cmd.command} " else cmd.command
+                SuggestionRow(
+                    primary = cmd.command,
+                    badge = badge,
+                    title = cmd.title,
+                    description = cmd.description,
+                    replacementText = insert,
+                    hasNextStage = cmd.args.isNotEmpty(),
+                    isRenameAction = cmd.command.equals("/rename", ignoreCase = true)
+                )
+            }
+            val header = if (q.isEmpty()) {
+                "斜杠指令与 Skill (${rows.size})"
+            } else {
+                "匹配 \"/$q\" (${rows.size})"
+            }
+            return SuggestionResult(headerTitle = header, rows = rows)
+        }
+
+        // Lookup matched command for Stage 2 / Stage 3 argument recommendations.
+        val cmdName = tokens[0].removePrefix("/").lowercase(Locale.ROOT)
+        val matchedCmd = catalog.firstOrNull { it.name.equals(cmdName, ignoreCase = true) } ?: return null
+        if (matchedCmd.args.isEmpty()) return null
+
+        // Stage 2: 1st argument after "/cmd " (e.g. "/mcp " or "/mcp res").
+        if ((tokens.size == 1 && endsWithSpace) || (tokens.size == 2 && !endsWithSpace)) {
+            val argQ = if (tokens.size == 2) tokens[1].lowercase(Locale.ROOT) else ""
+            val filtered = filterArgs(matchedCmd.args, argQ)
+            if (filtered.isEmpty()) return null
+            val rows = filtered.map { opt ->
+                val hasNext = opt.nextArgs.isNotEmpty()
+                val insert = if (hasNext) "${matchedCmd.command} ${opt.value} " else "${matchedCmd.command} ${opt.value}"
+                SuggestionRow(
+                    primary = opt.value,
+                    badge = if (hasNext) "子命令 ›" else "参数",
+                    title = opt.title,
+                    description = opt.description,
+                    replacementText = insert,
+                    hasNextStage = hasNext
+                )
+            }
+            return SuggestionResult(
+                headerTitle = "${matchedCmd.command} 参数推荐 (${rows.size})",
+                rows = rows
+            )
+        }
+
+        // Stage 3: 2nd argument after "/cmd <subcmd> " (e.g. "/mcp restart " or "/mcp disable rem").
+        val subArg = matchedCmd.args.firstOrNull { it.value.equals(tokens[1], ignoreCase = true) }
+        if (subArg != null && subArg.nextArgs.isNotEmpty()) {
+            val afterSubcmd = trimmedStart.substring(tokens[0].length).trimStart()
+            val afterSubArg = if (afterSubcmd.length > tokens[1].length) {
+                afterSubcmd.substring(tokens[1].length)
+            } else {
+                ""
+            }
+            if (afterSubArg.isNotEmpty() && afterSubArg.first().isWhitespace()) {
+                val subQ = afterSubArg.trimStart().lowercase(Locale.ROOT)
+                val filtered = filterArgs(subArg.nextArgs, subQ)
+                if (filtered.isNotEmpty()) {
+                    val rows = filtered.map { opt ->
+                        SuggestionRow(
+                            primary = opt.value,
+                            badge = "目标",
+                            title = opt.title,
+                            description = opt.description,
+                            replacementText = "${matchedCmd.command} ${subArg.value} ${opt.value}",
+                            hasNextStage = false
+                        )
+                    }
+                    return SuggestionResult(
+                        headerTitle = "${matchedCmd.command} ${subArg.value} 选择目标 (${rows.size})",
+                        rows = rows
+                    )
+                }
+            }
+        }
+
+        // Fallback for multi-word Stage 2 argument presets (e.g. "/winbuild go test").
+        if (matchedCmd.args.any { it.value.contains(' ') }) {
+            val remainderQ = trimmedStart.substring(tokens[0].length).trimStart().lowercase(Locale.ROOT)
+            if (remainderQ.isNotEmpty()) {
+                val filtered = filterArgs(matchedCmd.args, remainderQ)
+                if (filtered.isNotEmpty()) {
+                    val rows = filtered.map { opt ->
+                        val hasNext = opt.nextArgs.isNotEmpty()
+                        val insert = if (hasNext) "${matchedCmd.command} ${opt.value} " else "${matchedCmd.command} ${opt.value}"
+                        SuggestionRow(
+                            primary = opt.value,
+                            badge = if (hasNext) "子命令 ›" else "参数",
+                            title = opt.title,
+                            description = opt.description,
+                            replacementText = insert,
+                            hasNextStage = hasNext
+                        )
+                    }
+                    return SuggestionResult(
+                        headerTitle = "${matchedCmd.command} 参数推荐 (${rows.size})",
+                        rows = rows
+                    )
+                }
+            }
+        }
+
+        return null
+    }
+
+    private fun filterArgs(options: List<AgySlashArgOption>, query: String): List<AgySlashArgOption> {
+        if (query.isEmpty()) return options.take(14)
+        return options.mapNotNull { opt ->
+            val v = opt.value.lowercase(Locale.ROOT)
+            val t = opt.title.lowercase(Locale.ROOT)
+            val d = opt.description.lowercase(Locale.ROOT)
+            val score = when {
+                v == query -> 0
+                v.startsWith(query) -> 1
+                v.contains(query) -> 2
+                t.contains(query) || d.contains(query) -> 3
+                else -> return@mapNotNull null
+            }
+            score to opt
+        }.sortedBy { it.first }
+            .take(14)
+            .map { it.second }
+    }
+
+    fun renderInlineSuggestions(
+        activity: Activity,
+        container: LinearLayout,
+        rows: List<SuggestionRow>,
+        onPick: (SuggestionRow) -> Unit
+    ) {
+        container.removeAllViews()
+        val dp = activity.resources.displayMetrics.density
+        for (row in rows) {
+            val item = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundResource(R.drawable.bg_option_normal)
+                setPadding((10 * dp).toInt(), (7 * dp).toInt(), (10 * dp).toInt(), (7 * dp).toInt())
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { onPick(row) }
+            }
+
+            val topRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            topRow.addView(TextView(activity).apply {
+                text = row.primary
+                textSize = 13.5f
+                typeface = Typeface.MONOSPACE
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(ContextCompat.getColor(activity, R.color.accent_blue))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                maxWidth = (180 * dp).toInt()
+            })
+            if (row.title.isNotBlank()) {
+                topRow.addView(TextView(activity).apply {
+                    text = "  ${row.title}"
+                    textSize = 12.5f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            } else {
+                topRow.addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
+            }
+            if (row.badge.isNotBlank()) {
+                topRow.addView(TextView(activity).apply {
+                    text = row.badge
+                    textSize = 10.5f
+                    setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
+                    setBackgroundResource(R.drawable.bg_badge_version)
+                    setPadding((6 * dp).toInt(), (1.5f * dp).toInt(), (6 * dp).toInt(), (1.5f * dp).toInt())
+                })
+            }
+            item.addView(topRow)
+
+            if (row.description.isNotBlank()) {
+                item.addView(TextView(activity).apply {
+                    text = row.description
+                    textSize = 11.5f
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
+                    setPadding(0, (2 * dp).toInt(), 0, 0)
+                })
+            }
+
+            container.addView(
+                item,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = (5 * dp).toInt()
+                }
+            )
+        }
+    }
+
+    /**
+     * Searchable bottom sheet opened when tapping the "/" button in the composer toolbar.
+     */
+    fun showCatalogSheet(
+        activity: Activity,
+        catalog: List<AgySlashCommand>,
+        onPickCommand: (AgySlashCommand) -> Unit
+    ) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        val dp = activity.resources.displayMetrics.density
+        val (sheet, root) = ThemeHelper.createStyledSheet(activity)
+
+        val builtinCount = catalog.count { it.category == "builtin" }
+        val skillCount = catalog.size - builtinCount
+        val sub = if (skillCount > 0) {
+            "内置指令 $builtinCount 项 · 已发现 Skill $skillCount 项（输入 / 也可实时补全）"
+        } else {
+            "Agent 内置斜杠指令（输入 / 即可实时补全与推荐参数）"
+        }
+        root.addView(ThemeHelper.createSheetHeader(activity, "斜杠指令与 Skill", sub))
+
+        val etFilter = ThemeHelper.createStyledEditText(activity, "搜索指令名、Skill 或中文关键字…")
+        root.addView(
+            etFilter,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = (10 * dp).toInt()
+            }
+        )
+
+        val listBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        val maxH = (activity.resources.displayMetrics.heightPixels * 0.58f).toInt()
+        val scroll = MaxHeightScrollView(activity, maxH).apply {
+            isVerticalScrollBarEnabled = true
+            addView(listBox)
+        }
+        root.addView(
+            scroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
+        fun renderList(rawQuery: String) {
+            listBox.removeAllViews()
+            val q = rawQuery.trim().removePrefix("/").lowercase(Locale.ROOT)
+            val filtered = if (q.isEmpty()) {
+                catalog
+            } else {
+                catalog.filter {
+                    it.name.lowercase(Locale.ROOT).contains(q) ||
+                        it.title.lowercase(Locale.ROOT).contains(q) ||
+                        it.description.lowercase(Locale.ROOT).contains(q)
+                }
+            }
+            if (filtered.isEmpty()) {
+                listBox.addView(TextView(activity).apply {
+                    text = "未找到匹配的指令或 Skill，可直接在输入框输入 /$q"
+                    textSize = 12.5f
+                    setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
+                    setPadding((4 * dp).toInt(), (12 * dp).toInt(), (4 * dp).toInt(), (12 * dp).toInt())
+                })
+                return
+            }
+
+            fun addGroup(title: String, items: List<AgySlashCommand>) {
+                if (items.isEmpty()) return
+                listBox.addView(ThemeHelper.createFieldLabel(activity, "$title (${items.size})"))
+                for (cmd in items) {
+                    val row = LinearLayout(activity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setBackgroundResource(R.drawable.bg_option_normal)
+                        setPadding((12 * dp).toInt(), (9 * dp).toInt(), (12 * dp).toInt(), (9 * dp).toInt())
+                        isClickable = true
+                        isFocusable = true
+                        setOnClickListener {
+                            sheet.dismiss()
+                            onPickCommand(cmd)
+                        }
+                    }
+                    val topRow = LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                    topRow.addView(TextView(activity).apply {
+                        text = cmd.command
+                        textSize = 13.5f
+                        typeface = Typeface.MONOSPACE
+                        setTypeface(typeface, Typeface.BOLD)
+                        setTextColor(ContextCompat.getColor(activity, R.color.accent_blue))
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                        maxWidth = (180 * dp).toInt()
+                    })
+                    if (cmd.title.isNotBlank()) {
+                        topRow.addView(TextView(activity).apply {
+                            text = "  ${cmd.title}"
+                            textSize = 13f
+                            setTypeface(typeface, Typeface.BOLD)
+                            setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                    } else {
+                        topRow.addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
+                    }
+                    if (cmd.args.isNotEmpty()) {
+                        topRow.addView(TextView(activity).apply {
+                            text = "+参数 ›"
+                            textSize = 10.5f
+                            setTextColor(ContextCompat.getColor(activity, R.color.accent_blue))
+                            setBackgroundResource(R.drawable.bg_badge_version)
+                            setPadding((6 * dp).toInt(), (1.5f * dp).toInt(), (6 * dp).toInt(), (1.5f * dp).toInt())
+                        })
+                    }
+                    row.addView(topRow)
+
+                    if (cmd.description.isNotBlank()) {
+                        row.addView(TextView(activity).apply {
+                            text = cmd.description
+                            textSize = 11.5f
+                            maxLines = 2
+                            ellipsize = TextUtils.TruncateAt.END
+                            setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
+                            setPadding(0, (3 * dp).toInt(), 0, 0)
+                        })
+                    }
+                    listBox.addView(
+                        row,
+                        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            bottomMargin = (6 * dp).toInt()
+                        }
+                    )
+                }
+            }
+
+            addGroup("Agent 内置指令", filtered.filter { it.category == "builtin" })
+            addGroup("工作区 Skill / 命令", filtered.filter { it.category != "builtin" && it.source == "workspace" })
+            addGroup("已安装 Skill", filtered.filter { it.category != "builtin" && it.source != "workspace" && it.source != "builtin" })
+            addGroup("Agent 内置 Skill", filtered.filter { it.category != "builtin" && it.source == "builtin" })
+        }
+
+        etFilter.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                renderList(s?.toString().orEmpty())
+            }
+        })
+        renderList("")
+
+        sheet.setContentView(root)
+        val app = AgyChatApp.instance
+        val switchListener = object : HostSwitchListener {
+            override fun onHostSwitched(newHostId: String, newEpoch: Long) {
+                if (sheet.isShowing) runCatching { sheet.dismiss() }
+            }
+        }
+        val owner = activity as? LifecycleOwner
+        val observer = owner?.let {
+            object : DefaultLifecycleObserver {
+                override fun onDestroy(owner: LifecycleOwner) {
+                    if (sheet.isShowing) runCatching { sheet.dismiss() }
+                }
+            }
+        }
+        val cleanup = {
+            app.removeHostSwitchListener(switchListener)
+            if (owner != null && observer != null) {
+                owner.lifecycle.removeObserver(observer)
+            }
+        }
+        app.addHostSwitchListener(switchListener)
+        if (owner != null && observer != null) {
+            owner.lifecycle.addObserver(observer)
+        }
+        sheet.setOnDismissListener { cleanup() }
+        runCatching { sheet.show() }.onFailure { cleanup() }
+    }
+}

@@ -172,6 +172,25 @@ data class LocalBuildProc(
     val kind: String
 )
 
+data class AgySlashArgOption(
+    val value: String,
+    val title: String = "",
+    val description: String = "",
+    val nextArgs: List<AgySlashArgOption> = emptyList()
+)
+
+data class AgySlashCommand(
+    val command: String,
+    val name: String,
+    val title: String = "",
+    val description: String = "",
+    val category: String = "builtin", // builtin | skill | command
+    val source: String = "",
+    val needsArgs: Boolean = false,
+    val confirm: Boolean = false,
+    val args: List<AgySlashArgOption> = emptyList()
+)
+
 data class MonitorPayload(
     val conversationId: String,
     val rootConversationId: String = "",
@@ -523,5 +542,50 @@ object AgyJsonParser {
             rbuildStatus = root.optString("rbuild_status", ""),
             serverTime = root.optString("server_time", "")
         )
+    }
+
+    private fun parseSlashArgs(arr: JSONArray?, depth: Int = 0): List<AgySlashArgOption> {
+        if (arr == null || depth > 3) return emptyList()
+        val out = ArrayList<AgySlashArgOption>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val v = o.optString("value", "").trim()
+            if (v.isEmpty()) continue
+            out.add(
+                AgySlashArgOption(
+                    value = v,
+                    title = o.optString("title", ""),
+                    description = o.optString("description", ""),
+                    nextArgs = parseSlashArgs(o.optJSONArray("next_args"), depth + 1)
+                )
+            )
+        }
+        return out
+    }
+
+    fun parseSlashCommands(raw: String): List<AgySlashCommand> {
+        val root = JSONObject(raw)
+        val arr = root.optJSONArray("commands") ?: return emptyList()
+        val out = ArrayList<AgySlashCommand>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val cmd = o.optString("command", "").trim()
+            val name = o.optString("name", "").trim().ifBlank { cmd.removePrefix("/") }
+            if (cmd.isEmpty() || name.isEmpty()) continue
+            out.add(
+                AgySlashCommand(
+                    command = cmd,
+                    name = name,
+                    title = o.optString("title", ""),
+                    description = o.optString("description", ""),
+                    category = o.optString("category", "builtin"),
+                    source = o.optString("source", ""),
+                    needsArgs = o.optBoolean("needs_args", false),
+                    confirm = o.optBoolean("confirm", false),
+                    args = parseSlashArgs(o.optJSONArray("args"))
+                )
+            )
+        }
+        return out
     }
 }

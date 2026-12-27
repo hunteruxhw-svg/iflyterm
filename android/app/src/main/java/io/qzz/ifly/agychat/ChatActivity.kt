@@ -54,6 +54,7 @@ import io.qzz.ifly.agychat.data.AgyAnswerItem
 import io.qzz.ifly.agychat.data.AgyChatItem
 import io.qzz.ifly.agychat.data.AgyPendingQuestion
 import io.qzz.ifly.agychat.data.AgySessionEntry
+import io.qzz.ifly.agychat.data.AgySlashCommand
 import io.qzz.ifly.agychat.data.ChatSessionStore
 import io.qzz.ifly.agychat.data.ChatSnapshot
 import io.qzz.ifly.agychat.data.DownloadTaskStore
@@ -118,6 +119,11 @@ class ChatActivity : AppCompatActivity() {
     private var chatSearchMatches: List<Int> = emptyList()
     private var chatSearchIndex: Int = -1
     private var chatSearchJob: Job? = null
+    private var slashCatalog: List<AgySlashCommand> = emptyList()
+    private var slashCatalogKey: String = ""
+    private var slashCatalogJob: Job? = null
+    private var slashDismissedText: String = ""
+    private var lastSlashRenderKey: String = ""
 
     private val previewFileLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -373,6 +379,10 @@ class ChatActivity : AppCompatActivity() {
                 }
             )
         }
+        binding.tvSlashSuggestClose.setOnClickListener {
+            slashDismissedText = binding.etMessage.text?.toString().orEmpty()
+            hideSlashSuggestions()
+        }
         binding.btnChatSearchClose.setOnClickListener { closeChatSearch() }
         binding.btnChatSearchPrev.setOnClickListener { stepChatSearch(-1) }
         binding.btnChatSearchNext.setOnClickListener { stepChatSearch(1) }
@@ -416,8 +426,12 @@ class ChatActivity : AppCompatActivity() {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(s: Editable?) {
+                val cur = s?.toString().orEmpty()
                 if (!suppressDraftSave && activeSessionKind == "main") {
-                    ChatSessionStore.saveDraft(warmSession, s?.toString().orEmpty())
+                    ChatSessionStore.saveDraft(warmSession, cur)
+                }
+                if (slashDismissedText.isNotEmpty() && cur != slashDismissedText) {
+                    slashDismissedText = ""
                 }
                 updateActionButton()
             }
@@ -653,12 +667,12 @@ class ChatActivity : AppCompatActivity() {
             if (trimmed.startsWith("/")) trimmed else "/$trimmed"
         } else {
             val cmd = prefix.trim()
-            val leadingCmdRe = Regex("^/[A-Za-z0-9_-]+(?:\\s+|$)")
+            val leadingCmdRe = Regex("^/[A-Za-z0-9_.:-]+(?:\\s+|$)")
             when {
                 trimmed.isEmpty() -> prefix
                 trimmed.equals(cmd, ignoreCase = true) -> "$cmd "
                 trimmed.startsWith("$cmd ", ignoreCase = true) -> trimmed
-                leadingCmdRe.containsMatchIn(trimmed) -> leadingCmdRe.replaceFirst(trimmed, prefix)
+                leadingCmdRe.containsMatchIn(trimmed) -> leadingCmdRe.replaceFirst(trimmed, Regex.escapeReplacement(prefix))
                 else -> prefix + trimmed
             }
         }
@@ -694,44 +708,190 @@ class ChatActivity : AppCompatActivity() {
         )
     }
 
+    private fun activeProviderName(): String {
+        val cid = if (activeSessionKind == "main") conversationId else rootConversationId
+        return when {
+            cid.startsWith("claude:") -> "claude"
+            cid.startsWith("codex:") -> "codex"
+            cid.startsWith("pi:") -> "pi"
+            else -> {
+                val cmd = AgyChatApp.instance.getLaunchCommand().trim().lowercase(Locale.US)
+                when {
+                    cmd.startsWith("claude") -> "claude"
+                    cmd.startsWith("codex") -> "codex"
+                    cmd == "pi" || cmd.startsWith("pi ") -> "pi"
+                    else -> "agy"
+                }
+            }
+        }
+    }
+
+    private fun ensureSlashCatalogLoaded(forceRefresh: Boolean = false) {
+        if (isFinishing || isDestroyed) return
+        val app = AgyChatApp.instance
+        if (app.getActiveHostId() != boundHostId || app.currentHostEpoch() != boundEpoch) return
+        val prov = activeProviderName()
+        val effectiveCwd = cwd.trim()
+        val key = "$boundHostId::$prov::$effectiveCwd"
+        val cached = if (!forceRefresh) SlashCompletionHelper.getCachedCatalog(boundHostId, prov, effectiveCwd) else null
+        if (cached != null) {
+            slashCatalog = cached
+            slashCatalogKey = key
+            lastSlashRenderKey = ""
+            updateSlashSuggestions()
+            return
+        }
+        if (slashCatalog.isEmpty() || slashCatalogKey != key) {
+            slashCatalog = SlashCompletionHelper.defaultLocalCatalog(prov)
+        }
+        if (!forceRefresh && slashCatalogKey == key && slashCatalogJob?.isActive == true) {
+            return
+        }
+        slashCatalogKey = key
+        slashCatalogJob?.cancel()
+        val reqTag = HostTag(boundHostId, boundEpoch)
+        slashCatalogJob = scope.launch {
+            try {
+                val remote = withContext(Dispatchers.IO) {
+                    AgyChatApp.instance.api.fetchSlashCommands(
+                        provider = prov,
+                        cwd = effectiveCwd,
+                        refresh = forceRefresh,
+                        hostTag = reqTag
+                    )
+                }
+                if (isFinishing || isDestroyed ||
+                    AgyChatApp.instance.getActiveHostId() != reqTag.hostId ||
+                    AgyChatApp.instance.currentHostEpoch() != reqTag.epoch ||
+                    slashCatalogKey != key
+                ) {
+                    return@launch
+                }
+                if (remote.isNotEmpty()) {
+                    SlashCompletionHelper.putCachedCatalog(boundHostId, prov, effectiveCwd, remote)
+                    slashCatalog = remote
+                    lastSlashRenderKey = ""
+                    updateSlashSuggestions()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                // Keep local fallback catalog cleanly on offline / legacy server.
+            }
+        }
+    }
+
+    private fun hideSlashSuggestions() {
+        if (binding.panelSlashSuggest.visibility != View.GONE) {
+            binding.panelSlashSuggest.visibility = View.GONE
+            binding.llSlashSuggestItems.removeAllViews()
+        }
+        lastSlashRenderKey = ""
+    }
+
+    private fun updateSlashSuggestions() {
+        if (!::binding.isInitialized || isFinishing || isDestroyed) return
+        if (activeSessionKind != "main" || boundPid <= 0L || isSending) {
+            hideSlashSuggestions()
+            return
+        }
+        val raw = binding.etMessage.text?.toString().orEmpty()
+        if (raw.isEmpty() || raw == slashDismissedText) {
+            hideSlashSuggestions()
+            return
+        }
+        val catalog = slashCatalog.ifEmpty { SlashCompletionHelper.defaultLocalCatalog(activeProviderName()) }
+        val result = SlashCompletionHelper.resolveSuggestions(raw, catalog)
+        if (result == null || result.rows.isEmpty()) {
+            hideSlashSuggestions()
+            return
+        }
+        val renderKey = buildString {
+            append(result.headerTitle).append('|')
+            for (r in result.rows) {
+                append(r.primary).append(':').append(r.replacementText).append('|')
+            }
+        }
+        binding.panelSlashSuggest.visibility = View.VISIBLE
+        binding.tvSlashSuggestHeader.text = result.headerTitle
+        if (renderKey == lastSlashRenderKey) return
+        lastSlashRenderKey = renderKey
+
+        val dp = resources.displayMetrics.density
+        val scrollLp = binding.scrollSlashSuggest.layoutParams
+        val targetH = if (result.rows.size > 4) {
+            (210 * dp).toInt()
+        } else {
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        }
+        if (scrollLp.height != targetH) {
+            scrollLp.height = targetH
+            binding.scrollSlashSuggest.layoutParams = scrollLp
+        }
+
+        SlashCompletionHelper.renderInlineSuggestions(
+            activity = this,
+            container = binding.llSlashSuggestItems,
+            rows = result.rows
+        ) { picked ->
+            if (!isSlashActionAllowed()) {
+                hideSlashSuggestions()
+                return@renderInlineSuggestions
+            }
+            if (picked.isRenameAction) {
+                suppressDraftSave = true
+                binding.etMessage.setText("")
+                suppressDraftSave = false
+                ChatSessionStore.saveDraft(warmSession, "")
+                hideSlashSuggestions()
+                showEditTitleSheet()
+                return@renderInlineSuggestions
+            }
+            if (!picked.hasNextStage) {
+                slashDismissedText = picked.replacementText
+            } else {
+                slashDismissedText = ""
+            }
+            binding.etMessage.setText(picked.replacementText)
+            binding.etMessage.setSelection(picked.replacementText.length)
+            binding.etMessage.requestFocus()
+            if (!picked.hasNextStage) {
+                hideSlashSuggestions()
+            }
+        }
+        binding.scrollSlashSuggest.scrollTo(0, 0)
+    }
+
     private fun showSlashCommandsSheet() {
         if (!isSlashActionAllowed()) {
             Toast.makeText(this, "请先在电脑终端恢复对话后再使用斜杠指令", Toast.LENGTH_SHORT).show()
             return
         }
-        ThemeHelper.showActionSheet(
-            context = this,
-            title = "斜杠指令与 Skill",
-            options = listOf(
-                ThemeHelper.SheetAction("/btw  旁路提问", "不打断当前主线，填入输入框继续提问") {
-                    applySlashPrefixToInput("/btw ")
-                },
-                ThemeHelper.SheetAction("/new  新建对话", "在当前终端开启全新空白对话") {
-                    confirmAndSendResetSlashCommand("/new", "将在当前终端发送 /new 开启全新空白对话，确认继续？")
-                },
-                ThemeHelper.SheetAction("/clear  清空对话", "清理当前会话上下文重新开始") {
-                    confirmAndSendResetSlashCommand("/clear", "将在当前终端发送 /clear 清空当前上下文，确认继续？")
-                },
-                ThemeHelper.SheetAction("/compact  压缩上下文", "总结历史上下文以释放窗口空间") {
-                    dispatchSlashCommand("/compact")
-                },
-                ThemeHelper.SheetAction("/plan  规划模式", "填入 /plan ，复杂任务先出方案再执行") {
-                    applySlashPrefixToInput("/plan ")
-                },
-                ThemeHelper.SheetAction("/boost  深度模式", "填入 /boost ，多视角深入分析与验证") {
-                    applySlashPrefixToInput("/boost ")
-                },
-                ThemeHelper.SheetAction("/grill-me  需求澄清", "填入 /grill-me ，交互式对齐设计细节") {
-                    applySlashPrefixToInput("/grill-me ")
-                },
-                ThemeHelper.SheetAction("/rename  自定义 / 更新标题", "修改当前对话名称，或按最新话题自动更新") {
+        ensureSlashCatalogLoaded(forceRefresh = false)
+        val catalog = slashCatalog.ifEmpty { SlashCompletionHelper.defaultLocalCatalog(activeProviderName()) }
+        SlashCompletionHelper.showCatalogSheet(
+            activity = this,
+            catalog = catalog
+        ) { cmd ->
+            when {
+                cmd.command.equals("/rename", ignoreCase = true) -> {
                     showEditTitleSheet()
-                },
-                ThemeHelper.SheetAction("/  输入自定义指令 / Skill", "填入 / 快捷调用任意自定义 Skill") {
-                    applySlashPrefixToInput("/")
                 }
-            )
-        )
+                cmd.confirm -> {
+                    confirmAndSendResetSlashCommand(
+                        cmd.command,
+                        "将在当前终端发送 ${cmd.command}（${cmd.description.ifBlank { cmd.title }}），确认继续？"
+                    )
+                }
+                !cmd.needsArgs && cmd.args.isEmpty() -> {
+                    dispatchSlashCommand(cmd.command)
+                }
+                else -> {
+                    slashDismissedText = ""
+                    applySlashPrefixToInput("${cmd.command} ")
+                }
+            }
+        }
     }
 
     private fun showEditTitleSheet() {
@@ -1024,6 +1184,7 @@ class ChatActivity : AppCompatActivity() {
         isActivityStarted = true
         SessionNotifier.setActiveChat(boundHostId, conversationId, boundPid)
         app.pokeNetworkAsync()
+        ensureSlashCatalogLoaded(forceRefresh = false)
         ChatSessionStore.attach(warmSession, pageSize, sessionListener)
         if (!warmSession.initialized) {
             val targetSession = warmSession
@@ -1133,10 +1294,14 @@ class ChatActivity : AppCompatActivity() {
         hasMoreHistory = nextSession.hasMore
         binding.btnScrollBottom.visibility = View.GONE
         lastQueueRenderKey = ""
+        slashDismissedText = ""
+        lastSlashRenderKey = ""
         activeQuestionKey = ""
         currentPendingQuestion = null
         questionStates.clear()
         updatePendingQuestionUi(null)
+        ensureSlashCatalogLoaded(forceRefresh = false)
+        updateSlashSuggestions()
         adapter.rebindSessionSets(nextSession.expandedToolIds, nextSession.expandedThinkingIds)
         adapter.replaceAll(emptyList(), emptyList(), hasMore = false, typing = false)
 
@@ -1192,6 +1357,7 @@ class ChatActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        slashCatalogJob?.cancel()
         AgyChatApp.instance.removeHostSwitchListener(hostSwitchListener)
         if (::warmSession.isInitialized) {
             ChatSessionStore.detach(warmSession, sessionListener)
@@ -1491,6 +1657,7 @@ class ChatActivity : AppCompatActivity() {
                 rootConversationId = conversationId
             }
             SessionNotifier.setActiveChat(boundHostId, conversationId, boundPid)
+            ensureSlashCatalogLoaded(forceRefresh = false)
         }
         if (activeSessionKind == "main") {
             if (warmSession.boundPid > 0) {
@@ -2044,10 +2211,14 @@ class ChatActivity : AppCompatActivity() {
         hasMoreHistory = nextSession.hasMore
         binding.btnScrollBottom.visibility = View.GONE
         lastQueueRenderKey = ""
+        slashDismissedText = ""
+        lastSlashRenderKey = ""
         activeQuestionKey = ""
         currentPendingQuestion = null
         questionStates.clear()
         updatePendingQuestionUi(null)
+        ensureSlashCatalogLoaded(forceRefresh = false)
+        updateSlashSuggestions()
         adapter.rebindSessionSets(nextSession.expandedToolIds, nextSession.expandedThinkingIds)
         adapter.replaceAll(emptyList(), emptyList(), hasMore = false, typing = false)
 
@@ -2193,6 +2364,7 @@ class ChatActivity : AppCompatActivity() {
                 binding.btnSend.contentDescription = "发送消息"
             }
         }
+        updateSlashSuggestions()
     }
 
     private fun onPrimaryActionClicked() {
@@ -2521,6 +2693,7 @@ class ChatActivity : AppCompatActivity() {
                     rootBoundPid = pid
                     updateModeBars()
                     renderQueuePanel()
+                    ensureSlashCatalogLoaded(forceRefresh = false)
                 } else if (rootConversationId == targetConv) {
                     rootBoundPid = pid
                 }
