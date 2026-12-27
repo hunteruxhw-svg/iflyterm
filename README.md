@@ -2,7 +2,7 @@
 
 **Carry your active desktop AI CLI & Windows Terminal sessions in your pocket.**
 
-iFlyTerm consists of a lightweight Windows Terminal mirror daemon + optional zero-trust E2EE relay (`server/`) and a native Android client (`android/`) with an embedded Go transport engine (`tsnet-bridge`).
+iFlyTerm consists of a lightweight cross-platform terminal mirror daemon (`iflyterm`, supporting Windows / macOS / Linux) + optional zero-trust E2EE relay (`iflyterm-relay`) in `server/`, and a native Android client (`android/`) with an embedded Go transport engine (`tsnet-bridge`).
 
 It lets you seamlessly continue **Antigravity (`agy`) / Claude Code (`claude`) / Codex (`codex`) / pi (`pi`)** conversations and full interactive xterm terminals from your phone — with zero changes to your local desktop workflow.
 
@@ -24,11 +24,11 @@ It lets you seamlessly continue **Antigravity (`agy`) / Claude Code (`claude`) /
 
 ```text
 iflyterm/
-├── server/                     # Go PC daemon (wt-mirror) + Zero-Trust Relay (cmd/tailterm-relay)
-│   ├── cmd/tailterm-relay/     # Stateless single-binary public E2EE relay (Linux / Windows)
+├── server/                     # Go cross-platform daemon (iflyterm) + Zero-Trust Relay (iflyterm-relay)
+│   ├── cmd/tailterm-relay/     # Stateless single-binary public E2EE relay source (Linux / Windows)
 │   ├── internal/relayproto/    # Shared E2EE mTLS, HMAC edge auth, and yamux framing protocol
 │   ├── deploy/relay/           # systemd unit & one-click Linux relay installer
-│   └── scripts/                # Windows one-click install.ps1 / uninstall.ps1
+│   └── scripts/                # Windows (install.ps1) & macOS/Linux (install.sh) installers
 ├── android/                    # Native Android client (Kotlin) + Go JNI bridge (tsnet-bridge)
 │   ├── app/                    # Android application (package: io.qzz.ifly.term)
 │   └── tsnet-bridge/           # Go CGO library compiled to arm64-v8a libtsnetbridge.so
@@ -42,9 +42,9 @@ iflyterm/
 
 ## Quick Start
 
-### 1. Windows PC Server (`server/`)
+### 1. Desktop Server (`server/`, Windows / macOS / Linux)
 
-Download the latest `iFlyTerm-server-*-windows-amd64.zip` from [GitHub Releases](../../releases), extract it, and run in PowerShell:
+**Windows**: Download `iFlyTerm-server-*-windows-amd64.zip` from [GitHub Releases](../../releases), extract it, and run in PowerShell:
 
 ```powershell
 # Default: Bearer token authentication enabled
@@ -54,15 +54,35 @@ Download the latest `iFlyTerm-server-*-windows-amd64.zip` from [GitHub Releases]
 .\scripts\install.ps1 -NoAuth
 ```
 
-Uninstall cleanly at any time (restores Windows Terminal `settings.json` and removes scheduled task):
+**macOS / Linux**: Download `iFlyTerm-server-*-{darwin,linux}-{arm64,amd64}.tar.gz`, extract it, and run:
+
+```bash
+./scripts/install.sh
+```
+
+Check version or upgrade anytime (background auto-download also stages verified updates for next startup):
+
+```bash
+iflyterm --version
+iflyterm upgrade --check
+iflyterm upgrade
+```
+
+Uninstall cleanly at any time (restores Windows Terminal `settings.json` and removes background service):
 
 ```powershell
+# Windows
 .\scripts\uninstall.ps1
 # Add -PurgeState to also delete local keys/tokens under %LOCALAPPDATA%\wt-mirror
 .\scripts\uninstall.ps1 -PurgeState
 ```
 
-#### Build from source (Windows)
+```bash
+# macOS / Linux
+./scripts/uninstall.sh
+```
+
+#### Build from source
 
 ```powershell
 cd server
@@ -72,32 +92,32 @@ go build -trimpath -ldflags "-s -w" -o iflyterm.exe .
 
 ### 2. Self-Host the Zero-Trust Relay (Optional, Linux / Windows VPS)
 
-Build `tailterm-relay` (or download from GitHub Releases):
+Build `iflyterm-relay` (or download from GitHub Releases):
 
 ```bash
 cd server
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o tailterm-relay ./cmd/tailterm-relay
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o iflyterm-relay ./cmd/tailterm-relay
 ```
 
 Deploy on Debian/Ubuntu with systemd hardening (`GOMEMLIMIT=96MiB`, `MemoryMax=160M`):
 
 ```bash
 sudo bash server/deploy/relay/install-relay.sh \
-  --binary ./tailterm-relay \
+  --binary ./iflyterm-relay \
   --public-host relay.example.com \
-  --tls-cert /etc/tailterm-relay/certs/fullchain.pem \
-  --tls-key /etc/tailterm-relay/certs/privkey.pem
+  --tls-cert /etc/iflyterm-relay/certs/fullchain.pem \
+  --tls-key /etc/iflyterm-relay/certs/privkey.pem
 ```
 
-Pair your Windows PC with your Android phone:
+Pair your PC with your Android phone:
 
 ```powershell
 # Start one-time 5-minute E2EE pairing window on PC
-tailterm pair --relay --relay-url wss://relay.example.com/v1 --relay-token-file C:\path\to\relay.token --wait
+iflyterm pair --relay --relay-url wss://relay.example.com/v1 --relay-token-file C:\path\to\relay.token --wait
 
 # List / revoke authorized phones anytime
-tailterm devices list
-tailterm devices revoke <device_id>
+iflyterm devices list
+iflyterm devices revoke <device_id>
 ```
 
 ### 3. Android App (`android/`)

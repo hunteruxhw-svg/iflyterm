@@ -9,10 +9,10 @@
 ## 一、背景与总体目标
 
 1. **服务端跨平台（Windows + macOS + Linux）**：
-   - `server/`（`tailterm` 主程序）原生支持 `windows/amd64`、`darwin/arm64`、`darwin/amd64`、`linux/amd64`、`linux/arm64`（纯 Go 无 CGO）；
-   - 支持 **桌面交互镜像**（`tailterm run`）与 **无头后台终端会话**（`tailterm run --headless` + `tailterm attach`），覆盖 MacBook、Linux 桌面、WSL2 及无 GUI 云主机；
+   - `server/`（`iflyterm` 主程序）原生支持 `windows/amd64`、`darwin/arm64`、`darwin/amd64`、`linux/amd64`、`linux/arm64`（纯 Go 无 CGO）；
+   - 支持 **桌面交互镜像**（`iflyterm run`）与 **无头后台终端会话**（`iflyterm run --headless` + `iflyterm attach`），覆盖 MacBook、Linux 桌面、WSL2 及无 GUI 云主机；
    - 完整复用 4 大 AI CLI 解析与历史扫描（`agy`、`claude`、`codex`、`pi`）与零信任 E2EE 中转协议；
-   - 提供 macOS (`launchd`) 与 Linux (`systemd --user`) 一键安装/卸载脚本与内建 `tailterm hook install|uninstall`，并接入 GitHub Actions 全平台原生测试与构建矩阵。
+   - 提供 macOS (`launchd`) 与 Linux (`systemd --user`) 一键安装/卸载脚本与内建 `iflyterm hook install|uninstall`，并接入 GitHub Actions 全平台原生测试与构建矩阵。
 2. **Android 端多主机管理与无缝切换**：
    - 一台手机同时管理多台 Windows / macOS / Linux 主机，每台主机独立维护连接模式（`E2EE 中转` / `内置 Tailscale` / `直连`）、`relay_token`、默认启动命令与工作目录；
    - 通过 `ProxyAuth(hostId, epoch, port, token)`、OkHttp `HostTag` 强拦截器、WebView 异步清 Cookie/存储、`DownloadTaskStore`/`ChatSessionStore`/`SessionNotifier`/`DiagSyncAgent` 全链路 `hostId + activeHostEpoch` 校验，彻底消除跨主机串台与凭据泄漏。
@@ -32,7 +32,7 @@
 | 3. 跨进程文件锁、原子写与状态目录 | `relay_identity.go:14,71-140`、`relay_admin.go:76`、`protocol.go:82` | `fs_windows.go` / `fs_unix.go`（统一 `atomicWriteFile`、`withRelayStoreLock`、`stateRootDir`） |
 | 4. 远程新建会话、后台守护与外部构建脚本 | `web.go:193-290`、`main.go:255-380`、`agy_monitor.go:19,438-443` | `spawn_windows.go` / `spawn_unix.go` + `daemon_windows.go` / `daemon_unix.go` + `rbuild_windows.go` / `rbuild_unix.go` |
 | 5. 路径校验、下载边界、OSC 7 与跨 OS 基名 | `agy_chat.go:744,1412,1605-1767,1934`、`protocol.go:383`、`web.go:168`、`agy_monitor.go:258`、`mcp_diag.go:489` | `agy_chat.go` / `protocol.go` / `web.go` / `agy_monitor.go` / `mcp_diag.go`（按 `runtime.GOOS` 分支 + `baseNameAnyOS`） |
-| 6. 安装、卸载与内建 Hook 管理 | `scripts/install.ps1`、`scripts/uninstall.ps1` | 新增 `hook_cli.go`（`tailterm hook install|uninstall`）+ `scripts/install.sh` / `scripts/uninstall.sh` |
+| 6. 安装、卸载与内建 Hook 管理 | `scripts/install.ps1`、`scripts/uninstall.ps1` | 新增 `hook_cli.go`（`iflyterm hook install|uninstall`）+ `scripts/install.sh` / `scripts/uninstall.sh` |
 | 7. 跨平台单测隔离 | `relay_e2e_test.go:283`、`mirror_test.go:81`、`agy_chat_test.go:52,81`、`security_test.go:33` | 统一 `IFLYTERM_STATE_DIR` 隔离 + 按 `runtime.GOOS` 拆分 OS 专属测试并新增 Unix 安全与 PTY 测试 |
 
 > 同步清理：`agy_chat.go` 中已被 `multi_cli.go:mapAgentPIDsToWT` 取代的死代码 `getAgyCmdLines` 与 `mapAgyPIDsToWT` 一并移除，消除冗余的 `pwsh.exe` / `windows.SysProcAttr` 依赖。
@@ -128,7 +128,7 @@
    - `cmd.Start()` 成功后**立即启动 `go func() { err := cmd.Wait(); exitedCh <- err }()` 回收僵尸进程**，并按精确子进程 PID `uint32(cmd.Process.Pid)` 轮询 `sessions/<pid>.json` 落地（若 `exitedCh` 先返回则立即报错早退，不盲等 5s）。
 2. **`daemon_unix.go`（统一 `web.json` 与 `web.log`）**：
    - 与 Windows 对齐：以 `web.json` 作为主状态文件、`admin.json` 作为优雅关停与中转查询辅助、日志统一写 `<stateRootDir>/web.log`。
-3. **内建 `tailterm hook install|uninstall`（`hook_cli.go`）**：
+3. **内建 `iflyterm hook install|uninstall`（`hook_cli.go`）**：
    - 用纯 Go 原子读写 `~/.gemini/antigravity-cli/hooks.json`（零 `jq` 外部依赖）；
    - 生成的 `~/.local/bin/iflyterm-hook.sh` 严格采用：
      - 双引号包裹所有含空格路径（适配 macOS `~/Library/Application Support/iFlyTerm`）；
@@ -136,7 +136,7 @@
      - **严禁后台 `&` 运行**，上报 `agy_pid: $PPID`（保证 `findAncestorWTAndAgentPID` 可追溯完整祖先链）。
 4. **`scripts/install.sh` & `scripts/uninstall.sh`**：
    - **macOS `launchd`**：重复安装先 `launchctl bootout gui/$(id -u)/io.qzz.ifly.term 2>/dev/null || true` 再 `bootstrap`；plist 配置 `<key>ProcessType</key><string>Interactive</string>`、标准 `PATH`（含 `/opt/homebrew/bin`）与 `LANG=en_US.UTF-8`；README 注明 Gatekeeper `xattr -d com.apple.quarantine` 提示。
-   - **Linux `systemd --user`**：通过 `systemctl --user status >/dev/null 2>&1` 实测可用性；Unit 强制配置 **`KillMode=process`**（重启/升级服务绝不误杀已运行的无头终端会话！）、`Environment=LANG=C.UTF-8`、执行 `daemon-reload` + `enable --now` + 尝试 `loginctl enable-linger "$USER"`（无 systemd 环境自动降级指引 `tailterm web-daemon start`）。
+   - **Linux `systemd --user`**：通过 `systemctl --user status >/dev/null 2>&1` 实测可用性；Unit 强制配置 **`KillMode=process`**（重启/升级服务绝不误杀已运行的无头终端会话！）、`Environment=LANG=C.UTF-8`、执行 `daemon-reload` + `enable --now` + 尝试 `loginctl enable-linger "$USER"`（无 systemd 环境自动降级指引 `iflyterm web-daemon start`）。
 5. **节点元信息与工具链细节**：
    - `/api/agy/conversations` 新增只读可选字段 `host_os`（`runtime.GOOS`）与 `host_name`（经 `relayproto.SanitizeMetadata(host, 64)` 消毒）；
    - `mcp_diag.go:findADBPath` 补充 `$ANDROID_HOME/platform-tools/adb`、macOS `~/Library/Android/sdk/platform-tools/adb`、Linux `~/Android/Sdk/platform-tools/adb`；
@@ -145,9 +145,9 @@
 ### 2.6 GitHub Actions 全平台矩阵（`.github/workflows/release.yml`）
 
 - 拆分为 3 个独立 Server Job（各自使用独立 artifact 名，彻底避免 `actions/upload-artifact@v4` 同名冲突与 `merge-multiple` 产物覆盖）：
-  - `server-windows` (`windows-latest`)：`go test -count=1 ./...` → 上传 `iflyterm-server-windows`（`iFlyTerm-server-<ver>-windows-amd64.zip` + `tailterm-relay-windows-amd64.exe`，**移除原 Linux relay 交叉编译避免重复**）
-  - `server-linux` (`ubuntu-latest`)：`go test -race -count=1 ./...` → 上传 `iflyterm-server-linux`（`iFlyTerm-server-<ver>-linux-{amd64,arm64}.tar.gz` + `tailterm-relay-linux-{amd64,arm64}`）
-  - `server-macos` (`macos-latest`)：`go test -race -count=1 ./...` + `COPYFILE_DISABLE=1 tar` → 上传 `iflyterm-server-macos`（`iFlyTerm-server-<ver>-darwin-{arm64,amd64}.tar.gz` + `tailterm-relay-darwin-{arm64,amd64}`）
+  - `server-windows` (`windows-latest`)：`go test -count=1 ./...` → 上传 `iflyterm-server-windows`（`iFlyTerm-server-<ver>-windows-amd64.zip` + `iflyterm-relay-windows-amd64.exe`，**移除原 Linux relay 交叉编译避免重复**）
+  - `server-linux` (`ubuntu-latest`)：`go test -race -count=1 ./...` → 上传 `iflyterm-server-linux`（`iFlyTerm-server-<ver>-linux-{amd64,arm64}.tar.gz` + `iflyterm-relay-linux-{amd64,arm64}`）
+  - `server-macos` (`ubuntu-latest` cross-compile)：`go vet` + `go test -c` + `COPYFILE_DISABLE=1 tar` → 上传 `iflyterm-server-macos`（`iFlyTerm-server-<ver>-darwin-{arm64,amd64}.tar.gz`）
 - `release` Job `needs: [server-windows, server-linux, server-macos, android-build]` 汇总全部产物生成统一 `SHA256SUMS.txt` 并发布 Release。
 
 ---
