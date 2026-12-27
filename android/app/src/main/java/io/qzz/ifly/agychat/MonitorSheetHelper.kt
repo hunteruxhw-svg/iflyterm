@@ -1,33 +1,44 @@
 package io.qzz.ifly.agychat
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Typeface
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ProgressBar
-import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import com.google.android.material.bottomsheet.BottomSheetBehavior
-import com.google.android.material.bottomsheet.BottomSheetDialog
+import com.google.android.material.button.MaterialButton
 import io.qzz.ifly.agychat.data.AgyBgTask
 import io.qzz.ifly.agychat.data.AgyContextStats
+import io.qzz.ifly.agychat.data.AgySessionEntry
+import io.qzz.ifly.agychat.data.ExternalBuildStatus
 import io.qzz.ifly.agychat.data.MonitorPayload
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
 import java.util.Locale
+import java.util.TimeZone
 
 object MonitorSheetHelper {
+
+    const val TAB_SESSIONS = 0
+    const val TAB_TASKS = 1
+    const val TAB_CONTEXT = 2
 
     fun formatTokens(n: Int): String {
         return when {
@@ -53,8 +64,11 @@ object MonitorSheetHelper {
         context: Context,
         scope: CoroutineScope,
         conversationId: String = "",
+        rootConversationId: String = "",
         wtPid: Long = 0L,
-        initialContext: AgyContextStats? = null
+        initialContext: AgyContextStats? = null,
+        initialTab: Int = -1,
+        onSelectSession: ((AgySessionEntry) -> Unit)? = null
     ) {
         val dp = context.resources.displayMetrics.density
         val app = AgyChatApp.instance
@@ -62,18 +76,25 @@ object MonitorSheetHelper {
         val openedEpoch = app.currentHostEpoch()
         val (dialog, root) = ThemeHelper.createStyledSheet(context)
 
+        val hasSessionContext = conversationId.isNotBlank() || rootConversationId.isNotBlank() || wtPid > 0L
+        var activeTab = when {
+            !hasSessionContext -> TAB_TASKS
+            initialTab in TAB_SESSIONS..TAB_CONTEXT -> initialTab
+            else -> TAB_SESSIONS
+        }
+
         // Header row
         val header = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         val tvTitle = TextView(context).apply {
-            text = if (conversationId.isNotBlank()) "会话 Context · Task · 构建监控" else "本机与远端构建监控"
+            text = if (hasSessionContext) "会话与任务监控" else "本机与远端构建监控"
             textSize = 16.5f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(ContextCompat.getColor(context, R.color.text_primary))
         }
-        val btnRefresh = Button(
+        val btnRefresh = MaterialButton(
             context,
             null,
             com.google.android.material.R.attr.materialButtonOutlinedStyle
@@ -82,6 +103,8 @@ object MonitorSheetHelper {
             textSize = 12f
             minWidth = 0
             minimumWidth = 0
+            insetTop = 0
+            insetBottom = 0
             setPadding((12 * dp).toInt(), (4 * dp).toInt(), (12 * dp).toInt(), (4 * dp).toInt())
         }
         header.addView(tvTitle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -92,75 +115,242 @@ object MonitorSheetHelper {
             text = "正在拉取实时状态..."
             textSize = 12f
             setTextColor(ContextCompat.getColor(context, R.color.text_muted))
-            setPadding(0, (4 * dp).toInt(), 0, (10 * dp).toInt())
+            setPadding(0, (4 * dp).toInt(), 0, (8 * dp).toInt())
         }
         root.addView(tvStatus)
 
-        val scroll = ScrollView(context).apply {
-            isFillViewport = true
+        // 3-Tab segmented switcher (only when inside a session)
+        val tabButtons = mutableListOf<TextView>()
+        if (hasSessionContext) {
+            val tabBar = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setBackgroundResource(R.drawable.bg_option_normal)
+                setPadding((4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt())
+            }
+            val labels = listOf("会话", "Task", "Context")
+            labels.forEachIndexed { idx, label ->
+                val tvTab = TextView(context).apply {
+                    text = label
+                    textSize = 13f
+                    gravity = Gravity.CENTER
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding((6 * dp).toInt(), (8 * dp).toInt(), (6 * dp).toInt(), (8 * dp).toInt())
+                    isClickable = true
+                    isFocusable = true
+                }
+                tabButtons.add(tvTab)
+                tabBar.addView(
+                    tvTab,
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (idx > 0) marginStart = (4 * dp).toInt()
+                    }
+                )
+            }
+            root.addView(
+                tabBar,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = (10 * dp).toInt()
+                }
+            )
+        }
+
+        val maxH = (context.resources.displayMetrics.heightPixels * 0.68f).toInt()
+        val scroll = MaxHeightScrollView(context, maxH).apply {
+            isFillViewport = false
         }
         val bodyContainer = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
         }
         scroll.addView(bodyContainer)
-        val maxH = (context.resources.displayMetrics.heightPixels * 0.72f).toInt()
-        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, maxH))
+        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
+        var latestPayload: MonitorPayload? = null
         var lastRbuildLoaded = false
+        var isLoadingBuilds = false
+        var reqSerial = 0
+        var fetchJob: Job? = null
 
-        fun loadData(includeRbuild: Boolean) {
-            tvStatus.text = if (includeRbuild) "正在查询会话与外部构建状态..." else "正在刷新实时状态..."
+        fun updateTabStyles() {
+            if (tabButtons.size != 3) return
+            val p = latestPayload
+            val sessCount = p?.sessions?.size ?: 0
+            val runningTasks = (p?.tasks?.count { it.status == "running" } ?: 0) + (p?.localBuilds?.size ?: 0)
+            val ctxPct = p?.context?.let {
+                if (it.contextUsed > 0 && it.contextLimit > 0) {
+                    " ${String.format(Locale.US, "%.0f%%", it.contextPercent.coerceIn(0.0, 100.0))}"
+                } else ""
+            }.orEmpty()
+
+            val titles = listOf(
+                if (sessCount > 1) "会话 ($sessCount)" else "会话",
+                if (runningTasks > 0) "Task ($runningTasks)" else "Task",
+                "Context$ctxPct"
+            )
+            tabButtons.forEachIndexed { idx, tv ->
+                val selected = idx == activeTab
+                tv.text = titles[idx]
+                tv.setBackgroundResource(if (selected) R.drawable.bg_option_selected else android.R.color.transparent)
+                tv.setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
+                tv.setTextColor(
+                    ContextCompat.getColor(
+                        context,
+                        if (selected) R.color.accent_blue else R.color.text_secondary
+                    )
+                )
+            }
+        }
+
+        lateinit var loadData: (Boolean) -> Unit
+
+        fun renderCurrentTab() {
+            updateTabStyles()
+            bodyContainer.removeAllViews()
+            val payload = latestPayload
+            if (payload == null) {
+                if (activeTab == TAB_CONTEXT && initialContext != null && initialContext.contextUsed > 0) {
+                    renderContextTab(context, bodyContainer, initialContext, conversationId, rootConversationId, emptyList())
+                } else {
+                    bodyContainer.addView(TextView(context).apply {
+                        text = "正在加载实时数据..."
+                        textSize = 13f
+                        setTextColor(ContextCompat.getColor(context, R.color.text_muted))
+                        setPadding((4 * dp).toInt(), (12 * dp).toInt(), (4 * dp).toInt(), (12 * dp).toInt())
+                    })
+                }
+                return
+            }
+
+            val onOpenLog: (AgyBgTask) -> Unit = { task ->
+                if (task.logPath.isBlank()) {
+                    Toast.makeText(context, "该任务暂无日志文件", Toast.LENGTH_SHORT).show()
+                } else {
+                    context.startActivity(
+                        Intent(context, FilePreviewActivity::class.java).apply {
+                            putExtra(FilePreviewActivity.EXTRA_HOST_ID, openedHostId)
+                            putExtra(FilePreviewActivity.EXTRA_REMOTE_PATH, task.logPath)
+                            putExtra(FilePreviewActivity.EXTRA_FILE_NAME, "${task.taskId}.log")
+                        }
+                    )
+                }
+            }
+
+            when (activeTab) {
+                TAB_SESSIONS -> {
+                    val activeId = conversationId.ifBlank { payload.conversationId }
+                    renderSessionsTab(
+                        context = context,
+                        parent = bodyContainer,
+                        payload = payload,
+                        activeConversationId = activeId,
+                        onSelect = { entry ->
+                            dialog.dismiss()
+                            onSelectSession?.invoke(entry)
+                        }
+                    )
+                }
+                TAB_TASKS -> {
+                    if (hasSessionContext) {
+                        renderTasksCard(context, bodyContainer, payload.tasks, onOpenLog)
+                    }
+                    renderBuildsCard(
+                        context = context,
+                        parent = bodyContainer,
+                        payload = payload,
+                        rbuildQueried = lastRbuildLoaded,
+                        loadingBuilds = isLoadingBuilds,
+                        onQueryRbuild = { loadData(true) }
+                    )
+                }
+                TAB_CONTEXT -> {
+                    renderContextTab(
+                        context = context,
+                        parent = bodyContainer,
+                        ctx = payload.context,
+                        activeConvId = conversationId.ifBlank { payload.conversationId },
+                        rootConvId = rootConversationId.ifBlank { payload.rootConversationId },
+                        sessions = payload.sessions
+                    )
+                }
+            }
+        }
+
+        loadData = { includeRbuild ->
+            val mySerial = ++reqSerial
+            fetchJob?.cancel()
+            isLoadingBuilds = includeRbuild
+            tvStatus.text = if (includeRbuild) "正在查询会话与构建工具状态 (rbuild / winbuild)..." else "正在刷新实时状态..."
             btnRefresh.isEnabled = false
+            if (latestPayload != null && activeTab == TAB_TASKS && includeRbuild) {
+                renderCurrentTab()
+            }
             val reqTag = HostTag(openedHostId, openedEpoch)
-            scope.launch {
+            fetchJob = scope.launch {
                 try {
                     val payload = withContext(Dispatchers.IO) {
                         AgyChatApp.instance.api.fetchMonitor(
                             conversationId = conversationId,
+                            rootConversationId = rootConversationId,
                             wtPid = wtPid,
                             includeRbuild = includeRbuild,
                             hostTag = reqTag
                         )
                     }
-                    if (!dialog.isShowing || app.currentHostEpoch() != openedEpoch) return@launch
-                    if (includeRbuild) lastRbuildLoaded = true
-                    tvStatus.text = "已更新 · ${payload.serverTime.substringAfter('T').substringBefore('Z')} UTC"
-                    renderMonitorBody(
-                        context = context,
-                        container = bodyContainer,
-                        payload = payload,
-                        showSessionSections = conversationId.isNotBlank() || payload.conversationId.isNotBlank(),
-                        rbuildQueried = lastRbuildLoaded,
-                        onQueryRbuild = { loadData(includeRbuild = true) },
-                        onOpenLog = { task ->
-                            if (task.logPath.isBlank()) {
-                                Toast.makeText(context, "该任务暂无日志文件", Toast.LENGTH_SHORT).show()
-                            } else {
-                                context.startActivity(
-                                    Intent(context, FilePreviewActivity::class.java).apply {
-                                        putExtra(FilePreviewActivity.EXTRA_HOST_ID, openedHostId)
-                                        putExtra(FilePreviewActivity.EXTRA_REMOTE_PATH, task.logPath)
-                                        putExtra(FilePreviewActivity.EXTRA_FILE_NAME, "${task.taskId}.log")
-                                    }
-                                )
-                            }
-                        }
-                    )
+                    if (!dialog.isShowing || app.currentHostEpoch() != openedEpoch || mySerial != reqSerial) {
+                        return@launch
+                    }
+                    if (includeRbuild) {
+                        lastRbuildLoaded = true
+                        isLoadingBuilds = false
+                    }
+                    // Preserve previously loaded external build statuses on lightweight refreshes.
+                    val merged = if (!includeRbuild && latestPayload != null &&
+                        payload.externalBuilds.isEmpty() && payload.rbuildStatus.isBlank()
+                    ) {
+                        payload.copy(
+                            externalBuilds = latestPayload!!.externalBuilds,
+                            rbuildStatus = latestPayload!!.rbuildStatus
+                        )
+                    } else {
+                        payload
+                    }
+                    latestPayload = merged
+                    tvStatus.text = "已更新 · ${formatShortTime(merged.serverTime)}"
+                    renderCurrentTab()
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (t: Throwable) {
-                    if (!dialog.isShowing) return@launch
+                    if (!dialog.isShowing || mySerial != reqSerial) return@launch
+                    isLoadingBuilds = false
                     tvStatus.text = "获取失败: ${t.message}"
+                    if (latestPayload != null) renderCurrentTab()
                 } finally {
-                    btnRefresh.isEnabled = true
+                    if (mySerial == reqSerial) {
+                        isLoadingBuilds = false
+                        btnRefresh.isEnabled = true
+                    }
                 }
             }
         }
 
-        // Render cached context immediately if available so the sheet opens instantaneously.
-        if (initialContext != null && initialContext.contextUsed > 0) {
-            renderContextCard(context, bodyContainer, initialContext)
+        tabButtons.forEachIndexed { idx, tv ->
+            tv.setOnClickListener {
+                if (activeTab == idx) return@setOnClickListener
+                activeTab = idx
+                scroll.scrollTo(0, 0)
+                renderCurrentTab()
+                if (activeTab == TAB_TASKS && !lastRbuildLoaded && !isLoadingBuilds) {
+                    loadData(true)
+                }
+            }
         }
 
-        btnRefresh.setOnClickListener { loadData(includeRbuild = lastRbuildLoaded) }
+        btnRefresh.setOnClickListener {
+            loadData(activeTab == TAB_TASKS || lastRbuildLoaded)
+        }
+
+        updateTabStyles()
+        renderCurrentTab()
 
         dialog.setContentView(root)
         dialog.behavior.state = BottomSheetBehavior.STATE_EXPANDED
@@ -182,32 +372,21 @@ object MonitorSheetHelper {
             }
             owner.lifecycle.addObserver(observer)
             dialog.setOnDismissListener {
+                fetchJob?.cancel()
+                fetchJob = null
                 app.removeHostSwitchListener(switchListener)
                 owner.lifecycle.removeObserver(observer)
             }
         } else {
-            dialog.setOnDismissListener { app.removeHostSwitchListener(switchListener) }
+            dialog.setOnDismissListener {
+                fetchJob?.cancel()
+                fetchJob = null
+                app.removeHostSwitchListener(switchListener)
+            }
         }
         dialog.show()
 
-        loadData(includeRbuild = false)
-    }
-
-    private fun renderMonitorBody(
-        context: Context,
-        container: LinearLayout,
-        payload: MonitorPayload,
-        showSessionSections: Boolean,
-        rbuildQueried: Boolean,
-        onQueryRbuild: () -> Unit,
-        onOpenLog: (AgyBgTask) -> Unit
-    ) {
-        container.removeAllViews()
-        if (showSessionSections) {
-            renderContextCard(context, container, payload.context)
-            renderTasksCard(context, container, payload.tasks, onOpenLog)
-        }
-        renderBuildsCard(context, container, payload, rbuildQueried, onQueryRbuild)
+        loadData(activeTab == TAB_TASKS)
     }
 
     private fun makeSectionCard(context: Context): LinearLayout {
@@ -230,13 +409,201 @@ object MonitorSheetHelper {
         }
     }
 
-    private fun renderContextCard(context: Context, parent: LinearLayout, ctx: AgyContextStats) {
+    private fun renderSessionsTab(
+        context: Context,
+        parent: LinearLayout,
+        payload: MonitorPayload,
+        activeConversationId: String,
+        onSelect: (AgySessionEntry) -> Unit
+    ) {
         val dp = context.resources.displayMetrics.density
+        val sessions = if (payload.sessions.isNotEmpty()) {
+            payload.sessions
+        } else if (payload.conversationId.isNotBlank()) {
+            listOf(
+                AgySessionEntry(
+                    conversationId = payload.conversationId,
+                    kind = "main",
+                    title = payload.context.activeTitle.ifBlank { "当前主会话" },
+                    status = "idle",
+                    model = payload.context.model,
+                    stepCount = payload.context.totalSteps
+                )
+            )
+        } else {
+            emptyList()
+        }
+
         val card = makeSectionCard(context)
-        card.addView(makeSectionTitle(context, "上下文 Context 用量"))
+        val subCount = sessions.count { it.kind == "subagent" }
+        val btwCount = sessions.count { it.kind == "btw" }
+        val runningCount = sessions.count { it.status == "running" }
+        val summaryBits = mutableListOf<String>()
+        if (subCount > 0) summaryBits.add("${subCount} 个子 Agent")
+        if (btwCount > 0) summaryBits.add("${btwCount} 条 /btw")
+        if (runningCount > 0) summaryBits.add("${runningCount} 运行中")
+        val headerTitle = if (summaryBits.isEmpty()) {
+            "会话切换（点击快速切换视图）"
+        } else {
+            "会话切换 · ${summaryBits.joinToString(" · ")}"
+        }
+        card.addView(makeSectionTitle(context, headerTitle))
+
+        if (sessions.isEmpty()) {
+            card.addView(TextView(context).apply {
+                text = "当前为全新空白会话，发送首条消息后即可查看主会话、子 Agent 与 /btw 分支。"
+                textSize = 12.5f
+                setTextColor(ContextCompat.getColor(context, R.color.text_muted))
+            })
+        } else {
+            for (entry in sessions) {
+                val isCurrent = activeConversationId.isNotBlank() && entry.conversationId == activeConversationId
+                val item = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setBackgroundResource(if (isCurrent) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
+                    setPadding((11 * dp).toInt(), (9 * dp).toInt(), (11 * dp).toInt(), (9 * dp).toInt())
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener { onSelect(entry) }
+                }
+
+                // Top badge row: [Kind Pill] [Current Pill] ... [Status]
+                val topRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val (kindLabel, kindColor) = when (entry.kind) {
+                    "main" -> "主会话" to ContextCompat.getColor(context, R.color.accent_blue)
+                    "btw" -> "/btw 旁路" to ContextCompat.getColor(context, R.color.status_amber)
+                    else -> {
+                        val suffix = if (entry.agentType.isNotBlank()) " · ${entry.agentType}" else ""
+                        "子 Agent$suffix" to ContextCompat.getColor(context, R.color.accent_blue)
+                    }
+                }
+                topRow.addView(TextView(context).apply {
+                    text = kindLabel
+                    textSize = 11f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(kindColor)
+                    setBackgroundResource(R.drawable.bg_badge_version)
+                    setPadding((7 * dp).toInt(), (2 * dp).toInt(), (7 * dp).toInt(), (2 * dp).toInt())
+                })
+
+                if (isCurrent) {
+                    topRow.addView(
+                        TextView(context).apply {
+                            text = "当前"
+                            textSize = 10.5f
+                            setTypeface(typeface, Typeface.BOLD)
+                            setTextColor(ContextCompat.getColor(context, R.color.status_green))
+                            setPadding((6 * dp).toInt(), (2 * dp).toInt(), (4 * dp).toInt(), (2 * dp).toInt())
+                        }
+                    )
+                }
+
+                topRow.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
+
+                val (statusLabel, statusColor) = when (entry.status) {
+                    "running" -> "● 运行中" to ContextCompat.getColor(context, R.color.status_amber)
+                    "idle" -> "● 空闲" to ContextCompat.getColor(context, R.color.status_green)
+                    "killed" -> "○ 已结束" to ContextCompat.getColor(context, R.color.text_muted)
+                    else -> "✓ 已完成" to ContextCompat.getColor(context, R.color.status_green)
+                }
+                topRow.addView(TextView(context).apply {
+                    text = statusLabel
+                    textSize = 11.5f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(statusColor)
+                })
+                item.addView(topRow)
+
+                // Title
+                item.addView(TextView(context).apply {
+                    text = entry.title.ifBlank { entry.conversationId.take(8) }
+                    textSize = 13.5f
+                    setTypeface(typeface, Typeface.BOLD)
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                    setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+                    setPadding(0, (5 * dp).toInt(), 0, 0)
+                })
+
+                // Preview
+                if (entry.preview.isNotBlank()) {
+                    item.addView(TextView(context).apply {
+                        text = entry.preview
+                        textSize = 12f
+                        maxLines = 2
+                        ellipsize = TextUtils.TruncateAt.END
+                        setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                        setPadding(0, (3 * dp).toInt(), 0, 0)
+                    })
+                }
+
+                // Meta line
+                val metaParts = mutableListOf<String>()
+                if (entry.model.isNotBlank()) metaParts.add(entry.model)
+                if (entry.stepCount > 0) metaParts.add("${entry.stepCount} 步")
+                if (entry.updatedAt.isNotBlank()) {
+                    metaParts.add(formatShortTime(entry.updatedAt))
+                }
+                metaParts.add(if (isCurrent) "当前查看中" else "点击切换 ›")
+                item.addView(TextView(context).apply {
+                    text = metaParts.joinToString(" · ")
+                    textSize = 11f
+                    setTextColor(ContextCompat.getColor(context, R.color.text_muted))
+                    setPadding(0, (4 * dp).toInt(), 0, 0)
+                })
+
+                card.addView(
+                    item,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = (7 * dp).toInt()
+                    }
+                )
+            }
+
+            if (subCount == 0 && btwCount == 0) {
+                card.addView(TextView(context).apply {
+                    text = "提示：使用 /btw 旁路提问或触发子 Agent 后，分支会话会自动出现在此处，点击即可像终端上下键一样快速切换。"
+                    textSize = 11.5f
+                    setLineSpacing(0f, 1.2f)
+                    setTextColor(ContextCompat.getColor(context, R.color.text_muted))
+                    setPadding((2 * dp).toInt(), (4 * dp).toInt(), (2 * dp).toInt(), 0)
+                })
+            }
+        }
+
+        parent.addView(
+            card,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = (10 * dp).toInt()
+            }
+        )
+    }
+
+    private fun renderContextTab(
+        context: Context,
+        parent: LinearLayout,
+        ctx: AgyContextStats,
+        activeConvId: String,
+        rootConvId: String,
+        sessions: List<AgySessionEntry>
+    ) {
+        val dp = context.resources.displayMetrics.density
+        val activeEntry = sessions.firstOrNull { it.conversationId == activeConvId }
+        val kindTag = when (activeEntry?.kind) {
+            "subagent" -> "子 Agent"
+            "btw" -> "/btw 旁路"
+            else -> "主会话"
+        }
+
+        // Card 1: Token Usage
+        val usageCard = makeSectionCard(context)
+        usageCard.addView(makeSectionTitle(context, "上下文 Context 用量（$kindTag）"))
 
         if (ctx.contextUsed <= 0 && ctx.totalSteps <= 0) {
-            card.addView(TextView(context).apply {
+            usageCard.addView(TextView(context).apply {
                 text = "暂无 Token 统计数据（发送首条消息后展示）"
                 textSize = 12.5f
                 setTextColor(ContextCompat.getColor(context, R.color.text_muted))
@@ -267,7 +634,7 @@ object MonitorSheetHelper {
             }
             topRow.addView(tvUsage, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             topRow.addView(tvModel)
-            card.addView(topRow)
+            usageCard.addView(topRow)
 
             val pb = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
                 max = 1000
@@ -275,7 +642,7 @@ object MonitorSheetHelper {
                 progressTintList = ColorStateList.valueOf(barColor)
                 progressBackgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(context, R.color.bg_badge))
             }
-            card.addView(
+            usageCard.addView(
                 pb,
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (8 * dp).toInt()).apply {
                     topMargin = (8 * dp).toInt()
@@ -284,17 +651,108 @@ object MonitorSheetHelper {
             )
 
             val detail1 = "输入 ${formatTokens(ctx.inputTokens)} · 缓存命中 ${formatTokens(ctx.cacheReadTokens)} (${String.format(Locale.US, "%.0f%%", ctx.cacheHitPercent)}) · 输出 ${formatTokens(ctx.outputTokens)}"
-            val detail2 = "用户轮次 ${ctx.userTurns} · 上下文压缩 ${ctx.compactCount} 次 · 总步骤 ${ctx.totalSteps}"
-            card.addView(TextView(context).apply {
-                text = "$detail1\n$detail2"
+            usageCard.addView(TextView(context).apply {
+                text = detail1
                 textSize = 12f
                 setLineSpacing(0f, 1.25f)
                 setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
             })
         }
+        parent.addView(
+            usageCard,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = (10 * dp).toInt()
+            }
+        )
+
+        // Card 2: Agent Session Summary Grid + Metadata
+        val summaryCard = makeSectionCard(context)
+        summaryCard.addView(makeSectionTitle(context, "Agent 会话信息汇总"))
+
+        fun addMetricRow(leftLabel: String, leftVal: String, rightLabel: String, rightVal: String) {
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            fun makeTile(label: String, value: String): LinearLayout {
+                return LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setBackgroundResource(R.drawable.bg_option_normal)
+                    setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
+                    addView(TextView(context).apply {
+                        text = label
+                        textSize = 11f
+                        setTextColor(ContextCompat.getColor(context, R.color.text_muted))
+                    })
+                    addView(TextView(context).apply {
+                        text = value
+                        textSize = 14.5f
+                        setTypeface(typeface, Typeface.BOLD)
+                        setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+                        setPadding(0, (2 * dp).toInt(), 0, 0)
+                    })
+                }
+            }
+            row.addView(
+                makeTile(leftLabel, leftVal),
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = (6 * dp).toInt()
+                }
+            )
+            row.addView(
+                makeTile(rightLabel, rightVal),
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            summaryCard.addView(
+                row,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = (6 * dp).toInt()
+                }
+            )
+        }
+
+        addMetricRow("用户轮次", "${ctx.userTurns}", "总步骤", "${ctx.totalSteps}")
+        addMetricRow("累计工具调用", "${ctx.toolCallsCount}", "上下文压缩", "${ctx.compactCount} 次")
+        addMetricRow("子 Agent 会话", "${ctx.subagentCount}", "/btw 旁路", "${ctx.btwCount}")
+
+        fun addInfoLine(label: String, value: String, copyable: Boolean = false) {
+            if (value.isBlank()) return
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding((2 * dp).toInt(), (6 * dp).toInt(), (2 * dp).toInt(), (2 * dp).toInt())
+                if (copyable) {
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText(label, value))
+                        Toast.makeText(context, "已复制 $label", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            row.addView(TextView(context).apply {
+                text = if (copyable) "$label（点击复制）" else label
+                textSize = 11f
+                setTextColor(ContextCompat.getColor(context, R.color.text_muted))
+            })
+            row.addView(TextView(context).apply {
+                text = value
+                textSize = 12f
+                typeface = if (copyable) Typeface.MONOSPACE else Typeface.DEFAULT
+                setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                setPadding(0, (2 * dp).toInt(), 0, 0)
+            })
+            summaryCard.addView(row)
+        }
+
+        addInfoLine("当前会话标题", ctx.activeTitle)
+        addInfoLine("工作目录", ctx.cwd, copyable = true)
+        addInfoLine("当前会话 ID", activeConvId, copyable = true)
+        if (rootConvId.isNotBlank() && rootConvId != activeConvId) {
+            addInfoLine("主会话 ID", rootConvId, copyable = true)
+        }
 
         parent.addView(
-            card,
+            summaryCard,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = (10 * dp).toInt()
             }
@@ -311,9 +769,9 @@ object MonitorSheetHelper {
         val card = makeSectionCard(context)
         val runningCnt = tasks.count { it.status == "running" }
         val headerText = if (runningCnt > 0) {
-            "后台 Task（${runningCnt} 运行中 / 共 ${tasks.size}）"
+            "后台 Shell / 工作流 Task（${runningCnt} 运行中 / 共 ${tasks.size}）"
         } else {
-            "后台 Task（最近 ${tasks.size} 条）"
+            "后台 Shell / 工作流 Task（最近 ${tasks.size} 条）"
         }
         card.addView(makeSectionTitle(context, headerText))
 
@@ -354,7 +812,7 @@ object MonitorSheetHelper {
                     text = t.description.ifBlank { t.taskId }
                     textSize = 13f
                     maxLines = 2
-                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    ellipsize = TextUtils.TruncateAt.END
                     setTextColor(ContextCompat.getColor(context, R.color.text_primary))
                 }
                 row1.addView(tvBadge)
@@ -396,6 +854,7 @@ object MonitorSheetHelper {
         parent: LinearLayout,
         payload: MonitorPayload,
         rbuildQueried: Boolean,
+        loadingBuilds: Boolean,
         onQueryRbuild: () -> Unit
     ) {
         val dp = context.resources.displayMetrics.density
@@ -405,18 +864,25 @@ object MonitorSheetHelper {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val tvTitle = makeSectionTitle(context, "构建任务监控（本机 + 远端）").apply {
+        val tvTitle = makeSectionTitle(context, "构建任务监控（本机 + rbuild / winbuild）").apply {
             setPadding(0, 0, 0, 0)
         }
-        val btnRbuild = Button(
+        val btnRbuild = MaterialButton(
             context,
             null,
             com.google.android.material.R.attr.materialButtonOutlinedStyle
         ).apply {
-            text = if (rbuildQueried) "刷新外部构建" else "查外部构建"
+            text = when {
+                loadingBuilds -> "查询中..."
+                rbuildQueried -> "刷新构建"
+                else -> "查远端构建"
+            }
+            isEnabled = !loadingBuilds
             textSize = 11.5f
             minWidth = 0
             minimumWidth = 0
+            insetTop = 0
+            insetBottom = 0
             setPadding((10 * dp).toInt(), (2 * dp).toInt(), (10 * dp).toInt(), (2 * dp).toInt())
             setOnClickListener { onQueryRbuild() }
         }
@@ -449,7 +915,11 @@ object MonitorSheetHelper {
             }
         }
 
-        if (payload.rbuildStatus.isNotBlank()) {
+        if (payload.externalBuilds.isNotEmpty()) {
+            for (eb in payload.externalBuilds) {
+                renderExternalBuildSubCard(context, card, eb)
+            }
+        } else if (payload.rbuildStatus.isNotBlank()) {
             card.addView(TextView(context).apply {
                 text = "外部构建状态："
                 textSize = 12f
@@ -466,9 +936,16 @@ object MonitorSheetHelper {
                 setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
                 setTextColor(ContextCompat.getColor(context, R.color.text_primary))
             })
+        } else if (loadingBuilds) {
+            card.addView(TextView(context).apply {
+                text = "正在查询远端构建机状态（rbuild / winbuild）..."
+                textSize = 12f
+                setTextColor(ContextCompat.getColor(context, R.color.text_muted))
+                setPadding(0, (8 * dp).toInt(), 0, 0)
+            })
         } else if (rbuildQueried) {
             card.addView(TextView(context).apply {
-                text = "未配置外部构建脚本（可通过 IFLYTERM_BUILD_STATUS_SCRIPT 启用）"
+                text = "未检测到 rbuild / winbuild 构建工具（也可通过 IFLYTERM_BUILD_STATUS_SCRIPT 自定义）"
                 textSize = 12f
                 setTextColor(ContextCompat.getColor(context, R.color.text_muted))
                 setPadding(0, (8 * dp).toInt(), 0, 0)
@@ -481,6 +958,80 @@ object MonitorSheetHelper {
                 bottomMargin = (8 * dp).toInt()
             }
         )
+    }
+
+    private fun renderExternalBuildSubCard(
+        context: Context,
+        parent: LinearLayout,
+        eb: ExternalBuildStatus
+    ) {
+        val dp = context.resources.displayMetrics.density
+        val box = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.bg_option_normal)
+            setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
+        }
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        row.addView(TextView(context).apply {
+            text = eb.name
+            textSize = 12.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        val (stLabel, stColor) = when (eb.status) {
+            "ok" -> "● 在线" to ContextCompat.getColor(context, R.color.status_green)
+            "timeout" -> "⏳ 超时" to ContextCompat.getColor(context, R.color.status_amber)
+            else -> "○ 离线/不可达" to ContextCompat.getColor(context, R.color.text_muted)
+        }
+        row.addView(TextView(context).apply {
+            text = stLabel
+            textSize = 11.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(stColor)
+        })
+        box.addView(row)
+
+        if (eb.output.isNotBlank()) {
+            box.addView(TextView(context).apply {
+                text = eb.output
+                textSize = 11f
+                typeface = Typeface.MONOSPACE
+                setTextIsSelectable(true)
+                setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                setPadding(0, (6 * dp).toInt(), 0, 0)
+            })
+        }
+
+        parent.addView(
+            box,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (8 * dp).toInt()
+            }
+        )
+    }
+
+    private fun formatShortTime(iso: String): String {
+        if (iso.isBlank()) return ""
+        val parsed = runCatching {
+            val clean = iso.replace(Regex("\\.\\d+Z$"), "Z")
+            val parser = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }
+            parser.parse(clean)
+        }.getOrNull()
+        if (parsed != null) {
+            val fmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).apply {
+                timeZone = TimeZone.getDefault()
+            }
+            return fmt.format(parsed)
+        }
+        val tPart = iso.substringAfter('T', "")
+        if (tPart.length >= 5) return tPart.take(5)
+        return iso.take(16)
     }
 
     private fun formatBytes(bytes: Long): String {

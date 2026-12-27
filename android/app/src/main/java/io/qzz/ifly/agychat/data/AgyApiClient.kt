@@ -146,6 +146,7 @@ class AgyApiClient(
 
     fun fetchMonitor(
         conversationId: String = "",
+        rootConversationId: String = "",
         wtPid: Long = 0L,
         includeRbuild: Boolean = false,
         hostTag: HostTag
@@ -154,6 +155,9 @@ class AgyApiClient(
         val parts = mutableListOf<String>()
         if (conversationId.isNotBlank()) {
             parts.add("conversation_id=${URLEncoder.encode(conversationId, "UTF-8")}")
+        }
+        if (rootConversationId.isNotBlank()) {
+            parts.add("root_conversation_id=${URLEncoder.encode(rootConversationId, "UTF-8")}")
         }
         if (wtPid > 0L) {
             parts.add("pid=$wtPid")

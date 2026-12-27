@@ -85,7 +85,31 @@ data class AgyContextStats(
     val cacheHitPercent: Double = 0.0,
     val userTurns: Int = 0,
     val compactCount: Int = 0,
-    val totalSteps: Int = 0
+    val totalSteps: Int = 0,
+    val toolCallsCount: Int = 0,
+    val subagentCount: Int = 0,
+    val btwCount: Int = 0,
+    val activeTitle: String = "",
+    val cwd: String = ""
+)
+
+data class AgySessionEntry(
+    val conversationId: String,
+    val kind: String, // main | subagent | btw
+    val title: String,
+    val role: String = "",
+    val agentType: String = "",
+    val status: String = "done", // running | idle | done | killed
+    val preview: String = "",
+    val model: String = "",
+    val stepCount: Int = 0,
+    val updatedAt: String = ""
+)
+
+data class ExternalBuildStatus(
+    val name: String,
+    val status: String, // ok | offline | timeout
+    val output: String
 )
 
 data class AgyBgTask(
@@ -108,10 +132,13 @@ data class LocalBuildProc(
 
 data class MonitorPayload(
     val conversationId: String,
+    val rootConversationId: String = "",
     val boundPid: Long,
+    val sessions: List<AgySessionEntry> = emptyList(),
     val context: AgyContextStats,
     val tasks: List<AgyBgTask>,
     val localBuilds: List<LocalBuildProc>,
+    val externalBuilds: List<ExternalBuildStatus> = emptyList(),
     val rbuildStatus: String,
     val serverTime: String
 )
@@ -277,13 +304,38 @@ object AgyJsonParser {
             cacheHitPercent = o.optDouble("cache_hit_percent", 0.0),
             userTurns = o.optInt("user_turns", 0),
             compactCount = o.optInt("compact_count", 0),
-            totalSteps = o.optInt("total_steps", 0)
+            totalSteps = o.optInt("total_steps", 0),
+            toolCallsCount = o.optInt("tool_calls_count", 0),
+            subagentCount = o.optInt("subagent_count", 0),
+            btwCount = o.optInt("btw_count", 0),
+            activeTitle = o.optString("active_title", ""),
+            cwd = o.optString("cwd", "")
         )
     }
 
     fun parseMonitorPayload(raw: String): MonitorPayload {
         val root = JSONObject(raw)
         val ctx = root.optJSONObject("context")?.let { parseContextStats(it) } ?: AgyContextStats()
+
+        val sessions = mutableListOf<AgySessionEntry>()
+        val sArr = root.optJSONArray("sessions") ?: JSONArray()
+        for (i in 0 until sArr.length()) {
+            val o = sArr.getJSONObject(i)
+            sessions.add(
+                AgySessionEntry(
+                    conversationId = o.optString("conversation_id", ""),
+                    kind = o.optString("kind", "main"),
+                    title = o.optString("title", ""),
+                    role = o.optString("role", ""),
+                    agentType = o.optString("agent_type", ""),
+                    status = o.optString("status", "done"),
+                    preview = o.optString("preview", ""),
+                    model = o.optString("model", ""),
+                    stepCount = o.optInt("step_count", 0),
+                    updatedAt = o.optString("updated_at", "")
+                )
+            )
+        }
 
         val tasks = mutableListOf<AgyBgTask>()
         val tArr = root.optJSONArray("tasks") ?: JSONArray()
@@ -317,12 +369,29 @@ object AgyJsonParser {
             )
         }
 
+        val extBuilds = mutableListOf<ExternalBuildStatus>()
+        val eArr = root.optJSONArray("external_builds") ?: JSONArray()
+        for (i in 0 until eArr.length()) {
+            val o = eArr.getJSONObject(i)
+            extBuilds.add(
+                ExternalBuildStatus(
+                    name = o.optString("name", ""),
+                    status = o.optString("status", "ok"),
+                    output = o.optString("output", "")
+                )
+            )
+        }
+
+        val convId = root.optString("conversation_id", "")
         return MonitorPayload(
-            conversationId = root.optString("conversation_id", ""),
+            conversationId = convId,
+            rootConversationId = root.optString("root_conversation_id", convId),
             boundPid = root.optLong("bound_pid", 0L),
+            sessions = sessions,
             context = ctx,
             tasks = tasks,
             localBuilds = builds,
+            externalBuilds = extBuilds,
             rbuildStatus = root.optString("rbuild_status", ""),
             serverTime = root.optString("server_time", "")
         )

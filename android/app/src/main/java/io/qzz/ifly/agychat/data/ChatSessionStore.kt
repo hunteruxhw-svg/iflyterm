@@ -9,6 +9,8 @@ import io.qzz.ifly.agychat.HostTag
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -200,6 +202,70 @@ object ChatSessionStore {
         ed.apply()
     }
 
+    private fun queueKey(hostId: String, conversationId: String, wtPid: Long): String {
+        return "queue::${sessionKey(hostId, conversationId, wtPid)}"
+    }
+
+    private fun loadQueuedFor(
+        conversationId: String,
+        wtPid: Long,
+        hostId: String
+    ): MutableList<QueuedPrompt> {
+        if (hostId.isBlank()) return mutableListOf()
+        val raw = buildList {
+            if (conversationId.isNotBlank()) add("queue::$hostId::conv:$conversationId")
+            if (wtPid > 0L) add("queue::$hostId::pid:$wtPid")
+        }.firstNotNullOfOrNull { k ->
+            draftPrefs.getString(k, null)?.takeIf { it.isNotBlank() }
+        } ?: return mutableListOf()
+
+        val out = mutableListOf<QueuedPrompt>()
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val txt = o.optString("text", "")
+                if (txt.isNotBlank()) {
+                    out.add(
+                        QueuedPrompt(
+                            id = o.optString("id", UUID.randomUUID().toString()),
+                            text = txt,
+                            createdAt = o.optLong("created_at", System.currentTimeMillis())
+                        )
+                    )
+                }
+            }
+        }
+        return out
+    }
+
+    private fun persistQueue(session: WarmSession) {
+        if (session.hostId.isBlank()) return
+        val primaryKey = queueKey(session.hostId, session.conversationId, session.boundPid)
+        val pidKey = if (session.boundPid > 0L) "queue::${session.hostId}::pid:${session.boundPid}" else ""
+        val ed = draftPrefs.edit()
+        if (session.queuedPrompts.isEmpty()) {
+            ed.remove(primaryKey)
+            if (pidKey.isNotEmpty()) ed.remove(pidKey)
+        } else {
+            val arr = JSONArray()
+            for (q in session.queuedPrompts) {
+                arr.put(
+                    JSONObject().apply {
+                        put("id", q.id)
+                        put("text", q.text)
+                        put("created_at", q.createdAt)
+                    }
+                )
+            }
+            ed.putString(primaryKey, arr.toString())
+            if (session.conversationId.isNotBlank() && pidKey.isNotEmpty() && pidKey != primaryKey) {
+                ed.remove(pidKey)
+            }
+        }
+        ed.apply()
+    }
+
     fun getOrCreate(
         conversationId: String,
         wtPid: Long,
@@ -225,6 +291,7 @@ object ChatSessionStore {
                     this.boundPid = wtPid
                     this.title = fallbackTitle
                     this.draftText = getDraftFor(conversationId, wtPid, hostId)
+                    this.queuedPrompts.addAll(loadQueuedFor(conversationId, wtPid, hostId))
                 }
                 sessions[key] = s
             } else {
@@ -240,6 +307,10 @@ object ChatSessionStore {
                 if (s.draftText.isEmpty()) {
                     val persisted = getDraftFor(s.conversationId, s.boundPid, hostId)
                     if (persisted.isNotEmpty()) s.draftText = persisted
+                }
+                if (s.queuedPrompts.isEmpty()) {
+                    val persistedQueue = loadQueuedFor(s.conversationId, s.boundPid, hostId)
+                    if (persistedQueue.isNotEmpty()) s.queuedPrompts.addAll(persistedQueue)
                 }
             }
             s
@@ -294,6 +365,7 @@ object ChatSessionStore {
 
     fun enqueuePrompt(session: WarmSession, text: String) {
         session.queuedPrompts.add(QueuedPrompt(text = text))
+        persistQueue(session)
         session.listener?.onSessionUpdated(session, isIncremental = true)
     }
 
@@ -301,6 +373,7 @@ object ChatSessionStore {
         val idx = session.queuedPrompts.indexOfFirst { it.id == id }
         if (idx < 0) return null
         val removed = session.queuedPrompts.removeAt(idx)
+        persistQueue(session)
         session.listener?.onSessionUpdated(session, isIncremental = true)
         return removed
     }
@@ -382,6 +455,7 @@ object ChatSessionStore {
 
         session.dispatchingQueue = true
         val next = session.queuedPrompts.removeAt(0)
+        persistQueue(session)
         dispatchNow(session, next.text, steer = false)
         mainHandler.postDelayed({ session.dispatchingQueue = false }, 1200L)
     }
@@ -579,8 +653,26 @@ object ChatSessionStore {
                     sessions[newKey] = session
                 }
             }
-            displaced?.let { closeWsInternal(it) }
+            displaced?.let { old ->
+                closeWsInternal(old)
+                if (old.queuedPrompts.isNotEmpty()) {
+                    val existingIds = session.queuedPrompts.map { it.id }.toHashSet()
+                    val toMerge = old.queuedPrompts.filter { existingIds.add(it.id) }
+                    if (toMerge.isNotEmpty()) {
+                        session.queuedPrompts.addAll(0, toMerge)
+                    }
+                }
+                if (session.draftText.isEmpty() && old.draftText.isNotEmpty()) {
+                    session.draftText = old.draftText
+                }
+            }
             session.conversationId = snap.conversationId
+            if (session.queuedPrompts.isEmpty()) {
+                val persisted = loadQueuedFor(snap.conversationId, session.boundPid, session.hostId)
+                if (persisted.isNotEmpty()) session.queuedPrompts.addAll(persisted)
+            } else {
+                persistQueue(session)
+            }
         } else if (snap.conversationId.isNotBlank()) {
             session.conversationId = snap.conversationId
         }

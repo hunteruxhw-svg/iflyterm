@@ -52,6 +52,7 @@ import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
 import io.qzz.ifly.agychat.data.AgyAnswerItem
 import io.qzz.ifly.agychat.data.AgyChatItem
 import io.qzz.ifly.agychat.data.AgyPendingQuestion
+import io.qzz.ifly.agychat.data.AgySessionEntry
 import io.qzz.ifly.agychat.data.AppUpdateManager
 import io.qzz.ifly.agychat.data.ChatSessionStore
 import io.qzz.ifly.agychat.data.ChatSnapshot
@@ -91,6 +92,11 @@ class ChatActivity : AppCompatActivity() {
     private var boundEpoch: Long = 0L
     private var conversationId: String = ""
     private var boundPid: Long = 0L
+    private var rootConversationId: String = ""
+    private var rootBoundPid: Long = 0L
+    private var rootTitle: String = ""
+    private var activeSessionKind: String = "main" // main | subagent | btw
+    private var activeSideTitle: String = ""
     private var cwd: String = ""
     private var runState: String = "idle"
     private var userScrolledUp = false
@@ -205,8 +211,11 @@ class ChatActivity : AppCompatActivity() {
 
         conversationId = intent.getStringExtra(EXTRA_CONV_ID).orEmpty()
         boundPid = intent.getLongExtra(EXTRA_WT_PID, 0L)
+        rootConversationId = conversationId
+        rootBoundPid = boundPid
         cwd = intent.getStringExtra(EXTRA_CWD).orEmpty().ifBlank { app.getLaunchCwd() }
         val initTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "终端对话" }
+        rootTitle = initTitle
         binding.tvChatTitle.text = initTitle
         warmSession = ChatSessionStore.getOrCreate(conversationId, boundPid, initTitle, hostId = boundHostId)
         app.addHostSwitchListener(hostSwitchListener)
@@ -311,6 +320,8 @@ class ChatActivity : AppCompatActivity() {
         binding.llChatHeader.setOnClickListener { openMonitorSheet() }
         binding.btnChatTerminal.setOnClickListener { openEmbeddedTerminal() }
         binding.btnChatMonitor.setOnClickListener { openMonitorSheet() }
+        binding.btnSwitchSideSession.setOnClickListener { openMonitorSheet(MonitorSheetHelper.TAB_SESSIONS) }
+        binding.btnReturnMainSession.setOnClickListener { returnToMainSession() }
         binding.btnChatDownloads.setOnClickListener {
             startActivity(Intent(this, DownloadManagerActivity::class.java))
         }
@@ -339,7 +350,7 @@ class ChatActivity : AppCompatActivity() {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(s: Editable?) {
-                if (!suppressDraftSave) {
+                if (!suppressDraftSave && activeSessionKind == "main") {
                     ChatSessionStore.saveDraft(warmSession, s?.toString().orEmpty())
                 }
                 updateActionButton()
@@ -379,13 +390,16 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun showUserMessageMenu(item: AgyChatItem) {
+        val opts = mutableListOf(
+            ThemeHelper.SheetAction("复制内容") { copyToClipboard(item.content) }
+        )
+        if (activeSessionKind == "main" && boundPid > 0L) {
+            opts.add(ThemeHelper.SheetAction("放回输入框重新编辑") { putTextIntoInput(item.content) })
+        }
         ThemeHelper.showActionSheet(
             context = this,
             title = "消息操作",
-            options = listOf(
-                ThemeHelper.SheetAction("复制内容") { copyToClipboard(item.content) },
-                ThemeHelper.SheetAction("放回输入框重新编辑") { putTextIntoInput(item.content) }
-            )
+            options = opts
         )
     }
 
@@ -853,9 +867,11 @@ class ChatActivity : AppCompatActivity() {
         } else {
             syncFromWarmSession(isIncremental = true)
         }
-        if ((returnedFromTerminal || warmSession.boundPid == 0L) && boundPid > 0L) {
+        if (activeSessionKind == "main" && (returnedFromTerminal || warmSession.boundPid == 0L) && boundPid > 0L) {
             returnedFromTerminal = false
             syncTabConversationAfterTerminal()
+        } else if (returnedFromTerminal) {
+            returnedFromTerminal = false
         }
     }
 
@@ -908,10 +924,15 @@ class ChatActivity : AppCompatActivity() {
         ChatSessionStore.releaseTabBinding(warmSession, sessionListener)
 
         conversationId = newConvId
+        rootConversationId = newConvId
+        rootBoundPid = boundPid
+        activeSessionKind = "main"
+        activeSideTitle = ""
         SessionNotifier.setActiveChat(boundHostId, conversationId, boundPid)
         val displayTitle = newTitle.ifBlank {
             if (newConvId.isBlank()) "新对话" else newConvId.substringAfter(':').take(8)
         }
+        rootTitle = displayTitle
         binding.tvChatTitle.text = displayTitle
 
         val nextSession = if (newConvId.isBlank()) {
@@ -974,8 +995,10 @@ class ChatActivity : AppCompatActivity() {
         isActivityStarted = false
         SessionNotifier.clearActiveChat()
         if (::warmSession.isInitialized && ::binding.isInitialized) {
-            // Persist draft unconditionally on exit.
-            ChatSessionStore.saveDraft(warmSession, binding.etMessage.text.toString())
+            // Persist draft unconditionally on exit (main session only).
+            if (activeSessionKind == "main") {
+                ChatSessionStore.saveDraft(warmSession, binding.etMessage.text.toString())
+            }
             val lm = binding.rvMessages.layoutManager as? LinearLayoutManager
             if (lm != null && firstLoadDone) {
                 val firstPos = lm.findFirstVisibleItemPosition()
@@ -1202,19 +1225,31 @@ class ChatActivity : AppCompatActivity() {
     private fun syncFromWarmSession(isIncremental: Boolean, restoringFromCache: Boolean = false) {
         if (warmSession.conversationId != conversationId) {
             conversationId = warmSession.conversationId
+            if (activeSessionKind == "main") {
+                rootConversationId = conversationId
+            }
             SessionNotifier.setActiveChat(boundHostId, conversationId, boundPid)
         }
-        if (warmSession.boundPid > 0) {
-            boundPid = warmSession.boundPid
-        }
-        if (warmSession.title.isNotBlank()) {
-            binding.tvChatTitle.text = warmSession.title
+        if (activeSessionKind == "main") {
+            if (warmSession.boundPid > 0) {
+                boundPid = warmSession.boundPid
+                rootBoundPid = boundPid
+            }
+            if (warmSession.title.isNotBlank()) {
+                rootTitle = warmSession.title
+                binding.tvChatTitle.text = warmSession.title
+            }
+        } else {
+            if (activeSideTitle.isNotBlank()) {
+                binding.tvChatTitle.text = activeSideTitle
+            }
         }
         runState = warmSession.runState
         hasMoreHistory = warmSession.hasMore
 
         val shouldAutoScroll = !firstLoadDone || !userScrolledUp
-        val showTyping = boundPid > 0L && runState == "running" && warmSession.pendingQuestion == null
+        val showTyping = (boundPid > 0L || activeSessionKind != "main") &&
+            runState == "running" && warmSession.pendingQuestion == null
         if (!firstLoadDone || !isIncremental) {
             adapter.replaceAll(warmSession.items, warmSession.optimisticPrompts, hasMoreHistory, showTyping)
             firstLoadDone = true
@@ -1239,25 +1274,30 @@ class ChatActivity : AppCompatActivity() {
 
     private fun renderQueuePanel(scrollToNewest: Boolean = false) {
         val queued = warmSession.queuedPrompts
-        if (queued.isEmpty() || boundPid <= 0L) {
+        if (queued.isEmpty() || activeSessionKind != "main") {
             binding.panelQueue.visibility = View.GONE
             lastQueueRenderKey = ""
             return
         }
         binding.panelQueue.visibility = View.VISIBLE
+        val online = boundPid > 0L
         val expanded = warmSession.queueExpanded
-        binding.tvQueueHeader.text = "待发送队列 (${queued.size})"
+        binding.tvQueueHeader.text = if (online) {
+            "待发送队列 (${queued.size})"
+        } else {
+            "待发送队列 (${queued.size} · 离线暂存)"
+        }
         binding.tvQueueToggle.text = if (expanded) "收起 ▾" else "展开 ▸"
 
         if (!expanded) {
             binding.scrollQueueItems.visibility = View.GONE
-            lastQueueRenderKey = "collapsed:${queued.size}"
+            lastQueueRenderKey = "collapsed:${queued.size}:$online"
             return
         }
 
         binding.scrollQueueItems.visibility = View.VISIBLE
         val renderKey = buildString {
-            append("expanded:")
+            append("expanded:").append(online).append(':')
             for (q in queued) {
                 append(q.id).append(':').append(q.text.hashCode()).append('|')
             }
@@ -1344,8 +1384,10 @@ class ChatActivity : AppCompatActivity() {
             }
             row.addView(tvText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             val iconSize = (34 * dp).toInt()
-            row.addView(btnSteer, LinearLayout.LayoutParams(iconSize, iconSize))
-            row.addView(btnEdit, LinearLayout.LayoutParams(iconSize, iconSize))
+            if (online) {
+                row.addView(btnSteer, LinearLayout.LayoutParams(iconSize, iconSize))
+                row.addView(btnEdit, LinearLayout.LayoutParams(iconSize, iconSize))
+            }
             row.addView(btnDel, LinearLayout.LayoutParams(iconSize, iconSize))
             container.addView(row, lp)
         }
@@ -1626,36 +1668,161 @@ class ChatActivity : AppCompatActivity() {
 
     private fun openEmbeddedTerminal() {
         returnedFromTerminal = true
+        val targetPid = if (rootBoundPid > 0L) rootBoundPid else boundPid
+        val targetTitle = rootTitle.ifBlank { binding.tvChatTitle.text?.toString().orEmpty() }
         startActivity(
             Intent(this, TerminalActivity::class.java).apply {
                 putExtra(TerminalActivity.EXTRA_HOST_ID, boundHostId)
-                putExtra(TerminalActivity.EXTRA_WT_PID, boundPid)
-                putExtra(TerminalActivity.EXTRA_TITLE, binding.tvChatTitle.text?.toString().orEmpty())
+                putExtra(TerminalActivity.EXTRA_WT_PID, targetPid)
+                putExtra(TerminalActivity.EXTRA_TITLE, targetTitle)
             }
         )
     }
 
-    private fun openMonitorSheet() {
+    private fun openMonitorSheet(initialTab: Int = MonitorSheetHelper.TAB_SESSIONS) {
         MonitorSheetHelper.show(
             context = this,
             scope = scope,
             conversationId = conversationId,
-            wtPid = boundPid,
-            initialContext = warmSession.contextStats
+            rootConversationId = rootConversationId,
+            wtPid = if (rootBoundPid > 0L) rootBoundPid else boundPid,
+            initialContext = warmSession.contextStats,
+            initialTab = initialTab,
+            onSelectSession = { entry -> switchViewedSession(entry) }
         )
     }
 
+    private fun returnToMainSession() {
+        if (activeSessionKind == "main") return
+        switchViewedSession(
+            AgySessionEntry(
+                conversationId = rootConversationId,
+                kind = "main",
+                title = rootTitle.ifBlank { "主会话" }
+            )
+        )
+    }
+
+    private fun switchViewedSession(entry: AgySessionEntry) {
+        if (isFinishing || isDestroyed || !isActivityStarted) return
+        val targetIsMain = entry.kind == "main" ||
+            (rootConversationId.isNotBlank() && entry.conversationId == rootConversationId)
+        if (targetIsMain && activeSessionKind == "main") return
+        if (!targetIsMain && entry.conversationId == conversationId && entry.kind == activeSessionKind) return
+
+        // Persist current session's scroll position and (for main session) unsent draft without breaking its tab binding.
+        if (activeSessionKind == "main") {
+            ChatSessionStore.saveDraft(warmSession, binding.etMessage.text.toString())
+            if (warmSession.title.isNotBlank()) {
+                rootTitle = warmSession.title
+            }
+        }
+        val curLm = binding.rvMessages.layoutManager as? LinearLayoutManager
+        if (curLm != null && firstLoadDone) {
+            val firstPos = curLm.findFirstVisibleItemPosition()
+            warmSession.savedFirstPos = firstPos
+            warmSession.savedTopOffset = curLm.findViewByPosition(firstPos)?.top ?: 0
+            warmSession.savedAtBottom = !userScrolledUp
+        }
+        ChatSessionStore.detach(warmSession, sessionListener)
+
+        val nextSession: ChatSessionStore.WarmSession
+        val displayTitle: String
+        if (targetIsMain) {
+            activeSessionKind = "main"
+            activeSideTitle = ""
+            conversationId = rootConversationId.ifBlank { entry.conversationId }
+            rootConversationId = conversationId
+            boundPid = rootBoundPid
+            displayTitle = entry.title.ifBlank { rootTitle }.ifBlank { "主会话" }
+            rootTitle = displayTitle
+            nextSession = ChatSessionStore.getOrCreate(conversationId, boundPid, displayTitle, hostId = boundHostId)
+        } else {
+            activeSessionKind = entry.kind.ifBlank { "subagent" }
+            val prefix = if (activeSessionKind == "btw") "/btw" else "子Agent"
+            val baseName = entry.title.ifBlank { entry.conversationId.take(8) }
+            displayTitle = "$prefix · $baseName"
+            activeSideTitle = displayTitle
+            conversationId = entry.conversationId
+            boundPid = 0L
+            nextSession = ChatSessionStore.getOrCreate(conversationId, 0L, displayTitle, hostId = boundHostId)
+        }
+
+        warmSession = nextSession
+        binding.tvChatTitle.text = displayTitle
+        SessionNotifier.setActiveChat(boundHostId, conversationId, boundPid)
+
+        suppressDraftSave = true
+        binding.etMessage.setText(if (activeSessionKind == "main") nextSession.draftText else "")
+        binding.etMessage.setSelection(binding.etMessage.text?.length ?: 0)
+        suppressDraftSave = false
+
+        firstLoadDone = false
+        userScrolledUp = false
+        isLoadingMore = false
+        runState = nextSession.runState
+        hasMoreHistory = nextSession.hasMore
+        binding.btnScrollBottom.visibility = View.GONE
+        lastQueueRenderKey = ""
+        activeQuestionKey = ""
+        currentPendingQuestion = null
+        questionStates.clear()
+        updatePendingQuestionUi(null)
+        adapter.rebindSessionSets(nextSession.expandedToolIds, nextSession.expandedThinkingIds)
+        adapter.replaceAll(emptyList(), emptyList(), hasMore = false, typing = false)
+
+        ChatSessionStore.attach(nextSession, pageSize, sessionListener)
+        if (nextSession.initialized) {
+            syncFromWarmSession(isIncremental = false, restoringFromCache = true)
+        } else {
+            updateModeBars()
+            renderQueuePanel()
+            val targetConv = conversationId
+            val targetPid = boundPid
+            val reqTag = HostTag(boundHostId, boundEpoch)
+            scope.launch {
+                try {
+                    val snap = withContext(Dispatchers.IO) {
+                        AgyChatApp.instance.api.fetchChat(targetConv, targetPid, limit = pageSize, hostTag = reqTag)
+                    }
+                    if (!isFinishing && !isDestroyed && warmSession === nextSession &&
+                        AgyChatApp.instance.currentHostEpoch() == boundEpoch
+                    ) {
+                        ChatSessionStore.applySnapshot(nextSession, snap)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        val toastMsg = if (targetIsMain) "已切回主会话" else "已切换到 $displayTitle"
+        Toast.makeText(this, toastMsg, Toast.LENGTH_SHORT).show()
+    }
+
     private fun updateModeBars() {
-        val online = boundPid > 0L
+        val isSide = activeSessionKind != "main"
+        val online = !isSide && boundPid > 0L
+        binding.barSideSession.visibility = if (isSide) View.VISIBLE else View.GONE
+        if (isSide) {
+            binding.tvSideSessionHint.text = when {
+                activeSessionKind == "btw" -> "正在查看 /btw 旁路对话（只读）"
+                runState == "running" -> "正在查看子 Agent（实时同步中）"
+                else -> "正在查看子 Agent（只读）"
+            }
+        }
         binding.barInput.visibility = if (online) View.VISIBLE else View.GONE
         renderPendingImagesPanel()
-        binding.barResume.visibility = if (!online && conversationId.isNotBlank()) View.VISIBLE else View.GONE
+        binding.barResume.visibility = if (!isSide && !online && conversationId.isNotBlank()) View.VISIBLE else View.GONE
 
         val telemetry = MonitorSheetHelper.formatCompactSubtitleTelemetry(
             warmSession.contextStats,
             warmSession.runningTasksCount
         )
         val baseStatus = when {
+            isSide && activeSessionKind == "btw" -> "/btw 旁路"
+            isSide && runState == "running" -> "● 子 Agent 运行中"
+            isSide -> "子 Agent"
             !online -> "历史对话"
             runState == "running" -> "● 思考/执行中"
             else -> "在线"
@@ -1664,6 +1831,9 @@ class ChatActivity : AppCompatActivity() {
             "$baseStatus · $telemetry"
         } else {
             when {
+                isSide && activeSessionKind == "btw" -> "/btw 旁路对话 · 点击标题切换会话"
+                isSide && runState == "running" -> "● 子 Agent 思考/执行中..."
+                isSide -> "子 Agent 会话（只读）· 点击标题切换会话"
                 !online -> "历史对话（只读）· 点击下方可恢复到终端"
                 runState == "running" -> "● 思考/执行中..."
                 else -> "在线 · 实时双向同步"
@@ -1672,7 +1842,7 @@ class ChatActivity : AppCompatActivity() {
         binding.tvChatSubtitle.setTextColor(
             ContextCompat.getColor(
                 this,
-                if (online && runState == "running") R.color.accent_blue else R.color.text_secondary
+                if ((online || isSide) && runState == "running") R.color.accent_blue else R.color.text_secondary
             )
         )
         updateActionButton()
@@ -1781,6 +1951,7 @@ class ChatActivity : AppCompatActivity() {
             return
         }
         val uris = pendingImageUris.toList()
+        val targetSession = warmSession
         val reqTag = HostTag(boundHostId, boundEpoch)
         isSending = true
         updateActionButton()
@@ -1792,7 +1963,9 @@ class ChatActivity : AppCompatActivity() {
                     if (isFinishing || isDestroyed || AgyChatApp.instance.currentHostEpoch() != reqTag.epoch) {
                         return@launch
                     }
-                    binding.etMessage.hint = "正在上传图片 (${idx + 1}/${uris.size})..."
+                    if (warmSession === targetSession) {
+                        binding.etMessage.hint = "正在上传图片 (${idx + 1}/${uris.size})..."
+                    }
                     val uploaded = withContext(Dispatchers.IO) {
                         val prepared = ChatImageHelper.prepareImageForUpload(this@ChatActivity, uri)
                         AgyChatApp.instance.api.uploadImage(
@@ -1811,10 +1984,22 @@ class ChatActivity : AppCompatActivity() {
                 pendingImageUris.clear()
                 renderPendingImagesPanel()
                 isSending = false
-                if (enqueue) {
-                    enqueueText(finalPrompt)
+                if (warmSession === targetSession) {
+                    if (enqueue) {
+                        enqueueText(finalPrompt)
+                    } else {
+                        dispatchTextNow(finalPrompt, steer = steer)
+                    }
                 } else {
-                    dispatchTextNow(finalPrompt, steer = steer)
+                    // User switched to a side session during upload: route safely to the original main session.
+                    ChatSessionStore.saveDraft(targetSession, "")
+                    if (enqueue) {
+                        ChatSessionStore.enqueuePrompt(targetSession, finalPrompt)
+                    } else {
+                        ChatSessionStore.dispatchNow(targetSession, finalPrompt, steer = steer) { err ->
+                            Toast.makeText(this@ChatActivity, "发送失败: $err", Toast.LENGTH_LONG).show()
+                        }
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -1872,7 +2057,9 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun sendControl(control: String, okHint: String) {
-        if (boundPid <= 0L) {
+        val targetPid = if (activeSessionKind == "main") boundPid else rootBoundPid
+        val targetConv = if (activeSessionKind == "main") conversationId else rootConversationId
+        if (targetPid <= 0L) {
             Toast.makeText(this, "未绑定活跃终端", Toast.LENGTH_SHORT).show()
             return
         }
@@ -1880,7 +2067,7 @@ class ChatActivity : AppCompatActivity() {
         scope.launch {
             try {
                 withContext(Dispatchers.IO) {
-                    AgyChatApp.instance.api.sendControl(boundPid, conversationId, control, hostTag = reqTag)
+                    AgyChatApp.instance.api.sendControl(targetPid, targetConv, control, hostTag = reqTag)
                 }
                 if (isFinishing || isDestroyed || AgyChatApp.instance.currentHostEpoch() != boundEpoch) return@launch
                 Toast.makeText(this@ChatActivity, okHint, Toast.LENGTH_SHORT).show()
@@ -1917,20 +2104,28 @@ class ChatActivity : AppCompatActivity() {
 
     private fun resumeConversation(command: String, args: String, targetCwd: String) {
         if (conversationId.isBlank()) return
+        val targetConv = conversationId
+        val targetSession = warmSession
         binding.btnResumeConv.isEnabled = false
         binding.btnResumeConv.text = "正在电脑终端恢复 ($command)..."
         val reqTag = HostTag(boundHostId, boundEpoch)
         scope.launch {
             try {
                 val pid = withContext(Dispatchers.IO) {
-                    AgyChatApp.instance.api.resumeConversation(conversationId, targetCwd, command, args, hostTag = reqTag)
+                    AgyChatApp.instance.api.resumeConversation(targetConv, targetCwd, command, args, hostTag = reqTag)
                 }
                 if (isFinishing || isDestroyed || AgyChatApp.instance.currentHostEpoch() != boundEpoch) return@launch
-                boundPid = pid
-                warmSession.boundPid = pid
+                targetSession.boundPid = pid
+                if (activeSessionKind == "main" && conversationId == targetConv) {
+                    boundPid = pid
+                    rootBoundPid = pid
+                    updateModeBars()
+                    renderQueuePanel()
+                } else if (rootConversationId == targetConv) {
+                    rootBoundPid = pid
+                }
                 Toast.makeText(this@ChatActivity, "已在电脑终端恢复 (PID $pid)", Toast.LENGTH_SHORT).show()
-                updateModeBars()
-                ChatSessionStore.forceReconnect(warmSession, pageSize)
+                ChatSessionStore.forceReconnect(targetSession, pageSize)
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
@@ -1993,11 +2188,11 @@ class ChatActivity : AppCompatActivity() {
         }
 
         box.addView(ThemeHelper.createFieldLabel(this, "常用功能"))
-        if (conversationId.isNotBlank()) {
+        if (activeSessionKind == "main" && conversationId.isNotBlank()) {
             addRow("修改 / 自动更新标题", "自定义对话名称，或按最新话题自动提炼") { showEditTitleSheet() }
         }
         addRow("切换应用内终端视图", "直达实时 ConPTY 原始终端") { openEmbeddedTerminal() }
-        addRow("会话监控", "查看 Context Token、后台任务与远端构建") { openMonitorSheet() }
+        addRow("会话与任务监控", "快速切换子 Agent / /btw，查看 Task 与 Context") { openMonitorSheet() }
         addRow("下载管理", "查看断点下载进度与本地文件") {
             startActivity(Intent(this, DownloadManagerActivity::class.java))
         }
