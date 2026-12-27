@@ -57,6 +57,7 @@ object SoundEffectManager {
     private const val KEY_EV_INPUT = "sound_ev_input"
     private const val KEY_EV_ERROR = "sound_ev_error"
     private const val KEY_EV_ACK = "sound_ev_ack"
+    private const val KEY_EV_DOWNLOAD = "sound_ev_download"
 
     private const val DEDUP_WINDOW_MS = 12_000L
     private const val PACK_CACHE_TTL_MS = 60_000L
@@ -124,6 +125,11 @@ object SoundEffectManager {
     fun isPlayInBackground(): Boolean = prefs()?.getBoolean(KEY_PLAY_IN_BG, true) ?: true
     fun setPlayInBackground(allow: Boolean) {
         prefs()?.edit()?.putBoolean(KEY_PLAY_IN_BG, allow)?.apply()
+    }
+
+    fun isDownloadEventEnabled(): Boolean = prefs()?.getBoolean(KEY_EV_DOWNLOAD, true) ?: true
+    fun setDownloadEventEnabled(enabled: Boolean) {
+        prefs()?.edit()?.putBoolean(KEY_EV_DOWNLOAD, enabled)?.apply()
     }
 
     fun isCategoryEnabled(category: String): Boolean {
@@ -242,6 +248,53 @@ object SoundEffectManager {
             packChoice = getSelectedPack(),
             category = category,
             allowNetworkFetch = (resolvedHost == app.getActiveHostId()),
+            seq = playSeq.incrementAndGet()
+        )
+    }
+
+    /**
+     * Plays a completion or error voice effect for background/foreground file downloads,
+     * reusing the active pack's task.complete / task.error clips with an independent toggle.
+     */
+    fun onDownloadEvent(
+        context: Context,
+        hostId: String,
+        taskId: String,
+        success: Boolean
+    ) {
+        if (appCtx == null) appCtx = context.applicationContext
+        if (!isEnabled()) return
+        if (!isDownloadEventEnabled()) return
+        if (getVolume() <= 0.01f) return
+
+        val app = AgyChatApp.instance
+        val inForeground = app.isAppInForeground()
+        if (!inForeground && !isPlayInBackground()) return
+        if (isRespectSilentMode() && isDeviceSilentOrVibrate(context)) return
+
+        val category = if (success) CAT_COMPLETE else CAT_ERROR
+        val resolvedHost = hostId.ifBlank { app.getActiveHostId() }
+        val dedupKey = "download::$taskId::$category"
+        val now = System.currentTimeMillis()
+        synchronized(recentEventsLock) {
+            if (recentEvents.size > 128) {
+                val it = recentEvents.entries.iterator()
+                while (it.hasNext()) {
+                    if (now - it.next().value > DEDUP_WINDOW_MS * 3) it.remove()
+                }
+            }
+            val prev = recentEvents[dedupKey]
+            if (prev != null && now - prev < DEDUP_WINDOW_MS) return
+            recentEvents[dedupKey] = now
+        }
+
+        val reqTag = HostTag(resolvedHost, app.currentHostEpoch())
+        triggerPlayForCategory(
+            hostId = resolvedHost,
+            hostTag = reqTag,
+            packChoice = getSelectedPack(),
+            category = category,
+            allowNetworkFetch = (resolvedHost.isNotBlank() && resolvedHost == app.getActiveHostId()),
             seq = playSeq.incrementAndGet()
         )
     }

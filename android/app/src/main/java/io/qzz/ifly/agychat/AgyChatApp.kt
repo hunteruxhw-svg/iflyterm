@@ -30,6 +30,7 @@ import io.qzz.ifly.agychat.tsnet.TsnetStatus
 import okhttp3.Interceptor
 import java.io.File
 import java.io.IOException
+import java.lang.ref.WeakReference
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executors
@@ -102,7 +103,14 @@ class AgyChatApp : Application() {
         private set
 
     private val startedActivities = AtomicInteger(0)
+    @Volatile
+    private var currentResumedActivityRef: WeakReference<Activity>? = null
     private val appHandler = Handler(Looper.getMainLooper())
+
+    fun getCurrentResumedActivity(): Activity? {
+        val act = currentResumedActivityRef?.get() ?: return null
+        return if (!act.isFinishing && !act.isDestroyed) act else null
+    }
     private val bgPauseRunnable = Runnable {
         if (startedActivities.get() <= 0) {
             DiagSyncAgent.setBackgroundPaused(true)
@@ -340,8 +348,14 @@ class AgyChatApp : Application() {
                 }
             }
             override fun onActivityCreated(a: Activity, s: Bundle?) = Unit
-            override fun onActivityResumed(a: Activity) = Unit
-            override fun onActivityPaused(a: Activity) = Unit
+            override fun onActivityResumed(a: Activity) {
+                currentResumedActivityRef = WeakReference(a)
+            }
+            override fun onActivityPaused(a: Activity) {
+                if (currentResumedActivityRef?.get() === a) {
+                    currentResumedActivityRef = null
+                }
+            }
             override fun onActivitySaveInstanceState(a: Activity, out: Bundle) = Unit
             override fun onActivityDestroyed(a: Activity) = Unit
         })

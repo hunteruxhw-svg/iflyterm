@@ -142,8 +142,8 @@ object SoundSettingsSheetHelper {
         )
         body.addView(rulesCard)
 
-        // 3. Core 4 events card
-        body.addView(ThemeHelper.createFieldLabel(activity, "触发事件（4 类核心事件）"))
+        // 3. Event toggles card
+        body.addView(ThemeHelper.createFieldLabel(activity, "触发事件"))
         val eventsCard = createGroupCard(activity)
         val eventDefs = listOf(
             Triple(SoundEffectManager.CAT_COMPLETE, "任务完成 (task.complete)", "AI 本轮思考与执行结束时提醒"),
@@ -164,6 +164,17 @@ object SoundSettingsSheetHelper {
                 }
             )
         }
+        eventsCard.addView(createDivider(activity))
+        eventsCard.addView(
+            buildSwitchRow(
+                activity = activity,
+                title = "文件下载完成 / 失败",
+                subtitle = "下载完成播报完成语音、中断失败播报错误语音（复用当前语音包）",
+                checked = SoundEffectManager.isDownloadEventEnabled()
+            ) { checked ->
+                SoundEffectManager.setDownloadEventEnabled(checked)
+            }
+        )
         body.addView(eventsCard)
 
         // 4. Voice packs card (auto + built-in + local standalone packs + PC packs)
