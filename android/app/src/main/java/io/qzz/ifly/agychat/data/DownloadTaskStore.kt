@@ -13,8 +13,14 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.view.View
+import android.view.ViewGroup
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import com.google.android.material.snackbar.Snackbar
 import io.qzz.ifly.agychat.AgyChatApp
 import io.qzz.ifly.agychat.DownloadManagerActivity
 import io.qzz.ifly.agychat.HostTag
@@ -82,6 +88,9 @@ object DownloadTaskStore {
     private const val CHANNEL_DONE = "agy_downloads_done"
     private const val PREF_NAME = "agy_download_manager"
     private const val KEY_TASKS = "tasks_json"
+    private const val MAX_AUTO_RETRIES = 3
+
+    private class HttpStatusException(val code: Int, message: String) : IOException(message)
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val pool = Executors.newFixedThreadPool(2) { r ->
@@ -107,6 +116,7 @@ object DownloadTaskStore {
 
     private val lock = Any()
     private val tasks = mutableListOf<DownloadTask>()
+    private val taskLocks = ConcurrentHashMap<String, Any>()
     private val activeCalls = ConcurrentHashMap<String, Call>()
     private val activeRunTokens = ConcurrentHashMap<String, String>()
     private val pausedFlags = ConcurrentHashMap<String, Boolean>()
@@ -158,6 +168,7 @@ object DownloadTaskStore {
                 if (t.sourceType == DownloadTask.SOURCE_HOST_FILE && t.status == DownloadTask.STATUS_DOWNLOADING) {
                     t.status = DownloadTask.STATUS_PAUSED
                     t.speedBps = 0L
+                    t.activeTierLabel = ""
                     t.errorMsg = if (t.hostId != newHostId) "已切换主机，下载已暂停" else "连接已重建，请点击继续"
                     toPauseIds.add(t.id)
                     changed = true
@@ -207,6 +218,55 @@ object DownloadTaskStore {
         val appCtx = context.applicationContext
         init(appCtx)
 
+        val activeHost = AgyChatApp.instance.getActiveHost()
+        val activeHostId = activeHost?.id.orEmpty()
+        // Reuse an in-progress, paused, or failed task for the exact same (hostId, remotePath)
+        // so re-tapping a failed file link resumes its .part breakpoint instead of creating duplicates.
+        val reusable: DownloadTask? = synchronized(lock) {
+            tasks.find {
+                it.sourceType == DownloadTask.SOURCE_HOST_FILE &&
+                    it.hostId == activeHostId &&
+                    it.remotePath == remotePath &&
+                    it.status != DownloadTask.STATUS_COMPLETED
+            }?.copy()
+        }
+        if (reusable != null) {
+            if (reusable.status == DownloadTask.STATUS_DOWNLOADING) {
+                return reusable
+            }
+            val partFile = File(reusable.partPath.ifBlank { "${reusable.localPath}.part" })
+            val savedBytes = if (partFile.exists()) partFile.length() else 0L
+            var shouldStart = false
+            var reusedCopy: DownloadTask? = null
+            synchronized(lock) {
+                val cur = tasks.find { it.id == reusable.id }
+                if (cur != null) {
+                    when (cur.status) {
+                        DownloadTask.STATUS_DOWNLOADING -> reusedCopy = cur.copy()
+                        DownloadTask.STATUS_PAUSED, DownloadTask.STATUS_FAILED -> {
+                            cur.downloadedBytes = savedBytes
+                            cur.status = DownloadTask.STATUS_DOWNLOADING
+                            cur.errorMsg = ""
+                            cur.speedBps = 0L
+                            cur.activeTierLabel = ""
+                            saveToPrefsLocked(appCtx)
+                            reusedCopy = cur.copy()
+                            shouldStart = true
+                        }
+                    }
+                }
+            }
+            if (reusedCopy != null) {
+                if (shouldStart) {
+                    pausedFlags.remove(reusable.id)
+                    deletedFlags.remove(reusable.id)
+                    notifyListeners()
+                    startWorker(appCtx, reusable.id)
+                }
+                return reusedCopy!!
+            }
+        }
+
         val rawName = suggestedName.ifBlank {
             remotePath.substringBefore('#').substringAfterLast('/').substringAfterLast('\\')
         }
@@ -216,12 +276,11 @@ object DownloadTaskStore {
         val finalFile = uniqueFile(dir, cleanName)
         val partFile = File(dir, "${finalFile.name}.part")
 
-        val activeHost = AgyChatApp.instance.getActiveHost()
         val task = DownloadTask(
             id = taskId,
             fileName = finalFile.name,
             remotePath = remotePath,
-            hostId = activeHost?.id.orEmpty(),
+            hostId = activeHostId,
             hostName = activeHost?.name.orEmpty(),
             localPath = finalFile.absolutePath,
             partPath = partFile.absolutePath,
@@ -332,6 +391,7 @@ object DownloadTaskStore {
             if (t.status == DownloadTask.STATUS_DOWNLOADING) {
                 t.status = DownloadTask.STATUS_PAUSED
                 t.speedBps = 0L
+                t.activeTierLabel = ""
                 saveToPrefsLocked(appCtx)
             }
         }
@@ -346,10 +406,11 @@ object DownloadTaskStore {
         deletedFlags.remove(taskId)
         synchronized(lock) {
             val t = tasks.find { it.id == taskId } ?: return
-            if (t.status == DownloadTask.STATUS_DOWNLOADING) return
+            if (t.status == DownloadTask.STATUS_DOWNLOADING || t.status == DownloadTask.STATUS_COMPLETED) return
             t.status = DownloadTask.STATUS_DOWNLOADING
             t.errorMsg = ""
             t.speedBps = 0L
+            t.activeTierLabel = ""
             saveToPrefsLocked(appCtx)
         }
         notifyListeners()
@@ -379,6 +440,7 @@ object DownloadTaskStore {
             }
         }
         activeRunTokens.remove(taskId)
+        taskLocks.remove(taskId)
         notifyListeners()
     }
 
@@ -412,46 +474,80 @@ object DownloadTaskStore {
         val runToken = UUID.randomUUID().toString()
         activeRunTokens[taskId] = runToken
         pool.execute {
-            if (activeRunTokens[taskId] != runToken || pausedFlags[taskId] == true || deletedFlags[taskId] == true) return@execute
-            val snapshot = synchronized(lock) { tasks.find { it.id == taskId }?.copy() } ?: return@execute
-            if (snapshot.status != DownloadTask.STATUS_DOWNLOADING) return@execute
-
-            if (snapshot.sourceType == DownloadTask.SOURCE_APP_UPDATE) {
-                runAppUpdateWorker(appCtx, taskId, runToken, snapshot)
-                return@execute
+            val taskLock = taskLocks.computeIfAbsent(taskId) { Any() }
+            synchronized(taskLock) {
+                runWorkerLocked(appCtx, taskId, runToken)
             }
+        }
+    }
 
-            val partFile = File(snapshot.partPath.ifBlank { "${snapshot.localPath}.part" })
-            partFile.parentFile?.mkdirs()
-            var existingBytes = if (partFile.exists()) partFile.length() else 0L
-            var retried416 = false
-            var currentCall: Call? = null
-
-            try {
-                val app = AgyChatApp.instance
-                val expectedHostId = snapshot.hostId.ifBlank { app.getActiveHostId() }
-                val expectedEpoch = app.currentHostEpoch()
-                if (expectedHostId.isNotBlank() && app.getActiveHostId() != expectedHostId) {
-                    throw IOException("该下载属于主机「${snapshot.hostName.ifBlank { expectedHostId.take(8) }}」，请先切换回该主机再继续")
+    private fun syncPausedPartBytes(appCtx: Context, taskId: String, runToken: String, partFile: File) {
+        if (deletedFlags[taskId] == true) return
+        val curToken = activeRunTokens[taskId]
+        if (curToken != null && curToken != runToken) return
+        if (!partFile.exists()) return
+        val len = partFile.length()
+        var updated = false
+        synchronized(lock) {
+            tasks.find { it.id == taskId }?.let { item ->
+                if (item.status == DownloadTask.STATUS_PAUSED && item.downloadedBytes != len) {
+                    item.downloadedBytes = len
+                    saveToPrefsLocked(appCtx)
+                    updated = true
                 }
-                val base = app.resolveBaseUrl().trim().trimEnd('/')
-                if (base.isEmpty()) {
-                    throw IOException("尚未连接到电脑（请先等待加密隧道就绪）")
-                }
-                val encoded = URLEncoder.encode(snapshot.remotePath, "UTF-8")
-                val hostTag = HostTag(expectedHostId, expectedEpoch)
+            }
+        }
+        if (updated) notifyListeners()
+    }
 
-                while (true) {
-                    if (activeRunTokens[taskId] != runToken || pausedFlags[taskId] == true || deletedFlags[taskId] == true) {
-                        return@execute
+    private fun runWorkerLocked(appCtx: Context, taskId: String, runToken: String) {
+        if (activeRunTokens[taskId] != runToken || pausedFlags[taskId] == true || deletedFlags[taskId] == true) return
+        val snapshot = synchronized(lock) { tasks.find { it.id == taskId }?.copy() } ?: return
+        if (snapshot.status != DownloadTask.STATUS_DOWNLOADING) return
+
+        if (snapshot.sourceType == DownloadTask.SOURCE_APP_UPDATE) {
+            runAppUpdateWorker(appCtx, taskId, runToken, snapshot)
+            return
+        }
+
+        val partFile = File(snapshot.partPath.ifBlank { "${snapshot.localPath}.part" })
+        partFile.parentFile?.mkdirs()
+        var existingBytes = if (partFile.exists()) partFile.length() else 0L
+        var retried416 = false
+        var autoRetryCount = 0
+        var currentCall: Call? = null
+
+        try {
+            val app = AgyChatApp.instance
+            val expectedHostId = snapshot.hostId.ifBlank { app.getActiveHostId() }
+            val encoded = URLEncoder.encode(snapshot.remotePath, "UTF-8")
+
+            while (true) {
+                if (activeRunTokens[taskId] != runToken || pausedFlags[taskId] == true || deletedFlags[taskId] == true) {
+                    syncPausedPartBytes(appCtx, taskId, runToken, partFile)
+                    return
+                }
+                try {
+                    val expectedEpoch = app.currentHostEpoch()
+                    if (expectedHostId.isNotBlank() && app.getActiveHostId() != expectedHostId) {
+                        throw IOException("该下载属于主机「${snapshot.hostName.ifBlank { expectedHostId.take(8) }}」，请先切换回该主机再继续")
                     }
+                    val base = app.resolveBaseUrl().trim().trimEnd('/')
+                    if (base.isEmpty()) {
+                        throw IOException("尚未连接到电脑（请先等待加密隧道就绪）")
+                    }
+                    val hostTag = HostTag(expectedHostId, expectedEpoch)
+                    existingBytes = if (partFile.exists()) partFile.length() else 0L
+                    val latestMeta = synchronized(lock) { tasks.find { it.id == taskId }?.copy() } ?: snapshot
+
                     val reqBuilder = Request.Builder()
                         .url("$base/api/agy/file?path=$encoded")
                         .tag(HostTag::class.java, hostTag)
+                        .header("Accept-Encoding", "identity")
                         .get()
                     if (existingBytes > 0L) {
                         reqBuilder.header("Range", "bytes=$existingBytes-")
-                        val ifRange = snapshot.etag.ifBlank { snapshot.lastModified }
+                        val ifRange = latestMeta.etag.ifBlank { latestMeta.lastModified }
                         if (ifRange.isNotBlank()) {
                             reqBuilder.header("If-Range", ifRange)
                         }
@@ -460,25 +556,34 @@ object DownloadTaskStore {
                     val call = client.newCall(reqBuilder.build())
                     currentCall = call
                     activeCalls[taskId] = call
-                    showProgressNotification(appCtx, snapshot)
+                    showProgressNotification(appCtx, latestMeta)
 
+                    var retry416Now = false
                     call.execute().use { resp ->
                         if (resp.code == 416 && existingBytes > 0L && !retried416) {
                             // Remote file changed or shrunk; discard stale .part and restart cleanly from byte 0.
                             retried416 = true
+                            retry416Now = true
                             runCatching { partFile.delete() }
                             existingBytes = 0L
+                            synchronized(lock) {
+                                tasks.find { it.id == taskId }?.let { t ->
+                                    t.etag = ""
+                                    t.lastModified = ""
+                                    t.downloadedBytes = 0L
+                                }
+                            }
                             return@use
                         }
                         if (!resp.isSuccessful && resp.code != 206) {
                             val errBody = resp.body?.string().orEmpty().take(160)
-                            throw IOException("HTTP ${resp.code}: $errBody")
+                            throw HttpStatusException(resp.code, "HTTP ${resp.code}: $errBody")
                         }
 
                         val body = resp.body ?: throw IOException("空响应体")
                         val isPartial = resp.code == 206
                         val rangeStart = parseRangeStart(resp.header("Content-Range"))
-                        val appendMode = isPartial && existingBytes > 0L && (rangeStart == null || rangeStart == existingBytes)
+                        val appendMode = isPartial && existingBytes > 0L && rangeStart == existingBytes
                         val startOffset = if (appendMode) existingBytes else 0L
                         val contentLen = body.contentLength()
                         val totalBytes = parseTotalFromRange(resp.header("Content-Range"))
@@ -489,16 +594,30 @@ object DownloadTaskStore {
                         val respLastMod = resp.header("Last-Modified").orEmpty().trim()
                         val serverName = sanitizeFileName(parseFileName(resp.header("Content-Disposition"), snapshot.fileName))
 
+                        if (existingBytes > 0L) {
+                            DiagLogStore.log(
+                                "Download",
+                                "resume ${snapshot.fileName} offset=$existingBytes http=${resp.code} append=$appendMode range=${resp.header("Content-Range").orEmpty()}"
+                            )
+                        }
+
                         synchronized(lock) {
                             tasks.find { it.id == taskId }?.let { t ->
                                 t.totalBytes = totalBytes
                                 t.downloadedBytes = startOffset
                                 t.mimeType = mimeType
-                                if (respEtag.isNotBlank()) t.etag = respEtag
-                                if (respLastMod.isNotBlank()) t.lastModified = respLastMod
+                                t.activeTierLabel = ""
+                                if (appendMode) {
+                                    if (respEtag.isNotBlank()) t.etag = respEtag
+                                    if (respLastMod.isNotBlank()) t.lastModified = respLastMod
+                                } else {
+                                    t.etag = respEtag
+                                    t.lastModified = respLastMod
+                                }
                                 if (t.fileName.isBlank()) t.fileName = serverName
                             }
                         }
+                        notifyListeners()
 
                         var written = startOffset
                         var windowBytes = 0L
@@ -512,7 +631,8 @@ object DownloadTaskStore {
                                 while (true) {
                                     if (activeRunTokens[taskId] != runToken || pausedFlags[taskId] == true || deletedFlags[taskId] == true) {
                                         out.flush()
-                                        return@execute
+                                        syncPausedPartBytes(appCtx, taskId, runToken, partFile)
+                                        return
                                     }
                                     val n = input.read(buf)
                                     if (n <= 0) break
@@ -552,52 +672,113 @@ object DownloadTaskStore {
                         }
 
                         if (activeRunTokens[taskId] != runToken || pausedFlags[taskId] == true || deletedFlags[taskId] == true) {
-                            return@execute
+                            syncPausedPartBytes(appCtx, taskId, runToken, partFile)
+                            return
+                        }
+                        if (totalBytes > 0L && written < totalBytes) {
+                            throw IOException("连接提前断开，已保留断点 (${formatBytes(written)} / ${formatBytes(totalBytes)})")
                         }
                         finalizeDownload(appCtx, taskId, partFile, snapshot.fileName, mimeType, written)
-                        return@execute
+                        return
                     }
-                }
-            } catch (t: Throwable) {
-                currentCall?.let { activeCalls.remove(taskId, it) }
-                if (activeRunTokens[taskId] != runToken) return@execute
-                if (deletedFlags[taskId] == true) {
-                    deletedFlags.remove(taskId)
-                    pausedFlags.remove(taskId)
-                    return@execute
-                }
-                if (pausedFlags[taskId] == true) {
+                    if (retry416Now) continue
+                } catch (err: Throwable) {
+                    currentCall?.let { activeCalls.remove(taskId, it) }
+                    if (activeRunTokens[taskId] != runToken || pausedFlags[taskId] == true || deletedFlags[taskId] == true) {
+                        throw err
+                    }
+                    val nonRetryable = err is io.qzz.ifly.agychat.HostSwitchingException ||
+                        (err is HttpStatusException && err.code in 400..499) ||
+                        (expectedHostId.isNotBlank() && app.getActiveHostId() != expectedHostId)
+                    if (nonRetryable || autoRetryCount >= MAX_AUTO_RETRIES) {
+                        throw err
+                    }
+                    autoRetryCount++
+                    val savedBytes = if (partFile.exists()) partFile.length() else 0L
+                    var retrySnap: DownloadTask? = null
                     synchronized(lock) {
-                        tasks.find { it.id == taskId }?.let { item ->
-                            item.status = DownloadTask.STATUS_PAUSED
-                            item.speedBps = 0L
-                            if (partFile.exists()) item.downloadedBytes = partFile.length()
-                            saveToPrefsLocked(appCtx)
+                        tasks.find { it.id == taskId }?.let { t ->
+                            t.downloadedBytes = savedBytes
+                            t.speedBps = 0L
+                            t.activeTierLabel = "网络波动，正在断点续传 ($autoRetryCount/$MAX_AUTO_RETRIES)"
+                            retrySnap = t.copy()
                         }
                     }
-                    cancelNotification(appCtx, taskId)
                     notifyListeners()
-                    return@execute
-                }
-                val errMsg = t.message ?: "下载失败"
-                var failedSnap: DownloadTask? = null
-                synchronized(lock) {
-                    tasks.find { it.id == taskId }?.let { item ->
-                        item.status = DownloadTask.STATUS_FAILED
-                        item.errorMsg = errMsg
-                        item.speedBps = 0L
-                        if (partFile.exists()) item.downloadedBytes = partFile.length()
-                        saveToPrefsLocked(appCtx)
-                        failedSnap = item.copy()
+                    retrySnap?.let { showProgressNotification(appCtx, it) }
+                    DiagLogStore.log("Download", "transient error (${err.message}), auto-resuming $autoRetryCount/$MAX_AUTO_RETRIES from ${savedBytes}B")
+                    app.pokeNetworkAsync()
+                    val backoffMs = when (autoRetryCount) {
+                        1 -> 1500L
+                        2 -> 2500L
+                        else -> 4000L
+                    }
+                    if (!sleepInterruptibly(taskId, runToken, backoffMs)) {
+                        syncPausedPartBytes(appCtx, taskId, runToken, partFile)
+                        return
                     }
                 }
-                failedSnap?.let { showFailedNotification(appCtx, it) }
-                notifyListeners()
-            } finally {
-                currentCall?.let { activeCalls.remove(taskId, it) }
-                activeRunTokens.remove(taskId, runToken)
             }
+        } catch (t: Throwable) {
+            currentCall?.let { activeCalls.remove(taskId, it) }
+            if (deletedFlags[taskId] == true) {
+                deletedFlags.remove(taskId)
+                pausedFlags.remove(taskId)
+                return
+            }
+            if (pausedFlags[taskId] == true) {
+                syncPausedPartBytes(appCtx, taskId, runToken, partFile)
+                cancelNotification(appCtx, taskId)
+                return
+            }
+            if (activeRunTokens[taskId] != runToken) return
+            val errMsg = t.message ?: "下载失败"
+            var failedSnap: DownloadTask? = null
+            synchronized(lock) {
+                tasks.find { it.id == taskId }?.let { item ->
+                    item.status = DownloadTask.STATUS_FAILED
+                    item.errorMsg = errMsg
+                    item.speedBps = 0L
+                    item.activeTierLabel = ""
+                    if (partFile.exists()) item.downloadedBytes = partFile.length()
+                    saveToPrefsLocked(appCtx)
+                    failedSnap = item.copy()
+                }
+            }
+            cancelNotification(appCtx, taskId)
+            failedSnap?.let {
+                showFailedNotification(appCtx, it)
+                showInAppDownloadTip(it, success = false)
+                SoundEffectManager.onDownloadEvent(appCtx, it.hostId, it.id, success = false)
+            }
+            notifyListeners()
+        } finally {
+            currentCall?.let { activeCalls.remove(taskId, it) }
+            activeRunTokens.remove(taskId, runToken)
         }
+    }
+
+    private fun hasValidApkZipHeader(file: File): Boolean {
+        if (!file.isFile || file.length() < 4L) return false
+        return runCatching {
+            FileInputStream(file).use { fis ->
+                val hdr = ByteArray(4)
+                fis.read(hdr) == 4 &&
+                    hdr[0] == 0x50.toByte() &&
+                    hdr[1] == 0x4B.toByte() &&
+                    hdr[2] == 0x03.toByte() &&
+                    hdr[3] == 0x04.toByte()
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun isRejectedUpdateContentType(contentType: String?): Boolean {
+        val ct = contentType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (ct.isEmpty()) return false
+        return ct.startsWith("text/") ||
+            ct == "application/json" ||
+            ct == "application/xml" ||
+            ct == "application/xhtml+xml"
     }
 
     private fun runAppUpdateWorker(
@@ -670,7 +851,11 @@ object DownloadTaskStore {
                         }
                     }
                     cancelNotification(appCtx, taskId)
-                    doneSnap?.let { showCompletedNotification(appCtx, it) }
+                    doneSnap?.let {
+                        showCompletedNotification(appCtx, it)
+                        showInAppDownloadTip(it, success = true)
+                        SoundEffectManager.onDownloadEvent(appCtx, it.hostId, it.id, success = true)
+                    }
                     notifyListeners()
                     return
                 }
@@ -696,14 +881,20 @@ object DownloadTaskStore {
 
                 try {
                     var existingBytes = if (partFile.exists()) partFile.length() else 0L
+                    if (existingBytes > 0L && !hasValidApkZipHeader(partFile)) {
+                        runCatching { partFile.delete() }
+                        existingBytes = 0L
+                    }
                     var retriedRange = false
                     while (true) {
                         if (activeRunTokens[taskId] != runToken || pausedFlags[taskId] == true || deletedFlags[taskId] == true) {
+                            syncPausedPartBytes(appCtx, taskId, runToken, partFile)
                             return
                         }
                         val reqBuilder = Request.Builder()
                             .url(AppUpdateManager.buildTierUrl(tier.prefix, initialSnap.updateRawUrl))
                             .header("User-Agent", ua)
+                            .header("Accept-Encoding", "identity")
                         if (existingBytes > 0L) {
                             reqBuilder.header("Range", "bytes=$existingBytes-")
                         }
@@ -712,7 +903,9 @@ object DownloadTaskStore {
                         activeCalls[taskId] = call
 
                         var retryFromZero = false
+                        var usedAppend = false
                         var written = 0L
+                        var expectedTotal = -1L
                         call.execute().use { resp ->
                             if (resp.code == 416 && existingBytes > 0L && !retriedRange) {
                                 retriedRange = true
@@ -724,34 +917,86 @@ object DownloadTaskStore {
                             if (!resp.isSuccessful && resp.code != 206) {
                                 throw IOException("HTTP ${resp.code}")
                             }
+                            val respCt = resp.header("Content-Type")
+                            if (isRejectedUpdateContentType(respCt)) {
+                                throw IOException("代理返回非二进制页面 (${respCt.orEmpty()})")
+                            }
                             val body = resp.body ?: throw IOException("空响应体")
                             val isPartial = resp.code == 206
                             val rangeStart = parseRangeStart(resp.header("Content-Range"))
-                            val appendMode = isPartial && existingBytes > 0L && rangeStart == existingBytes
-                            val startOffset = if (appendMode) existingBytes else 0L
+                            val parsedRangeTotal = parseTotalFromRange(resp.header("Content-Range"))
                             val contentLen = body.contentLength()
-                            val totalBytes = parseTotalFromRange(resp.header("Content-Range"))
-                                ?: if (contentLen > 0) startOffset + contentLen else initialSnap.totalBytes
-
-                            synchronized(lock) {
-                                tasks.find { it.id == taskId }?.let { t ->
-                                    t.downloadedBytes = startOffset
-                                    if (totalBytes > 0) t.totalBytes = totalBytes
+                            if (isPartial) {
+                                if (initialSnap.totalBytes > 0L && parsedRangeTotal != null && parsedRangeTotal != initialSnap.totalBytes) {
+                                    throw IOException("代理返回异常分片总大小 ($parsedRangeTotal)")
+                                }
+                            } else {
+                                if (contentLen in 1 until 100_000L) {
+                                    throw IOException("代理返回体积过小 (${contentLen}B)")
+                                }
+                                if (initialSnap.totalBytes > 0L && contentLen > 0L && contentLen != initialSnap.totalBytes) {
+                                    throw IOException("代理返回大小与预期不符 ($contentLen)")
                                 }
                             }
+                            val appendMode = isPartial && existingBytes > 0L && rangeStart == existingBytes
+                            usedAppend = appendMode
+                            val startOffset = if (appendMode) existingBytes else 0L
+                            val totalBytes = parsedRangeTotal
+                                ?: if (contentLen > 0) startOffset + contentLen else initialSnap.totalBytes
+                            expectedTotal = totalBytes
 
-                            written = startOffset
-                            var windowBytes = 0L
-                            var windowStart = System.currentTimeMillis()
-                            var lastUiEmit = 0L
-                            var lastNotifEmit = 0L
+                            body.byteStream().use { input ->
+                                // When starting from byte 0, verify the 4-byte ZIP/APK magic header BEFORE
+                                // opening FileOutputStream(partFile, false) so a chunked HTML 200 error page
+                                // can never overwrite or corrupt a valid existing .part breakpoint.
+                                var leadBuf: ByteArray? = null
+                                var leadCount = 0
+                                if (!appendMode) {
+                                    val hdr = ByteArray(4)
+                                    while (leadCount < 4) {
+                                        if (activeRunTokens[taskId] != runToken || pausedFlags[taskId] == true || deletedFlags[taskId] == true) {
+                                            syncPausedPartBytes(appCtx, taskId, runToken, partFile)
+                                            return
+                                        }
+                                        val r = input.read(hdr, leadCount, 4 - leadCount)
+                                        if (r <= 0) break
+                                        leadCount += r
+                                    }
+                                    if (leadCount < 4 ||
+                                        hdr[0] != 0x50.toByte() ||
+                                        hdr[1] != 0x4B.toByte() ||
+                                        hdr[2] != 0x03.toByte() ||
+                                        hdr[3] != 0x04.toByte()
+                                    ) {
+                                        throw IOException("通道返回内容非有效 APK 文件")
+                                    }
+                                    leadBuf = hdr
+                                }
 
-                            FileOutputStream(partFile, appendMode).use { out ->
-                                body.byteStream().use { input ->
+                                synchronized(lock) {
+                                    tasks.find { it.id == taskId }?.let { t ->
+                                        t.downloadedBytes = startOffset
+                                        if (totalBytes > 0) t.totalBytes = totalBytes
+                                    }
+                                }
+
+                                written = startOffset
+                                var windowBytes = 0L
+                                var windowStart = System.currentTimeMillis()
+                                var lastUiEmit = 0L
+                                var lastNotifEmit = 0L
+
+                                FileOutputStream(partFile, appendMode).use { out ->
+                                    if (leadBuf != null && leadCount > 0) {
+                                        out.write(leadBuf, 0, leadCount)
+                                        written += leadCount
+                                        windowBytes += leadCount
+                                    }
                                     val buf = ByteArray(32 * 1024)
                                     while (true) {
                                         if (activeRunTokens[taskId] != runToken || pausedFlags[taskId] == true || deletedFlags[taskId] == true) {
                                             out.flush()
+                                            syncPausedPartBytes(appCtx, taskId, runToken, partFile)
                                             return
                                         }
                                         val n = input.read(buf)
@@ -794,7 +1039,11 @@ object DownloadTaskStore {
                         if (retryFromZero) continue
 
                         if (activeRunTokens[taskId] != runToken || pausedFlags[taskId] == true || deletedFlags[taskId] == true) {
+                            syncPausedPartBytes(appCtx, taskId, runToken, partFile)
                             return
+                        }
+                        if (expectedTotal > 0L && written < expectedTotal) {
+                            throw IOException("连接提前断开，已保留断点 (${formatBytes(written)} / ${formatBytes(expectedTotal)})")
                         }
                         if (written < 100_000L) {
                             runCatching { partFile.delete() }
@@ -807,6 +1056,14 @@ object DownloadTaskStore {
                         val actualSha = AppUpdateManager.sha256File(partFile)
                         if (!actualSha.equals(expectedSha, ignoreCase = true)) {
                             runCatching { partFile.delete() }
+                            if (usedAppend && !retriedRange) {
+                                // Existing .part may have been corrupted by an earlier tier; self-heal on this
+                                // healthy tier from byte 0 before giving up on it.
+                                retriedRange = true
+                                existingBytes = 0L
+                                DiagLogStore.log("Update", "SHA mismatch after resume on ${tier.label}; retrying from byte 0")
+                                continue
+                            }
                             throw IOException("SHA-256 校验不匹配，切换下一通道")
                         }
                         DiagLogStore.log(
@@ -831,8 +1088,8 @@ object DownloadTaskStore {
                     if (activeRunTokens[taskId] != runToken || pausedFlags[taskId] == true || deletedFlags[taskId] == true) {
                         throw t
                     }
-                    // Discard partial file before falling back to a different proxy tier to avoid mismatched ranges.
-                    runCatching { partFile.delete() }
+                    // Keep partial .part across proxy fallback & manual retries since all mirrors serve the
+                    // exact same immutable SHA-256 verified APK; corrupted/mismatched files are deleted on 416 or SHA mismatch.
                     lastErr = t
                     DiagLogStore.log("Update", "Tier ${tier.label} failed: ${t.message}")
                 }
@@ -840,25 +1097,17 @@ object DownloadTaskStore {
             throw lastErr ?: IOException("所有更新下载通道均失败")
         } catch (t: Throwable) {
             currentCall?.let { activeCalls.remove(taskId, it) }
-            if (activeRunTokens[taskId] != runToken) return
             if (deletedFlags[taskId] == true) {
                 deletedFlags.remove(taskId)
                 pausedFlags.remove(taskId)
                 return
             }
             if (pausedFlags[taskId] == true) {
-                synchronized(lock) {
-                    tasks.find { it.id == taskId }?.let { item ->
-                        item.status = DownloadTask.STATUS_PAUSED
-                        item.speedBps = 0L
-                        if (partFile.exists()) item.downloadedBytes = partFile.length()
-                        saveToPrefsLocked(appCtx)
-                    }
-                }
+                syncPausedPartBytes(appCtx, taskId, runToken, partFile)
                 cancelNotification(appCtx, taskId)
-                notifyListeners()
                 return
             }
+            if (activeRunTokens[taskId] != runToken) return
             val errMsg = t.message ?: "更新下载失败"
             var failedSnap: DownloadTask? = null
             synchronized(lock) {
@@ -872,7 +1121,12 @@ object DownloadTaskStore {
                     failedSnap = item.copy()
                 }
             }
-            failedSnap?.let { showFailedNotification(appCtx, it) }
+            cancelNotification(appCtx, taskId)
+            failedSnap?.let {
+                showFailedNotification(appCtx, it)
+                showInAppDownloadTip(it, success = false)
+                SoundEffectManager.onDownloadEvent(appCtx, it.hostId, it.id, success = false)
+            }
             notifyListeners()
         } finally {
             currentCall?.let { activeCalls.remove(taskId, it) }
@@ -939,8 +1193,95 @@ object DownloadTaskStore {
             }
         }
         cancelNotification(appCtx, taskId)
-        doneSnap?.let { showCompletedNotification(appCtx, it) }
+        doneSnap?.let {
+            showCompletedNotification(appCtx, it)
+            showInAppDownloadTip(it, success = true)
+            SoundEffectManager.onDownloadEvent(appCtx, it.hostId, it.id, success = true)
+        }
         notifyListeners()
+    }
+
+    private fun sleepInterruptibly(taskId: String, runToken: String, durationMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + durationMs
+        while (System.currentTimeMillis() < deadline) {
+            if (activeRunTokens[taskId] != runToken || pausedFlags[taskId] == true || deletedFlags[taskId] == true) {
+                return false
+            }
+            val step = (deadline - System.currentTimeMillis()).coerceIn(50L, 200L)
+            try {
+                Thread.sleep(step)
+            } catch (_: InterruptedException) {
+                return false
+            }
+        }
+        return activeRunTokens[taskId] == runToken && pausedFlags[taskId] != true && deletedFlags[taskId] != true
+    }
+
+    private fun showInAppDownloadTip(task: DownloadTask, success: Boolean) {
+        mainHandler.post {
+            val act = AgyChatApp.instance.getCurrentResumedActivity() ?: return@post
+            val anchor = act.findViewById<View>(android.R.id.content) ?: return@post
+            val isApk = task.fileName.endsWith(".apk", ignoreCase = true)
+            val hasPart = task.downloadedBytes > 0L
+            val hostMismatch = task.sourceType == DownloadTask.SOURCE_HOST_FILE &&
+                task.hostId.isNotBlank() &&
+                task.hostId != AgyChatApp.instance.getActiveHostId()
+            val msg = if (success) {
+                "下载完成：${task.fileName} (${formatBytes(task.totalBytes)})"
+            } else {
+                val kept = if (hasPart) "（已保留 ${formatBytes(task.downloadedBytes)}）" else ""
+                "下载中断：${task.fileName}$kept"
+            }
+            val openManager: () -> Unit = {
+                if (!act.isFinishing && !act.isDestroyed) {
+                    act.startActivity(
+                        Intent(act, DownloadManagerActivity::class.java).apply {
+                            putExtra(DownloadManagerActivity.EXTRA_HIGHLIGHT_TASK_ID, task.id)
+                            flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                        }
+                    )
+                }
+            }
+            runCatching {
+                val sb = Snackbar.make(anchor, msg, Snackbar.LENGTH_LONG)
+                sb.setBackgroundTint(ContextCompat.getColor(act, R.color.bg_card))
+                sb.setTextColor(ContextCompat.getColor(act, R.color.text_primary))
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                    val navBottom = ViewCompat.getRootWindowInsets(anchor)
+                        ?.getInsets(WindowInsetsCompat.Type.navigationBars())?.bottom ?: 0
+                    if (navBottom > 0) {
+                        (sb.view.layoutParams as? ViewGroup.MarginLayoutParams)?.let { lp ->
+                            lp.bottomMargin += navBottom
+                            sb.view.layoutParams = lp
+                        }
+                    }
+                }
+                if (success) {
+                    if (act !is DownloadManagerActivity) {
+                        sb.setAction(if (isApk) "去安装" else "去查看") { openManager() }
+                        sb.setActionTextColor(ContextCompat.getColor(act, R.color.accent_blue))
+                    }
+                } else if (hostMismatch) {
+                    if (act !is DownloadManagerActivity) {
+                        sb.setAction("去查看") { openManager() }
+                        sb.setActionTextColor(ContextCompat.getColor(act, R.color.status_amber))
+                    }
+                } else {
+                    sb.setAction(if (hasPart) "继续续传" else "重试") {
+                        val stillSameHost = task.sourceType != DownloadTask.SOURCE_HOST_FILE ||
+                            task.hostId.isBlank() ||
+                            task.hostId == AgyChatApp.instance.getActiveHostId()
+                        if (stillSameHost) {
+                            resume(act.applicationContext, task.id)
+                        } else if (act !is DownloadManagerActivity) {
+                            openManager()
+                        }
+                    }
+                    sb.setActionTextColor(ContextCompat.getColor(act, R.color.status_amber))
+                }
+                sb.show()
+            }
+        }
     }
 
     private fun downloadWorkDir(ctx: Context): File {

@@ -368,7 +368,7 @@ class DownloadTaskAdapter(
                     b.pbDlProgress.isIndeterminate = pct < 0
                     if (pct >= 0) b.pbDlProgress.progress = pct
                     b.tvDlMeta.text = buildString {
-                        if (isUpdate && task.activeTierLabel.isNotBlank()) {
+                        if (task.activeTierLabel.isNotBlank()) {
                             append("${task.activeTierLabel} · ")
                         }
                         append(DownloadTaskStore.formatBytes(task.downloadedBytes))
@@ -423,11 +423,29 @@ class DownloadTaskAdapter(
                 }
 
                 else -> {
-                    b.tvDlBadge.text = "失败"
+                    val hasPart = task.downloadedBytes > 0L
+                    b.tvDlBadge.text = if (hasPart && pct >= 0) "失败 $pct%" else "失败"
                     b.tvDlBadge.setTextColor(ContextCompat.getColor(ctx, R.color.status_red))
-                    b.pbDlProgress.visibility = View.GONE
-                    b.tvDlMeta.text = task.errorMsg.ifBlank { "下载中断，点击重试继续" }
-                    b.btnDlPrimary.text = "重试"
+                    if (hasPart) {
+                        b.pbDlProgress.visibility = View.VISIBLE
+                        b.pbDlProgress.isIndeterminate = pct < 0
+                        if (pct >= 0) b.pbDlProgress.progress = pct
+                    } else {
+                        b.pbDlProgress.visibility = View.GONE
+                    }
+                    b.tvDlMeta.text = buildString {
+                        if (hasPart) {
+                            append("已保留 ")
+                            append(DownloadTaskStore.formatBytes(task.downloadedBytes))
+                            if (task.totalBytes > 0) {
+                                append(" / ")
+                                append(DownloadTaskStore.formatBytes(task.totalBytes))
+                            }
+                            append(" · ")
+                        }
+                        append(task.errorMsg.ifBlank { if (hasPart) "下载中断，点击继续断点续传" else "下载中断，点击重试" })
+                    }
+                    b.btnDlPrimary.text = if (hasPart) "继续续传" else "重试"
                     b.btnDlPrimary.setOnClickListener { onResume(task) }
                     if (isUpdate) {
                         b.btnDlSecondary.visibility = View.VISIBLE

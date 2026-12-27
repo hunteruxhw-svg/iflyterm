@@ -688,7 +688,12 @@ class FilePreviewActivity : AppCompatActivity() {
     private fun saveRemoteFileToDownloads() {
         if (remotePath.isBlank()) return
         val task = DownloadTaskStore.enqueue(this, remotePath, fileName)
-        Snackbar.make(binding.rootPreview, "已加入后台下载：${task.fileName}", Snackbar.LENGTH_LONG)
+        val tip = if (task.downloadedBytes > 0L) {
+            "继续断点续传：${task.fileName}（已下 ${DownloadTaskStore.formatBytes(task.downloadedBytes)}）"
+        } else {
+            "已加入后台下载：${task.fileName}"
+        }
+        Snackbar.make(binding.rootPreview, tip, Snackbar.LENGTH_LONG)
             .setAction("下载管理") {
                 startActivity(Intent(this, DownloadManagerActivity::class.java))
             }

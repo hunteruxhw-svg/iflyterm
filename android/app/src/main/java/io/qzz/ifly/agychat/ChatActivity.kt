@@ -1568,7 +1568,12 @@ class ChatActivity : AppCompatActivity() {
     private fun startDownloadFile(remotePath: String, fallbackName: String) {
         ensureNotificationPermissionIfNeeded()
         val task = DownloadTaskStore.enqueue(this, remotePath, fallbackName)
-        Snackbar.make(binding.rootChat, "已开始后台下载：${task.fileName}", Snackbar.LENGTH_LONG)
+        val tip = if (task.downloadedBytes > 0L) {
+            "继续断点续传：${task.fileName}（已下 ${DownloadTaskStore.formatBytes(task.downloadedBytes)}）"
+        } else {
+            "已开始后台下载：${task.fileName}"
+        }
+        Snackbar.make(binding.rootChat, tip, Snackbar.LENGTH_LONG)
             .setAction("下载管理") {
                 startActivity(Intent(this, DownloadManagerActivity::class.java))
             }
