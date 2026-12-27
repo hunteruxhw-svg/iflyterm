@@ -70,6 +70,7 @@ type authRequest struct {
 	Token    string `json:"token"`
 	ReadOnly bool   `json:"readonly"`
 	NoSnap   bool   `json:"nosnap,omitempty"`
+	NoOut    bool   `json:"no_out,omitempty"`
 	Client   string `json:"client"`
 }
 

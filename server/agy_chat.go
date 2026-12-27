@@ -2880,18 +2880,30 @@ func sendToWTBroker(wtPID uint32, chunks ...[]byte) error {
 	if target == nil {
 		return fmt.Errorf("未找到活跃终端会话 PID=%d", wtPID)
 	}
+	return sendToBrokerAddr(target.File.Addr, target.File.Token, chunks...)
+}
 
-	conn, err := net.DialTimeout("tcp", target.File.Addr, 2*time.Second)
+// sendToBrokerAddr writes input chunks to a local broker and waits for a trailing msgPong barrier.
+// Because the broker processes msgIn and msgPing strictly serially in one goroutine, receiving
+// msgPong guarantees every chunk has been written to the PTY and avoids Windows TCP RST drops on close.
+func sendToBrokerAddr(addr, token string, chunks ...[]byte) error {
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
 	if err != nil {
 		return fmt.Errorf("连接终端 broker 失败: %w", err)
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
+
+	deadline := 6*time.Second + time.Duration(len(chunks))*200*time.Millisecond
+	if deadline > 15*time.Second {
+		deadline = 15 * time.Second
+	}
+	_ = conn.SetDeadline(time.Now().Add(deadline))
 
 	authPayload, _ := json.Marshal(authRequest{
-		Token:    target.File.Token,
+		Token:    token,
 		ReadOnly: false,
 		NoSnap:   true,
+		NoOut:    true,
 		Client:   "agy-chat",
 	})
 	if err := writeFrame(conn, msgAuth, authPayload); err != nil {
@@ -2902,6 +2914,29 @@ func sendToWTBroker(wtPID uint32, chunks ...[]byte) error {
 		return fmt.Errorf("终端 broker 认证失败")
 	}
 
+	ackToken := []byte("ack")
+	pongErrCh := make(chan error, 1)
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		for {
+			ft, fp, rerr := readFrame(conn)
+			if rerr != nil {
+				pongErrCh <- rerr
+				return
+			}
+			if ft == msgPong && string(fp) == string(ackToken) {
+				pongErrCh <- nil
+				return
+			}
+		}
+	}()
+	defer func() {
+		_ = conn.Close()
+		<-readerDone
+	}()
+
+	wroteAny := false
 	for i, ch := range chunks {
 		if len(ch) == 0 {
 			continue
@@ -2909,9 +2944,27 @@ func sendToWTBroker(wtPID uint32, chunks ...[]byte) error {
 		if err := writeFrame(conn, msgIn, ch); err != nil {
 			return err
 		}
+		wroteAny = true
 		if i+1 < len(chunks) {
-			time.Sleep(80 * time.Millisecond)
+			gap := 100 * time.Millisecond
+			if len(ch) > 2048 {
+				gap = 160 * time.Millisecond
+			}
+			time.Sleep(gap)
 		}
+	}
+	if !wroteAny {
+		return nil
+	}
+
+	// Barrier: wait for broker msgPong so all prior msgIn frames are confirmed written to PTY,
+	// while the background reader continuously drains any interleaved msgOut/msgRetryState
+	// frames from older running brokers.
+	if err := writeFrame(conn, msgPing, ackToken); err != nil {
+		return fmt.Errorf("发送终端确认屏障失败: %w", err)
+	}
+	if err := <-pongErrCh; err != nil {
+		return fmt.Errorf("等待终端写入确认失败: %w", err)
 	}
 	return nil
 }

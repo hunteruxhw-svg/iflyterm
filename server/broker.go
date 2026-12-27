@@ -378,7 +378,7 @@ func (b *sessionBroker) handleConn(conn net.Conn) {
 
 	// Register client and grab initial snapshot atomically enough to avoid missing output.
 	var snap []byte
-	if !req.NoSnap {
+	if !req.NoSnap && !req.NoOut {
 		snap = b.ring.Snapshot()
 	}
 	b.mu.Lock()
@@ -386,7 +386,9 @@ func (b *sessionBroker) handleConn(conn net.Conn) {
 		b.mu.Unlock()
 		return
 	}
-	b.clients[client] = struct{}{}
+	if !req.NoOut {
+		b.clients[client] = struct{}{}
+	}
 	b.mu.Unlock()
 
 	defer func() {
@@ -413,11 +415,19 @@ func (b *sessionBroker) handleConn(conn net.Conn) {
 		return
 	}
 	if len(snap) > 0 {
-		if err := writeFrame(conn, msgOut, snap); err != nil {
-			return
+		// Chunk snapshots well below maxFrameSize (4MB) because vtRingBuffer holds up to 8MB.
+		const snapChunkBytes = 1024 * 1024
+		for off := 0; off < len(snap); off += snapChunkBytes {
+			end := off + snapChunkBytes
+			if end > len(snap) {
+				end = len(snap)
+			}
+			if err := writeFrame(conn, msgOut, snap[off:end]); err != nil {
+				return
+			}
 		}
 	}
-	if b.autoRetry != nil {
+	if !req.NoOut && b.autoRetry != nil {
 		if st := b.autoRetry.State(); st.Active() {
 			if stBytes, merr := json.Marshal(st); merr == nil {
 				if err := writeFrame(conn, msgRetryState, stBytes); err != nil {
@@ -458,7 +468,9 @@ func (b *sessionBroker) handleConn(conn net.Conn) {
 				if b.autoRetry != nil {
 					b.autoRetry.OnUserInput(mpay)
 				}
-				_, _ = b.pty.Write(mpay)
+				if _, err := b.pty.Write(mpay); err != nil {
+					return
+				}
 			}
 		case msgRetryCtrl:
 			b.mu.Lock()
@@ -502,10 +514,13 @@ func (b *sessionBroker) handleConn(conn net.Conn) {
 				b.mu.Unlock()
 			}
 		case msgPing:
+			timer := time.NewTimer(2 * time.Second)
 			select {
 			case client.send <- brokerFrame{typ: msgPong, data: mpay}:
-			default:
+			case <-client.done:
+			case <-timer.C:
 			}
+			timer.Stop()
 		}
 	}
 }
