@@ -1054,16 +1054,11 @@ var (
 
 // isSideThreadHead reports whether the leading bytes of an Antigravity transcript.jsonl
 // belong to a non-main side thread:
-//  1. A background subagent (starts with SYSTEM_MESSAGE and has no USER_INPUT), or
+//  1. A background subagent (first step is SYSTEM_MESSAGE / source SYSTEM), or
 //  2. A /btw branched side-question (first step starts at step_index > 0).
 func isSideThreadHead(head string) bool {
 	if head == "" {
 		return false
-	}
-	if !strings.Contains(head, `"type":"USER_INPUT"`) && !strings.Contains(head, `"source":"USER"`) {
-		if strings.Contains(head, `"type":"SYSTEM_MESSAGE"`) || strings.Contains(head, `"source":"SYSTEM"`) {
-			return true
-		}
 	}
 	for _, rawLine := range strings.Split(head, "\n") {
 		line := strings.TrimSpace(rawLine)
@@ -1071,14 +1066,87 @@ func isSideThreadHead(head string) bool {
 			continue
 		}
 		var first struct {
-			StepIndex int `json:"step_index"`
+			StepIndex int    `json:"step_index"`
+			Source    string `json:"source"`
+			Type      string `json:"type"`
 		}
-		if json.Unmarshal([]byte(line), &first) == nil && first.StepIndex > 0 {
+		if json.Unmarshal([]byte(line), &first) == nil {
+			if first.Type == "SYSTEM_MESSAGE" || first.Source == "SYSTEM" {
+				return true
+			}
+			if first.StepIndex > 0 {
+				return true
+			}
+			return false
+		}
+		// Fallback when the first line itself was truncated past the read buffer (>16KB):
+		// inspect only the prefix before `"content":` so tool outputs inside content can never spoof USER_INPUT.
+		metaPrefix := line
+		if ci := strings.Index(line, `"content":`); ci > 0 {
+			metaPrefix = line[:ci]
+		}
+		if strings.Contains(metaPrefix, `"type":"SYSTEM_MESSAGE"`) || strings.Contains(metaPrefix, `"source":"SYSTEM"`) {
 			return true
 		}
-		break
+		if m := regexp.MustCompile(`"step_index"\s*:\s*(\d+)`).FindStringSubmatch(metaPrefix); len(m) >= 2 {
+			if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
+				return true
+			}
+		}
+		return false
 	}
 	return false
+}
+
+// isConfirmedMainAgyTranscript returns true only when an Antigravity transcript already exists on disk
+// and its very first JSON step is a main-thread USER_INPUT at step_index == 0.
+// This closes the 0ms race window where a newly spawned subagent fires SessionStart/PreToolUse hooks
+// before its transcript.jsonl is written to disk.
+func isConfirmedMainAgyTranscript(convID string) bool {
+	prov, rawID := splitConvID(convID)
+	if prov != providerAgy || rawID == "" {
+		return true
+	}
+	tp := agyTranscriptPath(rawID)
+	f, err := os.Open(tp)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	buf := make([]byte, 4*1024)
+	n, _ := f.Read(buf)
+	if n <= 0 {
+		return false
+	}
+	line := string(buf[:n])
+	if nl := strings.IndexByte(line, '\n'); nl >= 0 {
+		line = line[:nl]
+	}
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return false
+	}
+	var first struct {
+		StepIndex int    `json:"step_index"`
+		Source    string `json:"source"`
+		Type      string `json:"type"`
+	}
+	if json.Unmarshal([]byte(line), &first) == nil {
+		return first.StepIndex == 0 && (first.Type == "USER_INPUT" || first.Source == "USER" || first.Source == "USER_EXPLICIT")
+	}
+	metaPrefix := line
+	if ci := strings.Index(line, `"content":`); ci > 0 {
+		metaPrefix = line[:ci]
+	}
+	if strings.Contains(metaPrefix, `"type":"SYSTEM_MESSAGE"`) || strings.Contains(metaPrefix, `"source":"SYSTEM"`) {
+		return false
+	}
+	if m := regexp.MustCompile(`"step_index"\s*:\s*(\d+)`).FindStringSubmatch(metaPrefix); len(m) >= 2 {
+		if idx, err := strconv.Atoi(m[1]); err != nil || idx != 0 {
+			return false
+		}
+	}
+	return strings.Contains(metaPrefix, `"type":"USER_INPUT"`) || strings.Contains(metaPrefix, `"source":"USER"`) || strings.Contains(metaPrefix, `"source":"USER_EXPLICIT"`)
 }
 
 // isSubagentTranscript reports whether an Antigravity conversation ID belongs to a
@@ -1156,9 +1224,18 @@ func (m *agyManager) updateHookState(wtPID, agyPID uint32, convID, event string)
 		now := time.Now()
 		liveStart := lookupLiveSessionStart(wtPID)
 		prov, _ := splitConvID(convID)
+		confirmedMain := isConfirmedMainAgyTranscript(convID)
 		m.mu.Lock()
 		prev, hasPrev := m.bindingsByWT[wtPID]
 		sameSession := hasPrev && sameSessionStart(prev.SessionStartedAt, liveStart)
+		// Guard the 0ms race where a freshly spawned subagent or /btw fires hooks before its
+		// transcript.jsonl is flushed: never overwrite an active non-cleared main conversation
+		// with an unconfirmed Agy convID on the same live terminal session.
+		if sameSession && !prev.Cleared && isValidConvID(prev.ConversationID) && prev.ConversationID != convID &&
+			prov == providerAgy && !confirmedMain {
+			m.mu.Unlock()
+			return
+		}
 		// Ignore a delayed Stop/idle hook from the old conversation right after /clear (atomic under write lock).
 		if sameSession && prev.Cleared && prev.PrevConvID != "" && convID == prev.PrevConvID &&
 			runState == "idle" && now.Sub(prev.ClearedAt) < 15*time.Second {
@@ -1473,6 +1550,8 @@ func parseAgyTranscript(convID string, limit int) ([]AgyChatItem, string, int, e
 	runState := "idle"
 	pendingToolIdx := -1
 	pendingToolSlot := 0
+	firstStepSeen := false
+	isSubagentMode := false
 
 	for scanner.Scan() {
 		line := bytes.TrimSpace(scanner.Bytes())
@@ -1482,6 +1561,12 @@ func parseAgyTranscript(convID string, limit int) ([]AgyChatItem, string, int, e
 		var st rawAgyStep
 		if err := json.Unmarshal(line, &st); err != nil {
 			continue
+		}
+		if !firstStepSeen {
+			firstStepSeen = true
+			if st.Type == "SYSTEM_MESSAGE" {
+				isSubagentMode = true
+			}
 		}
 		if st.StepIndex > lastSeq {
 			lastSeq = st.StepIndex
@@ -1565,6 +1650,21 @@ func parseAgyTranscript(convID string, limit int) ([]AgyChatItem, string, int, e
 			}
 
 		case st.Type == "SYSTEM_MESSAGE":
+			// Inside a subagent transcript, render inter-agent [Message] prompts from the parent as user items.
+			if isSubagentMode {
+				if body := extractInterAgentMessage(st.Content); body != "" {
+					items = append(items, AgyChatItem{
+						Seq:       st.StepIndex,
+						ID:        fmt.Sprintf("step-%d", st.StepIndex),
+						Role:      "user",
+						Content:   body,
+						Status:    "done",
+						CreatedAt: st.CreatedAt,
+					})
+					pendingToolIdx = -1
+					pendingToolSlot = 0
+				}
+			}
 			// Subagent / background task / timer wakeup starts a fresh thinking turn.
 			runState = "running"
 
@@ -3006,33 +3106,124 @@ func registerAgyChatRoutes(
 	diag.registerRoutes(mux, checkAuth)
 	diag.startSessionEventWatcher(rootCtx, mgr, getCachedTitle)
 
-	// Session context, background tasks, and local/remote build monitor endpoint.
+	// Session family, context, background tasks, and local/remote build monitor endpoint.
 	mux.HandleFunc("/api/agy/monitor", func(w http.ResponseWriter, r *http.Request) {
 		if !checkAuth(w, r) {
 			return
 		}
 		convID := strings.TrimSpace(r.URL.Query().Get("conversation_id"))
+		rootParam := strings.TrimSpace(r.URL.Query().Get("root_conversation_id"))
 		pidNum, _ := strconv.Atoi(r.URL.Query().Get("pid"))
 		includeRbuild := r.URL.Query().Get("include_rbuild") == "1"
 
-		cid, bpid, _ := mgr.resolveBindingFast(convID, pidNum, getCachedTitle)
-		ctxStats, bgTasks := telemetry.getForConversation(cid)
+		var rootCID string
+		var bpid uint32
+		if isValidConvID(rootParam) {
+			rootCID, bpid, _ = mgr.resolveBindingFast(rootParam, pidNum, getCachedTitle)
+			if !isValidConvID(rootCID) {
+				rootCID = rootParam
+			}
+		} else if isValidConvID(convID) && isSubagentTranscript(convID) {
+			if parent := resolveParentConversationID(convID); isValidConvID(parent) {
+				rootCID, bpid, _ = mgr.resolveBindingFast(parent, pidNum, getCachedTitle)
+				if !isValidConvID(rootCID) {
+					rootCID = parent
+				}
+			} else {
+				rootCID, bpid, _ = mgr.resolveBindingFast("", pidNum, getCachedTitle)
+				if !isValidConvID(rootCID) {
+					rootCID = convID
+				}
+			}
+		} else {
+			rootCID, bpid, _ = mgr.resolveBindingFast(convID, pidNum, getCachedTitle)
+		}
+
+		activeCID := rootCID
+		if isValidConvID(convID) {
+			activeCID = convID
+		}
+
+		sessions, subCount, btwCount := telemetry.discoverSessionFamily(mgr, rootCID, bpid, getCachedTitle)
+		ctxStats, activeTasks := telemetry.getForConversation(activeCID)
+		bgTasks := activeTasks
+		if rootCID != "" && rootCID != activeCID {
+			_, rootTasks := telemetry.getForConversation(rootCID)
+			if len(bgTasks) == 0 {
+				bgTasks = rootTasks
+			} else if len(rootTasks) > 0 {
+				taskKey := func(cid string, t AgyBgTask) string {
+					if t.LogPath != "" {
+						return strings.ToLower(filepath.Clean(t.LogPath))
+					}
+					return cid + "/" + t.TaskID
+				}
+				seen := make(map[string]bool, len(bgTasks))
+				for _, t := range bgTasks {
+					seen[taskKey(activeCID, t)] = true
+				}
+				for _, t := range rootTasks {
+					k := taskKey(rootCID, t)
+					if !seen[k] {
+						seen[k] = true
+						bgTasks = append(bgTasks, t)
+					}
+				}
+				sort.SliceStable(bgTasks, func(i, j int) bool {
+					ri := bgTasks[i].Status == "running"
+					rj := bgTasks[j].Status == "running"
+					return ri && !rj
+				})
+				if len(bgTasks) > 15 {
+					bgTasks = bgTasks[:15]
+				}
+			}
+		}
+		if bgTasks == nil {
+			bgTasks = []AgyBgTask{}
+		}
+		ctxStats.SubagentCount = subCount
+		ctxStats.BtwCount = btwCount
+		for _, se := range sessions {
+			if se.ConversationID == activeCID {
+				ctxStats.ActiveTitle = se.Title
+				break
+			}
+		}
+		if ctxStats.ActiveTitle == "" && activeCID != "" {
+			if ct := mgr.getCustomTitle(activeCID); ct != "" {
+				ctxStats.ActiveTitle = ct
+			}
+		}
+		if bpid != 0 {
+			for _, sf := range loadLiveSessionFiles() {
+				if sf.PID == bpid && sf.Cwd != "" {
+					ctxStats.Cwd = sf.Cwd
+					break
+				}
+			}
+		}
+
 		localBuilds := detectLocalBuildProcs()
+		extBuilds := []ExternalBuildStatus{}
 		rbuildText := ""
 		if includeRbuild {
-			rbuildText = telemetry.getRbuildStatus()
+			extBuilds, rbuildText = telemetry.getExternalBuildStatuses()
 		}
 
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"conversation_id": cid,
-			"bound_pid":       bpid,
-			"context":         ctxStats,
-			"tasks":           bgTasks,
-			"local_builds":    localBuilds,
-			"rbuild_status":   rbuildText,
-			"server_time":     time.Now().UTC().Format(time.RFC3339),
+			"conversation_id":      activeCID,
+			"root_conversation_id": rootCID,
+			"bound_pid":            bpid,
+			"sessions":             sessions,
+			"context":              ctxStats,
+			"tasks":                bgTasks,
+			"local_builds":         localBuilds,
+			"external_builds":      extBuilds,
+			"rbuild_status":        rbuildText,
+			"server_time":          time.Now().UTC().Format(time.RFC3339),
 		})
 	})
 

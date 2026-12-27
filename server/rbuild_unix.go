@@ -8,9 +8,14 @@ import (
 	"os/exec"
 )
 
-func runBuildStatusScript(ctx context.Context, scriptPath string) ([]byte, error) {
-	if fi, err := os.Stat(scriptPath); err == nil && fi.Mode()&0111 != 0 {
-		return exec.CommandContext(ctx, scriptPath, "status").CombinedOutput()
+func runExternalBuildCmd(ctx context.Context, exePath string, args ...string) ([]byte, error) {
+	if fi, err := os.Stat(exePath); err == nil && fi.Mode()&0111 != 0 {
+		return exec.CommandContext(ctx, exePath, args...).CombinedOutput()
 	}
-	return exec.CommandContext(ctx, "/bin/sh", scriptPath, "status").CombinedOutput()
+	fullArgs := append([]string{exePath}, args...)
+	return exec.CommandContext(ctx, "/bin/sh", fullArgs...).CombinedOutput()
+}
+
+func runBuildStatusScript(ctx context.Context, scriptPath string) ([]byte, error) {
+	return runExternalBuildCmd(ctx, scriptPath, "status")
 }
