@@ -53,10 +53,103 @@ class AgyApiClient(
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
+    private val headClient: OkHttpClient = OkHttpClient.Builder()
+        .apply { if (localAuthInterceptor != null) addInterceptor(localAuthInterceptor) }
+        .dispatcher(okhttp3.Dispatcher().apply { maxRequestsPerHost = 3 })
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .callTimeout(6, TimeUnit.SECONDS)
+        .build()
+
+    private data class CachedSizeEntry(val bytes: Long, val expiresAtMs: Long)
+    private val fileSizeCache = java.util.concurrent.ConcurrentHashMap<String, CachedSizeEntry>()
+    private val inFlightFileSizes = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<Long>>()
+
+    fun getCachedFileSize(hostId: String, remotePath: String): Long? {
+        if (hostId.isBlank() || remotePath.isBlank()) return null
+        val entry = fileSizeCache["$hostId|$remotePath"] ?: return null
+        if (System.currentTimeMillis() > entry.expiresAtMs) {
+            return null
+        }
+        return entry.bytes
+    }
+
+    fun fetchFileSize(remotePath: String, hostTag: HostTag): Long {
+        if (remotePath.isBlank() || hostTag.hostId.isBlank()) return -1L
+        getCachedFileSize(hostTag.hostId, remotePath)?.let { return it }
+
+        val inFlightKey = "${hostTag.hostId}|${hostTag.epoch}|$remotePath"
+        val myFuture = java.util.concurrent.CompletableFuture<Long>()
+        val existing = inFlightFileSizes.putIfAbsent(inFlightKey, myFuture)
+        if (existing != null) {
+            return runCatching { existing.get(7, TimeUnit.SECONDS) }.getOrDefault(-1L)
+        }
+
+        var resultSize = -1L
+        try {
+            val base = runCatching { requireBaseUrl() }.getOrNull() ?: return -1L
+            val encoded = URLEncoder.encode(remotePath, "UTF-8")
+            val req = newReq("$base/api/agy/file?path=$encoded", hostTag)
+                .head()
+                .header("Accept-Encoding", "identity")
+                .build()
+            val call = headClient.newCall(req)
+            var cacheTtlMs = 0L
+            try {
+                call.execute().use { resp ->
+                    when {
+                        resp.isSuccessful -> {
+                            val parsed = resp.header("Content-Length")?.trim()?.toLongOrNull() ?: -1L
+                            if (parsed >= 0L) {
+                                resultSize = parsed
+                                cacheTtlMs = 60_000L
+                            }
+                        }
+                        resp.code == 403 || resp.code == 404 || resp.code == 400 -> {
+                            resultSize = -1L
+                            cacheTtlMs = 15_000L
+                        }
+                        else -> {
+                            // Transient 5xx or proxy error: do not poison cache
+                            resultSize = -1L
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                // Transient network/cancel error: never poison cache
+                resultSize = -1L
+                cacheTtlMs = 0L
+            }
+
+            val curTag = hostTagProvider()
+            if (cacheTtlMs > 0L &&
+                !call.isCanceled() &&
+                curTag.epoch == hostTag.epoch &&
+                curTag.hostId == hostTag.hostId
+            ) {
+                val now = System.currentTimeMillis()
+                if (fileSizeCache.size > 256) {
+                    fileSizeCache.entries.removeIf { now > it.value.expiresAtMs }
+                    if (fileSizeCache.size > 256) {
+                        fileSizeCache.clear()
+                    }
+                }
+                fileSizeCache["${hostTag.hostId}|$remotePath"] = CachedSizeEntry(resultSize, now + cacheTtlMs)
+            }
+            return resultSize
+        } finally {
+            inFlightFileSizes.remove(inFlightKey, myFuture)
+            myFuture.complete(resultSize)
+        }
+    }
+
     fun onHostSwitched() {
+        fileSizeCache.clear()
+        headClient.dispatcher.cancelAll()
         client.dispatcher.cancelAll()
         downloadClient.dispatcher.cancelAll()
         Thread {
+            runCatching { headClient.connectionPool.evictAll() }
             runCatching { client.connectionPool.evictAll() }
             runCatching { downloadClient.connectionPool.evictAll() }
         }.apply { isDaemon = true }.start()

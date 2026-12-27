@@ -1,0 +1,153 @@
+package io.qzz.ifly.agychat
+
+import android.graphics.Color
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+
+/**
+ * Shared WeChat/Feishu/Apple-style time formatters and file type badge styling
+ * used across ChatActivity and DownloadManagerActivity.
+ */
+object UiFormatHelper {
+
+    private val ISO_TIMESTAMP_RE = Regex(
+        """^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:?\d{2})?$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    /**
+     * Parses RFC3339 / ISO-8601 timestamps with optional fractional seconds and timezone offsets
+     * (Z, +HH:mm, -HH:mm, +HHmm, -HHmm). Defaults to UTC when no timezone suffix is present.
+     */
+    fun parseIsoUtcMillis(isoStr: String): Long? {
+        val raw = isoStr.trim()
+        if (raw.length < 19) return null
+        val m = ISO_TIMESTAMP_RE.matchEntire(raw) ?: return null
+        val year = m.groupValues[1].toIntOrNull() ?: return null
+        val month = m.groupValues[2].toIntOrNull() ?: return null
+        val day = m.groupValues[3].toIntOrNull() ?: return null
+        val hour = m.groupValues[4].toIntOrNull() ?: return null
+        val minute = m.groupValues[5].toIntOrNull() ?: return null
+        val second = m.groupValues[6].toIntOrNull() ?: return null
+        if (month !in 1..12 || day !in 1..31 || hour !in 0..23 || minute !in 0..59 || second !in 0..59) {
+            return null
+        }
+        val frac = m.groupValues[7]
+        val millis = if (frac.isNotEmpty()) {
+            frac.take(3).padEnd(3, '0').toIntOrNull() ?: 0
+        } else {
+            0
+        }
+        val tzRaw = m.groupValues[8]
+        val offsetMs = when {
+            tzRaw.isEmpty() || tzRaw.equals("Z", ignoreCase = true) -> 0L
+            else -> {
+                val sign = if (tzRaw[0] == '-') -1L else 1L
+                val digits = tzRaw.substring(1).replace(":", "")
+                if (digits.length != 4) return null
+                val tzH = digits.substring(0, 2).toIntOrNull() ?: return null
+                val tzM = digits.substring(2, 4).toIntOrNull() ?: return null
+                if (tzH > 23 || tzM > 59) return null
+                sign * ((tzH * 60L) + tzM) * 60_000L
+            }
+        }
+        return try {
+            val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC"), Locale.US).apply {
+                isLenient = false
+                clear()
+                set(Calendar.YEAR, year)
+                set(Calendar.MONTH, month - 1)
+                set(Calendar.DAY_OF_MONTH, day)
+                set(Calendar.HOUR_OF_DAY, hour)
+                set(Calendar.MINUTE, minute)
+                set(Calendar.SECOND, second)
+                set(Calendar.MILLISECOND, millis)
+            }
+            cal.timeInMillis - offsetMs
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * Calendar-based day bucket comparison immune to DST transitions, leap years, and year boundaries:
+     * 0 = today, 1 = yesterday, 2 = same year, 3 = other year.
+     */
+    private fun dayBucket(tsMs: Long, nowMs: Long): Int {
+        val target = Calendar.getInstance().apply { timeInMillis = tsMs }
+        val today = Calendar.getInstance().apply { timeInMillis = nowMs }
+        val tYear = target.get(Calendar.YEAR)
+        val tDay = target.get(Calendar.DAY_OF_YEAR)
+        val nYear = today.get(Calendar.YEAR)
+        val nDay = today.get(Calendar.DAY_OF_YEAR)
+        if (tYear == nYear && tDay == nDay) return 0
+
+        val yesterday = (today.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -1) }
+        if (tYear == yesterday.get(Calendar.YEAR) && tDay == yesterday.get(Calendar.DAY_OF_YEAR)) {
+            return 1
+        }
+        return if (tYear == nYear) 2 else 3
+    }
+
+    /** Compact per-bubble timestamp: HH:mm today, 昨天 HH:mm, MM-dd HH:mm, or yyyy-MM-dd HH:mm. */
+    fun formatBubbleTime(tsMs: Long, nowMs: Long = System.currentTimeMillis()): String {
+        if (tsMs <= 0L) return ""
+        val d = Date(tsMs)
+        return when (dayBucket(tsMs, nowMs)) {
+            0 -> SimpleDateFormat("HH:mm", Locale.getDefault()).format(d)
+            1 -> "昨天 " + SimpleDateFormat("HH:mm", Locale.getDefault()).format(d)
+            2 -> SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(d)
+            else -> SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(d)
+        }
+    }
+
+    /** WeChat/Feishu centered time divider label: 今天 HH:mm, 昨天 HH:mm, M月d日 HH:mm, yyyy年M月d日 HH:mm. */
+    fun formatDividerTime(tsMs: Long, nowMs: Long = System.currentTimeMillis()): String {
+        if (tsMs <= 0L) return ""
+        val d = Date(tsMs)
+        return when (dayBucket(tsMs, nowMs)) {
+            0 -> "今天 " + SimpleDateFormat("HH:mm", Locale.getDefault()).format(d)
+            1 -> "昨天 " + SimpleDateFormat("HH:mm", Locale.getDefault()).format(d)
+            2 -> SimpleDateFormat("M月d日 HH:mm", Locale.getDefault()).format(d)
+            else -> SimpleDateFormat("yyyy年M月d日 HH:mm", Locale.getDefault()).format(d)
+        }
+    }
+
+    /** Download card timestamp: 今天 HH:mm, 昨天 HH:mm, MM-dd HH:mm, yyyy-MM-dd HH:mm. */
+    fun formatDownloadTime(tsMs: Long, nowMs: Long = System.currentTimeMillis()): String {
+        if (tsMs <= 0L) return ""
+        val d = Date(tsMs)
+        return when (dayBucket(tsMs, nowMs)) {
+            0 -> "今天 " + SimpleDateFormat("HH:mm", Locale.getDefault()).format(d)
+            1 -> "昨天 " + SimpleDateFormat("HH:mm", Locale.getDefault()).format(d)
+            2 -> SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(d)
+            else -> SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(d)
+        }
+    }
+
+    data class FileBadgeStyle(val label: String, val bgColor: Int)
+
+    fun fileBadgeStyle(fileName: String): FileBadgeStyle {
+        val ext = fileName.substringAfterLast('.', "").lowercase(Locale.US)
+        return when (ext) {
+            "apk", "aab" -> FileBadgeStyle("APK", Color.parseColor("#2563EB"))
+            "pdf" -> FileBadgeStyle("PDF", Color.parseColor("#DC2626"))
+            "zip", "tar", "gz", "tgz", "7z", "rar" -> FileBadgeStyle("ZIP", Color.parseColor("#7C3AED"))
+            "png", "jpg", "jpeg", "webp", "gif", "bmp", "svg" -> FileBadgeStyle("IMG", Color.parseColor("#16A34A"))
+            "mp4", "mov", "mkv", "webm" -> FileBadgeStyle("VID", Color.parseColor("#EA580C"))
+            "mp3", "wav", "ogg", "m4a", "flac" -> FileBadgeStyle("AUD", Color.parseColor("#0D9488"))
+            "doc", "docx" -> FileBadgeStyle("DOC", Color.parseColor("#2563EB"))
+            "xls", "xlsx", "csv" -> FileBadgeStyle("XLS", Color.parseColor("#15803D"))
+            "ppt", "pptx" -> FileBadgeStyle("PPT", Color.parseColor("#D97706"))
+            "exe", "msi", "deb", "dmg", "pkg" -> FileBadgeStyle("APP", Color.parseColor("#4F46E5"))
+            "md", "txt", "log" -> FileBadgeStyle(ext.uppercase(Locale.US), Color.parseColor("#475569"))
+            else -> FileBadgeStyle(
+                if (ext.length in 1..4) ext.uppercase(Locale.US) else "FILE",
+                Color.parseColor("#475569")
+            )
+        }
+    }
+}

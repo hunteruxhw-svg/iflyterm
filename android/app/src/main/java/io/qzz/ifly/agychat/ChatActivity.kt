@@ -1531,20 +1531,24 @@ class ChatActivity : AppCompatActivity() {
         val displayPath = formatDisplayPath(remotePath)
         val fileName = displayPath.substringAfterLast('\\').substringAfterLast('/').ifBlank { displayPath }
         val canPreview = CodeHighlighter.isPreviewableText(fileName) || CodeHighlighter.isImage(fileName)
+        val app = AgyChatApp.instance
+        val effectiveHostId = boundHostId.ifBlank { app.getActiveHostId() }
+        val cachedSize = app.api.getCachedFileSize(effectiveHostId, remotePath)?.takeIf { it > 0L } ?: -1L
+        val sizeLine = if (cachedSize > 0L) "文件大小：${DownloadTaskStore.formatBytes(cachedSize)}\n" else ""
 
         if (canPreview) {
             ThemeHelper.showConfirmSheet(
                 context = this,
                 title = fileName,
-                subtitle = "支持应用内直接预览或下载保存",
-                message = "电脑路径：$displayPath\n\n支持应用内直接预览（Markdown 渲染 / 语法高亮 / 表格横滑），也可下载保存到 Download/iFlyTerm/。",
+                subtitle = if (cachedSize > 0L) "${DownloadTaskStore.formatBytes(cachedSize)} · 支持应用内预览或下载" else "支持应用内直接预览或下载保存",
+                message = "${sizeLine}电脑路径：$displayPath\n\n支持应用内直接预览（Markdown 渲染 / 语法高亮 / 表格横滑），也可下载保存到 Download/iFlyTerm/。",
                 positiveText = "应用内预览",
                 neutralText = "下载保存",
                 onPositive = {
                     openInAppPreviewRemote(remotePath, fileName)
                 },
                 onNeutral = {
-                    startDownloadFile(remotePath, fileName)
+                    startDownloadFile(remotePath, fileName, cachedSize)
                 }
             )
             return
@@ -1553,12 +1557,12 @@ class ChatActivity : AppCompatActivity() {
         ThemeHelper.showConfirmSheet(
             context = this,
             title = "下载会话文件",
-            subtitle = fileName,
-            message = "电脑路径：$displayPath\n\n将保存到手机 Download/iFlyTerm/ 目录。",
+            subtitle = if (cachedSize > 0L) "$fileName · ${DownloadTaskStore.formatBytes(cachedSize)}" else fileName,
+            message = "${sizeLine}电脑路径：$displayPath\n\n将保存到手机 Download/iFlyTerm/ 目录。",
             positiveText = "立即下载",
             neutralText = "复制路径",
             onPositive = {
-                startDownloadFile(remotePath, fileName)
+                startDownloadFile(remotePath, fileName, cachedSize)
             },
             onNeutral = {
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -1582,13 +1586,18 @@ class ChatActivity : AppCompatActivity() {
         }
     }
 
-    private fun startDownloadFile(remotePath: String, fallbackName: String) {
+    private fun startDownloadFile(remotePath: String, fallbackName: String, knownTotalBytes: Long = -1L) {
         ensureNotificationPermissionIfNeeded()
-        val task = DownloadTaskStore.enqueue(this, remotePath, fallbackName)
+        val task = DownloadTaskStore.enqueue(this, remotePath, fallbackName, knownTotalBytes)
+        val sizeTag = when {
+            task.totalBytes > 0L -> " (${DownloadTaskStore.formatBytes(task.totalBytes)})"
+            knownTotalBytes > 0L -> " (${DownloadTaskStore.formatBytes(knownTotalBytes)})"
+            else -> ""
+        }
         val tip = if (task.downloadedBytes > 0L) {
-            "继续断点续传：${task.fileName}（已下 ${DownloadTaskStore.formatBytes(task.downloadedBytes)}）"
+            "继续断点续传：${task.fileName}（已下 ${DownloadTaskStore.formatBytes(task.downloadedBytes)}${if (task.totalBytes > 0L) " / ${DownloadTaskStore.formatBytes(task.totalBytes)}" else ""}）"
         } else {
-            "已开始后台下载：${task.fileName}"
+            "已开始后台下载：${task.fileName}$sizeTag"
         }
         Snackbar.make(binding.rootChat, tip, Snackbar.LENGTH_LONG)
             .setAction("下载管理") {
@@ -3126,6 +3135,9 @@ class ChatMessageAdapter(
 
     private sealed class DisplayRow {
         abstract val stableId: String
+        data class TimeDivider(val key: String, val tsMs: Long) : DisplayRow() {
+            override val stableId: String get() = key
+        }
         data class Single(val item: AgyChatItem) : DisplayRow() {
             override val stableId: String get() = item.id
         }
@@ -3162,6 +3174,7 @@ class ChatMessageAdapter(
         }
         displayRows.forEachIndexed { idx, row ->
             val hit = when (row) {
+                is DisplayRow.TimeDivider -> false
                 is DisplayRow.Single -> itemMatches(row.item)
                 is DisplayRow.ToolGroup -> row.items.any { itemMatches(it) }
             }
@@ -3172,9 +3185,17 @@ class ChatMessageAdapter(
         return matches
     }
 
+    private fun isSameLocalDay(tsA: Long, tsB: Long): Boolean {
+        val a = java.util.Calendar.getInstance().apply { timeInMillis = tsA }
+        val b = java.util.Calendar.getInstance().apply { timeInMillis = tsB }
+        return a.get(java.util.Calendar.YEAR) == b.get(java.util.Calendar.YEAR) &&
+            a.get(java.util.Calendar.DAY_OF_YEAR) == b.get(java.util.Calendar.DAY_OF_YEAR)
+    }
+
     private fun buildDisplayRows(src: List<AgyChatItem>): List<DisplayRow> {
         if (src.isEmpty()) return emptyList()
-        val out = ArrayList<DisplayRow>(src.size)
+        val out = ArrayList<DisplayRow>(src.size + 8)
+        var lastMsgTs = 0L
         var i = 0
         while (i < src.size) {
             if (src[i].role == "tool") {
@@ -3189,7 +3210,18 @@ class ChatMessageAdapter(
                     out.add(DisplayRow.ToolGroup("grp:${slice.first().id}", slice))
                 }
             } else {
-                out.add(DisplayRow.Single(src[i]))
+                val item = src[i]
+                val tsMs = UiFormatHelper.parseIsoUtcMillis(item.createdAt) ?: 0L
+                if (tsMs > 0L) {
+                    val needDivider = lastMsgTs == 0L ||
+                        kotlin.math.abs(tsMs - lastMsgTs) >= 5 * 60 * 1000L ||
+                        !isSameLocalDay(tsMs, lastMsgTs)
+                    if (needDivider) {
+                        out.add(DisplayRow.TimeDivider("td:${item.id}", tsMs))
+                    }
+                    lastMsgTs = tsMs
+                }
+                out.add(DisplayRow.Single(item))
                 i++
             }
         }
@@ -3341,6 +3373,7 @@ class ChatMessageAdapter(
         }
         if (p < displayRows.size) {
             return when (val row = displayRows[p]) {
+                is DisplayRow.TimeDivider -> 6
                 is DisplayRow.ToolGroup -> 2
                 is DisplayRow.Single -> when (row.item.role) {
                     "user" -> 0
@@ -3396,6 +3429,26 @@ class ChatMessageAdapter(
                 row.addView(tv)
                 TypingVH(row)
             }
+            6 -> {
+                val ctx = parent.context
+                val dp = ctx.resources.displayMetrics.density
+                val box = LinearLayout(ctx).apply {
+                    layoutParams = RecyclerView.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                    gravity = android.view.Gravity.CENTER
+                    setPadding(0, (10 * dp).toInt(), 0, (4 * dp).toInt())
+                }
+                val tv = TextView(ctx).apply {
+                    textSize = 11f
+                    setTextColor(ContextCompat.getColor(ctx, R.color.text_muted))
+                    setBackgroundResource(R.drawable.bg_badge_version)
+                    setPadding((10 * dp).toInt(), (3 * dp).toInt(), (10 * dp).toInt(), (3 * dp).toInt())
+                }
+                box.addView(tv)
+                TimeDividerVH(box, tv)
+            }
             0, 5 -> UserVH(ItemChatUserBinding.inflate(inf, parent, false))
             2 -> ToolVH(ItemChatToolBinding.inflate(inf, parent, false))
             else -> AssistantVH(ItemChatAssistantBinding.inflate(inf, parent, false))
@@ -3415,6 +3468,9 @@ class ChatMessageAdapter(
         }
         if (p < displayRows.size) {
             when (val row = displayRows[p]) {
+                is DisplayRow.TimeDivider -> {
+                    (holder as TimeDividerVH).tv.text = UiFormatHelper.formatDividerTime(row.tsMs)
+                }
                 is DisplayRow.ToolGroup -> {
                     (holder as ToolVH).bindGroup(row.groupKey, row.items, expandedToolIds, onCopyText, onFreeSelectText)
                 }
@@ -3422,7 +3478,7 @@ class ChatMessageAdapter(
                     val item = row.item
                     when (holder) {
                         is UserVH -> holder.bindReal(item, scope, hostTagProvider(), onPreviewImage, onOpenUrl, onUserLongPress)
-                        is AssistantVH -> holder.bind(item, markwon, expandedThinkingIds, onDownloadFile, onOpenUrl, onCopyText, onFreeSelectText)
+                        is AssistantVH -> holder.bind(item, markwon, scope, hostTagProvider(), expandedThinkingIds, onDownloadFile, onOpenUrl, onCopyText, onFreeSelectText)
                         is ToolVH -> holder.bind(item, expandedToolIds, onCopyText, onFreeSelectText)
                     }
                 }
@@ -3437,6 +3493,7 @@ class ChatMessageAdapter(
 
     class LoadMoreVH(val tv: TextView) : RecyclerView.ViewHolder(tv)
     class TypingVH(view: View) : RecyclerView.ViewHolder(view)
+    class TimeDividerVH(view: View, val tv: TextView) : RecyclerView.ViewHolder(view)
 
     class UserVH(private val b: ItemChatUserBinding) : RecyclerView.ViewHolder(b.root) {
         private var boundImageKey: String = ""
@@ -3531,7 +3588,16 @@ class ChatMessageAdapter(
             } else {
                 b.tvUserContent.visibility = View.GONE
             }
-            b.tvUserStatus.visibility = View.GONE
+            val timeLabel = UiFormatHelper.parseIsoUtcMillis(item.createdAt)
+                ?.let { UiFormatHelper.formatBubbleTime(it) }
+                .orEmpty()
+            if (timeLabel.isNotBlank()) {
+                b.tvUserStatus.visibility = View.VISIBLE
+                b.tvUserStatus.text = timeLabel
+                b.tvUserStatus.setTextColor(ContextCompat.getColor(b.root.context, R.color.text_muted))
+            } else {
+                b.tvUserStatus.visibility = View.GONE
+            }
             b.tvUserContent.setOnLongClickListener {
                 onUserLongPress(item)
                 true
@@ -3559,22 +3625,25 @@ class ChatMessageAdapter(
             } else {
                 b.tvUserContent.visibility = View.GONE
             }
+            val timePrefix = UiFormatHelper.formatBubbleTime(opt.createdAt).let {
+                if (it.isNotBlank()) "$it · " else ""
+            }
             b.tvUserStatus.visibility = View.VISIBLE
             when (opt.status) {
                 "sending" -> {
-                    b.tvUserStatus.text = if (opt.isSteer) "⚡ 正在引导发送..." else "发送中..."
+                    b.tvUserStatus.text = timePrefix + if (opt.isSteer) "⚡ 正在引导发送..." else "发送中..."
                     b.tvUserStatus.setTextColor(ContextCompat.getColor(b.root.context, R.color.text_muted))
                 }
                 "sent" -> {
-                    b.tvUserStatus.text = if (opt.isSteer) "⚡ 已引导发送 · 等待响应" else "已发出 · 等待响应"
+                    b.tvUserStatus.text = timePrefix + if (opt.isSteer) "⚡ 已引导发送 · 等待响应" else "已发出 · 等待响应"
                     b.tvUserStatus.setTextColor(ContextCompat.getColor(b.root.context, R.color.accent_blue))
                 }
                 "unconfirmed" -> {
-                    b.tvUserStatus.text = "终端未确认收到 · 点此重发或编辑"
+                    b.tvUserStatus.text = "${timePrefix}终端未确认收到 · 点此重发或编辑"
                     b.tvUserStatus.setTextColor(ContextCompat.getColor(b.root.context, R.color.status_amber))
                 }
                 else -> {
-                    b.tvUserStatus.text = "发送失败 · 点此重试或编辑"
+                    b.tvUserStatus.text = "${timePrefix}发送失败 · 点此重试或编辑"
                     b.tvUserStatus.setTextColor(ContextCompat.getColor(b.root.context, R.color.status_red))
                 }
             }
@@ -3620,6 +3689,8 @@ class ChatMessageAdapter(
         fun bind(
             item: AgyChatItem,
             markwon: Markwon,
+            scope: CoroutineScope,
+            hostTag: HostTag,
             expandedSet: MutableSet<String>,
             onDownloadFile: (String) -> Unit,
             onOpenUrl: (String) -> Unit,
@@ -3627,11 +3698,13 @@ class ChatMessageAdapter(
             onFreeSelectText: (String, String) -> Unit
         ) {
             bindThinking(item, expandedSet, onCopyText)
-            b.tvAssistantTime.text = formatRelativeTime(item.createdAt)
+            b.tvAssistantTime.text = UiFormatHelper.parseIsoUtcMillis(item.createdAt)
+                ?.let { UiFormatHelper.formatBubbleTime(it) }
+                ?: formatRelativeTime(item.createdAt)
             b.btnCopyReply.setOnClickListener { onCopyText(item.content) }
             b.btnSelectReply.setOnClickListener { onFreeSelectText("自由选择复制", item.content) }
 
-            val contentKey = "${item.id}:${item.content.length}:${item.content.hashCode()}"
+            val contentKey = "${hostTag.hostId}:${item.id}:${item.content.length}:${item.content.hashCode()}"
             if (contentKey == boundContentKey) {
                 return
             }
@@ -3768,14 +3841,126 @@ class ChatMessageAdapter(
             }
 
             val fileRefs = ChatFileExtractor.extract(item.content)
+            val cardRefs = fileRefs.filter { it.tier == 0 }
+            val chipRefs = fileRefs.filter { it.tier > 0 }
+
+            b.llFileCards.removeAllViews()
+            if (cardRefs.isEmpty()) {
+                b.llFileCards.visibility = View.GONE
+            } else {
+                b.llFileCards.visibility = View.VISIBLE
+                val app = AgyChatApp.instance
+                for ((cardIdx, ref) in cardRefs.withIndex()) {
+                    val badgeStyle = UiFormatHelper.fileBadgeStyle(ref.label)
+                    val canPreview = CodeHighlighter.isPreviewableText(ref.label) || CodeHighlighter.isImage(ref.label)
+                    val actionHint = if (canPreview) "点击预览或下载" else "点击下载"
+
+                    val card = LinearLayout(ctx).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = android.view.Gravity.CENTER_VERTICAL
+                        setBackgroundResource(R.drawable.bg_tool_card)
+                        setPadding((10 * dp).toInt(), (9 * dp).toInt(), (10 * dp).toInt(), (9 * dp).toInt())
+                        isClickable = true
+                        isFocusable = true
+                        setOnClickListener { onDownloadFile(ref.remotePath) }
+                    }
+
+                    val tvExt = TextView(ctx).apply {
+                        text = badgeStyle.label
+                        textSize = 10f
+                        setTypeface(typeface, android.graphics.Typeface.BOLD)
+                        setTextColor(android.graphics.Color.WHITE)
+                        gravity = android.view.Gravity.CENTER
+                        background = android.graphics.drawable.GradientDrawable().apply {
+                            shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                            cornerRadius = 9f * dp
+                            setColor(badgeStyle.bgColor)
+                        }
+                    }
+                    card.addView(
+                        tvExt,
+                        LinearLayout.LayoutParams((36 * dp).toInt(), (36 * dp).toInt()).apply {
+                            marginEnd = (10 * dp).toInt()
+                        }
+                    )
+
+                    val infoCol = LinearLayout(ctx).apply {
+                        orientation = LinearLayout.VERTICAL
+                    }
+                    val tvName = TextView(ctx).apply {
+                        text = ref.label
+                        textSize = 13.5f
+                        setTypeface(typeface, android.graphics.Typeface.BOLD)
+                        setTextColor(ContextCompat.getColor(ctx, R.color.text_primary))
+                        maxLines = 1
+                        ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+                    }
+                    val cachedSize = app.api.getCachedFileSize(hostTag.hostId, ref.remotePath)
+                    val tvSub = TextView(ctx).apply {
+                        text = when {
+                            cachedSize != null && cachedSize > 0L -> "${DownloadTaskStore.formatBytes(cachedSize)} · $actionHint"
+                            cachedSize != null || hostTag.hostId.isBlank() -> actionHint
+                            else -> "获取大小中... · $actionHint"
+                        }
+                        textSize = 11.5f
+                        setTextColor(ContextCompat.getColor(ctx, R.color.text_muted))
+                        maxLines = 1
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                        setPadding(0, (2 * dp).toInt(), 0, 0)
+                        tag = "${hostTag.hostId}|${ref.remotePath}"
+                    }
+                    infoCol.addView(tvName)
+                    infoCol.addView(tvSub)
+                    card.addView(infoCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+                    val ivAction = ImageView(ctx).apply {
+                        setImageResource(R.drawable.ic_download)
+                        setColorFilter(ContextCompat.getColor(ctx, R.color.accent_blue))
+                        setBackgroundResource(R.drawable.bg_pill)
+                        setPadding((7 * dp).toInt(), (7 * dp).toInt(), (7 * dp).toInt(), (7 * dp).toInt())
+                    }
+                    card.addView(
+                        ivAction,
+                        LinearLayout.LayoutParams((32 * dp).toInt(), (32 * dp).toInt()).apply {
+                            marginStart = (8 * dp).toInt()
+                        }
+                    )
+
+                    b.llFileCards.addView(
+                        card,
+                        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            if (cardIdx > 0) topMargin = (6 * dp).toInt()
+                        }
+                    )
+
+                    if (cachedSize == null && hostTag.hostId.isNotBlank()) {
+                        val expectedTag = "${hostTag.hostId}|${ref.remotePath}"
+                        val expectedKey = contentKey
+                        scope.launch {
+                            val bytes = withContext(Dispatchers.IO) {
+                                app.api.fetchFileSize(ref.remotePath, hostTag)
+                            }
+                            if (boundContentKey == expectedKey &&
+                                tvSub.tag == expectedTag &&
+                                app.currentHostEpoch() == hostTag.epoch
+                            ) {
+                                tvSub.text = if (bytes > 0L) {
+                                    "${DownloadTaskStore.formatBytes(bytes)} · $actionHint"
+                                } else {
+                                    actionHint
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             b.llFileChips.removeAllViews()
-            if (fileRefs.isEmpty()) {
+            if (chipRefs.isEmpty()) {
                 b.scrollFileChips.visibility = View.GONE
             } else {
                 b.scrollFileChips.visibility = View.VISIBLE
-                val ctx = b.root.context
-                val dp = ctx.resources.displayMetrics.density
-                for (ref in fileRefs) {
+                for (ref in chipRefs) {
                     val chip = TextView(ctx).apply {
                         text = ref.label
                         textSize = 12f

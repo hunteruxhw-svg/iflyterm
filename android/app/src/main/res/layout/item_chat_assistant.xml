@@ -126,6 +126,15 @@
                 android:orientation="horizontal" />
         </HorizontalScrollView>
 
+        <!-- Rich WeChat/Feishu-style file attachment cards for downloadable deliverables (APK/ZIP/PDF/IMG/DOC...) -->
+        <LinearLayout
+            android:id="@+id/llFileCards"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:orientation="vertical"
+            android:visibility="gone" />
+
         <HorizontalScrollView
             android:id="@+id/scrollFileChips"
             android:layout_width="match_parent"
