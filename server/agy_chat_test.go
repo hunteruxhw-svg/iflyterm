@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1115,4 +1117,160 @@ func mustJSONQuote(t *testing.T, s string) string {
 		t.Fatal(err)
 	}
 	return string(b)
+}
+
+func TestResolveWriteTargetStrictBinding(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("LOCALAPPDATA", tmp)
+	t.Setenv("XDG_STATE_HOME", tmp)
+
+	convA := "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa"
+	convB := "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb"
+	mgr := newAgyManager()
+
+	// Unbound conversation with stale reqPID must fail with errWriteTargetConflict (never fall back to reqPID).
+	if _, _, err := mgr.resolveWriteTarget(convA, 999999, nil); !errors.Is(err, errWriteTargetConflict) {
+		t.Fatalf("expected errWriteTargetConflict for unbound conv with stale reqPID, got %v", err)
+	}
+	// Blank request with dead/non-agent reqPID must also fail with errWriteTargetConflict.
+	if _, _, err := mgr.resolveWriteTarget("", 999999, nil); !errors.Is(err, errWriteTargetConflict) {
+		t.Fatalf("expected errWriteTargetConflict for dead blank tab reqPID, got %v", err)
+	}
+
+	// Register a live session file on disk for self PID so resolveBindingFast treats it as live.
+	selfPID := uint32(os.Getpid())
+	sf := SessionFile{
+		PID:       selfPID,
+		Addr:      "127.0.0.1:1",
+		Token:     "tok",
+		Title:     "test",
+		StartedAt: time.Now(),
+	}
+	sp, err := writeSessionFile(sf)
+	if err != nil {
+		t.Fatalf("writeSessionFile failed: %v", err)
+	}
+	defer os.Remove(sp)
+
+	// Tab is currently bound to convB; writing to convA with that tab's PID must fail with conflict.
+	mgr.setBinding(agyBinding{
+		WTPID:            selfPID,
+		AgentPID:         selfPID,
+		SessionStartedAt: sf.StartedAt,
+		ConversationID:   convB,
+		Source:           "hook",
+		UpdatedAt:        time.Now(),
+	})
+	if _, _, err := mgr.resolveWriteTarget(convA, selfPID, nil); !errors.Is(err, errWriteTargetConflict) {
+		t.Fatalf("expected conflict when tab switched from convA to convB, got %v", err)
+	}
+	// Writing to convB with matching tab PID must succeed.
+	gotCID, gotPID, err := mgr.resolveWriteTarget(convB, selfPID, nil)
+	if err != nil || gotCID != convB || gotPID != selfPID {
+		t.Fatalf("expected match for convB, got cid=%q pid=%d err=%v", gotCID, gotPID, err)
+	}
+
+	// After /clear, writing with old convB + selfPID must be rejected with conflict.
+	mgr.markTabCleared(selfPID)
+	if _, _, err := mgr.resolveWriteTarget(convB, selfPID, nil); !errors.Is(err, errWriteTargetConflict) {
+		t.Fatalf("expected conflict after /clear for stale convB, got %v", err)
+	}
+	// Blank write to the cleared live AI tab must succeed.
+	gotCID, gotPID, err = mgr.resolveWriteTarget("", selfPID, nil)
+	if err != nil || gotCID != "" || gotPID != selfPID {
+		t.Fatalf("expected blank write to cleared live tab to succeed, got cid=%q pid=%d err=%v", gotCID, gotPID, err)
+	}
+}
+
+func TestSendAgyQuestionAnswersBounds(t *testing.T) {
+	qs := []AgyQuestion{{Question: "Pick", Options: []string{"A", "B"}}}
+	// Massive selected index must fail immediately without allocating giant chunk slice.
+	if err := sendAgyQuestionAnswers(12345, qs, []agyAnswerItem{{SelectedIndices: []int{10_000_000}}}); err == nil {
+		t.Fatalf("expected out-of-bounds error for huge SelectedIndices")
+	}
+	// Too many answers must fail immediately.
+	tooMany := make([]agyAnswerItem, maxAnswerQuestions+1)
+	if err := sendAgyQuestionAnswers(12345, qs, tooMany); err == nil {
+		t.Fatalf("expected error for >maxAnswerQuestions answers")
+	}
+}
+
+func TestQueueAckTimeoutAndDirectSendExclusion(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("LOCALAPPDATA", tmp)
+	t.Setenv("XDG_STATE_HOME", tmp)
+
+	convID := "cccccccc-3333-4333-8333-cccccccccccc"
+	selfPID := uint32(os.Getpid())
+	sf := SessionFile{
+		PID:       selfPID,
+		Addr:      "127.0.0.1:1",
+		Token:     "tok",
+		Title:     "test",
+		StartedAt: time.Now(),
+	}
+	sp, err := writeSessionFile(sf)
+	if err != nil {
+		t.Fatalf("writeSessionFile failed: %v", err)
+	}
+	defer os.Remove(sp)
+
+	mgr := newAgyManager()
+	mgr.setBinding(agyBinding{
+		WTPID:            selfPID,
+		AgentPID:         selfPID,
+		SessionStartedAt: sf.StartedAt,
+		ConversationID:   convID,
+		Source:           "hook",
+		RunState:         "idle",
+		UpdatedAt:        time.Now(),
+	})
+
+	store := newAgyQueueStore(filepath.Join(tmp, "queues.json"))
+	if _, _, err := store.Enqueue(convID, selfPID, "first prompt", "id-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	origSend := queueSendPromptFn
+	defer func() { queueSendPromptFn = origSend }()
+
+	// 1. While BeginDirectSend is active, DrainOnce must NOT pop the queue.
+	sendCalls := 0
+	queueSendPromptFn = func(wtPID uint32, text string, steer bool) error {
+		sendCalls++
+		return nil
+	}
+	dk := store.BeginDirectSend(convID, selfPID)
+	if n := store.DrainOnce(mgr, nil); n != 0 || sendCalls != 0 {
+		t.Fatalf("DrainOnce popped during active direct send: n=%d calls=%d", n, sendCalls)
+	}
+	store.EndDirectSend(dk, 0, false)
+
+	// 2. When send fails with ErrBrokerAckTimeout, item must NOT be reinserted (prevent double-execution).
+	queueSendPromptFn = func(wtPID uint32, text string, steer bool) error {
+		sendCalls++
+		return fmt.Errorf("%w: simulated ack timeout", ErrBrokerAckTimeout)
+	}
+	_ = store.DrainOnce(mgr, nil)
+	if sendCalls != 1 {
+		t.Fatalf("expected 1 send attempt, got %d", sendCalls)
+	}
+	if rem := store.List(convID, selfPID); len(rem) != 0 {
+		t.Fatalf("expected 0 remaining items after ErrBrokerAckTimeout (no double-send reinsert), got %d", len(rem))
+	}
+
+	// 3. Definite pre-write failure must reinsert item to front.
+	if _, _, err := store.Enqueue(convID, selfPID, "second prompt", "id-2"); err != nil {
+		t.Fatal(err)
+	}
+	store.mu.Lock()
+	delete(store.dispatch, queueSessionKey(convID, selfPID))
+	store.mu.Unlock()
+	queueSendPromptFn = func(wtPID uint32, text string, steer bool) error {
+		return errors.New("dial tcp refused")
+	}
+	_ = store.DrainOnce(mgr, nil)
+	if rem := store.List(convID, selfPID); len(rem) != 1 || rem[0].ID != "id-2" {
+		t.Fatalf("expected pre-write error to preserve item id-2 in queue, got %+v", rem)
+	}
 }

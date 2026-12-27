@@ -36,13 +36,20 @@ type queueDispatchTracker struct {
 	backoffEnd time.Time
 }
 
+type directSendHandle struct {
+	key   string
+	wtPID uint32
+}
+
 type agyQueueStore struct {
-	mu       sync.Mutex
-	path     string
-	queues   map[string][]ServerQueuedPrompt
-	rev      uint64
-	dispatch map[string]queueDispatchTracker
-	pokeCh   chan struct{}
+	mu          sync.Mutex
+	path        string
+	queues      map[string][]ServerQueuedPrompt
+	rev         uint64
+	dispatch    map[string]queueDispatchTracker
+	inFlight    map[string]int
+	inFlightPID map[uint32]int
+	pokeCh      chan struct{}
 }
 
 // Test hook for prompt dispatch.
@@ -53,10 +60,12 @@ func newAgyQueueStore(path string) *agyQueueStore {
 		path = filepath.Join(stateRootDir(), "agy-queues.json")
 	}
 	s := &agyQueueStore{
-		path:     path,
-		queues:   make(map[string][]ServerQueuedPrompt),
-		dispatch: make(map[string]queueDispatchTracker),
-		pokeCh:   make(chan struct{}, 1),
+		path:        path,
+		queues:      make(map[string][]ServerQueuedPrompt),
+		dispatch:    make(map[string]queueDispatchTracker),
+		inFlight:    make(map[string]int),
+		inFlightPID: make(map[uint32]int),
+		pokeCh:      make(chan struct{}, 1),
 	}
 	s.loadLocked()
 	return s
@@ -178,11 +187,23 @@ func (s *agyQueueStore) migratePidToConvLocked(convID string, wtPID uint32) {
 		return
 	}
 	pidKey := "pid:" + strconv.FormatUint(uint64(wtPID), 10)
+	convKey := "conv:" + convID
 	pidItems := s.queues[pidKey]
+	if tr, ok := s.dispatch[pidKey]; ok {
+		existingTr := s.dispatch[convKey]
+		if tr.at.After(existingTr.at) {
+			existingTr.at = tr.at
+			existingTr.totalItems = tr.totalItems
+		}
+		if tr.backoffEnd.After(existingTr.backoffEnd) {
+			existingTr.backoffEnd = tr.backoffEnd
+		}
+		s.dispatch[convKey] = existingTr
+		delete(s.dispatch, pidKey)
+	}
 	if len(pidItems) == 0 {
 		return
 	}
-	convKey := "conv:" + convID
 	existing := s.queues[convKey]
 	seen := make(map[string]bool, len(existing))
 	for _, it := range existing {
@@ -202,18 +223,6 @@ func (s *agyQueueStore) migratePidToConvLocked(convID string, wtPID uint32) {
 	}
 	s.queues[convKey] = merged
 	delete(s.queues, pidKey)
-	if tr, ok := s.dispatch[pidKey]; ok {
-		existingTr := s.dispatch[convKey]
-		if tr.at.After(existingTr.at) {
-			existingTr.at = tr.at
-			existingTr.totalItems = tr.totalItems
-		}
-		if tr.backoffEnd.After(existingTr.backoffEnd) {
-			existingTr.backoffEnd = tr.backoffEnd
-		}
-		s.dispatch[convKey] = existingTr
-		delete(s.dispatch, pidKey)
-	}
 	s.rev++
 	s.persistLocked()
 }
@@ -399,6 +408,58 @@ func (s *agyQueueStore) RecordDispatched(convID string, wtPID uint32, totalItems
 	}
 }
 
+// BeginDirectSend marks both session key and wtPID as having an active direct send/steer in flight
+// so DrainOnce never races with manual or WS sends even across pid: -> conv: migration.
+func (s *agyQueueStore) BeginDirectSend(convID string, wtPID uint32) directSendHandle {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.migratePidToConvLocked(convID, wtPID)
+	key := queueSessionKey(convID, wtPID)
+	if key != "" {
+		if s.inFlight == nil {
+			s.inFlight = make(map[string]int)
+		}
+		s.inFlight[key]++
+	}
+	if wtPID != 0 {
+		if s.inFlightPID == nil {
+			s.inFlightPID = make(map[uint32]int)
+		}
+		s.inFlightPID[wtPID]++
+	}
+	return directSendHandle{key: key, wtPID: wtPID}
+}
+
+// EndDirectSend clears the in-flight markers and, when delivered or uncertain, updates the
+// dispatch cooldown tracker so DrainOnce respects the grace window before popping the next item.
+func (s *agyQueueStore) EndDirectSend(h directSendHandle, totalItems int, deliveredOrUncertain bool) {
+	if h.key == "" && h.wtPID == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if h.key != "" && s.inFlight != nil {
+		if s.inFlight[h.key] <= 1 {
+			delete(s.inFlight, h.key)
+		} else {
+			s.inFlight[h.key]--
+		}
+	}
+	if h.wtPID != 0 && s.inFlightPID != nil {
+		if s.inFlightPID[h.wtPID] <= 1 {
+			delete(s.inFlightPID, h.wtPID)
+		} else {
+			s.inFlightPID[h.wtPID]--
+		}
+	}
+	if deliveredOrUncertain && h.key != "" {
+		s.dispatch[h.key] = queueDispatchTracker{
+			at:         time.Now(),
+			totalItems: totalItems,
+		}
+	}
+}
+
 func (s *agyQueueStore) Clear(convID string, wtPID uint32) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -452,7 +513,11 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 		// Check cooldown / backoff before inspecting transcript.
 		s.mu.Lock()
 		tr := s.dispatch[key]
+		busy := s.inFlight[key] > 0 || (bpid != 0 && s.inFlightPID[bpid] > 0)
 		s.mu.Unlock()
+		if busy {
+			continue
+		}
 		if !tr.backoffEnd.IsZero() && now.Before(tr.backoffEnd) {
 			continue
 		}
@@ -498,8 +563,17 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 			continue
 		}
 
-		// Atomically pop the front item under lock.
+		// Atomically re-check dispatch gates and pop the front item under lock, marking key+pid inFlight.
 		s.mu.Lock()
+		nowPop := time.Now()
+		curTr := s.dispatch[key]
+		if s.inFlight[key] > 0 || (bpid != 0 && s.inFlightPID[bpid] > 0) ||
+			(!curTr.backoffEnd.IsZero() && nowPop.Before(curTr.backoffEnd)) ||
+			(!curTr.at.IsZero() && nowPop.Sub(curTr.at) < queueDispatchCooldown) ||
+			(!curTr.at.IsZero() && nowPop.Sub(curTr.at) < queueDispatchGrace && (!hasTranscript || curTotalItems <= curTr.totalItems)) {
+			s.mu.Unlock()
+			continue
+		}
 		cur := s.queues[key]
 		if len(cur) == 0 {
 			s.mu.Unlock()
@@ -512,38 +586,81 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 		} else {
 			s.queues[key] = rest
 		}
+		if s.inFlight == nil {
+			s.inFlight = make(map[string]int)
+		}
+		if s.inFlightPID == nil {
+			s.inFlightPID = make(map[uint32]int)
+		}
+		s.inFlight[key]++
+		if bpid != 0 {
+			s.inFlightPID[bpid]++
+		}
 		s.rev++
 		s.persistLocked()
 		s.mu.Unlock()
 
-		if err := queueSendPromptFn(bpid, head.Text, false); err != nil {
-			// Restore head item to front (deduplicated & capped) with backoff so no message is lost.
+		var sendErr error
+		func() {
+			defer func() {
+				s.mu.Lock()
+				if s.inFlight[key] <= 1 {
+					delete(s.inFlight, key)
+				} else {
+					s.inFlight[key]--
+				}
+				if bpid != 0 {
+					if s.inFlightPID[bpid] <= 1 {
+						delete(s.inFlightPID, bpid)
+					} else {
+						s.inFlightPID[bpid]--
+					}
+				}
+				s.mu.Unlock()
+			}()
+			mgr.recordTabInput(bpid)
+			sendErr = queueSendPromptFn(bpid, head.Text, false)
+		}()
+
+		if sendErr != nil {
 			s.mu.Lock()
-			existing := s.queues[key]
-			dup := false
-			for _, it := range existing {
-				if it.ID == head.ID {
-					dup = true
-					break
+			if errors.Is(sendErr, ErrBrokerAckTimeout) {
+				// Bytes were already written to the broker before the ack barrier timed out:
+				// NEVER reinsert front (which would execute the prompt twice); apply backoff instead.
+				s.dispatch[key] = queueDispatchTracker{
+					at:         time.Now(),
+					totalItems: curTotalItems,
+					backoffEnd: time.Now().Add(queueErrorBackoff),
 				}
-			}
-			if !dup {
-				again := make([]ServerQueuedPrompt, 0, len(existing)+1)
-				again = append(again, head)
-				again = append(again, existing...)
-				if len(again) > maxQueueItemsPerSession {
-					again = again[:maxQueueItemsPerSession]
+			} else {
+				// Definite pre-write failure: safely restore head item to front with backoff.
+				existing := s.queues[key]
+				dup := false
+				for _, it := range existing {
+					if it.ID == head.ID {
+						dup = true
+						break
+					}
 				}
-				s.queues[key] = again
+				if !dup {
+					again := make([]ServerQueuedPrompt, 0, len(existing)+1)
+					again = append(again, head)
+					again = append(again, existing...)
+					if len(again) > maxQueueItemsPerSession {
+						again = again[:maxQueueItemsPerSession]
+					}
+					s.queues[key] = again
+				}
+				s.dispatch[key] = queueDispatchTracker{
+					at:         curTr.at,
+					totalItems: curTr.totalItems,
+					backoffEnd: time.Now().Add(queueErrorBackoff),
+				}
+				s.rev++
+				s.persistLocked()
 			}
-			s.dispatch[key] = queueDispatchTracker{
-				at:         tr.at,
-				totalItems: tr.totalItems,
-				backoffEnd: time.Now().Add(queueErrorBackoff),
-			}
-			s.rev++
-			s.persistLocked()
 			s.mu.Unlock()
+			mgr.notify()
 			continue
 		}
 
@@ -584,6 +701,38 @@ func (s *agyQueueStore) StartDrainLoop(ctx context.Context, mgr *agyManager, get
 }
 
 func registerAgyQueueRoutes(mux *http.ServeMux, mgr *agyManager, queues *agyQueueStore, checkAuth func(http.ResponseWriter, *http.Request) bool, getCachedTitle func(uint32) string) {
+	resolveQueueSession := func(reqConvID string, reqPID uint32, requireLiveForBlank bool) (string, uint32, error) {
+		reqConvID = strings.TrimSpace(reqConvID)
+		if reqConvID != "" && !isValidConvID(reqConvID) {
+			return "", 0, fmt.Errorf("无效的 conversation_id")
+		}
+		if isValidConvID(reqConvID) {
+			cid, bpid, _ := mgr.resolveBindingFast(reqConvID, int(reqPID), getCachedTitle)
+			if bpid != 0 && cid == reqConvID {
+				return cid, bpid, nil
+			}
+			if reqPID != 0 {
+				altCID, altPID, _ := mgr.resolveBindingFast(reqConvID, 0, getCachedTitle)
+				if altPID != 0 && altCID == reqConvID {
+					return altCID, altPID, nil
+				}
+			}
+			// Keep offline queue strictly scoped to reqConvID; never bind to an exited/switched reqPID.
+			return reqConvID, 0, nil
+		}
+		if reqPID > 0 {
+			cid, bpid, _ := mgr.resolveBindingFast("", int(reqPID), getCachedTitle)
+			if bpid != 0 {
+				return cid, bpid, nil
+			}
+			if requireLiveForBlank {
+				return "", 0, fmt.Errorf("该终端标签未运行 AI 对话进程")
+			}
+			return "", reqPID, nil
+		}
+		return "", 0, nil
+	}
+
 	mux.HandleFunc("/api/agy/queue", func(w http.ResponseWriter, r *http.Request) {
 		if !checkAuth(w, r) {
 			return
@@ -595,10 +744,11 @@ func registerAgyQueueRoutes(mux *http.ServeMux, mgr *agyManager, queues *agyQueu
 		case http.MethodGet:
 			convID := strings.TrimSpace(r.URL.Query().Get("conversation_id"))
 			pidNum, _ := strconv.Atoi(r.URL.Query().Get("pid"))
-			cid, bpid, _ := mgr.resolveBindingFast(convID, pidNum, getCachedTitle)
-			if bpid == 0 && pidNum > 0 {
-				bpid = uint32(pidNum)
+			var reqPID uint32
+			if pidNum > 0 {
+				reqPID = uint32(pidNum)
 			}
+			cid, bpid, _ := resolveQueueSession(convID, reqPID, false)
 			items := queues.List(cid, bpid)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"ok":              true,
@@ -619,14 +769,10 @@ func registerAgyQueueRoutes(mux *http.ServeMux, mgr *agyManager, queues *agyQueu
 				http.Error(w, "invalid json", http.StatusBadRequest)
 				return
 			}
-			cid, bpid, _ := mgr.resolveBindingFast(req.ConversationID, int(req.PID), getCachedTitle)
-			if bpid == 0 {
-				bpid = req.PID
-			}
-			// Only fall back to client req.ConversationID when unbound (offline) so a /clear'd live tab
-			// is never re-polluted with its pre-clear conversation_id.
-			if cid == "" && req.PID == 0 && bpid == 0 && isValidConvID(req.ConversationID) {
-				cid = strings.TrimSpace(req.ConversationID)
+			cid, bpid, rerr := resolveQueueSession(req.ConversationID, req.PID, true)
+			if rerr != nil {
+				http.Error(w, rerr.Error(), http.StatusConflict)
+				return
 			}
 			item, items, err := queues.Enqueue(cid, bpid, req.Text, req.ID)
 			if err != nil {
@@ -655,20 +801,19 @@ func registerAgyQueueRoutes(mux *http.ServeMux, mgr *agyManager, queues *agyQueu
 				http.Error(w, "invalid json", http.StatusBadRequest)
 				return
 			}
-			cid, bpid, _ := mgr.resolveBindingFast(req.ConversationID, int(req.PID), getCachedTitle)
-			if bpid == 0 {
-				bpid = req.PID
-			}
-			// Only fall back to client req.ConversationID when unbound (offline) so a /clear'd live tab
-			// is never re-polluted with its pre-clear conversation_id.
-			if cid == "" && req.PID == 0 && bpid == 0 && isValidConvID(req.ConversationID) {
-				cid = strings.TrimSpace(req.ConversationID)
-			}
 			if req.SteerNow {
-				if bpid == 0 {
-					http.Error(w, "该对话未绑定活跃终端标签", http.StatusConflict)
+				cid, bpid, werr := mgr.resolveWriteTarget(req.ConversationID, req.PID, getCachedTitle)
+				if werr != nil {
+					http.Error(w, werr.Error(), http.StatusConflict)
 					return
 				}
+				handle := queues.BeginDirectSend(cid, bpid)
+				totalItems := 0
+				deliveredOrUncertain := false
+				defer func() {
+					queues.EndDirectSend(handle, totalItems, deliveredOrUncertain)
+				}()
+
 				removed, found, remaining := queues.Remove(cid, bpid, req.ID)
 				if strings.TrimSpace(req.ID) != "" && !found {
 					http.Error(w, "队列中未找到该条目（可能已发送）", http.StatusNotFound)
@@ -682,20 +827,21 @@ func registerAgyQueueRoutes(mux *http.ServeMux, mgr *agyManager, queues *agyQueu
 					http.Error(w, "队列中未找到该条目", http.StatusNotFound)
 					return
 				}
-				totalItems := 0
 				if isValidConvID(cid) {
 					if parsed, perr := mgr.getParsedTranscript(cid); perr == nil {
 						totalItems = len(parsed.items)
 					}
 				}
-				if err := queueSendPromptFn(bpid, promptText, true); err != nil {
-					if found {
+				mgr.recordTabInput(bpid)
+				sendErr := queueSendPromptFn(bpid, promptText, true)
+				deliveredOrUncertain = sendErr == nil || errors.Is(sendErr, ErrBrokerAckTimeout)
+				if sendErr != nil {
+					if found && !errors.Is(sendErr, ErrBrokerAckTimeout) {
 						queues.ReinsertFront(cid, bpid, removed)
 					}
-					http.Error(w, err.Error(), http.StatusBadGateway)
+					http.Error(w, sendErr.Error(), http.StatusBadGateway)
 					return
 				}
-				queues.RecordDispatched(cid, bpid, totalItems)
 				if isResetConversationCommand(promptText) {
 					mgr.markTabCleared(bpid)
 				}
@@ -706,6 +852,11 @@ func registerAgyQueueRoutes(mux *http.ServeMux, mgr *agyManager, queues *agyQueu
 					"bound_pid":       bpid,
 					"queued_prompts":  remaining,
 				})
+				return
+			}
+			cid, bpid, rerr := resolveQueueSession(req.ConversationID, req.PID, true)
+			if rerr != nil {
+				http.Error(w, rerr.Error(), http.StatusConflict)
 				return
 			}
 			items, err := queues.Update(cid, bpid, req.ID, req.Text)
@@ -744,15 +895,7 @@ func registerAgyQueueRoutes(mux *http.ServeMux, mgr *agyManager, queues *agyQueu
 			if !req.ClearAll && r.URL.Query().Get("clear_all") == "1" {
 				req.ClearAll = true
 			}
-			cid, bpid, _ := mgr.resolveBindingFast(req.ConversationID, int(req.PID), getCachedTitle)
-			if bpid == 0 {
-				bpid = req.PID
-			}
-			// Only fall back to client req.ConversationID when unbound (offline) so a /clear'd live tab
-			// is never re-polluted with its pre-clear conversation_id.
-			if cid == "" && req.PID == 0 && bpid == 0 && isValidConvID(req.ConversationID) {
-				cid = strings.TrimSpace(req.ConversationID)
-			}
+			cid, bpid, _ := resolveQueueSession(req.ConversationID, req.PID, false)
 			if req.ClearAll {
 				queues.Clear(cid, bpid)
 			} else if req.ID != "" {

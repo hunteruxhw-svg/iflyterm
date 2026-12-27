@@ -141,6 +141,7 @@ type agyManager struct {
 	cmdArgsCache    map[uint32]cachedProcArgs  // agy_pid -> parsed argv + lossless flag
 	cmdCacheAt      time.Time
 	lastFreshScanAt map[uint32]time.Time
+	lastInputAt     map[uint32]time.Time
 	metaCache       map[string]cachedMeta
 	transcriptCache map[string]cachedTranscript
 	subscribers     map[chan struct{}]struct{}
@@ -155,6 +156,7 @@ func newAgyManager() *agyManager {
 		cmdCache:        make(map[uint32]string),
 		cmdArgsCache:    make(map[uint32]cachedProcArgs),
 		lastFreshScanAt: make(map[uint32]time.Time),
+		lastInputAt:     make(map[uint32]time.Time),
 		metaCache:       make(map[string]cachedMeta),
 		transcriptCache: make(map[string]cachedTranscript),
 		subscribers:     make(map[chan struct{}]struct{}),
@@ -894,6 +896,7 @@ func (m *agyManager) markTabFresh(wtPID uint32, sessionStartedAt time.Time, prov
 		ClearedAt:        now,
 	}
 	delete(m.lastFreshScanAt, wtPID)
+	delete(m.lastInputAt, wtPID)
 	m.mu.Unlock()
 	m.persistBindings()
 	invalidateDiscoverCache()
@@ -963,6 +966,7 @@ func (m *agyManager) resetTabForNewAgent(
 	}
 	m.bindingsByWT[wtPID] = nb
 	delete(m.lastFreshScanAt, wtPID)
+	delete(m.lastInputAt, wtPID)
 	m.mu.Unlock()
 	m.persistBindings()
 	invalidateDiscoverCache()
@@ -1023,6 +1027,7 @@ func (m *agyManager) deleteBindingIfStale(
 	}
 	delete(m.bindingsByWT, wtPID)
 	delete(m.lastFreshScanAt, wtPID)
+	delete(m.lastInputAt, wtPID)
 	m.mu.Unlock()
 	m.persistBindings()
 	m.notify()
@@ -1201,6 +1206,7 @@ func (m *agyManager) markTabCleared(wtPID uint32) {
 		ClearedAt:        now,
 	}
 	delete(m.lastFreshScanAt, wtPID)
+	delete(m.lastInputAt, wtPID)
 	m.mu.Unlock()
 	m.persistBindings()
 	invalidateDiscoverCache()
@@ -2466,14 +2472,28 @@ func isConversationCreatedAtOrAfter(convID, path string, fi os.FileInfo, earlies
 	return false
 }
 
+// recordTabInput records that a terminal tab just received user/queue input so concurrent blank-tab
+// auto-binding prioritizes tabs that actually submitted a prompt.
+func (m *agyManager) recordTabInput(wtPID uint32) {
+	if wtPID == 0 {
+		return
+	}
+	m.mu.Lock()
+	if m.lastInputAt == nil {
+		m.lastInputAt = make(map[uint32]time.Time)
+	}
+	m.lastInputAt[wtPID] = time.Now()
+	m.mu.Unlock()
+}
+
 // isConversationCreatedSince reports whether a conversation was genuinely created at or after `since`
-// (allowing 5s clock/flush tolerance). This prevents a newly opened or /clear'd blank tab from
-// hijacking an hours-old historical conversation whose ModTime just refreshed from a background task.
+// (allowing 1s clock/flush tolerance). This prevents a newly opened or /clear'd blank tab from
+// hijacking an older historical conversation or a sibling blank tab's brand-new session.
 func isConversationCreatedSince(convID, path string, fi os.FileInfo, since time.Time) bool {
 	if since.IsZero() {
 		return true
 	}
-	return isConversationCreatedAtOrAfter(convID, path, fi, since.Add(-5*time.Second))
+	return isConversationCreatedAtOrAfter(convID, path, fi, since.Add(-1*time.Second))
 }
 
 // tryBindFreshAfterClear checks (throttled) whether a brand-new conversation transcript
@@ -2481,6 +2501,10 @@ func isConversationCreatedSince(convID, path string, fi os.FileInfo, since time.
 func (m *agyManager) tryBindFreshAfterClear(wtPID uint32, b agyBinding) (string, bool) {
 	if wtPID == 0 || !b.Cleared || time.Since(b.ClearedAt) < 600*time.Millisecond {
 		return "", false
+	}
+	wantProv := b.Provider
+	if wantProv == "" && b.PrevConvID != "" {
+		wantProv, _ = splitConvID(b.PrevConvID)
 	}
 	now := time.Now()
 	m.mu.Lock()
@@ -2490,20 +2514,32 @@ func (m *agyManager) tryBindFreshAfterClear(wtPID uint32, b agyBinding) (string,
 	}
 	m.lastFreshScanAt[wtPID] = now
 	usedConvs := make(map[string]bool, len(m.bindingsByWT))
+	siblingClearedCount := 0
 	for pid, existing := range m.bindingsByWT {
 		if pid != wtPID && isValidConvID(existing.ConversationID) {
 			usedConvs[existing.ConversationID] = true
 		}
+		if pid != wtPID && existing.Cleared {
+			ep := existing.Provider
+			if ep == "" && existing.PrevConvID != "" {
+				ep, _ = splitConvID(existing.PrevConvID)
+			}
+			if wantProv == "" || ep == "" || ep == wantProv {
+				siblingClearedCount++
+			}
+		}
 	}
+	tabInputAt := m.lastInputAt[wtPID]
 	m.mu.Unlock()
 
 	if b.PrevConvID == "" && b.AgentPID == 0 && b.Provider == "" {
 		// Pure shell tab with no prior agent conversation should not steal unrelated new chats.
 		return "", false
 	}
-	wantProv := b.Provider
-	if wantProv == "" && b.PrevConvID != "" {
-		wantProv, _ = splitConvID(b.PrevConvID)
+	// When multiple blank/cleared tabs of the same provider coexist, require this tab to have
+	// observed input strictly at/after clearing (otherwise wait for the authoritative SessionStart hook).
+	if siblingClearedCount > 0 && (tabInputAt.IsZero() || tabInputAt.Before(b.ClearedAt)) {
+		return "", false
 	}
 	invalidateDiscoverCache()
 	discovered := discoverAllSessions(40)
@@ -2786,11 +2822,13 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 				// OS recycled this PID for a brand-new terminal tab; discard old binding.
 				delete(m.bindingsByWT, pid)
 				delete(m.lastFreshScanAt, pid)
+				delete(m.lastInputAt, pid)
 				pruned = true
 			}
 		} else if b.Cleared || deadPIDs[pid] || time.Since(b.UpdatedAt) > 24*time.Hour {
 			delete(m.bindingsByWT, pid)
 			delete(m.lastFreshScanAt, pid)
+			delete(m.lastInputAt, pid)
 			pruned = true
 		}
 	}
@@ -3023,6 +3061,25 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 
 	// Pass 2: for tabs in cleared/new/restart state, bind only a genuinely newer unclaimed transcript
 	// (ModTime > ClearedAt) via atomic bindIfStillCleared so newer hooks/clears are never overwritten.
+	// When multiple blank/cleared tabs of the same provider coexist, require input at/after ClearedAt.
+	clearedCountByProv := make(map[string]int, len(clearedTabs))
+	for _, ct := range clearedTabs {
+		p := tabs[ct.tabIdx].Provider
+		if p == "" {
+			p = ct.binding.Provider
+		}
+		if p == "" {
+			p = providerAgy
+		}
+		clearedCountByProv[p]++
+	}
+	m.mu.RLock()
+	inputAtSnap := make(map[uint32]time.Time, len(m.lastInputAt))
+	for pid, ts := range m.lastInputAt {
+		inputAtSnap[pid] = ts
+	}
+	m.mu.RUnlock()
+
 	for _, ct := range clearedTabs {
 		b := ct.binding
 		tab := &tabs[ct.tabIdx]
@@ -3040,6 +3097,12 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 		}
 		if wantProv == "" {
 			wantProv = providerAgy
+		}
+		if clearedCountByProv[wantProv] > 1 {
+			inAt := inputAtSnap[tab.WTPID]
+			if inAt.IsZero() || inAt.Before(b.ClearedAt) {
+				continue
+			}
 		}
 		for _, c := range convs {
 			cProv := c.Provider
@@ -3202,8 +3265,86 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 	return tabs, convs
 }
 
+var errWriteTargetConflict = errors.New("write target conflict")
+
+// resolveWriteTarget strictly validates the live terminal write target for /api/agy/send,
+// /api/agy/answer, /api/agy/queue (steer), and WS send frames.
+// It NEVER falls back to an unverified client reqPID when the tab has exited to a plain shell,
+// been /clear'd, or switched to another conversation.
+func (m *agyManager) resolveWriteTarget(reqConvID string, reqPID uint32, getCachedTitle func(uint32) string) (string, uint32, error) {
+	reqConvID = strings.TrimSpace(reqConvID)
+	if reqConvID != "" && !isValidConvID(reqConvID) {
+		return "", 0, fmt.Errorf("%w: 无效的 conversation_id", errWriteTargetConflict)
+	}
+	if isValidConvID(reqConvID) {
+		resolvedCID, resolvedPID, _ := m.resolveBindingFast(reqConvID, int(reqPID), getCachedTitle)
+		if resolvedPID != 0 && resolvedCID == reqConvID {
+			return resolvedCID, resolvedPID, nil
+		}
+		if reqPID != 0 {
+			// Check whether reqConvID is actually live on a different tab rather than writing to stale reqPID.
+			altCID, altPID, _ := m.resolveBindingFast(reqConvID, 0, getCachedTitle)
+			if altPID != 0 && altCID == reqConvID {
+				return altCID, altPID, nil
+			}
+			if resolvedPID != 0 && resolvedCID != reqConvID {
+				return "", 0, fmt.Errorf("%w: 该终端标签已切换或已重置对话，请刷新后再发送", errWriteTargetConflict)
+			}
+		}
+		return "", 0, fmt.Errorf("%w: 该对话未绑定活跃终端标签，请先点击「恢复到终端」", errWriteTargetConflict)
+	}
+
+	if reqPID == 0 {
+		return "", 0, fmt.Errorf("%w: 缺少目标会话或终端标签", errWriteTargetConflict)
+	}
+	resolvedCID, resolvedPID, _ := m.resolveBindingFast("", int(reqPID), getCachedTitle)
+	if resolvedPID == 0 {
+		return "", 0, fmt.Errorf("%w: 该终端标签未运行 AI 对话进程，已阻止写入裸终端", errWriteTargetConflict)
+	}
+	return resolvedCID, resolvedPID, nil
+}
+
+// ErrBrokerAckTimeout signals that msgIn bytes were already written to the broker socket
+// before the trailing msgPong confirmation barrier failed/timed out. Callers must NOT
+// automatically re-send or reinsert the prompt to avoid duplicate execution.
+var ErrBrokerAckTimeout = errors.New("broker write ack timeout")
+
+var (
+	wtWriteLocksMu sync.Mutex
+	wtWriteLocks   = make(map[uint32]*sync.Mutex)
+)
+
+func lockWTWrite(wtPID uint32) func() {
+	wtWriteLocksMu.Lock()
+	mu, ok := wtWriteLocks[wtPID]
+	if !ok {
+		if len(wtWriteLocks) > 256 {
+			// Prune idle entries belonging to dead sessions to keep map bounded.
+			live := make(map[uint32]bool)
+			for _, sf := range loadLiveSessionFiles() {
+				live[sf.PID] = true
+			}
+			for pid, m := range wtWriteLocks {
+				if !live[pid] && m.TryLock() {
+					m.Unlock()
+					delete(wtWriteLocks, pid)
+				}
+			}
+		}
+		mu = &sync.Mutex{}
+		wtWriteLocks[wtPID] = mu
+	}
+	wtWriteLocksMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
 // sendToWTBroker injects bytes into a live wt-mirror session's ConPTY via its internal TCP broker.
+// Writes to the same wtPID are serialized atomically so multi-chunk bracketed pastes never interleave.
 func sendToWTBroker(wtPID uint32, chunks ...[]byte) error {
+	unlock := lockWTWrite(wtPID)
+	defer unlock()
+
 	var target *liveSession
 	for _, s := range listLiveSessions() {
 		if s.Info.PID == wtPID {
@@ -3277,6 +3418,9 @@ func sendToBrokerAddr(addr, token string, chunks ...[]byte) error {
 			continue
 		}
 		if err := writeFrame(conn, msgIn, ch); err != nil {
+			if wroteAny {
+				return fmt.Errorf("%w: 终端分块写入中断: %v", ErrBrokerAckTimeout, err)
+			}
 			return err
 		}
 		wroteAny = true
@@ -3296,10 +3440,10 @@ func sendToBrokerAddr(addr, token string, chunks ...[]byte) error {
 	// while the background reader continuously drains any interleaved msgOut/msgRetryState
 	// frames from older running brokers.
 	if err := writeFrame(conn, msgPing, ackToken); err != nil {
-		return fmt.Errorf("发送终端确认屏障失败: %w", err)
+		return fmt.Errorf("%w: 发送终端确认屏障失败: %v", ErrBrokerAckTimeout, err)
 	}
 	if err := <-pongErrCh; err != nil {
-		return fmt.Errorf("等待终端写入确认失败: %w", err)
+		return fmt.Errorf("%w: 等待终端写入确认失败: %v", ErrBrokerAckTimeout, err)
 	}
 	return nil
 }
@@ -3349,9 +3493,21 @@ type agyAnswerItem struct {
 	OtherText       string `json:"other_text"`
 }
 
+const (
+	maxAnswerQuestions = 16
+	maxAnswerOptionIdx = 64
+	maxAnswerChunks    = 128
+)
+
 // sendAgyQuestionAnswers translates structured single-select / multi-select / "Other" custom text answers
 // into exact ConPTY keystrokes for agy CLI's interactive ask_question picker.
 func sendAgyQuestionAnswers(wtPID uint32, questions []AgyQuestion, answers []agyAnswerItem) error {
+	if len(answers) == 0 {
+		return fmt.Errorf("未选择任何选项")
+	}
+	if len(answers) > maxAnswerQuestions {
+		return fmt.Errorf("回答题数超过上限 (%d)", maxAnswerQuestions)
+	}
 	var chunks [][]byte
 	downKey := []byte("\x1b[B")
 
@@ -3361,19 +3517,32 @@ func sendAgyQuestionAnswers(wtPID uint32, questions []AgyQuestion, answers []agy
 			q = questions[qi]
 		}
 		optCount := len(q.Options)
+		if optCount > maxAnswerOptionIdx {
+			optCount = maxAnswerOptionIdx
+		}
 		otherText := strings.TrimSpace(sanitizeBracketedPaste(ans.OtherText))
 		useOther := ans.UseOther || otherText != ""
 
 		if !q.IsMultiSelect {
 			// Single-select: navigate down to chosen index (or optCount for "Other") and press Enter.
+			maxIdx := optCount
+			if maxIdx <= 0 {
+				maxIdx = maxAnswerOptionIdx
+			}
 			targetIdx := 0
 			if useOther {
 				targetIdx = optCount
 			} else if len(ans.SelectedIndices) > 0 && ans.SelectedIndices[0] >= 0 {
 				targetIdx = ans.SelectedIndices[0]
+				if targetIdx > maxIdx {
+					return fmt.Errorf("选项索引越界: %d", targetIdx)
+				}
 			}
 			for step := 0; step < targetIdx; step++ {
 				chunks = append(chunks, downKey)
+				if len(chunks) > maxAnswerChunks {
+					return fmt.Errorf("按键序列超过安全上限")
+				}
 			}
 			chunks = append(chunks, []byte("\r"))
 			if useOther && otherText != "" {
@@ -3383,8 +3552,11 @@ func sendAgyQuestionAnswers(wtPID uint32, questions []AgyQuestion, answers []agy
 			}
 		} else {
 			// Multi-select: walk 0..optCount-1 toggling selected options with Space, then optional "Other", then Enter.
-			selSet := make(map[int]bool, len(ans.SelectedIndices))
+			selSet := make(map[int]bool, minInt(len(ans.SelectedIndices), optCount))
 			for _, idx := range ans.SelectedIndices {
+				if idx < 0 || idx >= optCount {
+					continue
+				}
 				selSet[idx] = true
 			}
 			cur := 0
@@ -3393,6 +3565,9 @@ func sendAgyQuestionAnswers(wtPID uint32, questions []AgyQuestion, answers []agy
 					for cur < idx {
 						chunks = append(chunks, downKey)
 						cur++
+						if len(chunks) > maxAnswerChunks {
+							return fmt.Errorf("按键序列超过安全上限")
+						}
 					}
 					chunks = append(chunks, []byte(" "))
 				}
@@ -3401,6 +3576,9 @@ func sendAgyQuestionAnswers(wtPID uint32, questions []AgyQuestion, answers []agy
 				for cur < optCount {
 					chunks = append(chunks, downKey)
 					cur++
+					if len(chunks) > maxAnswerChunks {
+						return fmt.Errorf("按键序列超过安全上限")
+					}
 				}
 				chunks = append(chunks, []byte(" "))
 				pasted := append([]byte("\x1b[200~"), []byte(otherText)...)
@@ -3410,8 +3588,14 @@ func sendAgyQuestionAnswers(wtPID uint32, questions []AgyQuestion, answers []agy
 				chunks = append(chunks, []byte("\r"))
 			}
 		}
+		if len(chunks) > maxAnswerChunks {
+			return fmt.Errorf("按键序列超过安全上限")
+		}
 	}
 	if len(questions) > 1 {
+		if len(chunks)+1 > maxAnswerChunks {
+			return fmt.Errorf("按键序列超过安全上限")
+		}
 		// Multi-question pickers often show a final confirm screen; Enter submits it cleanly.
 		chunks = append(chunks, []byte("\r"))
 	}
@@ -4247,12 +4431,9 @@ func registerAgyChatRoutes(
 			http.Error(w, "invalid json", http.StatusBadRequest)
 			return
 		}
-		cid, bpid, _ := mgr.resolveBindingFast(req.ConversationID, int(req.PID), getCachedTitle)
-		if bpid == 0 {
-			bpid = req.PID
-		}
-		if bpid == 0 {
-			http.Error(w, "该对话未绑定活跃终端标签", http.StatusConflict)
+		cid, bpid, werr := mgr.resolveWriteTarget(req.ConversationID, req.PID, getCachedTitle)
+		if werr != nil {
+			http.Error(w, werr.Error(), http.StatusConflict)
 			return
 		}
 		var questions []AgyQuestion
@@ -4263,6 +4444,7 @@ func registerAgyChatRoutes(
 				}
 			}
 		}
+		mgr.recordTabInput(bpid)
 		if err := sendAgyQuestionAnswers(bpid, questions, req.Answers); err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
@@ -4293,34 +4475,38 @@ func registerAgyChatRoutes(
 			http.Error(w, "invalid json", http.StatusBadRequest)
 			return
 		}
-		targetPID := req.PID
-		if targetPID == 0 && isValidConvID(req.ConversationID) {
-			_, bpid, _ := mgr.resolveBindingFast(req.ConversationID, 0, getCachedTitle)
-			targetPID = bpid
-		}
-		if targetPID == 0 {
-			http.Error(w, "该对话未绑定活跃终端标签，请先点击「恢复到终端」", http.StatusConflict)
+		targetCID, targetPID, werr := mgr.resolveWriteTarget(req.ConversationID, req.PID, getCachedTitle)
+		if werr != nil {
+			http.Error(w, werr.Error(), http.StatusConflict)
 			return
 		}
 
 		var err error
 		if req.Control != "" {
+			mgr.recordTabInput(targetPID)
 			err = sendAgyControl(targetPID, req.Control)
 		} else {
-			steer := strings.EqualFold(strings.TrimSpace(req.Mode), "steer")
-			err = sendAgyPrompt(targetPID, req.Text, steer)
-			if err == nil && isResetConversationCommand(req.Text) {
-				mgr.markTabCleared(targetPID)
-			}
-		}
-		if err == nil && req.Control == "" {
 			totalItems := 0
-			if isValidConvID(req.ConversationID) {
-				if parsed, perr := mgr.getParsedTranscript(req.ConversationID); perr == nil {
+			if isValidConvID(targetCID) {
+				if parsed, perr := mgr.getParsedTranscript(targetCID); perr == nil {
 					totalItems = len(parsed.items)
 				}
 			}
-			queues.RecordDispatched(req.ConversationID, targetPID, totalItems)
+			err = func() error {
+				handle := queues.BeginDirectSend(targetCID, targetPID)
+				deliveredOrUncertain := false
+				defer func() {
+					queues.EndDirectSend(handle, totalItems, deliveredOrUncertain)
+				}()
+				mgr.recordTabInput(targetPID)
+				steer := strings.EqualFold(strings.TrimSpace(req.Mode), "steer")
+				serr := sendAgyPrompt(targetPID, req.Text, steer)
+				deliveredOrUncertain = serr == nil || errors.Is(serr, ErrBrokerAckTimeout)
+				if serr == nil && isResetConversationCommand(req.Text) {
+					mgr.markTabCleared(targetPID)
+				}
+				return serr
+			}()
 		}
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
@@ -4328,7 +4514,7 @@ func registerAgyChatRoutes(
 		}
 		mgr.notify()
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "pid": targetPID})
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "pid": targetPID, "conversation_id": targetCID})
 	})
 
 	// Set, auto-refresh, or reset a conversation's display title.
@@ -4563,6 +4749,55 @@ func registerAgyChatRoutes(
 			})
 		}
 
+		type wsSendReq struct {
+			text    string
+			control string
+			mode    string
+		}
+		wsSendCh := make(chan wsSendReq, 16)
+		go func() {
+			for {
+				select {
+				case <-done:
+					return
+				case req := <-wsSendCh:
+					var reqPID uint32
+					if pidNum > 0 {
+						reqPID = uint32(pidNum)
+					}
+					targetCID, bpid, werr := mgr.resolveWriteTarget(convID, reqPID, getCachedTitle)
+					if werr != nil || bpid == 0 {
+						continue
+					}
+					if req.control != "" {
+						mgr.recordTabInput(bpid)
+						_ = sendAgyControl(bpid, req.control)
+					} else if req.text != "" {
+						totalItems := 0
+						if isValidConvID(targetCID) {
+							if parsed, perr := mgr.getParsedTranscript(targetCID); perr == nil {
+								totalItems = len(parsed.items)
+							}
+						}
+						func() {
+							handle := queues.BeginDirectSend(targetCID, bpid)
+							deliveredOrUncertain := false
+							defer func() {
+								queues.EndDirectSend(handle, totalItems, deliveredOrUncertain)
+							}()
+							mgr.recordTabInput(bpid)
+							serr := sendAgyPrompt(bpid, req.text, strings.EqualFold(req.mode, "steer"))
+							deliveredOrUncertain = serr == nil || errors.Is(serr, ErrBrokerAckTimeout)
+							if serr == nil && isResetConversationCommand(req.text) {
+								mgr.markTabCleared(bpid)
+							}
+						}()
+					}
+					mgr.notify()
+				}
+			}
+		}()
+
 		// Read loop: allow sending chat messages/controls over WS too, and detect client close.
 		go func() {
 			defer stop()
@@ -4579,15 +4814,11 @@ func registerAgyChatRoutes(
 						Mode    string `json:"mode"`
 					}
 					if json.Unmarshal(data, &msg) == nil && msg.Type == "send" {
-						_, bpid, _ := resolveTarget()
-						if bpid != 0 {
-							if msg.Control != "" {
-								_ = sendAgyControl(bpid, msg.Control)
-							} else if msg.Text != "" {
-								if err := sendAgyPrompt(bpid, msg.Text, strings.EqualFold(msg.Mode, "steer")); err == nil && isResetConversationCommand(msg.Text) {
-									mgr.markTabCleared(bpid)
-								}
-							}
+						select {
+						case wsSendCh <- wsSendReq{text: msg.Text, control: msg.Control, mode: msg.Mode}:
+						case <-done:
+							return
+						default:
 						}
 					}
 				}

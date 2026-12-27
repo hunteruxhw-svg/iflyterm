@@ -77,6 +77,7 @@ type autoRetryWatcher struct {
 	cfg            autoRetryConfig
 	isTargetActive func() bool
 	sendInput      func(data []byte) error
+	atomicSendFn   func(prompt []byte, enterDelay time.Duration, enter []byte) error
 	onStateChange  func(st AutoRetryState)
 
 	mu                sync.Mutex
@@ -488,6 +489,12 @@ func (w *autoRetryWatcher) runCountdown(gen uint64, attempt int, totalSec int, s
 	}
 }
 
+func (w *autoRetryWatcher) SetAtomicSendHook(fn func(prompt []byte, enterDelay time.Duration, enter []byte) error) {
+	w.mu.Lock()
+	w.atomicSendFn = fn
+	w.mu.Unlock()
+}
+
 func (w *autoRetryWatcher) executeRetry(gen uint64, attempt int) {
 	if w.isTargetActive != nil && !w.isTargetActive() {
 		w.cancelOrReset(true)
@@ -519,6 +526,7 @@ func (w *autoRetryWatcher) executeRetry(gen uint64, attempt int) {
 	prompt := w.cfg.Prompt
 	enterDelay := w.cfg.EnterDelay
 	sendFn := w.sendInput
+	atomicSend := w.atomicSendFn
 	resetWin := w.cfg.SuccessResetWindow
 	w.mu.Unlock()
 
@@ -526,13 +534,22 @@ func (w *autoRetryWatcher) executeRetry(gen uint64, attempt int) {
 		w.onStateChange(st)
 	}
 
-	// Send retry prompt text first, then CR after a brief pause so TUI input boxes submit reliably.
-	if sendFn != nil {
+	// Abort before writing if user input already cancelled this retry generation.
+	select {
+	case <-resetCh:
+		return
+	default:
+	}
+
+	// Send retry prompt text + CR as an atomic unit so user input cannot interleave or strand "继续".
+	if atomicSend != nil {
+		_ = atomicSend([]byte(prompt), enterDelay, []byte("\r"))
+	} else if sendFn != nil {
 		if err := sendFn([]byte(prompt)); err == nil {
 			if enterDelay > 0 {
 				select {
 				case <-resetCh:
-					return
+					// Prompt bytes were already written; submit CR immediately rather than leaving stray text.
 				case <-time.After(enterDelay):
 				}
 			}

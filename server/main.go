@@ -281,8 +281,7 @@ func runMirror(args []string, guardDecision startupGuardDecision) (exitCode int)
 			for {
 				n, err := os.Stdin.Read(buf)
 				if n > 0 {
-					broker.OnLocalInput(buf[:n])
-					if _, werr := pty.Write(buf[:n]); werr != nil {
+					if werr := broker.WriteLocalInput(buf[:n]); werr != nil {
 						return
 					}
 				}

@@ -52,6 +52,7 @@ type sessionBroker struct {
 	onLocalTitle func(title string)
 
 	mu           sync.Mutex
+	ptyWriteMu   sync.Mutex
 	clients      map[*remoteClient]struct{}
 	resizeOwner  *remoteClient
 	localCols    uint16
@@ -107,6 +108,8 @@ func newSessionBroker(p terminalPTY, title, shell, cwd string, localCols, localR
 		},
 		func(data []byte) error {
 			b.TouchActivity()
+			b.ptyWriteMu.Lock()
+			defer b.ptyWriteMu.Unlock()
 			_, err := b.pty.Write(data)
 			return err
 		},
@@ -114,6 +117,25 @@ func newSessionBroker(p terminalPTY, title, shell, cwd string, localCols, localR
 			b.broadcastRetryState(st)
 		},
 	)
+	b.autoRetry.SetAtomicSendHook(func(prompt []byte, enterDelay time.Duration, enter []byte) error {
+		b.TouchActivity()
+		b.ptyWriteMu.Lock()
+		defer b.ptyWriteMu.Unlock()
+		if len(prompt) > 0 {
+			if _, err := b.pty.Write(prompt); err != nil {
+				return err
+			}
+		}
+		if enterDelay > 0 {
+			time.Sleep(enterDelay)
+		}
+		if len(enter) > 0 {
+			if _, err := b.pty.Write(enter); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	go b.acceptLoop()
 	return b, nil
 }
@@ -161,6 +183,16 @@ func (b *sessionBroker) OnLocalInput(data []byte) {
 	if b.autoRetry != nil {
 		b.autoRetry.OnUserInput(data)
 	}
+}
+
+// WriteLocalInput records local stdin activity and writes to the PTY under ptyWriteMu so
+// interactive desktop keystrokes never interleave with atomic auto-retry or remote writes.
+func (b *sessionBroker) WriteLocalInput(data []byte) error {
+	b.OnLocalInput(data)
+	b.ptyWriteMu.Lock()
+	defer b.ptyWriteMu.Unlock()
+	_, err := b.pty.Write(data)
+	return err
 }
 
 func (b *sessionBroker) currentBaseTitle() string {
@@ -468,7 +500,10 @@ func (b *sessionBroker) handleConn(conn net.Conn) {
 				if b.autoRetry != nil {
 					b.autoRetry.OnUserInput(mpay)
 				}
-				if _, err := b.pty.Write(mpay); err != nil {
+				b.ptyWriteMu.Lock()
+				_, werr := b.pty.Write(mpay)
+				b.ptyWriteMu.Unlock()
+				if werr != nil {
 					return
 				}
 			}
