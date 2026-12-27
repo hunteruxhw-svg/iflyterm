@@ -3102,9 +3102,13 @@ func registerAgyChatRoutes(
 	mgr := newAgyManager()
 	telemetry := newTelemetryStore()
 	diag := newDiagHub()
+	queues := newAgyQueueStore("")
 	hookToken := loadOrCreateHookToken()
 	diag.registerRoutes(mux, checkAuth)
 	diag.startSessionEventWatcher(rootCtx, mgr, getCachedTitle)
+	registerAgyQueueRoutes(mux, mgr, queues, checkAuth, getCachedTitle)
+	registerFSCompleteRoutes(mux, checkAuth)
+	queues.StartDrainLoop(rootCtx, mgr, getCachedTitle)
 
 	// Session family, context, background tasks, and local/remote build monitor endpoint.
 	mux.HandleFunc("/api/agy/monitor", func(w http.ResponseWriter, r *http.Request) {
@@ -3358,6 +3362,17 @@ func registerAgyChatRoutes(
 		if stagedVer := stagedUpdateVersionForAPI(); stagedVer != "" {
 			resp["staged_update_version"] = stagedVer
 		}
+		if lkgVer, frozenVers, lastRB := serverGuardSummaryForAPI(); lkgVer != "" || len(frozenVers) > 0 || lastRB != nil {
+			if lkgVer != "" {
+				resp["lkg_version"] = lkgVer
+			}
+			if len(frozenVers) > 0 {
+				resp["frozen_versions"] = frozenVers
+			}
+			if lastRB != nil {
+				resp["last_rollback"] = lastRB
+			}
+		}
 		_ = json.NewEncoder(w).Encode(resp)
 	})
 
@@ -3385,6 +3400,7 @@ func registerAgyChatRoutes(
 				"bound_pid":       boundPID,
 				"run_state":       "idle",
 				"items":           []AgyChatItem{},
+				"queued_prompts":  queues.List("", boundPID),
 				"last_seq":        0,
 				"total_count":     0,
 				"has_more":        false,
@@ -3407,6 +3423,7 @@ func registerAgyChatRoutes(
 					"bound_pid":           boundPID,
 					"run_state":           "idle",
 					"items":               []AgyChatItem{},
+					"queued_prompts":      queues.List(convID, boundPID),
 					"last_seq":            0,
 					"total_count":         0,
 					"has_more":            false,
@@ -3444,6 +3461,7 @@ func registerAgyChatRoutes(
 			"bound_pid":           boundPID,
 			"run_state":           runState,
 			"items":               pageItems,
+			"queued_prompts":      queues.List(convID, boundPID),
 			"last_seq":            parsed.lastSeq,
 			"total_count":         len(parsed.items),
 			"has_more":            hasMore,
@@ -3537,6 +3555,15 @@ func registerAgyChatRoutes(
 			if err == nil && isResetConversationCommand(req.Text) {
 				mgr.markTabCleared(targetPID)
 			}
+		}
+		if err == nil && req.Control == "" {
+			totalItems := 0
+			if isValidConvID(req.ConversationID) {
+				if parsed, perr := mgr.getParsedTranscript(req.ConversationID); perr == nil {
+					totalItems = len(parsed.items)
+				}
+			}
+			queues.RecordDispatched(req.ConversationID, targetPID, totalItems)
 		}
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
@@ -3819,16 +3846,19 @@ func registerAgyChatRoutes(
 		var lastSentBound uint32
 		var lastSentRun string
 		var lastTailHash string
+		var lastQueueRev uint64
 		var sentInitial bool
 		var lastTotalCount int
 
 		sendEmptySnapshot := func(cid, prov string, bpid uint32) bool {
+			qRev := queues.Revision()
 			lastSig = ""
 			lastSentConvID = cid
 			lastSentEmpty = true
 			lastSentBound = bpid
 			lastSentRun = "idle"
 			lastTailHash = ""
+			lastQueueRev = qRev
 			lastTotalCount = 0
 			sentInitial = true
 			payload, _ := json.Marshal(map[string]any{
@@ -3839,6 +3869,7 @@ func registerAgyChatRoutes(
 				"bound_pid":           bpid,
 				"run_state":           "idle",
 				"items":               []AgyChatItem{},
+				"queued_prompts":      queues.List(cid, bpid),
 				"has_more":            false,
 				"total_count":         0,
 				"running_tasks_count": 0,
@@ -3848,22 +3879,23 @@ func registerAgyChatRoutes(
 
 		pushUpdate := func(force bool) bool {
 			cid, bpid, hookRun := resolveTarget()
+			qRev := queues.Revision()
 			if !isValidConvID(cid) {
-				if force || !sentInitial || !lastSentEmpty || lastSentConvID != "" || bpid != lastSentBound {
+				if force || !sentInitial || !lastSentEmpty || lastSentConvID != "" || bpid != lastSentBound || qRev != lastQueueRev {
 					return sendEmptySnapshot("", "", bpid)
 				}
 				return true
 			}
 			prov, tp := resolveSessionPath(cid)
 			if tp == "" {
-				if bpid != 0 && (force || !sentInitial || !lastSentEmpty || lastSentConvID != cid || bpid != lastSentBound) {
+				if bpid != 0 && (force || !sentInitial || !lastSentEmpty || lastSentConvID != cid || bpid != lastSentBound || qRev != lastQueueRev) {
 					return sendEmptySnapshot(cid, prov, bpid)
 				}
 				return true
 			}
 			fi, err := os.Stat(tp)
 			if err != nil {
-				if bpid != 0 && os.IsNotExist(err) && (force || !sentInitial || !lastSentEmpty || lastSentConvID != cid || bpid != lastSentBound) {
+				if bpid != 0 && os.IsNotExist(err) && (force || !sentInitial || !lastSentEmpty || lastSentConvID != cid || bpid != lastSentBound || qRev != lastQueueRev) {
 					return sendEmptySnapshot(cid, prov, bpid)
 				}
 				return true
@@ -3877,7 +3909,7 @@ func registerAgyChatRoutes(
 			}
 			customTitle := mgr.getCustomTitle(cid)
 			convSwitched := sentInitial && (cid != lastSentConvID || lastSentEmpty)
-			sig := fmt.Sprintf("%s:%d:%d:%s:%s", cid, fi.Size(), fi.ModTime().UnixNano(), titleHint, customTitle)
+			sig := fmt.Sprintf("%s:%d:%d:%s:%s:%d", cid, fi.Size(), fi.ModTime().UnixNano(), titleHint, customTitle, qRev)
 			if !force && !convSwitched && sig == lastSig && bpid == lastSentBound && (hookRun == "" || hookRun == lastSentRun) {
 				return true
 			}
@@ -3915,11 +3947,14 @@ func registerAgyChatRoutes(
 				msgType = "tail"
 			}
 
+			curQueue := queues.List(cid, bpid)
 			rawItems, _ := json.Marshal(outItems)
-			sum := sha256.Sum256(rawItems)
+			rawQueue, _ := json.Marshal(curQueue)
+			sum := sha256.Sum256(append(rawItems, rawQueue...))
 			curHash := fmt.Sprintf("%s|%d|%s|%d|%s|%x", cid, bpid, runState, len(parsed.items), chatTitle, sum)
 			if !force && !convSwitched && sentInitial && curHash == lastTailHash && runState == lastSentRun && bpid == lastSentBound {
 				lastSig = sig
+				lastQueueRev = qRev
 				return true
 			}
 			lastSig = sig
@@ -3928,6 +3963,7 @@ func registerAgyChatRoutes(
 			lastSentBound = bpid
 			lastSentRun = runState
 			lastTailHash = curHash
+			lastQueueRev = qRev
 			lastTotalCount = len(parsed.items)
 			sentInitial = true
 
@@ -3943,6 +3979,7 @@ func registerAgyChatRoutes(
 				"total_count":         len(parsed.items),
 				"has_more":            hasMore,
 				"items":               outItems,
+				"queued_prompts":      curQueue,
 				"pending_question":    findPendingQuestion(parsed.items),
 				"context":             ctxStats,
 				"running_tasks_count": countRunningTasks(bgTasks),

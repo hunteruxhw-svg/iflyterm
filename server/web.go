@@ -1817,6 +1817,12 @@ if (window.visualViewport) {
 if (typeof ResizeObserver !== 'undefined') {
   new ResizeObserver(scheduleResize).observe(termWrap);
 }
+window.wtMirrorSendInput = function(str) {
+  if (typeof str !== 'string' || !str) return false;
+  const ok = sendBytes(enc.encode(str));
+  if (ok) focusActiveTerm();
+  return !!ok;
+};
 window.wtMirrorRelease = function() {
   for (const p of tabPanes.values()) {
     if (p.ws && p.ws.readyState === WebSocket.OPEN) {

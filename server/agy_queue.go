@@ -1,0 +1,770 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	maxQueueItemsPerSession = 50
+	maxQueueItemTextBytes   = 64 * 1024
+	maxQueueSessions        = 200
+	queueDispatchCooldown   = 3 * time.Second
+	queueDispatchGrace      = 15 * time.Second
+	queueErrorBackoff       = 5 * time.Second
+)
+
+// ServerQueuedPrompt represents a queued follow-up prompt stored persistently on the host PC.
+type ServerQueuedPrompt struct {
+	ID        string `json:"id"`
+	Text      string `json:"text"`
+	CreatedAt int64  `json:"created_at"` // Unix milliseconds
+}
+
+type queueDispatchTracker struct {
+	at         time.Time
+	totalItems int
+	backoffEnd time.Time
+}
+
+type agyQueueStore struct {
+	mu       sync.Mutex
+	path     string
+	queues   map[string][]ServerQueuedPrompt
+	rev      uint64
+	dispatch map[string]queueDispatchTracker
+	pokeCh   chan struct{}
+}
+
+// Test hook for prompt dispatch.
+var queueSendPromptFn = sendAgyPrompt
+
+func newAgyQueueStore(path string) *agyQueueStore {
+	if strings.TrimSpace(path) == "" {
+		path = filepath.Join(stateRootDir(), "agy-queues.json")
+	}
+	s := &agyQueueStore{
+		path:     path,
+		queues:   make(map[string][]ServerQueuedPrompt),
+		dispatch: make(map[string]queueDispatchTracker),
+		pokeCh:   make(chan struct{}, 1),
+	}
+	s.loadLocked()
+	return s
+}
+
+func queueSessionKey(convID string, wtPID uint32) string {
+	cid := strings.TrimSpace(convID)
+	if isValidConvID(cid) {
+		return "conv:" + cid
+	}
+	if wtPID > 0 {
+		return "pid:" + strconv.FormatUint(uint64(wtPID), 10)
+	}
+	return ""
+}
+
+func parseQueueSessionKey(key string) (convID string, wtPID uint32) {
+	if strings.HasPrefix(key, "conv:") {
+		return strings.TrimPrefix(key, "conv:"), 0
+	}
+	if strings.HasPrefix(key, "pid:") {
+		if n, err := strconv.ParseUint(strings.TrimPrefix(key, "pid:"), 10, 32); err == nil {
+			return "", uint32(n)
+		}
+	}
+	return "", 0
+}
+
+func (s *agyQueueStore) loadLocked() {
+	raw, err := os.ReadFile(s.path)
+	if err != nil {
+		return
+	}
+	var disk struct {
+		Queues map[string][]ServerQueuedPrompt `json:"queues"`
+	}
+	if err := json.Unmarshal(raw, &disk); err != nil || disk.Queues == nil {
+		return
+	}
+	for k, items := range disk.Queues {
+		if len(items) == 0 {
+			continue
+		}
+		valid := make([]ServerQueuedPrompt, 0, len(items))
+		for _, it := range items {
+			txt := strings.TrimSpace(it.Text)
+			if txt == "" {
+				continue
+			}
+			if it.ID == "" {
+				it.ID = randomHexToken(8)
+			}
+			if it.CreatedAt <= 0 {
+				it.CreatedAt = time.Now().UnixMilli()
+			}
+			valid = append(valid, it)
+			if len(valid) >= maxQueueItemsPerSession {
+				break
+			}
+		}
+		if len(valid) > 0 {
+			s.queues[k] = valid
+		}
+	}
+}
+
+func (s *agyQueueStore) persistLocked() {
+	// Prune empty entries and cap total tracked sessions.
+	for k, v := range s.queues {
+		if len(v) == 0 {
+			delete(s.queues, k)
+		}
+	}
+	if len(s.queues) > maxQueueSessions {
+		// Evict oldest session by earliest head item timestamp.
+		for len(s.queues) > maxQueueSessions {
+			var oldestKey string
+			var oldestTS int64
+			for k, v := range s.queues {
+				ts := v[0].CreatedAt
+				if oldestKey == "" || ts < oldestTS {
+					oldestKey = k
+					oldestTS = ts
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(s.queues, oldestKey)
+		}
+	}
+	disk := struct {
+		Queues map[string][]ServerQueuedPrompt `json:"queues"`
+	}{Queues: s.queues}
+	raw, err := json.MarshalIndent(disk, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = atomicWriteFile(s.path, append(raw, '\n'))
+}
+
+func (s *agyQueueStore) poke() {
+	select {
+	case s.pokeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *agyQueueStore) Revision() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rev
+}
+
+// migratePidToConvLocked seamlessly merges any pid:<wtPID> queued items into conv:<convID>
+// once a newly spawned blank tab receives its real conversation ID.
+func (s *agyQueueStore) migratePidToConvLocked(convID string, wtPID uint32) {
+	if !isValidConvID(convID) || wtPID == 0 {
+		return
+	}
+	pidKey := "pid:" + strconv.FormatUint(uint64(wtPID), 10)
+	pidItems := s.queues[pidKey]
+	if len(pidItems) == 0 {
+		return
+	}
+	convKey := "conv:" + convID
+	existing := s.queues[convKey]
+	seen := make(map[string]bool, len(existing))
+	for _, it := range existing {
+		seen[it.ID] = true
+	}
+	merged := make([]ServerQueuedPrompt, 0, len(existing)+len(pidItems))
+	for _, it := range pidItems {
+		if !seen[it.ID] && len(merged) < maxQueueItemsPerSession {
+			seen[it.ID] = true
+			merged = append(merged, it)
+		}
+	}
+	for _, it := range existing {
+		if len(merged) < maxQueueItemsPerSession {
+			merged = append(merged, it)
+		}
+	}
+	s.queues[convKey] = merged
+	delete(s.queues, pidKey)
+	if tr, ok := s.dispatch[pidKey]; ok {
+		existingTr := s.dispatch[convKey]
+		if tr.at.After(existingTr.at) {
+			existingTr.at = tr.at
+			existingTr.totalItems = tr.totalItems
+		}
+		if tr.backoffEnd.After(existingTr.backoffEnd) {
+			existingTr.backoffEnd = tr.backoffEnd
+		}
+		s.dispatch[convKey] = existingTr
+		delete(s.dispatch, pidKey)
+	}
+	s.rev++
+	s.persistLocked()
+}
+
+func (s *agyQueueStore) List(convID string, wtPID uint32) []ServerQueuedPrompt {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.migratePidToConvLocked(convID, wtPID)
+	key := queueSessionKey(convID, wtPID)
+	if key == "" {
+		return []ServerQueuedPrompt{}
+	}
+	items := s.queues[key]
+	if len(items) == 0 {
+		return []ServerQueuedPrompt{}
+	}
+	out := make([]ServerQueuedPrompt, len(items))
+	copy(out, items)
+	return out
+}
+
+func (s *agyQueueStore) Enqueue(convID string, wtPID uint32, text, clientID string) (ServerQueuedPrompt, []ServerQueuedPrompt, error) {
+	cleaned := strings.TrimRight(sanitizeBracketedPaste(text), "\n")
+	if strings.TrimSpace(cleaned) == "" {
+		return ServerQueuedPrompt{}, nil, errors.New("消息内容为空")
+	}
+	if len(cleaned) > maxQueueItemTextBytes {
+		return ServerQueuedPrompt{}, nil, errors.New("消息内容超过最大长度限制")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.migratePidToConvLocked(convID, wtPID)
+	key := queueSessionKey(convID, wtPID)
+	if key == "" {
+		return ServerQueuedPrompt{}, nil, errors.New("缺少有效的 conversation_id 或 pid")
+	}
+
+	id := strings.TrimSpace(clientID)
+	if id == "" || len(id) > 80 {
+		id = randomHexToken(8)
+	}
+
+	cur := s.queues[key]
+	// Idempotent deduplication by client_id so offline retries never duplicate queued messages.
+	for _, it := range cur {
+		if it.ID == id {
+			out := make([]ServerQueuedPrompt, len(cur))
+			copy(out, cur)
+			return it, out, nil
+		}
+	}
+	if len(cur) >= maxQueueItemsPerSession {
+		return ServerQueuedPrompt{}, nil, fmt.Errorf("待发送队列已满（最多 %d 条）", maxQueueItemsPerSession)
+	}
+
+	item := ServerQueuedPrompt{
+		ID:        id,
+		Text:      cleaned,
+		CreatedAt: time.Now().UnixMilli(),
+	}
+	cur = append(cur, item)
+	s.queues[key] = cur
+	s.rev++
+	s.persistLocked()
+	s.poke()
+
+	out := make([]ServerQueuedPrompt, len(cur))
+	copy(out, cur)
+	return item, out, nil
+}
+
+func (s *agyQueueStore) Update(convID string, wtPID uint32, id, text string) ([]ServerQueuedPrompt, error) {
+	cleaned := strings.TrimRight(sanitizeBracketedPaste(text), "\n")
+	if strings.TrimSpace(cleaned) == "" {
+		return nil, errors.New("消息内容为空")
+	}
+	if len(cleaned) > maxQueueItemTextBytes {
+		return nil, errors.New("消息内容超过最大长度限制")
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, errors.New("缺少队列项 id")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.migratePidToConvLocked(convID, wtPID)
+	key := queueSessionKey(convID, wtPID)
+	if key == "" {
+		return nil, errors.New("缺少有效的 conversation_id 或 pid")
+	}
+	cur := s.queues[key]
+	found := false
+	for i := range cur {
+		if cur[i].ID == id {
+			cur[i].Text = cleaned
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, errors.New("队列中未找到该条目（可能已发送）")
+	}
+	s.queues[key] = cur
+	s.rev++
+	s.persistLocked()
+	out := make([]ServerQueuedPrompt, len(cur))
+	copy(out, cur)
+	return out, nil
+}
+
+func (s *agyQueueStore) Remove(convID string, wtPID uint32, id string) (ServerQueuedPrompt, bool, []ServerQueuedPrompt) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.migratePidToConvLocked(convID, wtPID)
+	key := queueSessionKey(convID, wtPID)
+	if key == "" {
+		return ServerQueuedPrompt{}, false, []ServerQueuedPrompt{}
+	}
+	cur := s.queues[key]
+	var removed ServerQueuedPrompt
+	found := false
+	next := make([]ServerQueuedPrompt, 0, len(cur))
+	for _, it := range cur {
+		if !found && it.ID == id {
+			removed = it
+			found = true
+			continue
+		}
+		next = append(next, it)
+	}
+	if found {
+		if len(next) == 0 {
+			delete(s.queues, key)
+		} else {
+			s.queues[key] = next
+		}
+		s.rev++
+		s.persistLocked()
+	}
+	out := make([]ServerQueuedPrompt, len(next))
+	copy(out, next)
+	return removed, found, out
+}
+
+func (s *agyQueueStore) ReinsertFront(convID string, wtPID uint32, item ServerQueuedPrompt) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.migratePidToConvLocked(convID, wtPID)
+	key := queueSessionKey(convID, wtPID)
+	if key == "" {
+		return
+	}
+	cur := s.queues[key]
+	for _, it := range cur {
+		if it.ID == item.ID {
+			return
+		}
+	}
+	next := make([]ServerQueuedPrompt, 0, len(cur)+1)
+	next = append(next, item)
+	next = append(next, cur...)
+	if len(next) > maxQueueItemsPerSession {
+		next = next[:maxQueueItemsPerSession]
+	}
+	s.queues[key] = next
+	s.rev++
+	s.persistLocked()
+}
+
+func (s *agyQueueStore) RecordDispatched(convID string, wtPID uint32, totalItems int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.migratePidToConvLocked(convID, wtPID)
+	key := queueSessionKey(convID, wtPID)
+	if key == "" {
+		return
+	}
+	s.dispatch[key] = queueDispatchTracker{
+		at:         time.Now(),
+		totalItems: totalItems,
+	}
+}
+
+func (s *agyQueueStore) Clear(convID string, wtPID uint32) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.migratePidToConvLocked(convID, wtPID)
+	key := queueSessionKey(convID, wtPID)
+	if key == "" {
+		return
+	}
+	if len(s.queues[key]) > 0 {
+		delete(s.queues, key)
+		s.rev++
+		s.persistLocked()
+	}
+}
+
+func (s *agyQueueStore) snapshotKeys() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	keys := make([]string, 0, len(s.queues))
+	for k, v := range s.queues {
+		if len(v) > 0 {
+			keys = append(keys, k)
+		}
+	}
+	return keys
+}
+
+// DrainOnce scans all non-empty server queues and dispatches the next prompt for any
+// idle bound session (with no pending ask_question), even when all mobile clients are offline.
+func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) string) int {
+	keys := s.snapshotKeys()
+	if len(keys) == 0 {
+		return 0
+	}
+	now := time.Now()
+	dispatched := 0
+
+	for _, key := range keys {
+		rawConv, rawPID := parseQueueSessionKey(key)
+		cid, bpid, hookRun := mgr.resolveBindingFast(rawConv, int(rawPID), getCachedTitle)
+		if bpid == 0 {
+			continue
+		}
+		if rawPID > 0 && isValidConvID(cid) {
+			s.mu.Lock()
+			s.migratePidToConvLocked(cid, rawPID)
+			s.mu.Unlock()
+			key = "conv:" + cid
+		}
+
+		// Check cooldown / backoff before inspecting transcript.
+		s.mu.Lock()
+		tr := s.dispatch[key]
+		s.mu.Unlock()
+		if !tr.backoffEnd.IsZero() && now.Before(tr.backoffEnd) {
+			continue
+		}
+		if !tr.at.IsZero() && now.Sub(tr.at) < queueDispatchCooldown {
+			continue
+		}
+
+		liveTitle := mgr.liveTitle(bpid, getCachedTitle)
+		if hookRun == "running" || isRunningTitle(liveTitle) {
+			continue
+		}
+
+		curTotalItems := 0
+		hasTranscript := false
+		if isValidConvID(cid) {
+			parsed, err := mgr.getParsedTranscript(cid)
+			if err != nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+			} else {
+				hasTranscript = true
+				curTotalItems = len(parsed.items)
+				if parsed.runState == "running" {
+					continue
+				}
+				if findPendingQuestion(parsed.items) != nil {
+					// Never inject a queued prompt while an interactive ask_question picker is open.
+					continue
+				}
+				// Grace guard: if we just dispatched a prompt and the transcript hasn't recorded
+				// it yet (and hook hasn't flipped to running), wait up to queueDispatchGrace.
+				if !tr.at.IsZero() && now.Sub(tr.at) < queueDispatchGrace && curTotalItems <= tr.totalItems {
+					continue
+				}
+			}
+		}
+		// Blank tab / not-yet-written transcript: also respect queueDispatchGrace to avoid double-sending.
+		if !hasTranscript && !tr.at.IsZero() && now.Sub(tr.at) < queueDispatchGrace {
+			continue
+		}
+
+		// Atomically pop the front item under lock.
+		s.mu.Lock()
+		cur := s.queues[key]
+		if len(cur) == 0 {
+			s.mu.Unlock()
+			continue
+		}
+		head := cur[0]
+		rest := cur[1:]
+		if len(rest) == 0 {
+			delete(s.queues, key)
+		} else {
+			s.queues[key] = rest
+		}
+		s.rev++
+		s.persistLocked()
+		s.mu.Unlock()
+
+		if err := queueSendPromptFn(bpid, head.Text, false); err != nil {
+			// Restore head item to front (deduplicated & capped) with backoff so no message is lost.
+			s.mu.Lock()
+			existing := s.queues[key]
+			dup := false
+			for _, it := range existing {
+				if it.ID == head.ID {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				again := make([]ServerQueuedPrompt, 0, len(existing)+1)
+				again = append(again, head)
+				again = append(again, existing...)
+				if len(again) > maxQueueItemsPerSession {
+					again = again[:maxQueueItemsPerSession]
+				}
+				s.queues[key] = again
+			}
+			s.dispatch[key] = queueDispatchTracker{
+				at:         tr.at,
+				totalItems: tr.totalItems,
+				backoffEnd: time.Now().Add(queueErrorBackoff),
+			}
+			s.rev++
+			s.persistLocked()
+			s.mu.Unlock()
+			continue
+		}
+
+		if isResetConversationCommand(head.Text) {
+			mgr.markTabCleared(bpid)
+		}
+		s.mu.Lock()
+		s.dispatch[key] = queueDispatchTracker{
+			at:         time.Now(),
+			totalItems: curTotalItems,
+		}
+		s.mu.Unlock()
+		dispatched++
+		mgr.notify()
+	}
+	return dispatched
+}
+
+func (s *agyQueueStore) StartDrainLoop(ctx context.Context, mgr *agyManager, getCachedTitle func(uint32) string) {
+	notifyCh, unsub := mgr.subscribe()
+	go func() {
+		defer unsub()
+		ticker := time.NewTicker(1200 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.pokeCh:
+				s.DrainOnce(mgr, getCachedTitle)
+			case <-notifyCh:
+				s.DrainOnce(mgr, getCachedTitle)
+			case <-ticker.C:
+				s.DrainOnce(mgr, getCachedTitle)
+			}
+		}
+	}()
+}
+
+func registerAgyQueueRoutes(mux *http.ServeMux, mgr *agyManager, queues *agyQueueStore, checkAuth func(http.ResponseWriter, *http.Request) bool, getCachedTitle func(uint32) string) {
+	mux.HandleFunc("/api/agy/queue", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+
+		switch r.Method {
+		case http.MethodGet:
+			convID := strings.TrimSpace(r.URL.Query().Get("conversation_id"))
+			pidNum, _ := strconv.Atoi(r.URL.Query().Get("pid"))
+			cid, bpid, _ := mgr.resolveBindingFast(convID, pidNum, getCachedTitle)
+			if bpid == 0 && pidNum > 0 {
+				bpid = uint32(pidNum)
+			}
+			items := queues.List(cid, bpid)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":              true,
+				"conversation_id": cid,
+				"bound_pid":       bpid,
+				"queued_prompts":  items,
+			})
+
+		case http.MethodPost:
+			r.Body = http.MaxBytesReader(w, r.Body, 256*1024)
+			var req struct {
+				PID            uint32 `json:"pid"`
+				ConversationID string `json:"conversation_id"`
+				Text           string `json:"text"`
+				ID             string `json:"id"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, "invalid json", http.StatusBadRequest)
+				return
+			}
+			cid, bpid, _ := mgr.resolveBindingFast(req.ConversationID, int(req.PID), getCachedTitle)
+			if bpid == 0 {
+				bpid = req.PID
+			}
+			// Only fall back to client req.ConversationID when unbound (offline) so a /clear'd live tab
+			// is never re-polluted with its pre-clear conversation_id.
+			if cid == "" && req.PID == 0 && bpid == 0 && isValidConvID(req.ConversationID) {
+				cid = strings.TrimSpace(req.ConversationID)
+			}
+			item, items, err := queues.Enqueue(cid, bpid, req.Text, req.ID)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mgr.notify()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":              true,
+				"conversation_id": cid,
+				"bound_pid":       bpid,
+				"item":            item,
+				"queued_prompts":  items,
+			})
+
+		case http.MethodPut:
+			r.Body = http.MaxBytesReader(w, r.Body, 256*1024)
+			var req struct {
+				PID            uint32 `json:"pid"`
+				ConversationID string `json:"conversation_id"`
+				ID             string `json:"id"`
+				Text           string `json:"text"`
+				SteerNow       bool   `json:"steer_now"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, "invalid json", http.StatusBadRequest)
+				return
+			}
+			cid, bpid, _ := mgr.resolveBindingFast(req.ConversationID, int(req.PID), getCachedTitle)
+			if bpid == 0 {
+				bpid = req.PID
+			}
+			// Only fall back to client req.ConversationID when unbound (offline) so a /clear'd live tab
+			// is never re-polluted with its pre-clear conversation_id.
+			if cid == "" && req.PID == 0 && bpid == 0 && isValidConvID(req.ConversationID) {
+				cid = strings.TrimSpace(req.ConversationID)
+			}
+			if req.SteerNow {
+				if bpid == 0 {
+					http.Error(w, "该对话未绑定活跃终端标签", http.StatusConflict)
+					return
+				}
+				removed, found, remaining := queues.Remove(cid, bpid, req.ID)
+				if strings.TrimSpace(req.ID) != "" && !found {
+					http.Error(w, "队列中未找到该条目（可能已发送）", http.StatusNotFound)
+					return
+				}
+				promptText := strings.TrimSpace(req.Text)
+				if promptText == "" && found {
+					promptText = removed.Text
+				}
+				if promptText == "" {
+					http.Error(w, "队列中未找到该条目", http.StatusNotFound)
+					return
+				}
+				totalItems := 0
+				if isValidConvID(cid) {
+					if parsed, perr := mgr.getParsedTranscript(cid); perr == nil {
+						totalItems = len(parsed.items)
+					}
+				}
+				if err := queueSendPromptFn(bpid, promptText, true); err != nil {
+					if found {
+						queues.ReinsertFront(cid, bpid, removed)
+					}
+					http.Error(w, err.Error(), http.StatusBadGateway)
+					return
+				}
+				queues.RecordDispatched(cid, bpid, totalItems)
+				if isResetConversationCommand(promptText) {
+					mgr.markTabCleared(bpid)
+				}
+				mgr.notify()
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":              true,
+					"conversation_id": cid,
+					"bound_pid":       bpid,
+					"queued_prompts":  remaining,
+				})
+				return
+			}
+			items, err := queues.Update(cid, bpid, req.ID, req.Text)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mgr.notify()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":              true,
+				"conversation_id": cid,
+				"bound_pid":       bpid,
+				"queued_prompts":  items,
+			})
+
+		case http.MethodDelete:
+			r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
+			var req struct {
+				PID            uint32 `json:"pid"`
+				ConversationID string `json:"conversation_id"`
+				ID             string `json:"id"`
+				ClearAll       bool   `json:"clear_all"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.ConversationID == "" {
+				req.ConversationID = strings.TrimSpace(r.URL.Query().Get("conversation_id"))
+			}
+			if req.PID == 0 {
+				if n, err := strconv.Atoi(r.URL.Query().Get("pid")); err == nil && n > 0 {
+					req.PID = uint32(n)
+				}
+			}
+			if req.ID == "" {
+				req.ID = strings.TrimSpace(r.URL.Query().Get("id"))
+			}
+			if !req.ClearAll && r.URL.Query().Get("clear_all") == "1" {
+				req.ClearAll = true
+			}
+			cid, bpid, _ := mgr.resolveBindingFast(req.ConversationID, int(req.PID), getCachedTitle)
+			if bpid == 0 {
+				bpid = req.PID
+			}
+			// Only fall back to client req.ConversationID when unbound (offline) so a /clear'd live tab
+			// is never re-polluted with its pre-clear conversation_id.
+			if cid == "" && req.PID == 0 && bpid == 0 && isValidConvID(req.ConversationID) {
+				cid = strings.TrimSpace(req.ConversationID)
+			}
+			if req.ClearAll {
+				queues.Clear(cid, bpid)
+			} else if req.ID != "" {
+				queues.Remove(cid, bpid, req.ID)
+			}
+			mgr.notify()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":              true,
+				"conversation_id": cid,
+				"bound_pid":       bpid,
+				"queued_prompts":  queues.List(cid, bpid),
+			})
+
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+	})
+}

@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 )
@@ -1041,6 +1042,29 @@ func unfreezeVersionsCLI(target string) int {
 	saveGuardStateLocked(st)
 	fmt.Printf("已解除版本 %s 的冻结状态。\n", key)
 	return 0
+}
+
+// serverGuardSummaryForAPI returns lightweight read-only rollback/freeze health fields
+// for /api/agy/conversations without holding any locks or hashing binaries on every poll.
+func serverGuardSummaryForAPI() (lkgVer string, frozenVers []string, lastRollback *rollbackRecord) {
+	if lkg, ok := loadLKGMeta(); ok && isDirectChildOfDir(lkg.BinaryPath, updatesDirReadOnly()) {
+		if fi, err := os.Lstat(lkg.BinaryPath); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
+			lkgVer = lkg.Version
+		}
+	}
+	st := loadGuardState()
+	if len(st.FrozenVersions) > 0 {
+		frozenVers = make([]string, 0, len(st.FrozenVersions))
+		for k := range st.FrozenVersions {
+			frozenVers = append(frozenVers, k)
+		}
+		sort.Strings(frozenVers)
+	}
+	if st.LastRollback != nil {
+		cp := *st.LastRollback
+		lastRollback = &cp
+	}
+	return lkgVer, frozenVers, lastRollback
 }
 
 func runRollbackCLI(args []string) int {
