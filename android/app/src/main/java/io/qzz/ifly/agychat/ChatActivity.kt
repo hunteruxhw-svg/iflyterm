@@ -307,12 +307,24 @@ class ChatActivity : AppCompatActivity() {
                 if (newState == RecyclerView.SCROLL_STATE_DRAGGING && lastAppliedBottom > lastNavBottom + 40) {
                     hideKeyboard()
                 }
+                val canScrollDown = rv.canScrollVertically(1)
+                if (canScrollDown) {
+                    showScrollBottomFab(armFade = newState == RecyclerView.SCROLL_STATE_IDLE)
+                } else {
+                    hideScrollBottomFab()
+                }
             }
 
             override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
                 val canScrollDown = rv.canScrollVertically(1)
                 userScrolledUp = canScrollDown
-                binding.btnScrollBottom.visibility = if (canScrollDown) View.VISIBLE else View.GONE
+                if (canScrollDown) {
+                    if (dy != 0 || binding.btnScrollBottom.visibility != View.VISIBLE) {
+                        showScrollBottomFab(armFade = rv.scrollState == RecyclerView.SCROLL_STATE_IDLE)
+                    }
+                } else {
+                    hideScrollBottomFab()
+                }
 
                 if (dy < 0 && hasMoreHistory && !isLoadingMore && firstLoadDone) {
                     val firstVisible = lm.findFirstVisibleItemPosition()
@@ -1388,7 +1400,7 @@ class ChatActivity : AppCompatActivity() {
         isLoadingMore = false
         runState = nextSession.runState
         hasMoreHistory = nextSession.hasMore
-        binding.btnScrollBottom.visibility = View.GONE
+        hideScrollBottomFab()
         lastQueueRenderKey = ""
         slashDismissedText = ""
         lastSlashRenderKey = ""
@@ -1455,6 +1467,11 @@ class ChatActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         stopMonitorPulse()
+        if (::binding.isInitialized) {
+            binding.btnScrollBottom.removeCallbacks(fadeScrollBottomFabRunnable)
+            binding.btnScrollBottom.animate().cancel()
+        }
+        scrollBottomFabTargetAlpha = 0f
         slashCatalogJob?.cancel()
         AgyChatApp.instance.removeHostSwitchListener(hostSwitchListener)
         if (::warmSession.isInitialized) {
@@ -1790,7 +1807,7 @@ class ChatActivity : AppCompatActivity() {
                 val lm = binding.rvMessages.layoutManager as LinearLayoutManager
                 lm.scrollToPositionWithOffset(warmSession.savedFirstPos, warmSession.savedTopOffset)
                 userScrolledUp = true
-                binding.btnScrollBottom.visibility = View.VISIBLE
+                showScrollBottomFab(armFade = true)
             } else if (shouldAutoScroll) {
                 scrollToBottom()
             }
@@ -2313,7 +2330,7 @@ class ChatActivity : AppCompatActivity() {
         isLoadingMore = false
         runState = nextSession.runState
         hasMoreHistory = nextSession.hasMore
-        binding.btnScrollBottom.visibility = View.GONE
+        hideScrollBottomFab()
         lastQueueRenderKey = ""
         slashDismissedText = ""
         lastSlashRenderKey = ""
@@ -2670,12 +2687,59 @@ class ChatActivity : AppCompatActivity() {
         scrollToBottom()
     }
 
+    private var scrollBottomFabTargetAlpha = 0f
+
+    private val fadeScrollBottomFabRunnable = Runnable {
+        if (!isFinishing && !isDestroyed && ::binding.isInitialized &&
+            binding.btnScrollBottom.visibility == View.VISIBLE
+        ) {
+            scrollBottomFabTargetAlpha = 0.28f
+            binding.btnScrollBottom.animate()
+                .alpha(0.28f)
+                .setDuration(400L)
+                .start()
+        }
+    }
+
+    private fun showScrollBottomFab(armFade: Boolean = true) {
+        if (!::binding.isInitialized) return
+        val btn = binding.btnScrollBottom
+        btn.removeCallbacks(fadeScrollBottomFabRunnable)
+        val wasHidden = btn.visibility != View.VISIBLE
+        if (wasHidden) {
+            btn.animate().cancel()
+            btn.alpha = 0f
+            btn.visibility = View.VISIBLE
+            scrollBottomFabTargetAlpha = 0f
+        }
+        // Only start the brighten animation when not already targeting 1f so continuous
+        // 60/120Hz onScrolled frames never cancel and stall an in-flight fade-in.
+        if (scrollBottomFabTargetAlpha != 1f) {
+            scrollBottomFabTargetAlpha = 1f
+            btn.animate().cancel()
+            btn.animate().alpha(1f).setDuration(140L).start()
+        }
+        if (armFade) {
+            btn.postDelayed(fadeScrollBottomFabRunnable, 1800L)
+        }
+    }
+
+    private fun hideScrollBottomFab() {
+        if (!::binding.isInitialized) return
+        val btn = binding.btnScrollBottom
+        btn.removeCallbacks(fadeScrollBottomFabRunnable)
+        btn.animate().cancel()
+        scrollBottomFabTargetAlpha = 0f
+        btn.alpha = 1f
+        btn.visibility = View.GONE
+    }
+
     private fun scrollToBottom() {
         val count = adapter.itemCount
         if (count > 0) {
             binding.rvMessages.scrollToPosition(count - 1)
             userScrolledUp = false
-            binding.btnScrollBottom.visibility = View.GONE
+            hideScrollBottomFab()
         }
     }
 
