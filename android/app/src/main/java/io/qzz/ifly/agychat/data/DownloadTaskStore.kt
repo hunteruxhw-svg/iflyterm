@@ -61,6 +61,7 @@ data class DownloadTask(
     var status: String = STATUS_DOWNLOADING, // downloading | paused | completed | failed
     var errorMsg: String = "",
     val createdAt: Long = System.currentTimeMillis(),
+    var completedAt: Long = 0L,
     val sourceType: String = SOURCE_HOST_FILE, // host_file | app_update
     var updateRawUrl: String = "",
     var updateSha256Url: String = "",
@@ -214,7 +215,7 @@ object DownloadTaskStore {
         tasks.count { it.status == DownloadTask.STATUS_DOWNLOADING }
     }
 
-    fun enqueue(context: Context, remotePath: String, suggestedName: String): DownloadTask {
+    fun enqueue(context: Context, remotePath: String, suggestedName: String, knownTotalBytes: Long = -1L): DownloadTask {
         val appCtx = context.applicationContext
         init(appCtx)
 
@@ -245,6 +246,9 @@ object DownloadTaskStore {
                         DownloadTask.STATUS_DOWNLOADING -> reusedCopy = cur.copy()
                         DownloadTask.STATUS_PAUSED, DownloadTask.STATUS_FAILED -> {
                             cur.downloadedBytes = savedBytes
+                            if (cur.totalBytes <= 0L && knownTotalBytes > 0L) {
+                                cur.totalBytes = knownTotalBytes
+                            }
                             cur.status = DownloadTask.STATUS_DOWNLOADING
                             cur.errorMsg = ""
                             cur.speedBps = 0L
@@ -284,6 +288,7 @@ object DownloadTaskStore {
             hostName = activeHost?.name.orEmpty(),
             localPath = finalFile.absolutePath,
             partPath = partFile.absolutePath,
+            totalBytes = if (knownTotalBytes > 0L) knownTotalBytes else -1L,
             status = DownloadTask.STATUS_DOWNLOADING
         )
         synchronized(lock) {
@@ -846,6 +851,7 @@ object DownloadTaskStore {
                             item.speedBps = 0L
                             item.errorMsg = ""
                             item.activeTierLabel = ""
+                            item.completedAt = System.currentTimeMillis()
                             saveToPrefsLocked(appCtx)
                             doneSnap = item.copy()
                         }
@@ -1188,6 +1194,7 @@ object DownloadTaskStore {
                 item.speedBps = 0L
                 item.errorMsg = ""
                 item.publicUri = publicUriStr
+                item.completedAt = System.currentTimeMillis()
                 saveToPrefsLocked(appCtx)
                 doneSnap = item.copy()
             }
@@ -1482,6 +1489,7 @@ object DownloadTaskStore {
                         status = o.optString("status", DownloadTask.STATUS_PAUSED),
                         errorMsg = o.optString("errorMsg", ""),
                         createdAt = o.optLong("createdAt", System.currentTimeMillis()),
+                        completedAt = o.optLong("completedAt", 0L),
                         sourceType = o.optString("sourceType", DownloadTask.SOURCE_HOST_FILE),
                         updateRawUrl = o.optString("updateRawUrl", ""),
                         updateSha256Url = o.optString("updateSha256Url", ""),
@@ -1515,6 +1523,7 @@ object DownloadTaskStore {
                     put("status", t.status)
                     put("errorMsg", t.errorMsg)
                     put("createdAt", t.createdAt)
+                    put("completedAt", t.completedAt)
                     put("sourceType", t.sourceType)
                     put("updateRawUrl", t.updateRawUrl)
                     put("updateSha256Url", t.updateSha256Url)

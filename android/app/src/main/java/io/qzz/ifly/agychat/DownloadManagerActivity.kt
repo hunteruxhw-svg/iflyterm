@@ -349,12 +349,28 @@ class DownloadTaskAdapter(
             onDelete: (DownloadTask) -> Unit
         ) {
             val ctx = b.root.context
+            val dp = ctx.resources.displayMetrics.density
             val isUpdate = task.sourceType == DownloadTask.SOURCE_APP_UPDATE
+            val badgeStyle = UiFormatHelper.fileBadgeStyle(task.fileName)
+            b.tvDlExtBadge.text = badgeStyle.label
+            val badgeBg = (b.tvDlExtBadge.background as? android.graphics.drawable.GradientDrawable)
+                ?: android.graphics.drawable.GradientDrawable().also {
+                    it.shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                    it.cornerRadius = 9f * dp
+                    b.tvDlExtBadge.background = it
+                }
+            badgeBg.setColor(badgeStyle.bgColor)
             b.tvDlFileName.text = when {
                 isUpdate -> "[应用更新] ${task.fileName}"
                 task.hostName.isNotBlank() -> "[${task.hostName}] ${task.fileName}"
                 else -> task.fileName
             }
+            val displayTs = if (task.status == DownloadTask.STATUS_COMPLETED && task.completedAt > 0L) {
+                task.completedAt
+            } else {
+                task.createdAt
+            }
+            b.tvDlTime.text = UiFormatHelper.formatDownloadTime(displayTs)
 
             val pct = if (task.totalBytes > 0) {
                 ((task.downloadedBytes * 100L) / task.totalBytes).toInt().coerceIn(0, 100)
@@ -390,7 +406,13 @@ class DownloadTaskAdapter(
                     b.pbDlProgress.visibility = View.VISIBLE
                     b.pbDlProgress.isIndeterminate = false
                     b.pbDlProgress.progress = pct.coerceAtLeast(0)
-                    b.tvDlMeta.text = "${DownloadTaskStore.formatBytes(task.downloadedBytes)} / ${DownloadTaskStore.formatBytes(task.totalBytes)} · 支持断点续传"
+                    b.tvDlMeta.text = buildString {
+                        append(DownloadTaskStore.formatBytes(task.downloadedBytes))
+                        if (task.totalBytes > 0) {
+                            append(" / ${DownloadTaskStore.formatBytes(task.totalBytes)}")
+                        }
+                        append(" · 支持断点续传")
+                    }
                     b.btnDlPrimary.text = "继续"
                     b.btnDlPrimary.setOnClickListener { onResume(task) }
                     b.btnDlSecondary.visibility = View.GONE
