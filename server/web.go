@@ -1179,6 +1179,57 @@ const webIndexHTML = `<!DOCTYPE html>
   }
   .xterm-underline-4 { text-decoration-style: dotted !important; }
 
+  /* Floating Scroll-to-Bottom Button (matches Chat mode bottom-right circular FAB) */
+  #btnBottom {
+    position: absolute;
+    right: 20px;
+    bottom: 14px;
+    z-index: 20;
+    width: 40px;
+    height: 40px;
+    padding: 0;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(30, 38, 52, 0.92);
+    color: #e8eef5;
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+    visibility: hidden;
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(8px) scale(0.92);
+    transition: opacity 0.16s ease, transform 0.16s ease, background 0.12s ease, visibility 0s linear 0.16s;
+    touch-action: manipulation;
+  }
+  body.mobile-mode #btnBottom { right: 14px; }
+  #btnBottom.active {
+    background: rgba(30, 38, 52, 0.94);
+    border-color: rgba(148, 163, 184, 0.36);
+    color: #f0f4f8;
+    visibility: visible;
+    opacity: 1;
+    pointer-events: auto;
+    transform: translateY(0) scale(1);
+    transition: opacity 0.16s ease, transform 0.16s ease, background 0.12s ease, visibility 0s linear 0s;
+  }
+  #btnBottom.active:hover {
+    background: rgba(42, 54, 74, 0.96);
+    border-color: rgba(56, 189, 248, 0.55);
+  }
+  #btnBottom.active:active {
+    transform: translateY(0) scale(0.93);
+  }
+  #btnBottom svg {
+    width: 20px;
+    height: 20px;
+    fill: currentColor;
+    pointer-events: none;
+  }
+
   /* Mobile Quick Bar (collapsible on desktop) */
   .mobilebar {
     display: flex; flex-direction: column; gap: 5px;
@@ -1205,7 +1256,6 @@ const webIndexHTML = `<!DOCTYPE html>
     <span class="meta" id="metaInfo">加载会话中...</span>
     <span class="spacer"></span>
     <span id="status">未连接</span>
-    <button id="btnBottom" title="立刻滚回底部输入框">↓ 到底部</button>
     <button id="btnRefresh" title="刷新标签列表">刷新</button>
     <button id="btnRO" title="切换只读/交互">交互中</button>
     <button id="btnFontDec" title="缩小字号">A-</button>
@@ -1217,7 +1267,11 @@ const webIndexHTML = `<!DOCTYPE html>
     <button id="btnRetryNow">立即重试</button>
     <button id="btnRetryCancel">取消</button>
   </div>
-  <div id="termWrap"></div>
+  <div id="termWrap">
+    <button id="btnBottom" type="button" title="回到底部" aria-label="回到底部">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20,12l-1.41,-1.41L13,16.17V4h-2v12.17l-5.58,-5.59L4,12l8,8 8,-8z"/></svg>
+    </button>
+  </div>
   <div class="mobilebar" id="mobilebar">
     <div class="keyrow">
       <button data-seq="&#x1b;">Esc</button>
@@ -1706,7 +1760,10 @@ function getOrCreatePane(pid) {
   el.addEventListener('touchcancel', () => finishTouchScroll(true), { capture: true, passive: true });
   el.addEventListener('wheel', e => {
     if (e.deltaY < 0) {
-      cancelStickyBottomForUserScroll();
+      const buf = term.buffer && term.buffer.active;
+      if (buf && buf.baseY > 0) {
+        cancelStickyBottomForUserScroll();
+      }
     }
   }, { passive: true });
 
@@ -1715,7 +1772,10 @@ function getOrCreatePane(pid) {
     vpEl.addEventListener('pointerdown', e => {
       // Desktop user grabbing the scrollbar track/thumb must immediately release sticky-bottom.
       if (e.offsetX > vpEl.clientWidth) {
-        cancelStickyBottomForUserScroll();
+        const buf = term.buffer && term.buffer.active;
+        if (buf && buf.baseY > 0) {
+          cancelStickyBottomForUserScroll();
+        }
       }
     }, { passive: true });
     vpEl.addEventListener('scroll', updateFollow, { passive: true });
@@ -1755,6 +1815,9 @@ function getOrCreatePane(pid) {
     if (!cleaned) return;
     pane.followBottom = true;
     scrollPaneToBottom();
+    if (String(currentPid) === pid) {
+      btnBottom.classList.remove('active');
+    }
     sendBytes(enc.encode(cleaned), pane);
   });
   term.onTitleChange(title => {
@@ -2239,6 +2302,7 @@ function handleSessionGone(gonePid, latestList) {
     }
     document.title = 'wt-mirror 终端';
     setStatus('无活跃标签', '');
+    btnBottom.classList.remove('active');
   }
   renderTabs();
 }
@@ -2320,6 +2384,7 @@ async function refreshSessions(autoConnect = false, selectPid = null) {
     } else if (sessions.length === 0) {
       document.title = 'wt-mirror 终端';
       setStatus('无活跃标签', '');
+      btnBottom.classList.remove('active');
     }
   } catch (e) {
     setStatus('网络波动', 'warn');
@@ -2403,9 +2468,16 @@ btnRetryCancel.onclick = () => {
   focusActiveTerm();
 };
 
+['pointerdown', 'pointerup', 'touchstart', 'touchmove', 'touchend'].forEach(evName => {
+  btnBottom.addEventListener(evName, e => { e.stopPropagation(); }, { passive: true });
+});
 btnBottom.onclick = e => {
-  if (e) e.preventDefault();
+  if (e) {
+    e.preventDefault();
+    e.stopPropagation();
+  }
   btnBottom.blur();
+  btnBottom.classList.remove('active');
   const p = activePane();
   if (p) {
     if (p.stopTouchMomentum) p.stopTouchMomentum();
@@ -2413,7 +2485,6 @@ btnBottom.onclick = e => {
     p.followBottom = true;
     p.stickBottomUntil = Date.now() + 900;
     p.scrollToBottom();
-    btnBottom.classList.remove('active');
     // Avoid calling p.term.focus() on mobile/embedded: focusing xterm's hidden textarea
     // pops up the soft keyboard and causes an immediate IME resize/scroll jump.
     if (!isMobile) {
