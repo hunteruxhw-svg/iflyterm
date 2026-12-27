@@ -1092,6 +1092,45 @@ func countRunningTasks(tasks []AgyBgTask) int {
 	return n
 }
 
+// countRunningSubagents quickly inspects direct child subagents referenced by convID
+// (using cached parent metadata + mtime-cached side-thread metadata, no directory scan).
+func (ts *telemetryStore) countRunningSubagents(convID string) int {
+	if !isValidConvID(convID) {
+		return 0
+	}
+	prov, rawRootID := splitConvID(convID)
+	if prov != providerAgy || rawRootID == "" {
+		return 0
+	}
+	_, _, rootMeta := ts.getFullForConversation(convID)
+	if len(rootMeta.subOrder) == 0 {
+		return 0
+	}
+	running := 0
+	for _, subID := range rootMeta.subOrder {
+		ref := rootMeta.subagents[subID]
+		if ref == nil || ref.Killed || subID == rawRootID {
+			continue
+		}
+		fi, err := os.Stat(agyTranscriptPath(subID))
+		if err != nil || fi.IsDir() {
+			continue
+		}
+		side := ts.inspectSideThreadMeta(subID, fi)
+		if side.runState == "running" {
+			running++
+		}
+	}
+	return running
+}
+
+func promoteRunStateForSubagents(runState string, runningSubagents int) string {
+	if runState == "idle" && runningSubagents > 0 {
+		return "running"
+	}
+	return runState
+}
+
 func detectLocalBuildProcs() []LocalBuildProc {
 	procs := snapshotProcesses()
 	out := make([]LocalBuildProc, 0)

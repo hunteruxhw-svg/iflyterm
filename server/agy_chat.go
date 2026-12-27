@@ -3419,6 +3419,7 @@ func registerAgyChatRoutes(
 	mgr := newAgyManager()
 	telemetry := newTelemetryStore()
 	slashCatalog := newSlashCatalogStore()
+	soundPacks := newSoundPackStore()
 	diag := newDiagHub()
 	queues := newAgyQueueStore("")
 	hookToken := loadOrCreateHookToken()
@@ -3448,6 +3449,29 @@ func registerAgyChatRoutes(
 			"provider": normalizeSlashProvider(prov),
 			"commands": items,
 		})
+	})
+
+	// Installed OpenPeon / CESP sound pack catalog and safe read-only audio clip streaming.
+	mux.HandleFunc("/api/agy/sound-packs", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		if r.Method != http.MethodGet {
+			http.Error(w, "GET only", http.StatusMethodNotAllowed)
+			return
+		}
+		refresh := r.URL.Query().Get("refresh") == "1"
+		resp := soundPacks.list(refresh)
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(resp)
+	})
+
+	mux.HandleFunc("/api/agy/sound-file", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		serveSoundFileHTTP(w, r, soundPacks)
 	})
 
 	// Session family, context, background tasks, and local/remote build monitor endpoint.
@@ -3689,6 +3713,19 @@ func registerAgyChatRoutes(
 			return
 		}
 		tabs, convs := mgr.listConversationsAndTabs(getCachedTitle)
+		for i := range tabs {
+			if cid := tabs[i].ConversationID; cid != "" && tabs[i].RunState == "idle" {
+				if telemetry.countRunningSubagents(cid) > 0 {
+					tabs[i].RunState = "running"
+					for j := range convs {
+						if convs[j].ConversationID == cid && convs[j].RunState == "idle" {
+							convs[j].RunState = "running"
+							break
+						}
+					}
+				}
+			}
+		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		resp := map[string]any{
@@ -3775,14 +3812,16 @@ func registerAgyChatRoutes(
 			return
 		}
 		liveTitle := mgr.liveTitle(boundPID, getCachedTitle)
-		runState := resolveEffectiveRunState(parsed.runState, hookRunState, liveTitle)
+		ctxStats, bgTasks := telemetry.getForConversation(convID)
+		runningTasks := countRunningTasks(bgTasks)
+		runningSubagents := telemetry.countRunningSubagents(convID)
+		runState := promoteRunStateForSubagents(resolveEffectiveRunState(parsed.runState, hookRunState, liveTitle), runningSubagents)
 		pageItems, hasMore := sliceChatItems(parsed.items, beforeSeq, limit)
 		respType := "snapshot"
 		if beforeSeq > 0 {
 			respType = "page"
 		}
 		pendingQ := findPendingQuestion(parsed.items)
-		ctxStats, bgTasks := telemetry.getForConversation(convID)
 		prov, _ := splitConvID(convID)
 
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -3792,20 +3831,21 @@ func registerAgyChatRoutes(
 			chatTitle = parsed.title
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"type":                respType,
-			"conversation_id":     convID,
-			"provider":            prov,
-			"title":               chatTitle,
-			"bound_pid":           boundPID,
-			"run_state":           runState,
-			"items":               pageItems,
-			"queued_prompts":      queues.List(convID, boundPID),
-			"last_seq":            parsed.lastSeq,
-			"total_count":         len(parsed.items),
-			"has_more":            hasMore,
-			"pending_question":    pendingQ,
-			"context":             ctxStats,
-			"running_tasks_count": countRunningTasks(bgTasks),
+			"type":                    respType,
+			"conversation_id":         convID,
+			"provider":                prov,
+			"title":                   chatTitle,
+			"bound_pid":               boundPID,
+			"run_state":               runState,
+			"items":                   pageItems,
+			"queued_prompts":          queues.List(convID, boundPID),
+			"last_seq":                parsed.lastSeq,
+			"total_count":             len(parsed.items),
+			"has_more":                hasMore,
+			"pending_question":        pendingQ,
+			"context":                 ctxStats,
+			"running_tasks_count":     runningTasks,
+			"running_subagents_count": runningSubagents,
 		})
 	})
 
@@ -4254,7 +4294,10 @@ func registerAgyChatRoutes(
 					fullSigSize = ffi.Size()
 				}
 			}
-			sig := fmt.Sprintf("%s:%d:%d:%d:%s:%s:%d", cid, fi.Size(), fi.ModTime().UnixNano(), fullSigSize, titleHint, customTitle, qRev)
+			ctxStats, bgTasks := telemetry.getForConversation(cid)
+			runningTasks := countRunningTasks(bgTasks)
+			runningSubagents := telemetry.countRunningSubagents(cid)
+			sig := fmt.Sprintf("%s:%d:%d:%d:%s:%s:%d:%d:%d", cid, fi.Size(), fi.ModTime().UnixNano(), fullSigSize, titleHint, customTitle, qRev, runningTasks, runningSubagents)
 			mayHaveTimedOut := lastSentRun == "running" && time.Since(fi.ModTime()) > runningThinkingIdleCutoff
 			if !force && !convSwitched && !mayHaveTimedOut && sig == lastSig && bpid == lastSentBound && (hookRun == "" || hookRun == lastSentRun) {
 				return true
@@ -4267,7 +4310,7 @@ func registerAgyChatRoutes(
 			if chatTitle == "" {
 				chatTitle = parsed.title
 			}
-			runState := resolveEffectiveRunState(parsed.runState, hookRun, liveTitle)
+			runState := promoteRunStateForSubagents(resolveEffectiveRunState(parsed.runState, hookRun, liveTitle), runningSubagents)
 
 			var outItems []AgyChatItem
 			var hasMore bool
@@ -4292,7 +4335,7 @@ func registerAgyChatRoutes(
 			rawItems, _ := json.Marshal(outItems)
 			rawQueue, _ := json.Marshal(curQueue)
 			sum := sha256.Sum256(append(rawItems, rawQueue...))
-			curHash := fmt.Sprintf("%s|%d|%s|%d|%s|%x", cid, bpid, runState, len(parsed.items), chatTitle, sum)
+			curHash := fmt.Sprintf("%s|%d|%s|%d|%s|%d|%d|%x", cid, bpid, runState, len(parsed.items), chatTitle, runningTasks, runningSubagents, sum)
 			if !force && !convSwitched && sentInitial && curHash == lastTailHash && runState == lastSentRun && bpid == lastSentBound {
 				lastSig = sig
 				lastQueueRev = qRev
@@ -4308,22 +4351,22 @@ func registerAgyChatRoutes(
 			lastTotalCount = len(parsed.items)
 			sentInitial = true
 
-			ctxStats, bgTasks := telemetry.getForConversation(cid)
 			payload, _ := json.Marshal(map[string]any{
-				"type":                msgType,
-				"conversation_id":     cid,
-				"provider":            prov,
-				"title":               chatTitle,
-				"bound_pid":           bpid,
-				"run_state":           runState,
-				"last_seq":            parsed.lastSeq,
-				"total_count":         len(parsed.items),
-				"has_more":            hasMore,
-				"items":               outItems,
-				"queued_prompts":      curQueue,
-				"pending_question":    findPendingQuestion(parsed.items),
-				"context":             ctxStats,
-				"running_tasks_count": countRunningTasks(bgTasks),
+				"type":                    msgType,
+				"conversation_id":         cid,
+				"provider":                prov,
+				"title":                   chatTitle,
+				"bound_pid":               bpid,
+				"run_state":               runState,
+				"last_seq":                parsed.lastSeq,
+				"total_count":             len(parsed.items),
+				"has_more":                hasMore,
+				"items":                   outItems,
+				"queued_prompts":          curQueue,
+				"pending_question":        findPendingQuestion(parsed.items),
+				"context":                 ctxStats,
+				"running_tasks_count":     runningTasks,
+				"running_subagents_count": runningSubagents,
 			})
 			return ws.WriteFrame(wsOpText, payload) == nil
 		}
