@@ -96,7 +96,7 @@ func detectPairInfo(port int, scheme string) pairInfo {
 		if info.DirectURL != "" {
 			q.Set("direct", info.DirectURL)
 		}
-		info.PairURI = "tailterm://pair?" + q.Encode()
+		info.PairURI = "iflyterm://pair?" + q.Encode()
 	}
 	return info
 }
@@ -134,7 +134,7 @@ func runPairInfo(args []string) int {
 		return 0
 	}
 	fmt.Println("==========================================")
-	fmt.Println("  TailTerm 手机端配对信息")
+	fmt.Println("  iFlyTerm 手机端配对信息")
 	fmt.Println("==========================================")
 	if !info.TailscaleInstalled {
 		switch runtime.GOOS {
@@ -157,7 +157,7 @@ func runPairInfo(args []string) int {
 	fmt.Printf("网页直连地址   : %s\n", info.DirectURL)
 	if info.PairURI != "" {
 		fmt.Println()
-		fmt.Println("复制下方配对链接，在 TailTerm 手机 App「连接设置 → 粘贴配对链接」一键配置：")
+		fmt.Println("复制下方配对链接，在 iFlyTerm 手机 App「连接设置 → 粘贴配对链接」一键配置：")
 		fmt.Printf("  %s\n", info.PairURI)
 	}
 	fmt.Println("==========================================")

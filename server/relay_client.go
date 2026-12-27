@@ -455,7 +455,7 @@ func (m *RelayManager) StartPairing(ttl time.Duration) (PairStartResult, error) 
 	if m.pcName != "" {
 		q.Set("name", m.pcName)
 	}
-	uri := "tailterm://pair?" + q.Encode()
+	uri := "iflyterm://pair?" + q.Encode()
 	return PairStartResult{
 		PairURI:   uri,
 		RelayURL:  cfg.RelayURL,

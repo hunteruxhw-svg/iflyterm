@@ -23,7 +23,7 @@ import (
 	"wt-mirror/internal/relayproto"
 )
 
-// ServerConfig holds all runtime parameters and resource guardrails for tailterm-relay.
+// ServerConfig holds all runtime parameters and resource guardrails for iflyterm-relay.
 type ServerConfig struct {
 	PublicHost         string
 	AllowAnonymous     bool // immutable after startup
@@ -128,7 +128,7 @@ type pendingSession struct {
 	done      bool
 }
 
-// RelayServer implements the zero-trust TailTerm Rendezvous relay.
+// RelayServer implements the zero-trust iFlyTerm Rendezvous relay.
 type RelayServer struct {
 	cfg ServerConfig
 

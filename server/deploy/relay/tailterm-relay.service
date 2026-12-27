@@ -1,21 +1,21 @@
 [Unit]
-Description=TailTerm Zero-Trust E2EE Relay Server
+Description=iFlyTerm Zero-Trust E2EE Relay Server
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=tailterm
-Group=tailterm
-WorkingDirectory=/opt/tailterm-relay
+User=iflyterm
+Group=iflyterm
+WorkingDirectory=/opt/iflyterm-relay
 Environment="GOMEMLIMIT=96MiB"
 Environment="GOGC=50"
-ExecStart=/opt/tailterm-relay/tailterm-relay \
+ExecStart=/opt/iflyterm-relay/iflyterm-relay \
   --listen :443 \
   --public-host relay.example.com \
-  --tls-cert /etc/tailterm-relay/certs/fullchain.pem \
-  --tls-key /etc/tailterm-relay/certs/privkey.pem \
-  --token-file /etc/tailterm-relay/relay.token \
+  --tls-cert /etc/iflyterm-relay/certs/fullchain.pem \
+  --tls-key /etc/iflyterm-relay/certs/privkey.pem \
+  --token-file /etc/iflyterm-relay/relay.token \
   --max-tcp-conns 512 \
   --max-tcp-per-ip 16 \
   --max-nodes 64 \
@@ -39,7 +39,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadOnlyPaths=/etc/tailterm-relay
+ReadOnlyPaths=/etc/iflyterm-relay
 
 [Install]
 WantedBy=multi-user.target

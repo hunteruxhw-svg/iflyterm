@@ -772,7 +772,7 @@ func runWebServer(args []string) int {
 		}
 	}()
 
-	fmt.Printf("iFlyTerm (wt-mirror) %s Web 终端服务已启动（仅限本机与 Tailscale 网段访问）：\n", currentVersion())
+	fmt.Printf("iFlyTerm %s Web 终端服务已启动（仅限本机与 Tailscale 网段访问）：\n", currentVersion())
 	for _, a := range addrs {
 		if noAuth {
 			fmt.Printf("  http://%s/\n", a)
@@ -816,8 +816,12 @@ func runWebServer(args []string) int {
 			if tok, err := readFirstTokenFromFile(cliRelayTokenFile); err == nil && tok != "" {
 				cfg.RelayToken = tok
 			}
-		} else if envTok := strings.TrimSpace(os.Getenv("TAILTERM_RELAY_TOKEN")); envTok != "" && cfg.RelayToken == "" {
-			cfg.RelayToken = envTok
+		} else if cfg.RelayToken == "" {
+			if envTok := strings.TrimSpace(os.Getenv("IFLYTERM_RELAY_TOKEN")); envTok != "" {
+				cfg.RelayToken = envTok
+			} else if envTok := strings.TrimSpace(os.Getenv("TAILTERM_RELAY_TOKEN")); envTok != "" {
+				cfg.RelayToken = envTok
+			}
 		}
 		if cfg.Enabled && cfg.RelayURL != "" {
 			relayMgr.StartOrReload(cfg)

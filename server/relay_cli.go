@@ -30,6 +30,9 @@ func resolveRelayTokenInput(explicitToken, tokenFile string, prompt bool) (strin
 	if tokenFile != "" {
 		return readFirstTokenFromFile(tokenFile)
 	}
+	if env := strings.TrimSpace(os.Getenv("IFLYTERM_RELAY_TOKEN")); env != "" {
+		return env, nil
+	}
 	if env := strings.TrimSpace(os.Getenv("TAILTERM_RELAY_TOKEN")); env != "" {
 		return env, nil
 	}
@@ -97,11 +100,11 @@ func runRelayPairCLI(args []string) int {
 	}
 
 	if _, alive := readLiveAdminInfo(); !alive {
-		fmt.Fprintln(os.Stderr, "错误：iFlyTerm (tailterm) web 守护进程未运行。")
+		fmt.Fprintln(os.Stderr, "错误：iFlyTerm web 守护进程未运行。")
 		if runtime.GOOS == "windows" {
-			fmt.Fprintln(os.Stderr, "请先启动服务（例如计划任务 wt-mirror-web 或 tailterm web-daemon start --no-auth），再执行 pair --relay。")
+			fmt.Fprintln(os.Stderr, "请先启动服务（例如计划任务 iFlyTerm-Web 或 iflyterm web-daemon start --no-auth），再执行 pair --relay。")
 		} else {
-			fmt.Fprintln(os.Stderr, "请先启动服务（例如 tailterm web-daemon start --no-auth 或 systemd/launchd 服务），再执行 pair --relay。")
+			fmt.Fprintln(os.Stderr, "请先启动服务（例如 iflyterm web-daemon start --no-auth 或 systemd/launchd 服务），再执行 pair --relay。")
 		}
 		return 1
 	}
@@ -122,7 +125,7 @@ func runRelayPairCLI(args []string) int {
 		fmt.Println(string(b))
 	} else {
 		fmt.Println("==========================================")
-		fmt.Println("  TailTerm 公网加密中转（E2EE）一次性配对")
+		fmt.Println("  iFlyTerm 公网加密中转（E2EE）一次性配对")
 		fmt.Println("==========================================")
 		fmt.Printf("中转地址   : %s\n", res.RelayURL)
 		fmt.Printf("电脑节点ID : %s\n", res.NodeID)
@@ -130,7 +133,7 @@ func runRelayPairCLI(args []string) int {
 		fmt.Printf("有效期至   : %s（一次性消费，失败 5 次自动作废）\n", res.ExpiresAt.Local().Format("15:04:05"))
 		fmt.Printf("授权库路径 : %s\n", authorizedDevicesPath())
 		fmt.Println()
-		fmt.Println("复制下方一次性配对链接，在 TailTerm 手机端「连接设置 → 粘贴配对链接」完成配对：")
+		fmt.Println("复制下方一次性配对链接，在 iFlyTerm 手机端「连接设置 → 粘贴配对链接」完成配对：")
 		fmt.Printf("  %s\n", res.PairURI)
 		fmt.Println("==========================================")
 	}
@@ -167,8 +170,8 @@ func runRelayPairCLI(args []string) int {
 func runDevicesCLI(args []string) int {
 	if len(args) == 0 {
 		fmt.Println("用法:")
-		fmt.Println("  wt-mirror devices list [--json]     列出所有已配对/已吊销的手机设备")
-		fmt.Println("  wt-mirror devices revoke <id|fp>    吊销指定设备并立即断开其活跃隧道")
+		fmt.Println("  iflyterm devices list [--json]     列出所有已配对/已吊销的手机设备")
+		fmt.Println("  iflyterm devices revoke <id|fp>    吊销指定设备并立即断开其活跃隧道")
 		return 1
 	}
 	switch args[0] {
@@ -204,7 +207,7 @@ func runDevicesCLI(args []string) int {
 		}
 		fmt.Printf("授权设备文件: %s\n", authorizedDevicesPath())
 		if len(devices) == 0 {
-			fmt.Println("暂无已配对的公网中转设备。运行 wt-mirror pair --relay 开始配对。")
+			fmt.Println("暂无已配对的公网中转设备。运行 iflyterm pair --relay 开始配对。")
 			return 0
 		}
 		fmt.Printf("%-14s %-8s %-20s %-24s %-19s\n", "设备ID", "状态", "设备名", "SPKI指纹(摘要)", "配对时间")
@@ -225,7 +228,7 @@ func runDevicesCLI(args []string) int {
 
 	case "revoke", "rm":
 		if len(args) < 2 || strings.TrimSpace(args[1]) == "" {
-			fmt.Fprintln(os.Stderr, "用法: wt-mirror devices revoke <device_id|device_fp前缀>")
+			fmt.Fprintln(os.Stderr, "用法: iflyterm devices revoke <device_id|device_fp前缀>")
 			return 1
 		}
 		targetID := strings.TrimSpace(args[1])
@@ -259,8 +262,8 @@ func runDevicesCLI(args []string) int {
 func runRelayCLI(args []string) int {
 	if len(args) == 0 {
 		fmt.Println("用法:")
-		fmt.Println("  wt-mirror relay status [--json]                                  查看公网中转隧道状态")
-		fmt.Println("  wt-mirror relay config --url wss://... [--token-file <f>] [--disable]  保存并热加载中转配置")
+		fmt.Println("  iflyterm relay status [--json]                                  查看公网中转隧道状态")
+		fmt.Println("  iflyterm relay config --url wss://... [--token-file <f>] [--disable]  保存并热加载中转配置")
 		return 1
 	}
 	switch args[0] {
@@ -281,7 +284,7 @@ func runRelayCLI(args []string) int {
 				Connected:    false,
 				RelayURL:     cfg.RelayURL,
 				DevicesCount: len(devs),
-				LastError:    "wt-mirror web daemon not running",
+				LastError:    "iflyterm web daemon not running",
 			}
 			if id != nil {
 				st.NodeID = id.NodeID

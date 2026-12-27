@@ -60,21 +60,21 @@ func printUsage() {
 	if runtime.GOOS != "windows" {
 		shellHint = "$SHELL"
 	}
-	fmt.Printf(`iFlyTerm (tailterm) - 跨平台零入侵终端镜像服务端（支持 Windows / macOS / Linux）
+	fmt.Printf(`iFlyTerm - 跨平台零入侵终端镜像服务端（支持 Windows / macOS / Linux）
 
 用法:
-  tailterm run [--headless] [--title <名>] [--cwd <目录>] [--] [命令...]  启动镜像 Shell（默认 %s）
-  tailterm list                                                           列出当前活跃终端会话
-  tailterm attach [编号|PID|关键字] [-r] [-s]                             附着到指定会话实时交互（Ctrl+] 后按 d 断开）
-  tailterm web [--port 7681] [--bind <ip>] [--no-auth]                    前台启动 Web 与移动端服务
-  tailterm web-daemon start|stop|status [--no-auth]                       后台启停 Web 与移动端守护服务
-  tailterm pair [--port 7681] [--json]                                    输出 Tailscale / 直连配对链接
-  tailterm pair --relay [--relay-url wss://...] [--wait]                  生成零信任 E2EE 公网中转一次性配对链接
-  tailterm devices list|revoke <id>                                       查看或吊销已配对手机设备
-  tailterm relay status|config                                            查看或配置公网中转服务端
-  tailterm hook install|uninstall [--port 7681]                           安装或移除 CLI 生命周期 Hook
-  tailterm upgrade [--check] [--stage-only] [--force] [--no-restart]      检查并升级服务端到最新正式版本
-  tailterm version | --version | -v                                       查看当前服务端版本与待切换更新
+  iflyterm run [--headless] [--title <名>] [--cwd <目录>] [--] [命令...]  启动镜像 Shell（默认 %s）
+  iflyterm list                                                           列出当前活跃终端会话
+  iflyterm attach [编号|PID|关键字] [-r] [-s]                             附着到指定会话实时交互（Ctrl+] 后按 d 断开）
+  iflyterm web [--port 7681] [--bind <ip>] [--no-auth]                    前台启动 Web 与移动端服务
+  iflyterm web-daemon start|stop|status [--no-auth]                       后台启停 Web 与移动端守护服务
+  iflyterm pair [--port 7681] [--json]                                    输出 Tailscale / 直连配对链接
+  iflyterm pair --relay [--relay-url wss://...] [--wait]                  生成零信任 E2EE 公网中转一次性配对链接
+  iflyterm devices list|revoke <id>                                       查看或吊销已配对手机设备
+  iflyterm relay status|config                                            查看或配置公网中转服务端
+  iflyterm hook install|uninstall [--port 7681]                           安装或移除 CLI 生命周期 Hook
+  iflyterm upgrade [--check] [--stage-only] [--force] [--no-restart]      检查并升级服务端到最新正式版本
+  iflyterm version | --version | -v                                       查看当前服务端版本与待切换更新
 `, shellHint)
 }
 
@@ -251,7 +251,7 @@ func runMirror(args []string) int {
 
 func runWebDaemon(args []string) int {
 	if len(args) == 0 {
-		fmt.Println("用法: wt-mirror web-daemon start|stop|status [--port 7681]")
+		fmt.Println("用法: iflyterm web-daemon start|stop|status [--port 7681]")
 		return 1
 	}
 	webJSONPath := filepath.Join(stateRootDir(), "web.json")
@@ -291,20 +291,20 @@ func runWebDaemon(args []string) int {
 	case "status":
 		pid, addrs, token, noAuth, ver, alive := readWebInfo()
 		if !alive {
-			fmt.Println("wt-mirror web 守护进程未运行。")
+			fmt.Println("iFlyTerm web 守护进程未运行。")
 			return 1
 		}
 		if ver == "" {
 			ver = currentVersion()
 		}
-		fmt.Printf("iFlyTerm (wt-mirror) %s web 守护进程运行中 (PID=%d)\n", ver, pid)
+		fmt.Printf("iFlyTerm %s web 守护进程运行中 (PID=%d)\n", ver, pid)
 		printAddrs(addrs, token, noAuth)
 		return 0
 
 	case "stop":
 		pid, _, _, _, _, alive := readWebInfo()
 		if !alive {
-			fmt.Println("wt-mirror web 守护进程未运行。")
+			fmt.Println("iFlyTerm web 守护进程未运行。")
 			return 0
 		}
 		// Prefer graceful shutdown via local admin server so Relay receives WS Close cleanly.
@@ -313,7 +313,7 @@ func runWebDaemon(args []string) int {
 				if !isProcessAlive(pid) {
 					_ = os.Remove(webJSONPath)
 					_ = os.Remove(relayAdminInfoPath())
-					fmt.Printf("已优雅停止 wt-mirror web 守护进程 (PID=%d)。\n", pid)
+					fmt.Printf("已优雅停止 iFlyTerm web 守护进程 (PID=%d)。\n", pid)
 					return 0
 				}
 				time.Sleep(100 * time.Millisecond)
@@ -333,7 +333,7 @@ func runWebDaemon(args []string) int {
 			if ver == "" {
 				ver = currentVersion()
 			}
-			fmt.Printf("iFlyTerm (wt-mirror) %s web 守护进程已在运行 (PID=%d)\n", ver, pid)
+			fmt.Printf("iFlyTerm %s web 守护进程已在运行 (PID=%d)\n", ver, pid)
 			printAddrs(addrs, token, noAuth)
 			return 0
 		}
@@ -364,18 +364,18 @@ func runWebDaemon(args []string) int {
 				if ver == "" {
 					ver = currentVersion()
 				}
-				fmt.Printf("已后台启动 iFlyTerm (wt-mirror) %s web 守护进程 (PID=%d)\n", ver, pid)
+				fmt.Printf("已后台启动 iFlyTerm %s web 守护进程 (PID=%d)\n", ver, pid)
 				printAddrs(addrs, token, noAuth)
 				return 0
 			}
 		}
-		fmt.Printf("进程已启动 (PID=%d)，请稍后执行 wt-mirror web-daemon status 查看地址。\n", cmd.Process.Pid)
+		fmt.Printf("进程已启动 (PID=%d)，请稍后执行 iflyterm web-daemon status 查看地址。\n", cmd.Process.Pid)
 		return 0
 
 	default:
 		// Support optional numeric check etc.
 		if _, err := strconv.Atoi(strings.TrimSpace(args[0])); err == nil {
-			fmt.Println("用法: wt-mirror web-daemon start|stop|status [--port 7681]")
+			fmt.Println("用法: iflyterm web-daemon start|stop|status [--port 7681]")
 		} else {
 			fmt.Fprintf(os.Stderr, "未知子命令: %s\n", args[0])
 		}

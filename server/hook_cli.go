@@ -14,7 +14,7 @@ import (
 // merging (no jq dependency required on macOS/Linux).
 func runHookCLI(args []string) int {
 	if len(args) == 0 {
-		fmt.Println("用法: tailterm hook install|uninstall [--port 7681]")
+		fmt.Println("用法: iflyterm hook install|uninstall [--port 7681]")
 		return 1
 	}
 	sub := strings.ToLower(strings.TrimSpace(args[0]))

@@ -48,20 +48,20 @@ jobs:
 
           $env:CGO_ENABLED = "0"
           $env:GOOS = "windows"; $env:GOARCH = "amd64"
-          go build -trimpath -ldflags $ldflags -o dist/tailterm.exe .
-          go build -trimpath -ldflags "-s -w" -o dist/tailterm-relay-windows-amd64.exe ./cmd/tailterm-relay
+          go build -trimpath -ldflags $ldflags -o dist/iflyterm.exe .
+          go build -trimpath -ldflags "-s -w" -o dist/iflyterm-relay-windows-amd64.exe ./cmd/tailterm-relay
 
           # Package Windows server bundle ZIP
           $stage = "dist/stage-win"
           New-Item -ItemType Directory -Force -Path "$stage/scripts" | Out-Null
-          Copy-Item dist/tailterm.exe "$stage/tailterm.exe"
+          Copy-Item dist/iflyterm.exe "$stage/iflyterm.exe"
           Copy-Item scripts/install.ps1 "$stage/scripts/install.ps1"
           Copy-Item scripts/uninstall.ps1 "$stage/scripts/uninstall.ps1"
           Copy-Item ../README.md "$stage/README.md"
           Copy-Item ../LICENSE "$stage/LICENSE"
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/iFlyTerm-server-$ver-windows-amd64.zip" -Force
           Remove-Item -Recurse -Force $stage
-          Remove-Item -Force dist/tailterm.exe
+          Remove-Item -Force dist/iflyterm.exe
 
       - name: Upload Windows server artifacts
         uses: actions/upload-artifact@v4
@@ -69,7 +69,7 @@ jobs:
           name: iflyterm-server-windows
           path: |
             server/dist/iFlyTerm-server-*.zip
-            server/dist/tailterm-relay-*
+            server/dist/iflyterm-relay-*
 
   server-linux:
     name: Build & Test Server (Linux)
@@ -104,13 +104,13 @@ jobs:
           for ARCH in amd64 arm64; do
             STAGE="dist/stage-linux-${ARCH}"
             mkdir -p "${STAGE}/scripts"
-            CGO_ENABLED=0 GOOS=linux GOARCH="${ARCH}" go build -trimpath -ldflags "${LDFLAGS}" -o "${STAGE}/tailterm" .
-            CGO_ENABLED=0 GOOS=linux GOARCH="${ARCH}" go build -trimpath -ldflags "-s -w" -o "dist/tailterm-relay-linux-${ARCH}" ./cmd/tailterm-relay
+            CGO_ENABLED=0 GOOS=linux GOARCH="${ARCH}" go build -trimpath -ldflags "${LDFLAGS}" -o "${STAGE}/iflyterm" .
+            CGO_ENABLED=0 GOOS=linux GOARCH="${ARCH}" go build -trimpath -ldflags "-s -w" -o "dist/iflyterm-relay-linux-${ARCH}" ./cmd/tailterm-relay
             cp scripts/install.sh "${STAGE}/scripts/install.sh"
             cp scripts/uninstall.sh "${STAGE}/scripts/uninstall.sh"
             cp ../README.md "${STAGE}/README.md"
             cp ../LICENSE "${STAGE}/LICENSE"
-            chmod +x "${STAGE}/tailterm" "${STAGE}/scripts/install.sh" "${STAGE}/scripts/uninstall.sh" "dist/tailterm-relay-linux-${ARCH}"
+            chmod +x "${STAGE}/iflyterm" "${STAGE}/scripts/install.sh" "${STAGE}/scripts/uninstall.sh" "dist/iflyterm-relay-linux-${ARCH}"
             tar -czf "dist/iFlyTerm-server-${VER}-linux-${ARCH}.tar.gz" -C "${STAGE}" .
             rm -rf "${STAGE}"
           done
@@ -122,7 +122,7 @@ jobs:
           name: iflyterm-server-linux
           path: |
             server/dist/iFlyTerm-server-*.tar.gz
-            server/dist/tailterm-relay-*
+            server/dist/iflyterm-relay-*
 
   server-macos:
     name: Build & Verify Server (macOS)
@@ -161,12 +161,12 @@ jobs:
           for ARCH in arm64 amd64; do
             STAGE="dist/stage-darwin-${ARCH}"
             mkdir -p "${STAGE}/scripts"
-            CGO_ENABLED=0 GOOS=darwin GOARCH="${ARCH}" go build -trimpath -ldflags "${LDFLAGS}" -o "${STAGE}/tailterm" .
+            CGO_ENABLED=0 GOOS=darwin GOARCH="${ARCH}" go build -trimpath -ldflags "${LDFLAGS}" -o "${STAGE}/iflyterm" .
             cp scripts/install.sh "${STAGE}/scripts/install.sh"
             cp scripts/uninstall.sh "${STAGE}/scripts/uninstall.sh"
             cp ../README.md "${STAGE}/README.md"
             cp ../LICENSE "${STAGE}/LICENSE"
-            chmod +x "${STAGE}/tailterm" "${STAGE}/scripts/install.sh" "${STAGE}/scripts/uninstall.sh"
+            chmod +x "${STAGE}/iflyterm" "${STAGE}/scripts/install.sh" "${STAGE}/scripts/uninstall.sh"
             COPYFILE_DISABLE=1 tar -czf "dist/iFlyTerm-server-${VER}-darwin-${ARCH}.tar.gz" -C "${STAGE}" .
             rm -rf "${STAGE}"
           done

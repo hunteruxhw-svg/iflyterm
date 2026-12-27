@@ -15,7 +15,7 @@ func spawnNewTab(cwd string) (*SessionInfo, error) {
 
 	exe, err := os.Executable()
 	if err != nil {
-		exe = "tailterm"
+		exe = "iflyterm"
 	}
 	shellCmd := defaultHeadlessShellCmd()
 

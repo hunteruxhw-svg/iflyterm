@@ -119,7 +119,7 @@ class MainActivity : AppCompatActivity() {
         if (parsed == null) {
             Toast.makeText(
                 this,
-                "未识别到有效的 iFlyTerm 配对二维码（请在电脑运行 tailterm pair --relay）",
+                "未识别到有效的 iFlyTerm 配对二维码（请在电脑运行 iflyterm pair --relay）",
                 Toast.LENGTH_LONG
             ).show()
             return@registerForActivityResult
@@ -643,7 +643,7 @@ class MainActivity : AppCompatActivity() {
             binding.cardAuthBanner.visibility = View.GONE
             updateConnectingCard(
                 show = !lastLoadedOk,
-                step1 = "○  1. 在 Windows / macOS / Linux 运行 tailterm pair --relay（或 pair）",
+                step1 = "○  1. 在 Windows / macOS / Linux 运行 iflyterm pair --relay（或 pair）",
                 step2 = "○  2. 点击下方「扫码配对」或顶部「添加主机」管理多台电脑",
                 step3 = "○  3. 自动建立端到端加密隧道并随时一键切换主机",
                 headline = "欢迎使用 iFlyTerm · 请添加电脑主机",
@@ -697,7 +697,7 @@ class MainActivity : AppCompatActivity() {
                         binding.cardAuthBanner.visibility = View.VISIBLE
                         binding.tvAuthTitle.text = "此设备已被「$pcLabel」吊销"
                         binding.tvAuthDesc.text = st.lastError.ifBlank {
-                            "该手机证书已从该主机授权列表移除。请在电脑重新运行 tailterm pair --relay 并扫码重新配对。"
+                            "该手机证书已从该主机授权列表移除。请在电脑重新运行 iflyterm pair --relay 并扫码重新配对。"
                         }
                         binding.btnOpenAuthUrl.isEnabled = false
                         binding.cardConnecting.visibility = View.GONE
@@ -712,7 +712,7 @@ class MainActivity : AppCompatActivity() {
                             step2 = "⏳  2. 主机「$pcLabel」当前离线，等待上线...",
                             step3 = "○  3. 上线后将自动建立 E2EE 隧道",
                             headline = "等待主机上线",
-                            detail = st.lastError.ifBlank { "请确认电脑已运行 tailterm web 服务，或点左上角切换其他主机" },
+                            detail = st.lastError.ifBlank { "请确认电脑已运行 iflyterm web 服务，或点左上角切换其他主机" },
                             inProgress = true
                         )
                         false
@@ -1024,7 +1024,7 @@ class MainActivity : AppCompatActivity() {
 
         if (hosts.isEmpty()) {
             val emptyTv = TextView(this).apply {
-                text = "尚未添加任何主机。\n请在 Windows / macOS / Linux 电脑上运行 tailterm pair --relay 后扫码添加。"
+                text = "尚未添加任何主机。\n请在 Windows / macOS / Linux 电脑上运行 iflyterm pair --relay 后扫码添加。"
                 textSize = 13f
                 setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
                 setBackgroundResource(R.drawable.bg_tool_card)
@@ -1680,7 +1680,7 @@ class MainActivity : AppCompatActivity() {
                 if (parsed == null) {
                     Toast.makeText(
                         this@MainActivity,
-                        "剪贴板未检测到有效配对链接（请在电脑运行 tailterm pair --relay 或 pair）",
+                        "剪贴板未检测到有效配对链接（请在电脑运行 iflyterm pair --relay 或 pair）",
                         Toast.LENGTH_LONG
                     ).show()
                     return@setOnClickListener

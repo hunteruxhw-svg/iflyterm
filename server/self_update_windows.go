@@ -116,7 +116,7 @@ func startManagedWebServiceAfterStop(targetExe string) (bool, string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 
-	candidates := []string{"TailTerm-Web", "wt-mirror-web"}
+	candidates := []string{"iFlyTerm-Web", "TailTerm-Web", "wt-mirror-web"}
 	for _, taskName := range candidates {
 		out, err := exec.CommandContext(ctx, "schtasks", "/Query", "/TN", taskName, "/XML").Output()
 		if err != nil {

@@ -376,7 +376,7 @@ func TestRelayEndToEndSecurityAndDataPlane(t *testing.T) {
 	}, &pairRes, 15*time.Second); err != nil {
 		t.Fatalf("cold-start pair/start failed: %v", err)
 	}
-	if !strings.HasPrefix(pairRes.PairURI, "tailterm://pair?") || !strings.Contains(pairRes.PairURI, "mode=relay") {
+	if !strings.HasPrefix(pairRes.PairURI, "iflyterm://pair?") || !strings.Contains(pairRes.PairURI, "mode=relay") {
 		t.Fatalf("unexpected PairURI: %s", pairRes.PairURI)
 	}
 	uPair, _ := url.Parse(pairRes.PairURI)

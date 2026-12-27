@@ -320,17 +320,17 @@ func platformArchiveSpec(goos, goarch, tag string) (assetName, archiveKind, bina
 		if goarch != "amd64" {
 			return "", "", "", fmt.Errorf("暂不支持 %s/%s 自动升级", goos, goarch)
 		}
-		return fmt.Sprintf("iFlyTerm-server-%s-windows-amd64.zip", tag), "zip", "tailterm.exe", nil
+		return fmt.Sprintf("iFlyTerm-server-%s-windows-amd64.zip", tag), "zip", "iflyterm.exe", nil
 	case "linux":
 		if goarch != "amd64" && goarch != "arm64" {
 			return "", "", "", fmt.Errorf("暂不支持 %s/%s 自动升级", goos, goarch)
 		}
-		return fmt.Sprintf("iFlyTerm-server-%s-linux-%s.tar.gz", tag, goarch), "targz", "tailterm", nil
+		return fmt.Sprintf("iFlyTerm-server-%s-linux-%s.tar.gz", tag, goarch), "targz", "iflyterm", nil
 	case "darwin":
 		if goarch != "amd64" && goarch != "arm64" {
 			return "", "", "", fmt.Errorf("暂不支持 %s/%s 自动升级", goos, goarch)
 		}
-		return fmt.Sprintf("iFlyTerm-server-%s-darwin-%s.tar.gz", tag, goarch), "targz", "tailterm", nil
+		return fmt.Sprintf("iFlyTerm-server-%s-darwin-%s.tar.gz", tag, goarch), "targz", "iflyterm", nil
 	default:
 		return "", "", "", fmt.Errorf("暂不支持 %s/%s 自动升级", goos, goarch)
 	}
@@ -753,7 +753,19 @@ func isRootBinaryEntry(entryName, wantBinary string) bool {
 	if strings.Contains(cleaned, "/") || strings.Contains(cleaned, "..") {
 		return false
 	}
-	return strings.EqualFold(cleaned, wantBinary)
+	if strings.EqualFold(cleaned, wantBinary) {
+		return true
+	}
+	// Symmetrically accept iflyterm(.exe) <-> tailterm(.exe) for seamless upgrades across the rename boundary.
+	if (strings.EqualFold(wantBinary, "iflyterm.exe") && strings.EqualFold(cleaned, "tailterm.exe")) ||
+		(strings.EqualFold(wantBinary, "tailterm.exe") && strings.EqualFold(cleaned, "iflyterm.exe")) {
+		return true
+	}
+	if (strings.EqualFold(wantBinary, "iflyterm") && strings.EqualFold(cleaned, "tailterm")) ||
+		(strings.EqualFold(wantBinary, "tailterm") && strings.EqualFold(cleaned, "iflyterm")) {
+		return true
+	}
+	return false
 }
 
 func extractBinaryFromArchive(archivePath, archiveKind, wantBinary, destBinPath string) (string, error) {
@@ -862,7 +874,7 @@ func downloadAndStageRelease(ctx context.Context, rel *releaseAssetInfo, tiers [
 	if runtime.GOOS == "windows" {
 		ext = ".exe"
 	}
-	stagedBinPath := filepath.Join(updDir, fmt.Sprintf("tailterm-%s%s", rel.VersionTag, ext))
+	stagedBinPath := filepath.Join(updDir, fmt.Sprintf("iflyterm-%s%s", rel.VersionTag, ext))
 	if !sameCleanDir(filepath.Dir(filepath.Clean(stagedBinPath)), filepath.Clean(updDir)) {
 		return stagedUpdateMeta{}, "", errors.New("暂存路径异常")
 	}
@@ -1182,7 +1194,7 @@ func startAutoUpdateLoop(ctx context.Context) {
 			saveCheckState(st)
 			return
 		}
-		fmt.Printf("[update] 已后台下载并校验新版本 %s -> %s（来源: %s），下次启动或执行 tailterm upgrade 时自动切换。\n", currentVersion(), meta.Version, via)
+		fmt.Printf("[update] 已后台下载并校验新版本 %s -> %s（来源: %s），下次启动或执行 iflyterm upgrade 时自动切换。\n", currentVersion(), meta.Version, via)
 	}
 
 	go func() {
@@ -1264,12 +1276,12 @@ func stagedUpdateVersionForAPI() string {
 func runVersionCLI() int {
 	ver := currentVersion()
 	if buildCommit != "" {
-		fmt.Printf("iFlyTerm (tailterm) %s (%s, %s/%s)\n", ver, buildCommit, runtime.GOOS, runtime.GOARCH)
+		fmt.Printf("iFlyTerm %s (%s, %s/%s)\n", ver, buildCommit, runtime.GOOS, runtime.GOARCH)
 	} else {
-		fmt.Printf("iFlyTerm (tailterm) %s (%s/%s)\n", ver, runtime.GOOS, runtime.GOARCH)
+		fmt.Printf("iFlyTerm %s (%s/%s)\n", ver, runtime.GOOS, runtime.GOARCH)
 	}
 	if meta, ok := loadStagedMeta(); ok && isNewerSemver(meta.Version, ver) && verifyStagedBinary(meta) {
-		fmt.Printf("已暂存待切换新版本: %s -> %s（下次启动自动生效，或运行 tailterm upgrade 立即生效）\n", ver, meta.Version)
+		fmt.Printf("已暂存待切换新版本: %s -> %s（下次启动自动生效，或运行 iflyterm upgrade 立即生效）\n", ver, meta.Version)
 	}
 	return 0
 }
@@ -1299,7 +1311,7 @@ func runUpgradeCLI(args []string) int {
 			i++
 			customProxy = args[i]
 		case "-h", "--help":
-			fmt.Println(`用法: tailterm upgrade [选项]
+			fmt.Println(`用法: iflyterm upgrade [选项]
 
 选项:
   --check, -c       仅检查最新版本，不下载也不安装
@@ -1348,9 +1360,9 @@ func runUpgradeCLI(args []string) int {
 	fmt.Printf("发现新版本: %s -> %s（检查来源: %s，安装包: %s）\n", curVer, rel.VersionTag, rel.CheckedVia, rel.AssetName)
 	if checkOnly {
 		if meta, ok := loadStagedMeta(); ok && strings.EqualFold(meta.Version, rel.VersionTag) && verifyStagedBinary(meta) {
-			fmt.Println("该版本已后台下载并校验就绪，下次启动自动切换，或运行 `tailterm upgrade` 立即生效。")
+			fmt.Println("该版本已后台下载并校验就绪，下次启动自动切换，或运行 `iflyterm upgrade` 立即生效。")
 		} else {
-			fmt.Println("运行 `tailterm upgrade` 立即升级，或 `tailterm upgrade --stage-only` 预下载待下次启动切换。")
+			fmt.Println("运行 `iflyterm upgrade` 立即升级，或 `iflyterm upgrade --stage-only` 预下载待下次启动切换。")
 		}
 		return 0
 	}
@@ -1507,5 +1519,5 @@ func restartWebDaemonIfRunning(targetExe string) {
 		fmt.Printf("新版 web 守护进程已启动 (PID=%d)。\n", newPID)
 		return
 	}
-	fmt.Println("已触发新版 web 守护进程启动，可稍后执行 `tailterm web-daemon status` 确认。")
+	fmt.Println("已触发新版 web 守护进程启动，可稍后执行 `iflyterm web-daemon status` 确认。")
 }

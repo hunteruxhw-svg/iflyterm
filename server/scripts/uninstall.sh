@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# iFlyTerm (tailterm) macOS / Linux Uninstaller
+# iFlyTerm macOS / Linux Uninstaller
 # Usage: ./scripts/uninstall.sh [--bin-dir ~/.local/bin] [--purge]
 
 BIN_DIR="${HOME}/.local/bin"
@@ -24,7 +24,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 OS="$(uname -s)"
-TARGET_BIN="${BIN_DIR}/tailterm"
+TARGET_BIN="${BIN_DIR}/iflyterm"
+LEGACY_BIN="${BIN_DIR}/tailterm"
 
 # Strictly match Go server/fs_unix.go stateRootDir()
 if [[ -n "${IFLYTERM_STATE_DIR:-}" ]]; then
@@ -41,7 +42,7 @@ else
   fi
 fi
 
-echo "正在卸载 iFlyTerm (tailterm)..."
+echo "正在卸载 iFlyTerm..."
 
 if [[ "${OS}" == "Darwin" ]]; then
   PLIST_PATH="${HOME}/Library/LaunchAgents/io.qzz.ifly.term.plist"
@@ -61,10 +62,23 @@ elif [[ "${OS}" == "Linux" ]]; then
   echo "[1/3] 已停止并移除 Linux systemd 用户服务"
 fi
 
+REMOVED_ANY="0"
 if [[ -x "${TARGET_BIN}" ]]; then
   "${TARGET_BIN}" web-daemon stop 2>/dev/null || true
   "${TARGET_BIN}" hook uninstall 2>/dev/null || true
   rm -f "${TARGET_BIN}"
+  REMOVED_ANY="1"
+fi
+if [[ -L "${LEGACY_BIN}" ]]; then
+  rm -f "${LEGACY_BIN}"
+  REMOVED_ANY="1"
+elif [[ -x "${LEGACY_BIN}" ]]; then
+  "${LEGACY_BIN}" web-daemon stop 2>/dev/null || true
+  "${LEGACY_BIN}" hook uninstall 2>/dev/null || true
+  rm -f "${LEGACY_BIN}"
+  REMOVED_ANY="1"
+fi
+if [[ "${REMOVED_ANY}" == "1" ]]; then
   echo "[2/3] 已移除 Hook 与二进制 ${TARGET_BIN}"
 else
   echo "[2/3] 未找到 ${TARGET_BIN}，跳过二进制移除"

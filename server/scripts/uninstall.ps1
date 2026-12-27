@@ -1,9 +1,9 @@
 ﻿<#
 .SYNOPSIS
-    wt-mirror Windows 一键无痕卸载脚本。
+    iFlyTerm Windows 一键无痕卸载脚本。
 .DESCRIPTION
     干净回滚 install.ps1 所做的全部改动，不破坏用户的终端主题/快捷键或其它 CLI Hook：
-    1. 停止并删除计划任务 wt-mirror-web
+    1. 停止并删除计划任务 iFlyTerm-Web（含旧名 TailTerm-Web / wt-mirror-web）
     2. 撤回 tailscale serve 端口映射
     3. 精准还原 Windows Terminal settings.json 默认 Profile 的原始 commandline
     4. 移除 hooks.json 中本工具注入的 agy-wt-bridge.ps1 Hook 条目
@@ -15,14 +15,18 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'TailTerm'),
+    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'iFlyTerm'),
     [int]$Port = 0,
     [switch]$PurgeState,
     [switch]$DryRun
 )
 
 $ErrorActionPreference = 'Stop'
-$taskNames = @('TailTerm-Web', 'wt-mirror-web')
+$taskNames = @('iFlyTerm-Web', 'TailTerm-Web', 'wt-mirror-web')
+$legacyInstallDir = Join-Path $env:LOCALAPPDATA 'TailTerm'
+if (-not (Test-Path (Join-Path $InstallDir 'install-manifest.json')) -and (Test-Path (Join-Path $legacyInstallDir 'install-manifest.json'))) {
+    $InstallDir = $legacyInstallDir
+}
 $manifestPath = Join-Path $InstallDir 'install-manifest.json'
 $manifest = $null
 if (Test-Path $manifestPath) {
@@ -36,7 +40,7 @@ function Write-Step([string]$msg) { Write-Host "`n==> $msg" -ForegroundColor Cya
 function Write-Ok([string]$msg)   { Write-Host "  [OK] $msg" -ForegroundColor Green }
 function Write-Warn([string]$msg) { Write-Host "  [WARN] $msg" -ForegroundColor Yellow }
 
-Write-Host "TailTerm Windows 一键卸载程序" -ForegroundColor White
+Write-Host "iFlyTerm Windows 一键卸载程序" -ForegroundColor White
 if ($DryRun) { Write-Warn "当前处于 -DryRun 演练模式，不会执行实际删除。" }
 
 # 1. Stop & unregister Scheduled Task
@@ -52,7 +56,7 @@ foreach ($tn in $taskNames) {
     }
 }
 if (-not $DryRun) {
-    $webProcs = Get-CimInstance Win32_Process -Filter "Name='tailterm.exe' OR Name='wt-mirror.exe'" -ErrorAction SilentlyContinue |
+    $webProcs = Get-CimInstance Win32_Process -Filter "Name='iflyterm.exe' OR Name='tailterm.exe' OR Name='wt-mirror.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -match '\sweb(\s|$)' }
     foreach ($p in $webProcs) {
         Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
@@ -90,7 +94,7 @@ if ($wtSettings) {
         $cfg = $cleanJson | ConvertFrom-Json
         $changed = $false
         foreach ($prof in $cfg.profiles.list) {
-            if ($prof.PSObject.Properties['commandline'] -and ([string]$prof.commandline -match '(tailterm|wt-mirror)\.exe"?\s+run\s+--\s*(.+)$')) {
+            if ($prof.PSObject.Properties['commandline'] -and ([string]$prof.commandline -match '(iflyterm|tailterm|wt-mirror)\.exe"?\s+run\s+--\s*(.+)$')) {
                 $inner = $Matches[2].Trim()
                 if ($manifest -and $manifest.wt_profile_guid -eq $prof.guid) {
                     if ($manifest.wt_had_cmdline) {
@@ -112,7 +116,7 @@ if ($wtSettings) {
             }
             Write-Ok "已精准还原 $wtSettings 中的默认 Shell 命令"
         } else {
-            Write-Ok "Windows Terminal 配置中未包含 wt-mirror 包装，无需修改"
+            Write-Ok "Windows Terminal 配置中未包含 iFlyTerm 包装，无需修改"
         }
     } catch {
         Write-Warn "还原 settings.json 失败：$($_.Exception.Message)"
@@ -141,7 +145,7 @@ if (Test-Path $hooksJson) {
             if (-not $DryRun) {
                 ($hooksObj | ConvertTo-Json -Depth 15) | Set-Content -Path $hooksJson -Encoding UTF8
             }
-            Write-Ok "已从 $hooksJson 移除 wt-mirror Hook（保留了其它已有 Hook）"
+            Write-Ok "已从 $hooksJson 移除 iFlyTerm Hook（保留了其它已有 Hook）"
         } else {
             Write-Ok "未在 hooks.json 中发现残留条目"
         }
@@ -154,7 +158,9 @@ if (Test-Path $hooksJson) {
 Write-Step "5/5 清理 PATH 与安装目录"
 if (-not $DryRun) {
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-    $keptPath = @($userPath -split ';' | Where-Object { $_ -ne '' -and ($_.TrimEnd('\') -ine $InstallDir.TrimEnd('\')) })
+    $keptPath = @($userPath -split ';' | Where-Object {
+        $_ -ne '' -and ($_.TrimEnd('\') -ine $InstallDir.TrimEnd('\')) -and ($_.TrimEnd('\') -ine $legacyInstallDir.TrimEnd('\'))
+    })
     [Environment]::SetEnvironmentVariable('Path', ($keptPath -join ';'), 'User')
     [Environment]::SetEnvironmentVariable('WT_MIRROR_DEFAULT_CWD', $null, 'User')
 

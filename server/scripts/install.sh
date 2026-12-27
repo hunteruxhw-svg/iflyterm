@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# iFlyTerm (tailterm) macOS / Linux Installer
+# iFlyTerm macOS / Linux Installer
 # Usage:
 #   ./scripts/install.sh [--bin-dir ~/.local/bin] [--port 7681] [--with-auth] [--no-hooks] [--no-service]
 
@@ -57,24 +57,30 @@ OS="$(uname -s)"
 ARCH="$(uname -m)"
 
 echo "=========================================="
-echo "  iFlyTerm (tailterm) 安装向导 (${OS}/${ARCH})"
+echo "  iFlyTerm 安装向导 (${OS}/${ARCH})"
 echo "=========================================="
 
 SRC_BIN=""
-if [[ -f "${BUNDLE_DIR}/tailterm" ]]; then
+if [[ -f "${BUNDLE_DIR}/iflyterm" ]]; then
+  SRC_BIN="${BUNDLE_DIR}/iflyterm"
+elif [[ -f "${SCRIPT_DIR}/iflyterm" ]]; then
+  SRC_BIN="${SCRIPT_DIR}/iflyterm"
+elif [[ -f "${BUNDLE_DIR}/tailterm" ]]; then
   SRC_BIN="${BUNDLE_DIR}/tailterm"
 elif [[ -f "${SCRIPT_DIR}/tailterm" ]]; then
   SRC_BIN="${SCRIPT_DIR}/tailterm"
+elif command -v iflyterm >/dev/null 2>&1; then
+  SRC_BIN="$(command -v iflyterm)"
 elif command -v tailterm >/dev/null 2>&1; then
   SRC_BIN="$(command -v tailterm)"
 else
-  echo "错误：未在 ${BUNDLE_DIR} 找到 tailterm 可执行文件。" >&2
+  echo "错误：未在 ${BUNDLE_DIR} 找到 iflyterm 可执行文件。" >&2
   exit 1
 fi
 
 mkdir -p "${BIN_DIR}"
 BIN_DIR="$(cd "${BIN_DIR}" && pwd)"
-TARGET_BIN="${BIN_DIR}/tailterm"
+TARGET_BIN="${BIN_DIR}/iflyterm"
 SRC_REAL="$(cd "$(dirname "${SRC_BIN}")" && pwd)/$(basename "${SRC_BIN}")"
 if [[ "${SRC_REAL}" != "${TARGET_BIN}" ]]; then
   cp "${SRC_BIN}" "${TARGET_BIN}.tmp.$$"
@@ -82,6 +88,16 @@ if [[ "${SRC_REAL}" != "${TARGET_BIN}" ]]; then
   mv -f "${TARGET_BIN}.tmp.$$" "${TARGET_BIN}"
 else
   chmod 755 "${TARGET_BIN}"
+fi
+# Keep legacy `tailterm` symlink if missing, already a symlink, or an older iFlyTerm/TailTerm binary.
+LEGACY_BIN="${BIN_DIR}/tailterm"
+if [[ ! -e "${LEGACY_BIN}" || -L "${LEGACY_BIN}" ]]; then
+  ln -sfn "${TARGET_BIN}" "${LEGACY_BIN}"
+elif [[ -f "${LEGACY_BIN}" && -x "${LEGACY_BIN}" ]]; then
+  if "${LEGACY_BIN}" --help 2>&1 | grep -qiE 'iFlyTerm|TailTerm|wt-mirror'; then
+    ln -sfn "${TARGET_BIN}" "${LEGACY_BIN}"
+    echo "      已将旧版 ${LEGACY_BIN} 迁移为指向 ${TARGET_BIN} 的软链接"
+  fi
 fi
 echo "[1/4] 已安装可执行文件: ${TARGET_BIN}"
 
@@ -207,15 +223,17 @@ Environment="LANG=C.UTF-8"
 WantedBy=default.target
 EOF
       systemctl --user daemon-reload
-      systemctl --user enable --now iflyterm.service
+      systemctl --user enable iflyterm.service
+      systemctl --user restart iflyterm.service
       CUR_USER="${USER:-$(id -un)}"
       if command -v loginctl >/dev/null 2>&1; then
         loginctl enable-linger "${CUR_USER}" 2>/dev/null || \
           echo "      [提示] 未开启 linger（无权或未配置）。如需 SSH 注销后仍保持在线，可由管理员执行: sudo loginctl enable-linger ${CUR_USER}"
       fi
-      echo "      已启动 systemd 用户服务: ${UNIT_PATH}"
+      echo "      已启动/重启 systemd 用户服务: ${UNIT_PATH}"
     else
       echo "[3/4] 未检测到活跃的 systemd --user，改用内建后台守护模式启动..."
+      "${TARGET_BIN}" web-daemon stop 2>/dev/null || true
       DAEMON_ARGS=("web-daemon" "start" "--port" "${PORT}")
       if [[ "${NO_AUTH}" == "1" ]]; then
         DAEMON_ARGS+=("--no-auth")
@@ -224,6 +242,7 @@ EOF
     fi
   else
     echo "[3/4] 未知系统 ${OS}，尝试内建后台守护模式启动..."
+    "${TARGET_BIN}" web-daemon stop 2>/dev/null || true
     DAEMON_ARGS=("web-daemon" "start" "--port" "${PORT}")
     if [[ "${NO_AUTH}" == "1" ]]; then
       DAEMON_ARGS+=("--no-auth")

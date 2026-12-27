@@ -143,7 +143,7 @@ func main() {
 	)
 	flag.Parse()
 
-	logger := log.New(os.Stdout, "[tailterm-relay] ", log.LstdFlags)
+	logger := log.New(os.Stdout, "[iflyterm-relay] ", log.LstdFlags)
 
 	if strings.TrimSpace(*publicHost) == "" && (!isLoopbackListenAddr(*listenAddr) || strings.TrimSpace(*trustedProxyCIDRs) != "") {
 		logger.Fatalf("FATAL: --public-host is required when listening on non-loopback address %q or behind trusted proxies", *listenAddr)

@@ -289,20 +289,20 @@ func TestExtractBinaryFromZipAndTarGz(t *testing.T) {
 	sum := sha256.Sum256(binContent)
 	wantSHA := hex.EncodeToString(sum[:])
 
-	// 1. ZIP archive with decoy traversal entry + real root tailterm.exe.
+	// 1. ZIP archive with decoy traversal entry + real root iflyterm.exe.
 	zipPath := filepath.Join(tmp, "bundle.zip")
 	zf, err := os.Create(zipPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	zw := zip.NewWriter(zf)
-	if w, err := zw.Create("../tailterm.exe"); err == nil {
+	if w, err := zw.Create("../iflyterm.exe"); err == nil {
 		_, _ = w.Write([]byte("evil-traversal"))
 	}
-	if w, err := zw.Create("nested/tailterm.exe"); err == nil {
+	if w, err := zw.Create("nested/iflyterm.exe"); err == nil {
 		_, _ = w.Write([]byte("evil-nested"))
 	}
-	w, err := zw.Create("tailterm.exe")
+	w, err := zw.Create("iflyterm.exe")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,7 +315,7 @@ func TestExtractBinaryFromZipAndTarGz(t *testing.T) {
 	_ = zf.Close()
 
 	outZipBin := filepath.Join(tmp, "extracted.exe")
-	gotSHA, err := extractBinaryFromArchive(zipPath, "zip", "tailterm.exe", outZipBin)
+	gotSHA, err := extractBinaryFromArchive(zipPath, "zip", "iflyterm.exe", outZipBin)
 	if err != nil {
 		t.Fatalf("extractBinaryFromArchive(zip) failed: %v", err)
 	}
@@ -323,7 +323,25 @@ func TestExtractBinaryFromZipAndTarGz(t *testing.T) {
 		t.Fatalf("zip extracted sha mismatch: got %s, want %s", gotSHA, wantSHA)
 	}
 
-	// 2. tar.gz archive with symlink decoy + real ./tailterm entry.
+	// Legacy tailterm.exe inside older ZIP releases must also extract cleanly when upgrading.
+	legacyZipPath := filepath.Join(tmp, "legacy.zip")
+	lzf, err := os.Create(legacyZipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lzw := zip.NewWriter(lzf)
+	lw, err := lzw.Create("tailterm.exe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = lw.Write(binContent)
+	_ = lzw.Close()
+	_ = lzf.Close()
+	if legacySHA, err := extractBinaryFromArchive(legacyZipPath, "zip", "iflyterm.exe", filepath.Join(tmp, "legacy.exe")); err != nil || legacySHA != wantSHA {
+		t.Fatalf("legacy tailterm.exe fallback extraction failed: err=%v sha=%s", err, legacySHA)
+	}
+
+	// 2. tar.gz archive with symlink decoy + real ./iflyterm entry.
 	tgzPath := filepath.Join(tmp, "bundle.tar.gz")
 	tf, err := os.Create(tgzPath)
 	if err != nil {
@@ -332,13 +350,13 @@ func TestExtractBinaryFromZipAndTarGz(t *testing.T) {
 	gw := gzip.NewWriter(tf)
 	tw := tar.NewWriter(gw)
 	_ = tw.WriteHeader(&tar.Header{
-		Name:     "tailterm",
+		Name:     "iflyterm",
 		Typeflag: tar.TypeSymlink,
 		Linkname: "/etc/passwd",
 		Mode:     0755,
 	})
 	if err := tw.WriteHeader(&tar.Header{
-		Name:     "./tailterm",
+		Name:     "./iflyterm",
 		Typeflag: tar.TypeReg,
 		Size:     int64(len(binContent)),
 		Mode:     0755,
@@ -357,12 +375,29 @@ func TestExtractBinaryFromZipAndTarGz(t *testing.T) {
 	_ = tf.Close()
 
 	outTgzBin := filepath.Join(tmp, "extracted-unix")
-	gotSHA, err = extractBinaryFromArchive(tgzPath, "targz", "tailterm", outTgzBin)
+	gotSHA, err = extractBinaryFromArchive(tgzPath, "targz", "iflyterm", outTgzBin)
 	if err != nil {
 		t.Fatalf("extractBinaryFromArchive(targz) failed: %v", err)
 	}
 	if gotSHA != wantSHA {
 		t.Fatalf("targz extracted sha mismatch: got %s, want %s", gotSHA, wantSHA)
+	}
+
+	// Legacy ./tailterm inside older tar.gz releases must also extract cleanly.
+	legacyTgzPath := filepath.Join(tmp, "legacy.tar.gz")
+	ltf, err := os.Create(legacyTgzPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lgw := gzip.NewWriter(ltf)
+	ltw := tar.NewWriter(lgw)
+	_ = ltw.WriteHeader(&tar.Header{Name: "./tailterm", Typeflag: tar.TypeReg, Size: int64(len(binContent)), Mode: 0755})
+	_, _ = ltw.Write(binContent)
+	_ = ltw.Close()
+	_ = lgw.Close()
+	_ = ltf.Close()
+	if legacySHA, err := extractBinaryFromArchive(legacyTgzPath, "targz", "iflyterm", filepath.Join(tmp, "legacy-unix")); err != nil || legacySHA != wantSHA {
+		t.Fatalf("legacy tar.gz tailterm fallback extraction failed: err=%v sha=%s", err, legacySHA)
 	}
 }
 
@@ -373,7 +408,7 @@ func TestStagedVerificationInstallAndLock(t *testing.T) {
 	t.Setenv("IFLYTERM_STATE_DIR", filepath.Join(tmp, "state"))
 
 	updDir := updatesDir()
-	stagedPath := filepath.Join(updDir, "tailterm-v0.5.2.exe")
+	stagedPath := filepath.Join(updDir, "iflyterm-v0.5.2.exe")
 	newData := []byte("new-version-binary-bytes")
 	if err := os.WriteFile(stagedPath, newData, 0700); err != nil {
 		t.Fatal(err)
@@ -402,7 +437,7 @@ func TestStagedVerificationInstallAndLock(t *testing.T) {
 	}
 	nestedDir := filepath.Join(updDir, "sub")
 	_ = os.MkdirAll(nestedDir, 0700)
-	nestedPath := filepath.Join(nestedDir, "tailterm-v0.5.2.exe")
+	nestedPath := filepath.Join(nestedDir, "iflyterm-v0.5.2.exe")
 	_ = os.WriteFile(nestedPath, newData, 0700)
 	nestedMeta := meta
 	nestedMeta.BinaryPath = nestedPath
