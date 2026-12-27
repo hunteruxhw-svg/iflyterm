@@ -1609,8 +1609,9 @@ class MainActivity : AppCompatActivity() {
             }
         )
 
-        val scroll = ScrollView(this).apply {
+        val scroll = androidx.core.widget.NestedScrollView(this).apply {
             isVerticalScrollBarEnabled = false
+            isNestedScrollingEnabled = true
             addView(box)
         }
         root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))

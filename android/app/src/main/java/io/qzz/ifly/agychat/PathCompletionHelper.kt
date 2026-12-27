@@ -132,7 +132,7 @@ class PathCompletionHelper(
         }
         listScroll = MaxHeightScrollView(context, (176 * dp).toInt()).apply {
             isVerticalScrollBarEnabled = true
-            isNestedScrollingEnabled = true
+            isNestedScrollingEnabled = false
             setOnTouchListener { v, ev ->
                 if (v.canScrollVertically(-1) || v.canScrollVertically(1)) {
                     when (ev.actionMasked) {

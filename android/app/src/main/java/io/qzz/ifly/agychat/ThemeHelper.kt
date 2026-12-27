@@ -14,11 +14,11 @@ import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.core.widget.NestedScrollView
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
@@ -38,7 +38,11 @@ enum class AppThemeMode(val prefValue: String, val label: String) {
     }
 }
 
-class MaxHeightScrollView(context: Context, private val maxHeightPx: Int) : ScrollView(context) {
+class MaxHeightScrollView(context: Context, private val maxHeightPx: Int) : NestedScrollView(context) {
+    init {
+        isNestedScrollingEnabled = true
+    }
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val capped = if (maxHeightPx > 0) {
             MeasureSpec.makeMeasureSpec(maxHeightPx, MeasureSpec.AT_MOST)
@@ -110,8 +114,10 @@ object ThemeHelper {
             if (bs != null) {
                 bs.setBackgroundColor(Color.TRANSPARENT)
                 BottomSheetBehavior.from(bs).apply {
-                    state = BottomSheetBehavior.STATE_EXPANDED
+                    peekHeight = context.resources.displayMetrics.heightPixels
+                    isFitToContents = true
                     skipCollapsed = true
+                    state = BottomSheetBehavior.STATE_EXPANDED
                 }
             }
         }
