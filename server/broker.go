@@ -43,9 +43,10 @@ type sessionBroker struct {
 	startedAt   time.Time
 	sessionPath string
 
-	ring       *vtRingBuffer
-	oscTracker oscStateTracker
-	pty        terminalPTY
+	ring          *vtRingBuffer
+	oscTracker    oscStateTracker
+	queryStripper terminalQueryStripper
+	pty           terminalPTY
 	autoRetry  *autoRetryWatcher
 
 	onLocalTitle func(title string)
@@ -283,7 +284,7 @@ func (b *sessionBroker) Broadcast(raw []byte) {
 		return
 	}
 	b.oscTracker.Feed(raw)
-	filtered := stripTerminalQueries(raw)
+	filtered := b.queryStripper.Filter(raw)
 	if len(filtered) == 0 {
 		return
 	}

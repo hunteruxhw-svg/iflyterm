@@ -1550,10 +1550,16 @@ function getOrCreatePane(pid) {
     }
   }, { passive: true });
 
+  // Drop auto-generated terminal query responses (DECRPM like ESC[?2026;0$y, DA1/2/3,
+  // CPR, Kitty keyboard report, XTVERSION/DCS, OSC rgb color reports) so xterm.js never
+  // injects duplicate replies into the local PTY stdin alongside the host terminal.
+  const termAutoReplyRe = /\x1b\[\??[0-9;]*\$y|\x1b\[[?>=][0-9;]*c|\x1b\[\??[0-9]+;[0-9]+R|\x1b\[\?[0-9]+u|\x1bP[^\x1b]*\x1b\\|\x1b\](?:4;\d+|1[0-9]);rgb:[^\x07\x1b]*(?:\x07|\x1b\\)/g;
   term.onData(data => {
+    const cleaned = data.indexOf('\x1b') >= 0 ? data.replace(termAutoReplyRe, '') : data;
+    if (!cleaned) return;
     pane.followBottom = true;
     scrollPaneToBottom();
-    sendBytes(enc.encode(data), pane);
+    sendBytes(enc.encode(cleaned), pane);
   });
   term.onTitleChange(title => {
     if (title && title.trim()) {

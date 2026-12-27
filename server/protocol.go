@@ -543,24 +543,129 @@ func (s *webLinkSanitizer) flushCSI(out []byte, final byte) []byte {
 	return out
 }
 
-// stripTerminalQueries removes active terminal query sequences (DSR, DA1/DA2, OSC color queries)
-// ONLY from the mirrored copy sent to remote clients so remote terminals do not send duplicate
-// query responses into the shell stdin alongside the local Windows Terminal.
+// terminalQueryStripper removes active terminal query sequences (DSR, DA1/DA2/DA3,
+// DECRQM, XTVERSION, Kitty keyboard query, XTWINOPS, OSC color queries, DCS XTGETTCAP/DECRQSS)
+// ONLY from the mirrored copy sent to remote clients so remote xterm.js/attach viewers never
+// send duplicate responses (such as DECRPM `ESC[?2026;0$y`) into the shell stdin alongside
+// the local terminal. It carries incomplete trailing ESC sequences across chunk boundaries.
+type terminalQueryStripper struct {
+	pending []byte
+}
+
+func (s *terminalQueryStripper) Filter(in []byte) []byte {
+	if len(in) == 0 {
+		return nil
+	}
+	if len(s.pending) == 0 && !bytes.ContainsRune(in, 0x1b) {
+		return in
+	}
+	var src []byte
+	if len(s.pending) > 0 {
+		src = make([]byte, 0, len(s.pending)+len(in))
+		src = append(src, s.pending...)
+		src = append(src, in...)
+		s.pending = s.pending[:0]
+	} else {
+		src = in
+	}
+	out, rem := stripTerminalQueriesWithCarry(src, true)
+	if len(rem) > 0 {
+		s.pending = append(s.pending[:0], rem...)
+	}
+	return out
+}
+
+// stripTerminalQueries removes active terminal query sequences in a single buffer without carry.
 func stripTerminalQueries(in []byte) []byte {
 	if !bytes.ContainsRune(in, 0x1b) {
 		return in
 	}
+	out, _ := stripTerminalQueriesWithCarry(in, false)
+	return out
+}
+
+func isOSCColorQueryBody(body []byte) bool {
+	// OSC 10..19 ; ?
+	if len(body) == 4 && body[0] == '1' && body[1] >= '0' && body[1] <= '9' && body[2] == ';' && body[3] == '?' {
+		return true
+	}
+	// OSC 4 ; <colorIndex> ; ?
+	if bytes.HasPrefix(body, []byte("4;")) && bytes.HasSuffix(body, []byte(";?")) {
+		mid := body[2 : len(body)-2]
+		if len(mid) > 0 && len(mid) <= 4 {
+			for _, b := range mid {
+				if b < '0' || b > '9' {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func isCSIQuery(params, inter []byte, final byte) bool {
+	if len(inter) == 0 {
+		switch final {
+		case 'n':
+			// CSI 5 n / CSI 6 n / CSI ? 6 n (Device Status Report / CPR)
+			return bytes.Equal(params, []byte("6")) || bytes.Equal(params, []byte("5")) || bytes.Equal(params, []byte("?6"))
+		case 'c':
+			// CSI c / CSI 0 c (DA1), CSI > c / CSI > 0 c (DA2), CSI = c / CSI = 0 c (DA3)
+			return len(params) == 0 || bytes.Equal(params, []byte("0")) ||
+				bytes.Equal(params, []byte(">")) || bytes.Equal(params, []byte(">0")) ||
+				bytes.Equal(params, []byte("=")) || bytes.Equal(params, []byte("=0"))
+		case 'q':
+			// CSI > q / CSI > 0 q (XTVERSION)
+			return bytes.Equal(params, []byte(">")) || bytes.Equal(params, []byte(">0"))
+		case 'u':
+			// CSI ? u (Kitty keyboard protocol query)
+			return bytes.Equal(params, []byte("?"))
+		case 't':
+			// CSI 14 t / CSI 16 t / CSI 18 t (XTWINOPS size queries)
+			return bytes.Equal(params, []byte("14")) || bytes.Equal(params, []byte("16")) || bytes.Equal(params, []byte("18"))
+		}
+		return false
+	}
+	// CSI ? Ps $ p / CSI Ps $ p (DECRQM: Request DEC Private / ANSI Mode, e.g. ESC[?2026$p)
+	if final == 'p' && bytes.Equal(inter, []byte("$")) {
+		p := params
+		if len(p) > 0 && p[0] == '?' {
+			p = p[1:]
+		}
+		if len(p) > 0 && len(p) <= 6 {
+			for _, b := range p {
+				if b < '0' || b > '9' {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func stripTerminalQueriesWithCarry(in []byte, allowCarry bool) ([]byte, []byte) {
+	const maxQueryCarry = 64
 	out := make([]byte, 0, len(in))
 	i := 0
 	n := len(in)
 	for i < n {
-		if in[i] != 0x1b || i+1 >= n {
+		if in[i] != 0x1b {
 			out = append(out, in[i])
 			i++
 			continue
 		}
+		if i+1 >= n {
+			if allowCarry {
+				return out, in[i:]
+			}
+			out = append(out, in[i])
+			break
+		}
 		next := in[i+1]
-		if next == '[' {
+		switch next {
+		case '[':
 			// Scan CSI sequence: ESC [ <params 0x30-0x3F>* <intermediates 0x20-0x2F>* <final 0x40-0x7E>
 			j := i + 2
 			for j < n && in[j] >= 0x30 && in[j] <= 0x3F {
@@ -570,47 +675,85 @@ func stripTerminalQueries(in []byte) []byte {
 			for j < n && in[j] >= 0x20 && in[j] <= 0x2F {
 				j++
 			}
-			if j < n && in[j] >= 0x40 && in[j] <= 0x7E {
-				final := in[j]
-				params := in[i+2 : paramEnd]
-				isQuery := false
-				switch final {
-				case 'n':
-					// CSI 5 n / CSI 6 n / CSI ? 6 n (Device Status Report)
-					if bytes.Equal(params, []byte("6")) || bytes.Equal(params, []byte("5")) || bytes.Equal(params, []byte("?6")) {
-						isQuery = true
-					}
-				case 'c':
-					// CSI c / CSI 0 c / CSI > c / CSI > 0 c (DA1 / DA2)
-					if len(params) == 0 || bytes.Equal(params, []byte("0")) || bytes.Equal(params, []byte(">")) || bytes.Equal(params, []byte(">0")) {
-						isQuery = true
-					}
+			interEnd := j
+			if j >= n {
+				if allowCarry && n-i <= maxQueryCarry {
+					return out, in[i:]
 				}
-				if isQuery {
+				out = append(out, in[i:]...)
+				return out, nil
+			}
+			if in[j] >= 0x40 && in[j] <= 0x7E {
+				if isCSIQuery(in[i+2:paramEnd], in[paramEnd:interEnd], in[j]) {
 					i = j + 1
 					continue
 				}
 			}
-		} else if next == ']' {
-			// OSC 10/11/12 ; ? (BEL or ST)
+		case ']':
+			// OSC 10..19;? and OSC 4;<n>;? (BEL or ST)
 			j := i + 2
+			termLen := 0
 			for j < n {
 				if in[j] == 0x07 {
+					termLen = 1
 					break
 				}
-				if in[j] == 0x1b && j+1 < n && in[j+1] == '\\' {
+				if in[j] == 0x1b {
+					if j+1 >= n {
+						if allowCarry && n-i <= maxQueryCarry {
+							return out, in[i:]
+						}
+						break
+					}
+					if in[j+1] == '\\' {
+						termLen = 2
+						break
+					}
 					break
 				}
 				j++
 			}
-			if j < n {
-				body := in[i+2 : j]
-				if bytes.Equal(body, []byte("10;?")) || bytes.Equal(body, []byte("11;?")) || bytes.Equal(body, []byte("12;?")) {
-					if in[j] == 0x07 {
-						i = j + 1
-					} else {
-						i = j + 2
+			if termLen == 0 {
+				if allowCarry && j >= n && n-i <= maxQueryCarry {
+					return out, in[i:]
+				}
+			} else {
+				if isOSCColorQueryBody(in[i+2 : j]) {
+					i = j + termLen
+					continue
+				}
+			}
+		case 'P':
+			// DCS + q ... ST (XTGETTCAP) or DCS $ q ... ST (DECRQSS)
+			if i+3 >= n {
+				if allowCarry && n-i <= maxQueryCarry {
+					return out, in[i:]
+				}
+			} else if (in[i+2] == '+' || in[i+2] == '$') && in[i+3] == 'q' {
+				j := i + 4
+				termLen := 0
+				for j < n {
+					if in[j] == 0x1b {
+						if j+1 >= n {
+							if allowCarry && n-i <= maxQueryCarry {
+								return out, in[i:]
+							}
+							break
+						}
+						if in[j+1] == '\\' {
+							termLen = 2
+							break
+						}
+						break
 					}
+					j++
+				}
+				if termLen == 0 {
+					if allowCarry && j >= n && n-i <= maxQueryCarry {
+						return out, in[i:]
+					}
+				} else {
+					i = j + termLen
 					continue
 				}
 			}
@@ -618,5 +761,5 @@ func stripTerminalQueries(in []byte) []byte {
 		out = append(out, in[i])
 		i++
 	}
-	return out
+	return out, nil
 }

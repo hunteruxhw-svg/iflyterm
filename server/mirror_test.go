@@ -12,11 +12,27 @@ import (
 )
 
 func TestStripTerminalQueries(t *testing.T) {
-	in := []byte("你好\x1b[32mgreen\x1b[0m\x1b[6nA\x1b[cB\x1b[>0cC\x1b]11;?\x07D\x1b]10;?\x1b\\E")
+	in := []byte("你好\x1b[32mgreen\x1b[0m" +
+		"\x1b[6nA\x1b[cB\x1b[>0cC\x1b[=0c" +
+		"\x1b[?2026$pD\x1b[4$p" +
+		"\x1b[>0qE\x1b[?uF\x1b[14t\x1b[18tG" +
+		"\x1b]11;?\x07H\x1b]10;?\x1b\\I\x1b]4;0;?\x07J" +
+		"\x1bP+q544e\x1b\\K\x1bP$qm\x1b\\L")
 	got := stripTerminalQueries(in)
-	want := []byte("你好\x1b[32mgreen\x1b[0mABCDE")
+	want := []byte("你好\x1b[32mgreen\x1b[0mABCDEFGHIJKL")
 	if !bytes.Equal(got, want) {
 		t.Fatalf("stripTerminalQueries mismatch:\ngot:  %q\nwant: %q", got, want)
+	}
+
+	// Stateful chunk-split DECRQM (\x1b[?2026$p split across reads) must also be stripped cleanly
+	// while normal mode toggles (\x1b[?2026h / \x1b[?2026l) and titles pass through untouched.
+	var stripper terminalQueryStripper
+	p1 := stripper.Filter([]byte("start\x1b[?2026h\x1b[?20"))
+	p2 := stripper.Filter([]byte("26$p\x1b]0;MyTitle\x07end\x1b[?2026l"))
+	combined := string(p1) + string(p2)
+	wantCombined := "start\x1b[?2026h\x1b]0;MyTitle\x07end\x1b[?2026l"
+	if combined != wantCombined {
+		t.Fatalf("terminalQueryStripper chunk-split mismatch:\ngot:  %q\nwant: %q", combined, wantCombined)
 	}
 }
 
