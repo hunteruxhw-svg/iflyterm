@@ -24,15 +24,16 @@ type SlashArgOption struct {
 
 // SlashCommandItem represents a slash command or installed skill returned by /api/agy/commands.
 type SlashCommandItem struct {
-	Command     string           `json:"command"`
-	Name        string           `json:"name"`
-	Title       string           `json:"title,omitempty"`
-	Description string           `json:"description,omitempty"`
-	Category    string           `json:"category"`         // "builtin" | "skill" | "command"
-	Source      string           `json:"source,omitempty"` // "agy" | "claude" | "codex" | "pi" | "workspace" | "user" | "builtin"
-	NeedsArgs   bool             `json:"needs_args,omitempty"`
-	Confirm     bool             `json:"confirm,omitempty"`
-	Args        []SlashArgOption `json:"args,omitempty"`
+	Command        string           `json:"command"`
+	Name           string           `json:"name"`
+	Title          string           `json:"title,omitempty"`
+	Description    string           `json:"description,omitempty"`
+	Category       string           `json:"category"`         // "builtin" | "skill" | "command"
+	Source         string           `json:"source,omitempty"` // "agy" | "claude" | "codex" | "pi" | "workspace" | "user" | "builtin"
+	NeedsArgs      bool             `json:"needs_args,omitempty"`
+	Confirm        bool             `json:"confirm,omitempty"`
+	InteractiveTUI bool             `json:"interactive_tui,omitempty"`
+	Args           []SlashArgOption `json:"args,omitempty"`
 }
 
 var slashNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$`)
@@ -219,57 +220,75 @@ func builtinSlashCommandsForProvider(provider string) []SlashCommandItem {
 	switch provider {
 	case providerClaude:
 		return []SlashCommandItem{
-			{Command: "/mcp", Name: "mcp", Title: "MCP 服务管理", Description: "查看、重启、启用或禁用 MCP Server", Category: "builtin", Source: providerClaude, NeedsArgs: true, Args: mcpArgs},
-			{Command: "/plan", Name: "plan", Title: "规划模式", Description: "先制定分步计划再执行改动", Category: "builtin", Source: providerClaude, NeedsArgs: true},
-			{Command: "/compact", Name: "compact", Title: "压缩上下文", Description: "总结当前会话以释放上下文窗口", Category: "builtin", Source: providerClaude},
-			{Command: "/clear", Name: "clear", Title: "清空对话", Description: "清理当前上下文重新开始对话", Category: "builtin", Source: providerClaude, Confirm: true},
-			{Command: "/context", Name: "context", Title: "上下文用量", Description: "查看当前会话 Token 与上下文分布", Category: "builtin", Source: providerClaude},
-			{Command: "/cost", Name: "cost", Title: "费用统计", Description: "查看本次会话的 Token 消耗与费用", Category: "builtin", Source: providerClaude},
-			{Command: "/model", Name: "model", Title: "切换模型", Description: "查看或切换当前使用的模型", Category: "builtin", Source: providerClaude, NeedsArgs: true, Args: []SlashArgOption{
+			{Command: "/resume", Name: "resume", Title: "恢复 / 搜索历史会话", Description: "打开交互列表搜索并切换历史对话", Category: "builtin", Source: providerClaude, InteractiveTUI: true},
+			{Command: "/mcp", Name: "mcp", Title: "MCP 服务管理", Description: "查看、重启、启用或禁用 MCP Server", Category: "builtin", Source: providerClaude, NeedsArgs: true, InteractiveTUI: true, Args: mcpArgs},
+			{Command: "/model", Name: "model", Title: "切换模型", Description: "交互选择或切换当前使用的模型", Category: "builtin", Source: providerClaude, NeedsArgs: true, InteractiveTUI: true, Args: []SlashArgOption{
 				{Value: "sonnet", Title: "Sonnet", Description: "均衡速度与推理能力"},
 				{Value: "opus", Title: "Opus", Description: "复杂任务高强度推理"},
 				{Value: "haiku", Title: "Haiku", Description: "轻量快速响应"},
 			}},
+			{Command: "/plan", Name: "plan", Title: "规划模式", Description: "先制定分步计划再执行改动", Category: "builtin", Source: providerClaude, NeedsArgs: true},
+			{Command: "/compact", Name: "compact", Title: "压缩上下文", Description: "总结当前会话以释放上下文窗口", Category: "builtin", Source: providerClaude},
+			{Command: "/clear", Name: "clear", Title: "清空对话", Description: "清理当前上下文重新开始对话", Category: "builtin", Source: providerClaude, Confirm: true},
+			{Command: "/config", Name: "config", Title: "配置与偏好", Description: "打开交互设置面板调整偏好项", Category: "builtin", Source: providerClaude, InteractiveTUI: true},
+			{Command: "/permissions", Name: "permissions", Title: "权限管理", Description: "查看与调整工具调用审批权限规则", Category: "builtin", Source: providerClaude, InteractiveTUI: true},
+			{Command: "/agents", Name: "agents", Title: "子代理管理", Description: "查看与切换自定义 Agent 及子代理", Category: "builtin", Source: providerClaude, InteractiveTUI: true},
+			{Command: "/hooks", Name: "hooks", Title: "Hook 管理", Description: "查看或配置生命周期事件 Hook", Category: "builtin", Source: providerClaude, InteractiveTUI: true},
+			{Command: "/theme", Name: "theme", Title: "切换终端主题", Description: "交互选择 CLI 终端配色主题", Category: "builtin", Source: providerClaude, InteractiveTUI: true},
+			{Command: "/rewind", Name: "rewind", Title: "回退检查点", Description: "交互回退到先前的对话与代码检查点", Category: "builtin", Source: providerClaude, InteractiveTUI: true},
+			{Command: "/context", Name: "context", Title: "上下文用量", Description: "查看当前会话 Token 与上下文分布", Category: "builtin", Source: providerClaude, InteractiveTUI: true},
+			{Command: "/cost", Name: "cost", Title: "费用统计", Description: "查看本次会话的 Token 消耗与费用", Category: "builtin", Source: providerClaude, InteractiveTUI: true},
 			{Command: "/review", Name: "review", Title: "代码评审", Description: "对当前改动或 PR 进行代码审查", Category: "builtin", Source: providerClaude, NeedsArgs: true},
-			{Command: "/memory", Name: "memory", Title: "记忆管理", Description: "查看或编辑 CLAUDE.md 持久化记忆", Category: "builtin", Source: providerClaude},
-			{Command: "/resume", Name: "resume", Title: "恢复历史会话", Description: "从历史记录中选择并恢复会话", Category: "builtin", Source: providerClaude},
-			{Command: "/status", Name: "status", Title: "会话状态", Description: "查看版本、模型、账号与连接状态", Category: "builtin", Source: providerClaude},
-			{Command: "/doctor", Name: "doctor", Title: "环境自检", Description: "检查 Claude Code 安装与配置健康状态", Category: "builtin", Source: providerClaude},
+			{Command: "/memory", Name: "memory", Title: "记忆管理", Description: "查看或编辑 CLAUDE.md 持久化记忆", Category: "builtin", Source: providerClaude, InteractiveTUI: true},
+			{Command: "/status", Name: "status", Title: "会话状态", Description: "查看版本、模型、账号与连接状态", Category: "builtin", Source: providerClaude, InteractiveTUI: true},
+			{Command: "/doctor", Name: "doctor", Title: "环境自检", Description: "检查 Claude Code 安装与配置健康状态", Category: "builtin", Source: providerClaude, InteractiveTUI: true},
 			{Command: "/init", Name: "init", Title: "初始化项目指南", Description: "为当前仓库生成 CLAUDE.md 项目规范", Category: "builtin", Source: providerClaude},
-			{Command: "/help", Name: "help", Title: "查看帮助", Description: "显示所有可用斜杠命令与快捷键", Category: "builtin", Source: providerClaude},
+			{Command: "/help", Name: "help", Title: "查看帮助", Description: "显示所有可用斜杠命令与快捷键", Category: "builtin", Source: providerClaude, InteractiveTUI: true},
+			{Command: "/exit", Name: "exit", Title: "退出会话", Description: "退出当前终端里的 CLI 会话", Category: "builtin", Source: providerClaude, Confirm: true},
 			{Command: "/rename", Name: "rename", Title: "自定义 / 更新标题", Description: "修改当前对话名称或按最新话题自动提炼", Category: "builtin", Source: "app"},
 		}
 	case providerCodex:
 		return []SlashCommandItem{
+			{Command: "/resume", Name: "resume", Title: "恢复 / 搜索历史会话", Description: "打开交互列表搜索并恢复历史会话", Category: "builtin", Source: providerCodex, InteractiveTUI: true},
 			{Command: "/new", Name: "new", Title: "新建对话", Description: "开启一个全新的空白会话", Category: "builtin", Source: providerCodex, Confirm: true},
 			{Command: "/clear", Name: "clear", Title: "清空对话", Description: "清理当前上下文重新开始", Category: "builtin", Source: providerCodex, Confirm: true},
 			{Command: "/compact", Name: "compact", Title: "压缩上下文", Description: "总结历史消息释放上下文窗口", Category: "builtin", Source: providerCodex},
-			{Command: "/diff", Name: "diff", Title: "查看 Git Diff", Description: "展示当前工作区未提交的改动差异", Category: "builtin", Source: providerCodex},
-			{Command: "/review", Name: "review", Title: "代码评审", Description: "审查当前分支或工作区改动", Category: "builtin", Source: providerCodex, NeedsArgs: true},
-			{Command: "/model", Name: "model", Title: "切换模型", Description: "切换推理模型与思考强度", Category: "builtin", Source: providerCodex},
-			{Command: "/approvals", Name: "approvals", Title: "审批模式", Description: "调整命令执行与文件写入审批策略", Category: "builtin", Source: providerCodex, NeedsArgs: true, Args: []SlashArgOption{
+			{Command: "/model", Name: "model", Title: "切换模型", Description: "交互切换推理模型与思考强度", Category: "builtin", Source: providerCodex, InteractiveTUI: true},
+			{Command: "/approvals", Name: "approvals", Title: "审批模式", Description: "调整命令执行与文件写入审批策略", Category: "builtin", Source: providerCodex, NeedsArgs: true, InteractiveTUI: true, Args: []SlashArgOption{
 				{Value: "suggest", Title: "建议模式", Description: "执行前询问确认"},
 				{Value: "auto-edit", Title: "自动编辑", Description: "自动改文件，命令需确认"},
 				{Value: "full-auto", Title: "全自动", Description: "沙箱内自动执行命令与修改"},
 			}},
-			{Command: "/status", Name: "status", Title: "会话状态", Description: "查看模型、上下文与工作目录状态", Category: "builtin", Source: providerCodex},
+			{Command: "/permissions", Name: "permissions", Title: "权限与沙箱", Description: "查看或调整沙箱与审批策略", Category: "builtin", Source: providerCodex, InteractiveTUI: true},
+			{Command: "/mcp", Name: "mcp", Title: "MCP 服务管理", Description: "查看或管理已配置的 MCP Server", Category: "builtin", Source: providerCodex, NeedsArgs: true, InteractiveTUI: true, Args: mcpArgs},
+			{Command: "/diff", Name: "diff", Title: "查看 Git Diff", Description: "展示当前工作区未提交的改动差异", Category: "builtin", Source: providerCodex, InteractiveTUI: true},
+			{Command: "/review", Name: "review", Title: "代码评审", Description: "审查当前分支或工作区改动", Category: "builtin", Source: providerCodex, NeedsArgs: true},
+			{Command: "/status", Name: "status", Title: "会话状态", Description: "查看模型、上下文与工作目录状态", Category: "builtin", Source: providerCodex, InteractiveTUI: true},
 			{Command: "/init", Name: "init", Title: "生成 AGENTS.md", Description: "为当前项目初始化 AGENTS.md 规范", Category: "builtin", Source: providerCodex},
+			{Command: "/exit", Name: "exit", Title: "退出会话", Description: "退出当前终端里的 Codex 会话", Category: "builtin", Source: providerCodex, Confirm: true},
 			{Command: "/rename", Name: "rename", Title: "自定义 / 更新标题", Description: "修改当前对话名称或按最新话题自动提炼", Category: "builtin", Source: "app"},
 		}
 	case providerPi:
 		return []SlashCommandItem{
+			{Command: "/resume", Name: "resume", Title: "恢复 / 搜索历史会话", Description: "打开交互列表搜索并切换历史会话", Category: "builtin", Source: providerPi, InteractiveTUI: true},
 			{Command: "/new", Name: "new", Title: "新建对话", Description: "开启全新空白会话", Category: "builtin", Source: providerPi, Confirm: true},
 			{Command: "/compact", Name: "compact", Title: "压缩上下文", Description: "压缩当前上下文历史", Category: "builtin", Source: providerPi},
-			{Command: "/model", Name: "model", Title: "切换模型", Description: "查看或切换当前模型", Category: "builtin", Source: providerPi},
-			{Command: "/session", Name: "session", Title: "会话信息", Description: "查看当前会话路径与统计信息", Category: "builtin", Source: providerPi},
-			{Command: "/tree", Name: "tree", Title: "会话分支树", Description: "浏览并切换会话分支树", Category: "builtin", Source: providerPi},
-			{Command: "/fork", Name: "fork", Title: "分叉会话", Description: "从当前节点分叉出新会话", Category: "builtin", Source: providerPi},
+			{Command: "/model", Name: "model", Title: "切换模型", Description: "交互查看或切换当前模型", Category: "builtin", Source: providerPi, InteractiveTUI: true},
+			{Command: "/settings", Name: "settings", Title: "配置偏好", Description: "打开交互设置面板调整选项", Category: "builtin", Source: providerPi, InteractiveTUI: true},
+			{Command: "/session", Name: "session", Title: "会话信息", Description: "查看当前会话路径与统计信息", Category: "builtin", Source: providerPi, InteractiveTUI: true},
+			{Command: "/tree", Name: "tree", Title: "会话分支树", Description: "交互浏览并切换会话分支树", Category: "builtin", Source: providerPi, InteractiveTUI: true},
+			{Command: "/fork", Name: "fork", Title: "分叉会话", Description: "交互选择节点分叉出新会话", Category: "builtin", Source: providerPi, InteractiveTUI: true},
+			{Command: "/reload", Name: "reload", Title: "重载配置与扩展", Description: "重新加载本地 Skill、扩展与主题", Category: "builtin", Source: providerPi},
+			{Command: "/hotkeys", Name: "hotkeys", Title: "查看快捷键", Description: "显示终端内置快捷键列表", Category: "builtin", Source: providerPi, InteractiveTUI: true},
+			{Command: "/exit", Name: "exit", Title: "退出会话", Description: "退出当前终端里的 Pi 会话", Category: "builtin", Source: providerPi, Confirm: true},
 			{Command: "/rename", Name: "rename", Title: "自定义 / 更新标题", Description: "修改当前对话名称或按最新话题自动提炼", Category: "builtin", Source: "app"},
 		}
 	default: // agy
 		return []SlashCommandItem{
+			{Command: "/resume", Name: "resume", Title: "恢复 / 搜索历史会话", Description: "打开终端交互会话选择器，支持搜索、分组与切换", Category: "builtin", Source: providerAgy, InteractiveTUI: true},
 			{Command: "/btw", Name: "btw", Title: "旁路提问", Description: "不打断当前主线，开启旁路快速提问", Category: "builtin", Source: providerAgy, NeedsArgs: true},
-			{Command: "/mcp", Name: "mcp", Title: "MCP 服务管理", Description: "查看、重启、启用或禁用 MCP Server", Category: "builtin", Source: providerAgy, NeedsArgs: true, Args: mcpArgs},
+			{Command: "/mcp", Name: "mcp", Title: "MCP 服务管理", Description: "查看、重启、启用或禁用 MCP Server", Category: "builtin", Source: providerAgy, NeedsArgs: true, InteractiveTUI: true, Args: mcpArgs},
+			{Command: "/model", Name: "model", Title: "切换模型", Description: "打开交互列表切换当前对话使用的模型与思考强度", Category: "builtin", Source: providerAgy, InteractiveTUI: true},
 			{Command: "/plan", Name: "plan", Title: "规划模式", Description: "复杂任务先做分步方案设计再执行", Category: "builtin", Source: providerAgy, NeedsArgs: true},
 			{Command: "/boost", Name: "boost", Title: "深度模式", Description: "深度思考、多视角分析与严格验证", Category: "builtin", Source: providerAgy, NeedsArgs: true},
 			{Command: "/grill-me", Name: "grill-me", Title: "需求澄清", Description: "通过交互式追问对齐关键设计决策", Category: "builtin", Source: providerAgy, NeedsArgs: true},
@@ -277,6 +296,28 @@ func builtinSlashCommandsForProvider(provider string) []SlashCommandItem {
 			{Command: "/compact", Name: "compact", Title: "压缩上下文", Description: "总结历史上下文以释放窗口空间", Category: "builtin", Source: providerAgy},
 			{Command: "/new", Name: "new", Title: "新建对话", Description: "在当前终端开启全新空白对话", Category: "builtin", Source: providerAgy, Confirm: true},
 			{Command: "/clear", Name: "clear", Title: "清空对话", Description: "清理当前会话上下文重新开始", Category: "builtin", Source: providerAgy, Confirm: true},
+			{Command: "/config", Name: "config", Title: "交互配置面板", Description: "打开全屏配置面板修改 settings.json 偏好项", Category: "builtin", Source: providerAgy, InteractiveTUI: true},
+			{Command: "/settings", Name: "settings", Title: "打开设置面板", Description: "同 /config，交互调整 CLI 偏好、权限与界面", Category: "builtin", Source: providerAgy, InteractiveTUI: true},
+			{Command: "/permissions", Name: "permissions", Title: "权限与沙箱管理", Description: "交互配置工具调用权限、审批边界与沙箱规则", Category: "builtin", Source: providerAgy, InteractiveTUI: true},
+			{Command: "/agents", Name: "agents", Title: "Agent 管理面板", Description: "切换自定义 Agent 或查看后台子代理", Category: "builtin", Source: providerAgy, InteractiveTUI: true},
+			{Command: "/skills", Name: "skills", Title: "查看已加载 Skill", Description: "打开列表查看与检索当前工作区可用 Skill", Category: "builtin", Source: providerAgy, InteractiveTUI: true},
+			{Command: "/hooks", Name: "hooks", Title: "Hook 钩子管理", Description: "查看与配置工具执行生命周期 Hook", Category: "builtin", Source: providerAgy, InteractiveTUI: true},
+			{Command: "/plugin", Name: "plugin", Title: "插件管理", Description: "安装、启用、禁用或查看已装插件", Category: "builtin", Source: providerAgy, NeedsArgs: true, InteractiveTUI: true, Args: []SlashArgOption{
+				{Value: "list", Title: "列出插件", Description: "查看已安装的插件清单"},
+				{Value: "install", Title: "安装插件", Description: "安装指定插件"},
+				{Value: "uninstall", Title: "卸载插件", Description: "卸载指定插件"},
+				{Value: "enable", Title: "启用插件", Description: "启用指定插件"},
+				{Value: "disable", Title: "禁用插件", Description: "禁用指定插件"},
+			}},
+			{Command: "/theme", Name: "theme", Title: "切换终端主题", Description: "交互选择 CLI 终端配色主题", Category: "builtin", Source: providerAgy, InteractiveTUI: true, Args: []SlashArgOption{
+				{Value: "system", Title: "跟随系统", Description: "自动适配系统明暗主题"},
+				{Value: "light", Title: "浅色主题", Description: "切换为浅色配色"},
+				{Value: "dark", Title: "深色主题", Description: "切换为深色配色"},
+			}},
+			{Command: "/usage", Name: "usage", Title: "用量与额度统计", Description: "查看当前账号配额、5 小时/周用量汇总", Category: "builtin", Source: providerAgy, InteractiveTUI: true},
+			{Command: "/credits", Name: "credits", Title: "AI 积分余额", Description: "查看剩余 AI Credits 及充值入口", Category: "builtin", Source: providerAgy, InteractiveTUI: true},
+			{Command: "/statusline", Name: "statusline", Title: "状态栏配置", Description: "交互开关或定制终端底部状态栏元素", Category: "builtin", Source: providerAgy, InteractiveTUI: true},
+			{Command: "/title", Name: "title", Title: "终端标题配置", Description: "配置动态窗口标题或自定义标题脚本", Category: "builtin", Source: providerAgy, InteractiveTUI: true},
 			{Command: "/schedule", Name: "schedule", Title: "定时与周期任务", Description: "设置一次性定时器或周期巡检计划", Category: "builtin", Source: providerAgy, NeedsArgs: true, Args: []SlashArgOption{
 				{Value: "list", Title: "查看任务", Description: "列出当前已激活的定时任务"},
 				{Value: "in", Title: "倒计时提醒", Description: "设置一次性延时触发任务", NextArgs: []SlashArgOption{
@@ -300,7 +341,8 @@ func builtinSlashCommandsForProvider(provider string) []SlashCommandItem {
 				{Value: "kill", Title: "终止 Worker", Description: "结束指定 Worker 并清理工作区"},
 			}},
 			{Command: "/learn", Name: "learn", Title: "沉淀规则经验", Description: "把刚解决的偏好或规则持久化到记忆中", Category: "builtin", Source: providerAgy, NeedsArgs: true},
-			{Command: "/model", Name: "model", Title: "切换模型", Description: "查看或切换当前对话使用的模型", Category: "builtin", Source: providerAgy, NeedsArgs: true},
+			{Command: "/help", Name: "help", Title: "帮助与快捷键", Description: "显示全部可用斜杠命令与快捷键列表", Category: "builtin", Source: providerAgy, InteractiveTUI: true},
+			{Command: "/exit", Name: "exit", Title: "退出会话", Description: "退出当前终端里的 CLI 会话", Category: "builtin", Source: providerAgy, Confirm: true},
 			{Command: "/rename", Name: "rename", Title: "自定义 / 更新标题", Description: "修改当前对话名称，或按最新话题自动更新", Category: "builtin", Source: "app"},
 		}
 	}

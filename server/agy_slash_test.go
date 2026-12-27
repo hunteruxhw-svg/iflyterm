@@ -75,6 +75,12 @@ func TestBuildSlashCatalogDiscoversSkillsAndDeduplicates(t *testing.T) {
 	if _, ok := byName["btw"]; !ok {
 		t.Fatalf("expected builtin /btw in agy catalog")
 	}
+	if resume, ok := byName["resume"]; !ok || !resume.InteractiveTUI {
+		t.Fatalf("expected interactive builtin /resume in agy catalog, got %+v", resume)
+	}
+	if cfg, ok := byName["config"]; !ok || !cfg.InteractiveTUI {
+		t.Fatalf("expected interactive builtin /config in agy catalog, got %+v", cfg)
+	}
 	if _, ok := byName["rename"]; !ok {
 		t.Fatalf("expected app-native /rename in agy catalog")
 	}
