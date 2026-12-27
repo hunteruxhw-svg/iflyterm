@@ -1216,11 +1216,26 @@ const webIndexHTML = `<!DOCTYPE html>
     transform: translateY(0) scale(1);
     transition: opacity 0.16s ease, transform 0.16s ease, background 0.12s ease, visibility 0s linear 0s;
   }
-  #btnBottom.active:hover {
+  #btnBottom.active.idle-dim {
+    opacity: 0.28;
+    transition: opacity 0.4s ease, transform 0.16s ease, background 0.12s ease, visibility 0s linear 0s;
+  }
+  @media (hover: hover) {
+    #btnBottom.active:hover {
+      opacity: 1;
+      background: rgba(42, 54, 74, 0.96);
+      border-color: rgba(56, 189, 248, 0.55);
+      transition: opacity 0.14s ease, transform 0.16s ease, background 0.12s ease, visibility 0s linear 0s;
+    }
+  }
+  #btnBottom.active:focus-visible {
+    opacity: 1;
     background: rgba(42, 54, 74, 0.96);
     border-color: rgba(56, 189, 248, 0.55);
+    transition: opacity 0.14s ease, transform 0.16s ease, background 0.12s ease, visibility 0s linear 0s;
   }
   #btnBottom.active:active {
+    opacity: 1;
     transform: translateY(0) scale(0.93);
   }
   #btnBottom svg {
@@ -1359,6 +1374,42 @@ const liveTitles = {};
 const retryStates = {}; // pid -> AutoRetryState
 const tabPanes = new Map(); // pid -> { pid, el, term, fitAddon, ws, reconnectTimer, reconnectAttempt, missedPolls, hasLoaded, statusText, statusKind }
 const enc = new TextEncoder();
+
+let bottomFabIdleTimer = null;
+function armBottomFabFadeTimer() {
+  if (bottomFabIdleTimer) clearTimeout(bottomFabIdleTimer);
+  bottomFabIdleTimer = setTimeout(() => {
+    bottomFabIdleTimer = null;
+    if (btnBottom.classList.contains('active')) {
+      btnBottom.classList.add('idle-dim');
+    }
+  }, 1800);
+}
+function setBottomFabVisible(visible, armIdleFade = true, wakeIfAlreadyActive = true) {
+  if (!visible) {
+    if (bottomFabIdleTimer) { clearTimeout(bottomFabIdleTimer); bottomFabIdleTimer = null; }
+    btnBottom.classList.remove('active', 'idle-dim');
+    return;
+  }
+  const wasActive = btnBottom.classList.contains('active');
+  btnBottom.classList.add('active');
+  if (!wakeIfAlreadyActive && wasActive) {
+    if (armIdleFade && !btnBottom.classList.contains('idle-dim') && !bottomFabIdleTimer) {
+      armBottomFabFadeTimer();
+    }
+    return;
+  }
+  btnBottom.classList.remove('idle-dim');
+  if (bottomFabIdleTimer) { clearTimeout(bottomFabIdleTimer); bottomFabIdleTimer = null; }
+  if (armIdleFade) {
+    armBottomFabFadeTimer();
+  }
+}
+function keepBottomFabAwake(armIdleFade = false) {
+  if (btnBottom.classList.contains('active')) {
+    setBottomFabVisible(true, armIdleFade);
+  }
+}
 
 function updateRetryBanner() {
   const pid = currentPid ? String(currentPid) : '';
@@ -1515,6 +1566,9 @@ function getOrCreatePane(pid) {
   const touchState = {
     active: false,
     dragging: false,
+    brakedMomentum: false,
+    scrollbarDragging: false,
+    lastUserScrollAt: 0,
     startX: 0,
     startY: 0,
     lastY: 0,
@@ -1597,7 +1651,7 @@ function getOrCreatePane(pid) {
     return (buf.baseY - buf.viewportY) <= 1;
   };
 
-  const updateFollow = () => {
+  const updateFollow = (wakeFab = true) => {
     if (pane.isResizing || pane.isAutoScrolling || touchState.dragging || tabPanes.get(pid) !== pane) return;
     if (Date.now() < pane.stickBottomUntil) {
       pane.followBottom = true;
@@ -1605,13 +1659,13 @@ function getOrCreatePane(pid) {
         scrollPaneToBottom();
       }
       if (String(currentPid) === pid) {
-        btnBottom.classList.remove('active');
+        setBottomFabVisible(false);
       }
       return;
     }
     pane.followBottom = isNearBottom();
     if (String(currentPid) === pid) {
-      btnBottom.classList.toggle('active', !pane.followBottom);
+      setBottomFabVisible(!pane.followBottom, touchState.momentumRaf === null, wakeFab);
     }
   };
   pane.updateFollow = updateFollow;
@@ -1628,7 +1682,7 @@ function getOrCreatePane(pid) {
     if (pane.resizeGuardTimer) { clearTimeout(pane.resizeGuardTimer); pane.resizeGuardTimer = null; }
     if (pane.resizeUnlockRaf) { cancelAnimationFrame(pane.resizeUnlockRaf); pane.resizeUnlockRaf = null; }
     if (String(currentPid) === pid) {
-      btnBottom.classList.add('active');
+      setBottomFabVisible(true, !touchState.dragging);
     }
   };
 
@@ -1641,7 +1695,8 @@ function getOrCreatePane(pid) {
   };
 
   el.addEventListener('touchstart', e => {
-    if (touchState.momentumRaf !== null) {
+    const hadMomentum = touchState.momentumRaf !== null;
+    if (hadMomentum) {
       // Tapping to brake kinetic momentum must not immediately pop up the soft keyboard.
       pane.lastTouchDragEndAt = performance.now();
     }
@@ -1649,11 +1704,16 @@ function getOrCreatePane(pid) {
     if (!e.touches || e.touches.length !== 1 || !canCustomTouchScroll()) {
       touchState.active = false;
       touchState.dragging = false;
+      touchState.brakedMomentum = false;
+      if (hadMomentum) {
+        updateFollow(false);
+      }
       return;
     }
     const t = e.touches[0];
     touchState.active = true;
     touchState.dragging = false;
+    touchState.brakedMomentum = hadMomentum;
     touchState.startX = t.clientX;
     touchState.startY = t.clientY;
     touchState.lastY = t.clientY;
@@ -1675,12 +1735,17 @@ function getOrCreatePane(pid) {
         return;
       }
       if (dx > dy * 1.25) {
+        const hadBraked = touchState.brakedMomentum;
         touchState.active = false;
+        touchState.brakedMomentum = false;
+        if (hadBraked) updateFollow(false);
         e.stopImmediatePropagation();
         return;
       }
       touchState.dragging = true;
-      pane.lastTouchDragEndAt = performance.now();
+      touchState.brakedMomentum = false;
+      touchState.lastUserScrollAt = performance.now();
+      pane.lastTouchDragEndAt = touchState.lastUserScrollAt;
       if (t.clientY - touchState.startY > 0) {
         cancelStickyBottomForUserScroll();
       }
@@ -1691,9 +1756,12 @@ function getOrCreatePane(pid) {
     e.preventDefault();
     e.stopImmediatePropagation();
     const now = performance.now();
+    touchState.lastUserScrollAt = now;
     const deltaY = touchState.lastY - t.clientY;
     if (deltaY < 0) {
       cancelStickyBottomForUserScroll();
+    } else if (String(currentPid) === pid) {
+      keepBottomFabAwake(false);
     }
     pane.lastTouchDragEndAt = now;
     const dt = Math.max(1, now - touchState.lastTime);
@@ -1718,8 +1786,10 @@ function getOrCreatePane(pid) {
   const finishTouchScroll = (cancelled = false) => {
     if (!touchState.active && !touchState.dragging) return;
     const wasDragging = touchState.dragging;
+    const hadBraked = touchState.brakedMomentum;
     touchState.active = false;
     touchState.dragging = false;
+    touchState.brakedMomentum = false;
     if (touchState.dragRaf) {
       cancelAnimationFrame(touchState.dragRaf);
       touchState.dragRaf = null;
@@ -1728,12 +1798,16 @@ function getOrCreatePane(pid) {
       applyTouchPixelDelta(touchState.pendingDelta);
     }
     touchState.pendingDelta = 0;
-    if (!wasDragging) return;
+    if (!wasDragging) {
+      if (hadBraked) updateFollow(false);
+      return;
+    }
     pane.lastTouchDragEndAt = performance.now();
+    touchState.lastUserScrollAt = pane.lastTouchDragEndAt;
     // Never launch kinetic momentum if interrupted by touchcancel or if finger paused before lifting.
     if (cancelled || performance.now() - touchState.lastTime > 80 || Math.abs(touchState.velocity) < 0.12) {
       touchState.velocity = 0;
-      updateFollow();
+      updateFollow(true);
       return;
     }
     let prevTs = performance.now();
@@ -1742,6 +1816,7 @@ function getOrCreatePane(pid) {
         touchState.momentumRaf = null;
         return;
       }
+      touchState.lastUserScrollAt = performance.now();
       const dt = Math.min(48, Math.max(1, ts - prevTs));
       prevTs = ts;
       const hitEdge = applyTouchPixelDelta(touchState.velocity * dt);
@@ -1749,7 +1824,7 @@ function getOrCreatePane(pid) {
       if (hitEdge || Math.abs(touchState.velocity) < 0.04) {
         touchState.momentumRaf = null;
         touchState.velocity = 0;
-        updateFollow();
+        updateFollow(true);
         return;
       }
       touchState.momentumRaf = requestAnimationFrame(stepMomentum);
@@ -1759,32 +1834,53 @@ function getOrCreatePane(pid) {
   el.addEventListener('touchend', () => finishTouchScroll(false), { capture: true, passive: true });
   el.addEventListener('touchcancel', () => finishTouchScroll(true), { capture: true, passive: true });
   el.addEventListener('wheel', e => {
-    if (e.deltaY < 0) {
-      const buf = term.buffer && term.buffer.active;
-      if (buf && buf.baseY > 0) {
+    const buf = term.buffer && term.buffer.active;
+    if (buf && buf.baseY > 0) {
+      touchState.lastUserScrollAt = performance.now();
+      if (e.deltaY < 0) {
         cancelStickyBottomForUserScroll();
+      } else if (String(currentPid) === pid) {
+        keepBottomFabAwake(true);
       }
     }
   }, { passive: true });
 
-  term.onScroll(updateFollow);
+  const isRecentUserScroll = () =>
+    touchState.dragging ||
+    touchState.momentumRaf !== null ||
+    touchState.scrollbarDragging ||
+    (performance.now() - touchState.lastUserScrollAt < 350);
+
+  // xterm.js fires term.onScroll on every buffer line appended during streaming output even when
+  // the user is stationary in scrollback; only wake a faded FAB on real user scroll gestures.
+  term.onScroll(() => updateFollow(isRecentUserScroll()));
   if (vpEl) {
+    const endScrollbarDrag = () => {
+      if (!touchState.scrollbarDragging) return;
+      touchState.scrollbarDragging = false;
+      touchState.lastUserScrollAt = performance.now();
+      updateFollow(true);
+    };
     vpEl.addEventListener('pointerdown', e => {
       // Desktop user grabbing the scrollbar track/thumb must immediately release sticky-bottom.
       if (e.offsetX > vpEl.clientWidth) {
         const buf = term.buffer && term.buffer.active;
         if (buf && buf.baseY > 0) {
+          touchState.scrollbarDragging = true;
+          touchState.lastUserScrollAt = performance.now();
           cancelStickyBottomForUserScroll();
+          window.addEventListener('pointerup', endScrollbarDrag, { once: true });
+          window.addEventListener('pointercancel', endScrollbarDrag, { once: true });
         }
       }
     }, { passive: true });
-    vpEl.addEventListener('scroll', updateFollow, { passive: true });
+    vpEl.addEventListener('scroll', () => updateFollow(isRecentUserScroll()), { passive: true });
   }
   term.onWriteParsed(() => {
     if (pane.followBottom || Date.now() < pane.stickBottomUntil) {
       scrollPaneToBottom();
     }
-    updateFollow();
+    updateFollow(false);
   });
 
   // If user manually zoomed font larger than viewport, allow wheel at inner boundary to scroll outer pane too.
@@ -1816,7 +1912,7 @@ function getOrCreatePane(pid) {
     pane.followBottom = true;
     scrollPaneToBottom();
     if (String(currentPid) === pid) {
-      btnBottom.classList.remove('active');
+      setBottomFabVisible(false);
     }
     sendBytes(enc.encode(cleaned), pane);
   });
@@ -2007,7 +2103,7 @@ function markResizeStart(stickyMs = 1500) {
     if (p.followBottom || Date.now() < p.stickBottomUntil) {
       p.scrollToBottom();
     }
-    p.updateFollow();
+    p.updateFollow(false);
   }, 600);
 }
 function sendPtyResizeNow(p, forceSend = false) {
@@ -2087,7 +2183,7 @@ function applyResize(forceSend = false, stickyMs = 1500, debouncePtyMs = 0) {
           p.term.scrollToLine(targetLine);
         }
       }
-      p.updateFollow();
+      p.updateFollow(false);
     });
   }
 }
@@ -2169,7 +2265,7 @@ function switchTab(pid) {
     if (pane.followBottom) {
       pane.scrollToBottom();
     }
-    btnBottom.classList.toggle('active', !pane.followBottom);
+    setBottomFabVisible(!pane.followBottom, true);
     pane.term.focus();
   });
 }
@@ -2302,7 +2398,7 @@ function handleSessionGone(gonePid, latestList) {
     }
     document.title = 'wt-mirror 终端';
     setStatus('无活跃标签', '');
-    btnBottom.classList.remove('active');
+    setBottomFabVisible(false);
   }
   renderTabs();
 }
@@ -2384,7 +2480,7 @@ async function refreshSessions(autoConnect = false, selectPid = null) {
     } else if (sessions.length === 0) {
       document.title = 'wt-mirror 终端';
       setStatus('无活跃标签', '');
-      btnBottom.classList.remove('active');
+      setBottomFabVisible(false);
     }
   } catch (e) {
     setStatus('网络波动', 'warn');
@@ -2468,8 +2564,26 @@ btnRetryCancel.onclick = () => {
   focusActiveTerm();
 };
 
-['pointerdown', 'pointerup', 'touchstart', 'touchmove', 'touchend'].forEach(evName => {
-  btnBottom.addEventListener(evName, e => { e.stopPropagation(); }, { passive: true });
+['pointerdown', 'pointerup', 'pointercancel', 'touchstart', 'touchmove', 'touchend', 'touchcancel'].forEach(evName => {
+  btnBottom.addEventListener(evName, e => {
+    e.stopPropagation();
+    if (evName === 'pointerdown' || evName === 'touchstart') {
+      keepBottomFabAwake(false);
+    } else if (
+      evName === 'touchend' ||
+      evName === 'touchcancel' ||
+      evName === 'pointercancel' ||
+      (evName === 'pointerup' && e.pointerType !== 'mouse')
+    ) {
+      keepBottomFabAwake(true);
+    }
+  }, { passive: true });
+});
+btnBottom.addEventListener('pointerenter', e => {
+  if (e.pointerType === 'mouse') keepBottomFabAwake(false);
+});
+btnBottom.addEventListener('pointerleave', e => {
+  if (e.pointerType === 'mouse') keepBottomFabAwake(true);
 });
 btnBottom.onclick = e => {
   if (e) {
@@ -2477,7 +2591,7 @@ btnBottom.onclick = e => {
     e.stopPropagation();
   }
   btnBottom.blur();
-  btnBottom.classList.remove('active');
+  setBottomFabVisible(false);
   const p = activePane();
   if (p) {
     if (p.stopTouchMomentum) p.stopTouchMomentum();
