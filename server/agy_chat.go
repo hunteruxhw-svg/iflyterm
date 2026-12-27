@@ -128,6 +128,7 @@ type agyManager struct {
 	persistMu       sync.Mutex
 	bindingsByWT    map[uint32]agyBinding // wt_pid -> binding
 	liveTitleByWT   map[uint32]string     // wt_pid -> latest live OSC title
+	customTitles    map[string]string     // convID -> custom or auto-refreshed title
 	cmdCache        map[uint32]string     // agy_pid -> cmdline
 	cmdCacheAt      time.Time
 	lastFreshScanAt map[uint32]time.Time
@@ -140,6 +141,7 @@ func newAgyManager() *agyManager {
 	m := &agyManager{
 		bindingsByWT:    make(map[uint32]agyBinding),
 		liveTitleByWT:   make(map[uint32]string),
+		customTitles:    make(map[string]string),
 		cmdCache:        make(map[uint32]string),
 		lastFreshScanAt: make(map[uint32]time.Time),
 		metaCache:       make(map[string]cachedMeta),
@@ -147,6 +149,7 @@ func newAgyManager() *agyManager {
 		subscribers:     make(map[chan struct{}]struct{}),
 	}
 	m.loadBindings()
+	m.loadCustomTitles()
 	return m
 }
 
@@ -203,6 +206,121 @@ func isValidConvID(id string) bool {
 
 func (m *agyManager) bindingsFile() string {
 	return filepath.Join(stateRootDir(), "agy-bindings.json")
+}
+
+func (m *agyManager) titlesFile() string {
+	return filepath.Join(stateRootDir(), "agy-titles.json")
+}
+
+func (m *agyManager) loadCustomTitles() {
+	raw, err := os.ReadFile(m.titlesFile())
+	if err != nil {
+		return
+	}
+	var mp map[string]string
+	if json.Unmarshal(raw, &mp) != nil {
+		return
+	}
+	m.mu.Lock()
+	for cid, title := range mp {
+		clean := truncateRunes(sanitizeSingleLine(title), 64)
+		if isValidConvID(cid) && clean != "" {
+			m.customTitles[cid] = clean
+		}
+	}
+	m.mu.Unlock()
+}
+
+func (m *agyManager) persistCustomTitles() {
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+
+	m.mu.RLock()
+	cp := make(map[string]string, len(m.customTitles))
+	for k, v := range m.customTitles {
+		if isValidConvID(k) && v != "" {
+			cp[k] = v
+		}
+	}
+	m.mu.RUnlock()
+
+	data, err := json.MarshalIndent(cp, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = atomicWriteFile(m.titlesFile(), append(data, '\n'))
+}
+
+func (m *agyManager) getCustomTitle(convID string) string {
+	if convID == "" {
+		return ""
+	}
+	m.mu.RLock()
+	t := m.customTitles[convID]
+	m.mu.RUnlock()
+	return t
+}
+
+func (m *agyManager) setCustomTitle(convID, title string) string {
+	if !isValidConvID(convID) {
+		return ""
+	}
+	clean := truncateRunes(sanitizeSingleLine(title), 64)
+	m.mu.Lock()
+	if clean == "" {
+		delete(m.customTitles, convID)
+	} else {
+		if len(m.customTitles) > 512 && m.customTitles[convID] == "" {
+			// Cap map size reasonably to avoid unbounded growth.
+			for k := range m.customTitles {
+				delete(m.customTitles, k)
+				break
+			}
+		}
+		m.customTitles[convID] = clean
+	}
+	m.mu.Unlock()
+	m.persistCustomTitles()
+	m.notify()
+	return clean
+}
+
+// summarizeLatestTopicTitle extracts a concise title from the most recent meaningful user prompt
+// in the conversation transcript (skipping attachment markers and trivial 1-3 rune acknowledgments
+// when a more descriptive prompt exists).
+func summarizeLatestTopicTitle(items []AgyChatItem) string {
+	stripAttachmentLines := func(raw string) string {
+		var lines []string
+		for _, ln := range strings.Split(raw, "\n") {
+			t := strings.TrimSpace(ln)
+			if t == "" || strings.HasPrefix(t, "[附图路径:") {
+				continue
+			}
+			lines = append(lines, t)
+		}
+		return sanitizeSingleLine(strings.Join(lines, " "))
+	}
+	fallback := ""
+	for i := len(items) - 1; i >= 0; i-- {
+		it := items[i]
+		if it.Role != "user" || strings.TrimSpace(it.Content) == "" {
+			continue
+		}
+		clean := stripAttachmentLines(it.Content)
+		if clean == "" || strings.HasPrefix(clean, "/") {
+			continue
+		}
+		if fallback == "" {
+			fallback = clean
+		}
+		if len([]rune(clean)) >= 4 {
+			return truncateRunes(clean, 44)
+		}
+	}
+	if fallback != "" {
+		return truncateRunes(fallback, 44)
+	}
+	return ""
 }
 
 func (m *agyManager) loadBindings() {
@@ -2271,6 +2389,19 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 		}
 	}
 
+	// Apply custom/auto-refreshed titles to conversations and active tabs (after RunState title inspection).
+	m.mu.RLock()
+	titleOverrides := make(map[string]string, len(m.customTitles))
+	for k, v := range m.customTitles {
+		titleOverrides[k] = v
+	}
+	m.mu.RUnlock()
+	for i := range convs {
+		if ct := titleOverrides[convs[i].ConversationID]; ct != "" {
+			convs[i].Title = ct
+		}
+	}
+
 	// Cross-populate title/preview/bound_pid between tabs and conversations.
 	for i := range tabs {
 		if cid := tabs[i].ConversationID; cid != "" {
@@ -2300,9 +2431,13 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 				}
 				tabs[i].Preview = c.Preview
 				tabs[i].UpdatedAt = c.UpdatedAt
-				if isGenericShellTitle(tabs[i].Title) {
+				if ct := titleOverrides[cid]; ct != "" {
+					tabs[i].Title = ct
+				} else if isGenericShellTitle(tabs[i].Title) {
 					tabs[i].Title = c.Title
 				}
+			} else if ct := titleOverrides[cid]; ct != "" {
+				tabs[i].Title = ct
 			}
 		}
 	}
@@ -3106,11 +3241,15 @@ func registerAgyChatRoutes(
 
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
+		chatTitle := mgr.getCustomTitle(convID)
+		if chatTitle == "" {
+			chatTitle = parsed.title
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"type":                respType,
 			"conversation_id":     convID,
 			"provider":            prov,
-			"title":               parsed.title,
+			"title":               chatTitle,
 			"bound_pid":           boundPID,
 			"run_state":           runState,
 			"items":               pageItems,
@@ -3215,6 +3354,70 @@ func registerAgyChatRoutes(
 		mgr.notify()
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "pid": targetPID})
+	})
+
+	// Set, auto-refresh, or reset a conversation's display title.
+	mux.HandleFunc("/api/agy/title", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST only", http.StatusMethodNotAllowed)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
+		var req struct {
+			ConversationID string `json:"conversation_id"`
+			Title          string `json:"title"`
+			Mode           string `json:"mode"` // "" (custom) | "auto" (latest topic) | "reset" (clear custom)
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !isValidConvID(req.ConversationID) {
+			http.Error(w, "invalid conversation_id", http.StatusBadRequest)
+			return
+		}
+		mode := strings.ToLower(strings.TrimSpace(req.Mode))
+		var effectiveTitle string
+		isCustom := false
+		switch mode {
+		case "reset":
+			mgr.setCustomTitle(req.ConversationID, "")
+			if parsed, err := mgr.getParsedTranscript(req.ConversationID); err == nil && parsed.title != "" {
+				effectiveTitle = parsed.title
+			} else {
+				_, rawID := splitConvID(req.ConversationID)
+				effectiveTitle = rawID[:minInt(8, len(rawID))]
+			}
+		case "auto":
+			parsed, err := mgr.getParsedTranscript(req.ConversationID)
+			if err != nil {
+				http.Error(w, "读取对话内容失败: "+err.Error(), http.StatusNotFound)
+				return
+			}
+			autoTitle := summarizeLatestTopicTitle(parsed.items)
+			if autoTitle == "" {
+				autoTitle = parsed.title
+			}
+			effectiveTitle = mgr.setCustomTitle(req.ConversationID, autoTitle)
+			isCustom = effectiveTitle != ""
+		default:
+			effectiveTitle = mgr.setCustomTitle(req.ConversationID, req.Title)
+			isCustom = effectiveTitle != ""
+			if effectiveTitle == "" {
+				if parsed, err := mgr.getParsedTranscript(req.ConversationID); err == nil && parsed.title != "" {
+					effectiveTitle = parsed.title
+				} else {
+					_, rawID := splitConvID(req.ConversationID)
+					effectiveTitle = rawID[:minInt(8, len(rawID))]
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":              true,
+			"conversation_id": req.ConversationID,
+			"title":           effectiveTitle,
+			"is_custom":       isCustom,
+		})
 	})
 
 	// Manually bind a wt_pid to an agy conversation_id.
@@ -3481,14 +3684,19 @@ func registerAgyChatRoutes(
 			} else if isIdleTitle(liveTitle) {
 				titleHint = "I"
 			}
+			customTitle := mgr.getCustomTitle(cid)
 			convSwitched := sentInitial && (cid != lastSentConvID || lastSentEmpty)
-			sig := fmt.Sprintf("%s:%d:%d:%s", cid, fi.Size(), fi.ModTime().UnixNano(), titleHint)
+			sig := fmt.Sprintf("%s:%d:%d:%s:%s", cid, fi.Size(), fi.ModTime().UnixNano(), titleHint, customTitle)
 			if !force && !convSwitched && sig == lastSig && bpid == lastSentBound && (hookRun == "" || hookRun == lastSentRun) {
 				return true
 			}
 			parsed, err := mgr.getParsedTranscript(cid)
 			if err != nil {
 				return true
+			}
+			chatTitle := customTitle
+			if chatTitle == "" {
+				chatTitle = parsed.title
 			}
 			runState := parsed.runState
 			if hookRun == "running" || titleHint == "R" {
@@ -3518,7 +3726,7 @@ func registerAgyChatRoutes(
 
 			rawItems, _ := json.Marshal(outItems)
 			sum := sha256.Sum256(rawItems)
-			curHash := fmt.Sprintf("%s|%d|%s|%d|%x", cid, bpid, runState, len(parsed.items), sum)
+			curHash := fmt.Sprintf("%s|%d|%s|%d|%s|%x", cid, bpid, runState, len(parsed.items), chatTitle, sum)
 			if !force && !convSwitched && sentInitial && curHash == lastTailHash && runState == lastSentRun && bpid == lastSentBound {
 				lastSig = sig
 				return true
@@ -3537,7 +3745,7 @@ func registerAgyChatRoutes(
 				"type":                msgType,
 				"conversation_id":     cid,
 				"provider":            prov,
-				"title":               parsed.title,
+				"title":               chatTitle,
 				"bound_pid":           bpid,
 				"run_state":           runState,
 				"last_seq":            parsed.lastSeq,

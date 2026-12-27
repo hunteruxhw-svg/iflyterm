@@ -645,3 +645,37 @@ func TestMarkTabClearedAndFreshBinding(t *testing.T) {
 		t.Fatalf("new SessionStart hook did not bind new conversation: %+v", b)
 	}
 }
+
+func TestCustomTitlesAndLatestTopicSummary(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("LOCALAPPDATA", tmp)
+	t.Setenv("XDG_STATE_HOME", tmp)
+	t.Setenv("IFLYTERM_STATE_DIR", filepath.Join(tmp, "state"))
+
+	convID := "12345678-1234-4123-8123-123456789abc"
+	mgr := newAgyManager()
+	if got := mgr.setCustomTitle(convID, "  重构输入框\n与斜杠指令  "); got != "重构输入框 与斜杠指令" {
+		t.Fatalf("unexpected sanitized custom title: %q", got)
+	}
+	// Reload from agy-titles.json and verify persistence.
+	mgr2 := newAgyManager()
+	if got := mgr2.getCustomTitle(convID); got != "重构输入框 与斜杠指令" {
+		t.Fatalf("reloaded custom title mismatch: %q", got)
+	}
+	// Clearing custom title removes it cleanly.
+	mgr2.setCustomTitle(convID, "")
+	if got := mgr2.getCustomTitle(convID); got != "" {
+		t.Fatalf("expected cleared custom title, got %q", got)
+	}
+
+	// summarizeLatestTopicTitle skips attachment lines, slash commands, and tiny acks.
+	items := []AgyChatItem{
+		{Role: "user", Content: "初始化项目结构"},
+		{Role: "user", Content: "[附图路径: C:\\tmp\\a.png]\n优化手机端表格与输入工具栏"},
+		{Role: "user", Content: "/compact"},
+		{Role: "user", Content: "继续"},
+	}
+	if got := summarizeLatestTopicTitle(items); got != "优化手机端表格与输入工具栏" {
+		t.Fatalf("summarizeLatestTopicTitle = %q, want latest meaningful topic", got)
+	}
+}
