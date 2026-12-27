@@ -2,7 +2,9 @@ package io.qzz.ifly.agychat
 
 import android.app.Activity
 import android.graphics.Typeface
+import android.text.Editable
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -13,10 +15,13 @@ import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
+import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.materialswitch.MaterialSwitch
 import io.qzz.ifly.agychat.data.AgySoundPack
 import io.qzz.ifly.agychat.data.AgySoundPacksPayload
+import io.qzz.ifly.agychat.data.OpenPeonPackStore
+import io.qzz.ifly.agychat.data.RegistrySoundPack
 import io.qzz.ifly.agychat.data.SoundEffectManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -24,6 +29,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -45,7 +51,7 @@ object SoundSettingsSheetHelper {
             ThemeHelper.createSheetHeader(
                 activity,
                 "手机端语音音效",
-                "完全独立于电脑端播放，可复用电脑已装语音包并缓存到手机"
+                "独立于电脑播放：有电脑语音包直接复用，无则可用本机社区语音包"
             )
         )
 
@@ -160,12 +166,25 @@ object SoundSettingsSheetHelper {
         }
         body.addView(eventsCard)
 
-        // 4. Voice packs card (async populated from PC + local fallback)
+        // 4. Voice packs card (auto + built-in + local standalone packs + PC packs)
         body.addView(ThemeHelper.createFieldLabel(activity, "语音包选择（支持点击试听）"))
         val packsCard = createGroupCard(activity)
         val packsContainer = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         packsCard.addView(packsContainer)
         body.addView(packsCard)
+
+        val btnCommunityStore = MaterialButton(
+            activity, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = "在线下载社区语音包（OpenPeon · 不依赖 PC）"
+            textSize = 12.5f
+        }
+        body.addView(
+            btnCommunityStore,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (10 * dp).toInt()
+            }
+        )
 
         val btnPrecache = MaterialButton(
             activity, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
@@ -177,20 +196,67 @@ object SoundSettingsSheetHelper {
         body.addView(
             btnPrecache,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = (10 * dp).toInt()
+                topMargin = (6 * dp).toInt()
             }
         )
 
         var loadedPayload: AgySoundPacksPayload? = SoundEffectManager.getCachedPacks(hostId)
+        var pcPacksLoading = loadedPayload == null && hostId.isNotBlank()
+        var localPacks: List<AgySoundPack> = emptyList()
         val sheetAlive = AtomicBoolean(true)
         var precachingPackName: String? = null
         var precachingBtnText = ""
+        var activeStoreSheet: BottomSheetDialog? = null
 
-        fun renderPacks(payload: AgySoundPacksPayload?, loading: Boolean) {
+        lateinit var renderPacks: (AgySoundPacksPayload?, Boolean) -> Unit
+
+        fun reloadLocalPacksAsync() {
+            scope.launch {
+                val scanned = withContext(Dispatchers.IO) {
+                    OpenPeonPackStore.listLocalPacks(activity)
+                }
+                if (sheetAlive.get() && sheet.isShowing && !activity.isFinishing && !activity.isDestroyed) {
+                    localPacks = scanned
+                    renderPacks(loadedPayload, pcPacksLoading)
+                }
+            }
+        }
+
+        btnCommunityStore.setOnClickListener {
+            activeStoreSheet?.let { if (it.isShowing) runCatching { it.dismiss() } }
+            activeStoreSheet = showRegistryStoreSheet(
+                activity = activity,
+                scope = scope,
+                initialInstalledNames = localPacks.map { it.name.lowercase(Locale.US) }.toSet()
+            ) {
+                reloadLocalPacksAsync()
+            }
+        }
+
+        renderPacks = { payload, loading ->
             packsContainer.removeAllViews()
             val selected = SoundEffectManager.getSelectedPack()
 
-            fun addPackOption(id: String, title: String, subtitle: String, showPreview: Boolean = true) {
+            fun addSectionTag(label: String) {
+                if (packsContainer.childCount > 0) {
+                    packsContainer.addView(createDivider(activity))
+                }
+                packsContainer.addView(TextView(activity).apply {
+                    text = label
+                    textSize = 11f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
+                    setPadding((14 * dp).toInt(), (7 * dp).toInt(), (14 * dp).toInt(), (3 * dp).toInt())
+                })
+            }
+
+            fun addPackOption(
+                id: String,
+                title: String,
+                subtitle: String,
+                showPreview: Boolean = true,
+                onDelete: (() -> Unit)? = null
+            ) {
                 if (packsContainer.childCount > 0) {
                     packsContainer.addView(createDivider(activity))
                 }
@@ -203,7 +269,7 @@ object SoundSettingsSheetHelper {
                     isFocusable = true
                     setOnClickListener {
                         SoundEffectManager.setSelectedPack(id)
-                        renderPacks(loadedPayload, loading = false)
+                        renderPacks(loadedPayload, false)
                     }
                 }
                 val radio = TextView(activity).apply {
@@ -269,30 +335,86 @@ object SoundSettingsSheetHelper {
                     }
                     row.addView(btnTry)
                 }
+                if (onDelete != null) {
+                    val btnDel = TextView(activity).apply {
+                        text = "删除"
+                        textSize = 11.5f
+                        setTextColor(ContextCompat.getColor(activity, R.color.status_red))
+                        setPadding((8 * dp).toInt(), (5 * dp).toInt(), (4 * dp).toInt(), (5 * dp).toInt())
+                        isClickable = true
+                        isFocusable = true
+                        setOnClickListener { onDelete() }
+                    }
+                    row.addView(btnDel)
+                }
                 packsContainer.addView(row)
             }
 
             val autoSub = when {
-                payload != null && payload.available && payload.defaultPack.isNotBlank() ->
-                    "当前电脑默认：${payload.defaultPack}"
+                payload != null && payload.available && payload.packs.isNotEmpty() -> {
+                    val defName = payload.defaultPack.ifBlank { payload.packs.first().displayName }
+                    "优先复用电脑语音包：$defName"
+                }
+                localPacks.isNotEmpty() ->
+                    "电脑无语音包，自动使用本机：${localPacks.first().displayName}"
                 loading -> "正在读取电脑已装语音包…"
-                else -> "电脑未装语音包时自动回退内置提示音"
+                else -> "优先电脑语音包，无则回退本机包或内置提示音"
             }
-            addPackOption(SoundEffectManager.PACK_AUTO, "跟随电脑默认语音包", autoSub)
-            addPackOption(SoundEffectManager.PACK_BUILTIN, "轻量内置提示音", "无需联网，按事件播放不同短提示音")
+            addPackOption(SoundEffectManager.PACK_AUTO, "自动选择（推荐）", autoSub)
+            addPackOption(SoundEffectManager.PACK_BUILTIN, "轻量内置提示音", "无需下载，按事件播放不同短提示音")
+
+            if (localPacks.isNotEmpty()) {
+                addSectionTag("手机本地语音包（不依赖 PC · ${localPacks.size}）")
+                for (lp in localPacks) {
+                    val clipCount = lp.categories.values.sumOf { it.size }
+                    val sub = buildString {
+                        append("本机持久化 · ").append(lp.name)
+                        if (lp.language.isNotBlank()) append(" · ").append(lp.language)
+                        append(" · ").append(clipCount).append(" 条语音")
+                    }
+                    val packId = "${SoundEffectManager.PACK_LOCAL_PREFIX}${lp.name}"
+                    addPackOption(packId, lp.displayName, sub, showPreview = true) {
+                        ThemeHelper.showConfirmSheet(
+                            context = activity,
+                            title = "删除本机语音包？",
+                            message = "将从手机删除「${lp.displayName}」(${lp.name}) 的本地音频文件。",
+                            positiveText = "删除",
+                            isDangerous = true,
+                            onPositive = {
+                                scope.launch {
+                                    withContext(Dispatchers.IO) {
+                                        OpenPeonPackStore.deleteLocalPack(activity, lp.name)
+                                    }
+                                    if (SoundEffectManager.getSelectedPack().equals(packId, ignoreCase = true)) {
+                                        SoundEffectManager.setSelectedPack(SoundEffectManager.PACK_AUTO)
+                                        SoundEffectManager.onHostSwitched()
+                                    }
+                                    reloadLocalPacksAsync()
+                                }
+                            }
+                        )
+                    }
+                }
+            }
 
             val pcPacks = payload?.packs.orEmpty()
-            for (p in pcPacks) {
-                val clipCount = p.categories.values.sumOf { it.size }
-                val sub = buildString {
-                    append(p.name)
-                    if (p.language.isNotBlank()) append(" · ").append(p.language)
-                    append(" · ").append(clipCount).append(" 条语音")
+            if (pcPacks.isNotEmpty()) {
+                addSectionTag("电脑已装语音包（直接复用 · ${pcPacks.size}）")
+                for (p in pcPacks) {
+                    val clipCount = p.categories.values.sumOf { it.size }
+                    val sub = buildString {
+                        append(p.name)
+                        if (p.language.isNotBlank()) append(" · ").append(p.language)
+                        append(" · ").append(clipCount).append(" 条语音")
+                    }
+                    addPackOption(p.name, p.displayName, sub)
                 }
-                addPackOption(p.name, p.displayName, sub)
             }
 
-            val activePcPack: AgySoundPack? = if (payload != null && payload.available && selected != SoundEffectManager.PACK_BUILTIN) {
+            val activePcPack: AgySoundPack? = if (payload != null && payload.available &&
+                selected != SoundEffectManager.PACK_BUILTIN &&
+                !selected.startsWith(SoundEffectManager.PACK_LOCAL_PREFIX)
+            ) {
                 if (selected == SoundEffectManager.PACK_AUTO) {
                     payload.packs.firstOrNull { it.name.equals(payload.defaultPack, ignoreCase = true) }
                         ?: payload.packs.firstOrNull()
@@ -309,7 +431,7 @@ object SoundSettingsSheetHelper {
                 btnPrecache.text = if (busy && precachingBtnText.isNotEmpty()) {
                     precachingBtnText
                 } else {
-                    "预缓存「${activePcPack.displayName}」到本地"
+                    "预缓存电脑包「${activePcPack.displayName}」到本地"
                 }
                 btnPrecache.setOnClickListener {
                     if (precachingPackName != null) return@setOnClickListener
@@ -334,7 +456,7 @@ object SoundSettingsSheetHelper {
                                 precachingBtnText = ""
                             }
                             if (sheetAlive.get() && sheet.isShowing && !activity.isFinishing && !activity.isDestroyed) {
-                                renderPacks(loadedPayload, loading = false)
+                                renderPacks(loadedPayload, false)
                                 val msg = if (failed == 0) "已缓存 $ok 条语音到本地" else "已缓存 $ok 条（$failed 条失败）"
                                 Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
                             }
@@ -346,7 +468,8 @@ object SoundSettingsSheetHelper {
             }
         }
 
-        renderPacks(loadedPayload, loading = loadedPayload == null)
+        renderPacks(loadedPayload, pcPacksLoading)
+        reloadLocalPacksAsync()
 
         val maxH = (activity.resources.displayMetrics.heightPixels * 0.74f).toInt()
         val scroll = MaxHeightScrollView(activity, maxH).apply {
@@ -372,12 +495,14 @@ object SoundSettingsSheetHelper {
                     }
                     SoundEffectManager.putCachedPacks(hostId, fresh)
                     loadedPayload = fresh
-                    renderPacks(fresh, loading = false)
+                    pcPacksLoading = false
+                    renderPacks(fresh, false)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Throwable) {
+                    pcPacksLoading = false
                     if (sheet.isShowing && !activity.isFinishing && !activity.isDestroyed) {
-                        renderPacks(loadedPayload, loading = false)
+                        renderPacks(loadedPayload, false)
                     }
                 }
             }
@@ -400,6 +525,8 @@ object SoundSettingsSheetHelper {
         val cleanup = {
             sheetAlive.set(false)
             fetchJob?.cancel()
+            activeStoreSheet?.let { if (it.isShowing) runCatching { it.dismiss() } }
+            activeStoreSheet = null
             app.removeHostSwitchListener(switchListener)
             if (owner != null && observer != null) {
                 owner.lifecycle.removeObserver(observer)
@@ -411,6 +538,332 @@ object SoundSettingsSheetHelper {
         }
         sheet.setOnDismissListener { cleanup() }
         runCatching { sheet.show() }.onFailure { cleanup() }
+    }
+
+    /**
+     * Searchable OpenPeon community pack browser allowing standalone installation directly on Android.
+     */
+    private fun showRegistryStoreSheet(
+        activity: Activity,
+        scope: CoroutineScope,
+        initialInstalledNames: Set<String>,
+        onInstalledChanged: () -> Unit
+    ): BottomSheetDialog? {
+        if (activity.isFinishing || activity.isDestroyed) return null
+        val dp = activity.resources.displayMetrics.density
+        val (sheet, root) = ThemeHelper.createStyledSheet(activity)
+        root.addView(
+            ThemeHelper.createSheetHeader(
+                activity,
+                "OpenPeon 社区语音包库",
+                "直接下载到手机本地持久化保存，无需在电脑安装任何 Hook"
+            )
+        )
+
+        val etSearch = ThemeHelper.createStyledEditText(activity, "搜索语音包（如 peon / glados / sc / zh…）")
+        root.addView(
+            etSearch,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = (8 * dp).toInt()
+            }
+        )
+
+        val statusRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((2 * dp).toInt(), 0, (2 * dp).toInt(), (8 * dp).toInt())
+        }
+        val tvStatus = TextView(activity).apply {
+            text = "正在加载 OpenPeon 社区语音包目录…"
+            textSize = 12f
+            setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
+        }
+        val btnRetry = TextView(activity).apply {
+            text = "重试"
+            textSize = 12f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(ContextCompat.getColor(activity, R.color.accent_blue))
+            setBackgroundResource(R.drawable.bg_badge_version)
+            setPadding((10 * dp).toInt(), (4 * dp).toInt(), (10 * dp).toInt(), (4 * dp).toInt())
+            isClickable = true
+            isFocusable = true
+            visibility = View.GONE
+        }
+        statusRow.addView(tvStatus, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        statusRow.addView(btnRetry)
+        root.addView(statusRow)
+
+        val listBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        val maxH = (activity.resources.displayMetrics.heightPixels * 0.56f).toInt()
+        val scroll = MaxHeightScrollView(activity, maxH).apply {
+            isVerticalScrollBarEnabled = true
+            addView(listBox)
+        }
+        root.addView(
+            scroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
+        val sheetAlive = AtomicBoolean(true)
+        var allEntries: List<RegistrySoundPack> = emptyList()
+        val installedNames = initialInstalledNames.toMutableSet()
+        var installingName: String? = null
+        var installingProgress = ""
+        var activeDownloadJob: Job? = null
+        var indexJob: Job? = null
+        val actionViews = HashMap<String, TextView>()
+
+        fun formatSize(bytes: Long): String {
+            return when {
+                bytes <= 0L -> ""
+                bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+                else -> "${(bytes / 1024L).coerceAtLeast(1L)} KB"
+            }
+        }
+
+        lateinit var renderList: (String) -> Unit
+
+        renderList = render@{ rawQuery ->
+            listBox.removeAllViews()
+            actionViews.clear()
+            val q = rawQuery.trim().lowercase(Locale.ROOT)
+            val allMatched = if (q.isEmpty()) {
+                allEntries
+            } else {
+                allEntries.filter {
+                    it.name.lowercase(Locale.ROOT).contains(q) ||
+                        it.displayName.lowercase(Locale.ROOT).contains(q) ||
+                        it.description.lowercase(Locale.ROOT).contains(q) ||
+                        it.language.lowercase(Locale.ROOT).contains(q)
+                }
+            }
+            val matched = allMatched.take(60)
+
+            if (allEntries.isNotEmpty()) {
+                tvStatus.text = when {
+                    q.isEmpty() && allEntries.size > 60 ->
+                        "共 ${allEntries.size} 套社区语音包（已置顶精选前 60 套，可输入关键字检索）"
+                    q.isEmpty() ->
+                        "共 ${allEntries.size} 套社区语音包"
+                    allMatched.size > 60 ->
+                        "搜索 \"$q\" 命中 ${allMatched.size} 套（显示前 60 套）"
+                    else ->
+                        "搜索 \"$q\" 匹配 ${matched.size} 套语音包"
+                }
+            }
+
+            if (matched.isEmpty() && allEntries.isNotEmpty()) {
+                listBox.addView(TextView(activity).apply {
+                    text = "未找到匹配的语音包，试试输入 peon / glados / sc / dota2 / zh"
+                    textSize = 12.5f
+                    setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
+                    setPadding((4 * dp).toInt(), (12 * dp).toInt(), (4 * dp).toInt(), (12 * dp).toInt())
+                })
+                return@render
+            }
+
+            for (entry in matched) {
+                val lowerName = entry.name.lowercase(Locale.US)
+                val isInstalled = installedNames.contains(lowerName)
+                val isThisInstalling = installingName.equals(entry.name, ignoreCase = true)
+                val card = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setBackgroundResource(R.drawable.bg_option_normal)
+                    setPadding((12 * dp).toInt(), (9 * dp).toInt(), (10 * dp).toInt(), (9 * dp).toInt())
+                }
+                val infoCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+                infoCol.addView(TextView(activity).apply {
+                    text = entry.displayName
+                    textSize = 13.5f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                val meta = buildString {
+                    append(entry.name)
+                    if (entry.language.isNotBlank()) append(" · ").append(entry.language)
+                    if (entry.soundCount > 0) append(" · ").append(entry.soundCount).append(" 条")
+                    val sz = formatSize(entry.totalSizeBytes)
+                    if (sz.isNotEmpty()) append(" · ").append(sz)
+                }
+                infoCol.addView(TextView(activity).apply {
+                    text = meta
+                    textSize = 11.5f
+                    setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                if (entry.description.isNotBlank()) {
+                    infoCol.addView(TextView(activity).apply {
+                        text = entry.description
+                        textSize = 11f
+                        setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                        setPadding(0, (2 * dp).toInt(), 0, 0)
+                    })
+                }
+                card.addView(infoCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = (8 * dp).toInt()
+                })
+
+                val btnAction = TextView(activity).apply {
+                    text = when {
+                        isThisInstalling -> installingProgress.ifBlank { "下载中…" }
+                        isInstalled -> "已安装 · 选用"
+                        else -> "下载"
+                    }
+                    textSize = 12f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(
+                        ContextCompat.getColor(
+                            activity,
+                            when {
+                                isThisInstalling -> R.color.text_muted
+                                isInstalled -> R.color.status_green
+                                else -> R.color.accent_blue
+                            }
+                        )
+                    )
+                    setBackgroundResource(R.drawable.bg_badge_version)
+                    setPadding((10 * dp).toInt(), (6 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt())
+                    isClickable = installingName == null
+                    isFocusable = true
+                    alpha = if (installingName != null && !isThisInstalling) 0.45f else 1f
+                    setOnClickListener {
+                        if (installingName != null) return@setOnClickListener
+                        if (isInstalled) {
+                            SoundEffectManager.setSelectedPack("${SoundEffectManager.PACK_LOCAL_PREFIX}$lowerName")
+                            onInstalledChanged()
+                            val hint = if (!SoundEffectManager.isEnabled()) "（请开启顶部总开关生效）" else ""
+                            Toast.makeText(activity, "已切换为本机语音包：${entry.displayName}$hint", Toast.LENGTH_SHORT).show()
+                            sheet.dismiss()
+                            return@setOnClickListener
+                        }
+                        installingName = entry.name
+                        installingProgress = "准备中…"
+                        renderList(etSearch.text?.toString().orEmpty())
+                        activeDownloadJob?.cancel()
+                        activeDownloadJob = scope.launch {
+                            try {
+                                val res = withContext(Dispatchers.IO) {
+                                    OpenPeonPackStore.installPackFromRegistry(
+                                        context = activity,
+                                        entry = entry,
+                                        isCancelled = { !sheetAlive.get() },
+                                        onProgress = { done, total ->
+                                            activity.runOnUiThread {
+                                                if (sheetAlive.get() && sheet.isShowing && installingName == entry.name) {
+                                                    installingProgress = "$done/$total"
+                                                    actionViews[lowerName]?.text = installingProgress
+                                                }
+                                            }
+                                        }
+                                    )
+                                }
+                                if (!sheetAlive.get() || activity.isFinishing || activity.isDestroyed) return@launch
+                                installedNames.add(lowerName)
+                                installingName = null
+                                installingProgress = ""
+                                SoundEffectManager.setSelectedPack("${SoundEffectManager.PACK_LOCAL_PREFIX}$lowerName")
+                                onInstalledChanged()
+                                renderList(etSearch.text?.toString().orEmpty())
+                                val hint = if (!SoundEffectManager.isEnabled()) "，请开启顶部总开关生效" else ""
+                                Toast.makeText(
+                                    activity,
+                                    "已安装并启用「${res.pack.displayName}」(${res.downloadedCount} 条语音$hint)",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (t: Throwable) {
+                                if (!sheetAlive.get() || activity.isFinishing || activity.isDestroyed) return@launch
+                                installingName = null
+                                installingProgress = ""
+                                renderList(etSearch.text?.toString().orEmpty())
+                                Toast.makeText(activity, "下载失败：${t.message}", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
+                }
+                actionViews[lowerName] = btnAction
+                card.addView(btnAction)
+                listBox.addView(
+                    card,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = (6 * dp).toInt()
+                    }
+                )
+            }
+        }
+
+        fun loadRegistry(force: Boolean) {
+            btnRetry.visibility = View.GONE
+            tvStatus.text = "正在加载 OpenPeon 社区语音包目录…"
+            indexJob?.cancel()
+            indexJob = scope.launch {
+                try {
+                    val (list, localInstalled) = withContext(Dispatchers.IO) {
+                        val locals = OpenPeonPackStore.listLocalPacks(activity).map { it.name.lowercase(Locale.US) }
+                        val reg = OpenPeonPackStore.fetchRegistryIndex(
+                            forceRefresh = force,
+                            isCancelled = { !sheetAlive.get() }
+                        )
+                        reg to locals
+                    }
+                    if (!sheetAlive.get() || !sheet.isShowing || activity.isFinishing || activity.isDestroyed) return@launch
+                    installedNames.clear()
+                    installedNames.addAll(localInstalled)
+                    allEntries = list
+                    renderList(etSearch.text?.toString().orEmpty())
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    if (sheetAlive.get() && sheet.isShowing && !activity.isFinishing && !activity.isDestroyed) {
+                        tvStatus.text = "拉取社区目录失败：${t.message}"
+                        btnRetry.visibility = View.VISIBLE
+                    }
+                }
+            }
+        }
+
+        btnRetry.setOnClickListener { loadRegistry(force = true) }
+
+        etSearch.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                renderList(s?.toString().orEmpty())
+            }
+        })
+
+        loadRegistry(force = false)
+
+        sheet.setContentView(root)
+        val owner = activity as? LifecycleOwner
+        val observer = owner?.let {
+            object : DefaultLifecycleObserver {
+                override fun onDestroy(owner: LifecycleOwner) {
+                    if (sheet.isShowing) runCatching { sheet.dismiss() }
+                }
+            }
+        }
+        val cleanup = {
+            sheetAlive.set(false)
+            indexJob?.cancel()
+            activeDownloadJob?.cancel()
+            if (owner != null && observer != null) {
+                owner.lifecycle.removeObserver(observer)
+            }
+        }
+        if (owner != null && observer != null) {
+            owner.lifecycle.addObserver(observer)
+        }
+        sheet.setOnDismissListener { cleanup() }
+        runCatching { sheet.show() }.onFailure { cleanup() }
+        return sheet
     }
 
     private fun createGroupCard(activity: Activity): LinearLayout {

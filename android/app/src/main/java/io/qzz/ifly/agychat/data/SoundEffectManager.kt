@@ -38,6 +38,7 @@ object SoundEffectManager {
 
     const val PACK_AUTO = "__auto__"
     const val PACK_BUILTIN = "__builtin__"
+    const val PACK_LOCAL_PREFIX = "local:"
 
     val CORE_CATEGORIES = listOf(
         CAT_COMPLETE,
@@ -150,9 +151,13 @@ object SoundEffectManager {
     fun summaryBadgeText(): String {
         if (!isEnabled()) return "已关闭"
         return when (val sel = getSelectedPack()) {
-            PACK_AUTO -> "已开启 · 跟随电脑"
+            PACK_AUTO -> "已开启 · 自动选择"
             PACK_BUILTIN -> "已开启 · 内置提示音"
-            else -> "已开启 · $sel"
+            else -> if (sel.startsWith(PACK_LOCAL_PREFIX)) {
+                "已开启 · 本机 ${sel.removePrefix(PACK_LOCAL_PREFIX)}"
+            } else {
+                "已开启 · $sel"
+            }
         }
     }
 
@@ -319,6 +324,55 @@ object SoundEffectManager {
         }
     }
 
+    private fun pickClipsWithFallback(pack: AgySoundPack, category: String): List<AgySoundClip> {
+        return pack.categories[category].orEmpty()
+            .ifEmpty { pack.categories[CAT_COMPLETE].orEmpty() }
+            .ifEmpty { pack.categories.values.firstOrNull { it.isNotEmpty() }.orEmpty() }
+    }
+
+    private fun tryPlayLoadedLocalPack(
+        ctx: Context,
+        localPack: AgySoundPack,
+        category: String,
+        seq: Long,
+        onStatus: ((String) -> Unit)?
+    ): Boolean {
+        val clips = pickClipsWithFallback(localPack, category)
+        if (clips.isEmpty()) return false
+        val chosen = pickNonRepeatingClip("local::${localPack.name}::$category", clips)
+        val file = OpenPeonPackStore.resolveLocalClipFile(ctx, localPack.name, chosen.file) ?: return false
+        if (playSeq.get() != seq) return true
+        playFileAsync(file, seq)
+        if (onStatus != null && playSeq.get() == seq) {
+            val label = chosen.label.ifBlank { localPack.displayName }
+            mainHandler.post { onStatus("正在播放：$label") }
+        }
+        return true
+    }
+
+    private fun tryPlayLocalPack(
+        ctx: Context,
+        packName: String,
+        category: String,
+        seq: Long,
+        onStatus: ((String) -> Unit)?
+    ): Boolean {
+        val localPack = OpenPeonPackStore.getLocalPack(ctx, packName) ?: return false
+        return tryPlayLoadedLocalPack(ctx, localPack, category, seq, onStatus)
+    }
+
+    private fun tryPlayAnyLocalPack(
+        ctx: Context,
+        category: String,
+        seq: Long,
+        onStatus: ((String) -> Unit)?
+    ): Boolean {
+        for (lp in OpenPeonPackStore.listLocalPacks(ctx)) {
+            if (tryPlayLoadedLocalPack(ctx, lp, category, seq, onStatus)) return true
+        }
+        return false
+    }
+
     private fun triggerPlayForCategory(
         hostId: String,
         hostTag: HostTag,
@@ -328,7 +382,7 @@ object SoundEffectManager {
         seq: Long,
         onStatus: ((String) -> Unit)? = null
     ) {
-        if (packChoice == PACK_BUILTIN || hostId.isBlank()) {
+        if (packChoice == PACK_BUILTIN) {
             playBuiltinToneAsync(category, seq)
             onStatus?.invoke("已播放内置提示音")
             return
@@ -336,9 +390,25 @@ object SoundEffectManager {
 
         ioExecutor.execute {
             if (playSeq.get() != seq) return@execute
+            val ctx = appCtx ?: runCatching { AgyChatApp.instance.applicationContext }.getOrNull()
+
+            // 1. Explicit standalone local Android pack ("local:<name>"): 0 PC dependency!
+            if (packChoice.startsWith(PACK_LOCAL_PREFIX)) {
+                val localName = packChoice.removePrefix(PACK_LOCAL_PREFIX).trim()
+                if (ctx != null && tryPlayLocalPack(ctx, localName, category, seq, onStatus)) {
+                    return@execute
+                }
+                playBuiltinToneAsync(category, seq)
+                if (onStatus != null && playSeq.get() == seq) {
+                    mainHandler.post { onStatus("本机语音包不可用，已切换内置提示音") }
+                }
+                return@execute
+            }
+
+            // 2. Try connected PC installed packs first ("有现成的直接用").
             val app = AgyChatApp.instance
-            var payload = getCachedPacks(hostId)
-            if (payload == null && allowNetworkFetch &&
+            var payload = if (hostId.isNotBlank()) getCachedPacks(hostId) else null
+            if (payload == null && hostId.isNotBlank() && allowNetworkFetch &&
                 app.getActiveHostId() == hostTag.hostId &&
                 app.currentHostEpoch() == hostTag.epoch
             ) {
@@ -350,24 +420,41 @@ object SoundEffectManager {
             if (playSeq.get() != seq) return@execute
 
             if (payload == null || !payload.available || payload.packs.isEmpty()) {
+                // 3. No PC voice packs -> fall back to standalone Android local packs before built-in tone!
+                if (ctx != null) {
+                    val matchedLocal = if (packChoice != PACK_AUTO) {
+                        tryPlayLocalPack(ctx, packChoice, category, seq, onStatus)
+                    } else {
+                        false
+                    }
+                    if (matchedLocal || tryPlayAnyLocalPack(ctx, category, seq, onStatus)) {
+                        return@execute
+                    }
+                }
                 playBuiltinToneAsync(category, seq)
                 if (onStatus != null && playSeq.get() == seq) {
-                    mainHandler.post { onStatus("电脑端未发现语音包，已使用内置提示音") }
+                    mainHandler.post { onStatus("未发现语音包，已使用内置提示音（可在线下载社区语音包）") }
                 }
                 return@execute
             }
 
             val pack = resolvePackFromPayload(payload, packChoice)
             if (pack == null) {
+                if (ctx != null && tryPlayAnyLocalPack(ctx, category, seq, onStatus)) return@execute
                 playBuiltinToneAsync(category, seq)
+                if (onStatus != null && playSeq.get() == seq) {
+                    mainHandler.post { onStatus("未找到对应语音包，已使用内置提示音") }
+                }
                 return@execute
             }
 
-            val clips = pack.categories[category].orEmpty().ifEmpty {
-                pack.categories[CAT_COMPLETE].orEmpty()
-            }
+            val clips = pickClipsWithFallback(pack, category)
             if (clips.isEmpty()) {
+                if (ctx != null && tryPlayAnyLocalPack(ctx, category, seq, onStatus)) return@execute
                 playBuiltinToneAsync(category, seq)
+                if (onStatus != null && playSeq.get() == seq) {
+                    mainHandler.post { onStatus("该语音包无可用音频，已使用内置提示音") }
+                }
                 return@execute
             }
 
@@ -391,6 +478,10 @@ object SoundEffectManager {
                     val label = chosen.label.ifBlank { pack.displayName }
                     mainHandler.post { onStatus("正在播放：$label") }
                 }
+            } else if (ctx != null && (tryPlayLocalPack(ctx, pack.name, category, seq, onStatus) ||
+                    tryPlayAnyLocalPack(ctx, category, seq, onStatus))
+            ) {
+                return@execute
             } else {
                 playBuiltinToneAsync(category, seq)
                 if (onStatus != null && playSeq.get() == seq) {
