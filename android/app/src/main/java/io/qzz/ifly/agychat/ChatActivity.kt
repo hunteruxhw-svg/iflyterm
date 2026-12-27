@@ -2352,13 +2352,21 @@ class ChatActivity : AppCompatActivity() {
             warmSession.runningSubagentsCount
         )
         val hasRunningSubagents = !isSide && warmSession.runningSubagentsCount > 0
+        val hasRunningTasks = !isSide && warmSession.runningTasksCount > 0
+        val hasActiveBackground = hasRunningSubagents || hasRunningTasks
         val baseStatus = when {
             isSide && activeSessionKind == "btw" -> "/btw 旁路"
             isSide && runState == "running" -> "● 子 Agent 运行中"
             isSide -> "子 Agent"
+            runState == "needs_review" -> "✋ 等待确认"
+            runState == "error" -> "⚠ 执行出错"
+            !online && hasRunningSubagents && hasRunningTasks -> "● 子 Agent · 任务运行中"
             !online && hasRunningSubagents -> "● 子 Agent 运行中"
+            !online && hasRunningTasks -> "● 后台任务运行中"
             !online -> "历史对话"
+            runState == "running" && hasRunningSubagents && hasRunningTasks -> "● 运行中（子 Agent · 任务）"
             runState == "running" && hasRunningSubagents -> "● 运行中（子 Agent）"
+            runState == "running" && hasRunningTasks -> "● 运行中（后台任务）"
             runState == "running" -> "● 思考/执行中"
             else -> "在线"
         }
@@ -2370,8 +2378,10 @@ class ChatActivity : AppCompatActivity() {
                 isSide && runState == "running" -> "● 子 Agent 思考/执行中..."
                 isSide -> "子 Agent 会话（只读）· 点击标题切换会话"
                 !online && hasRunningSubagents -> "● 子 Agent 仍在后台运行中..."
+                !online && hasRunningTasks -> "● 后台任务运行中..."
                 !online -> "历史对话（只读）· 点击下方可恢复到终端"
                 runState == "running" && hasRunningSubagents -> "● 子 Agent 思考/执行中..."
+                runState == "running" && hasRunningTasks -> "● 后台任务运行中..."
                 runState == "running" -> "● 思考/执行中..."
                 else -> "在线 · 实时双向同步"
             }
@@ -2379,7 +2389,7 @@ class ChatActivity : AppCompatActivity() {
         binding.tvChatSubtitle.setTextColor(
             ContextCompat.getColor(
                 this,
-                if ((online || isSide || hasRunningSubagents) && (runState == "running" || hasRunningSubagents)) R.color.accent_blue else R.color.text_secondary
+                if ((online || isSide || hasActiveBackground) && (runState == "running" || hasActiveBackground)) R.color.accent_blue else R.color.text_secondary
             )
         )
         updateMonitorIndicator(warmSession.runningTasksCount, warmSession.runningSubagentsCount)
