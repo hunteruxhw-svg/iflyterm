@@ -3418,6 +3418,7 @@ func registerAgyChatRoutes(
 ) *agyManager {
 	mgr := newAgyManager()
 	telemetry := newTelemetryStore()
+	slashCatalog := newSlashCatalogStore()
 	diag := newDiagHub()
 	queues := newAgyQueueStore("")
 	hookToken := loadOrCreateHookToken()
@@ -3426,6 +3427,28 @@ func registerAgyChatRoutes(
 	registerAgyQueueRoutes(mux, mgr, queues, checkAuth, getCachedTitle)
 	registerFSCompleteRoutes(mux, checkAuth)
 	queues.StartDrainLoop(rootCtx, mgr, getCachedTitle)
+
+	// Slash command & local skill catalog for real-time "/" autocomplete.
+	mux.HandleFunc("/api/agy/commands", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		if r.Method != http.MethodGet {
+			http.Error(w, "GET only", http.StatusMethodNotAllowed)
+			return
+		}
+		prov := strings.TrimSpace(r.URL.Query().Get("provider"))
+		cwd := strings.TrimSpace(r.URL.Query().Get("cwd"))
+		refresh := r.URL.Query().Get("refresh") == "1"
+
+		items := slashCatalog.list(prov, cwd, refresh)
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"provider": normalizeSlashProvider(prov),
+			"commands": items,
+		})
+	})
 
 	// Session family, context, background tasks, and local/remote build monitor endpoint.
 	mux.HandleFunc("/api/agy/monitor", func(w http.ResponseWriter, r *http.Request) {
