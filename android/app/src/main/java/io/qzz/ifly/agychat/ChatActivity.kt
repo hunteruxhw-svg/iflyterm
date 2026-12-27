@@ -42,6 +42,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import com.google.android.material.button.MaterialButton
 import com.google.android.material.snackbar.Snackbar
 import io.noties.markwon.AbstractMarkwonPlugin
 import io.noties.markwon.Markwon
@@ -282,6 +283,7 @@ class ChatActivity : AppCompatActivity() {
         binding.btnBack.setOnClickListener { finish() }
         binding.btnScrollBottom.setOnClickListener { scrollToBottom() }
         binding.btnAttachImage.setOnClickListener { openImagePicker() }
+        binding.btnSlashCommands.setOnClickListener { showSlashCommandsSheet() }
         binding.btnSend.setOnClickListener { onPrimaryActionClicked() }
         binding.btnSteerSend.setOnClickListener { onSteerSendClicked() }
         binding.btnSend.setOnLongClickListener {
@@ -434,6 +436,227 @@ class ChatActivity : AppCompatActivity() {
                 }
             )
         )
+    }
+
+    private fun isSlashActionAllowed(): Boolean {
+        if (isFinishing || isDestroyed || boundPid <= 0L || isSending) return false
+        val app = AgyChatApp.instance
+        return app.getActiveHostId() == boundHostId && app.currentHostEpoch() == boundEpoch
+    }
+
+    private fun showKeyboard() {
+        binding.etMessage.requestFocus()
+        binding.etMessage.postDelayed({
+            if (isFinishing || isDestroyed) return@postDelayed
+            binding.etMessage.requestFocus()
+            WindowInsetsControllerCompat(window, binding.etMessage).show(WindowInsetsCompat.Type.ime())
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.showSoftInput(binding.etMessage, InputMethodManager.SHOW_IMPLICIT)
+        }, 80L)
+    }
+
+    private fun applySlashPrefixToInput(prefix: String) {
+        if (!isSlashActionAllowed()) return
+        val trimmed = binding.etMessage.text.toString().trimStart()
+        val updated = if (prefix == "/") {
+            if (trimmed.startsWith("/")) trimmed else "/$trimmed"
+        } else {
+            val cmd = prefix.trim()
+            val leadingCmdRe = Regex("^/[A-Za-z0-9_-]+(?:\\s+|$)")
+            when {
+                trimmed.isEmpty() -> prefix
+                trimmed.equals(cmd, ignoreCase = true) -> "$cmd "
+                trimmed.startsWith("$cmd ", ignoreCase = true) -> trimmed
+                leadingCmdRe.containsMatchIn(trimmed) -> leadingCmdRe.replaceFirst(trimmed, prefix)
+                else -> prefix + trimmed
+            }
+        }
+        binding.etMessage.setText(updated)
+        binding.etMessage.setSelection(updated.length)
+        showKeyboard()
+    }
+
+    private fun dispatchSlashCommand(cmd: String) {
+        if (!isSlashActionAllowed()) return
+        if (runState == "running") {
+            enqueueText(cmd, clearInput = false)
+        } else {
+            dispatchTextNow(cmd, steer = false, clearInput = false)
+        }
+    }
+
+    private fun confirmAndSendResetSlashCommand(cmd: String, desc: String) {
+        if (!isSlashActionAllowed()) {
+            Toast.makeText(this, "当前对话状态已变化，无法发送 $cmd", Toast.LENGTH_SHORT).show()
+            return
+        }
+        ThemeHelper.showConfirmSheet(
+            context = this,
+            title = "执行 $cmd",
+            message = desc,
+            positiveText = "确认发送",
+            negativeText = "取消",
+            isDangerous = true,
+            onPositive = {
+                dispatchSlashCommand(cmd)
+            }
+        )
+    }
+
+    private fun showSlashCommandsSheet() {
+        if (!isSlashActionAllowed()) {
+            Toast.makeText(this, "请先在电脑终端恢复对话后再使用斜杠指令", Toast.LENGTH_SHORT).show()
+            return
+        }
+        ThemeHelper.showActionSheet(
+            context = this,
+            title = "斜杠指令与 Skill",
+            options = listOf(
+                ThemeHelper.SheetAction("/btw  旁路提问", "不打断当前主线，填入输入框继续提问") {
+                    applySlashPrefixToInput("/btw ")
+                },
+                ThemeHelper.SheetAction("/new  新建对话", "在当前终端开启全新空白对话") {
+                    confirmAndSendResetSlashCommand("/new", "将在当前终端发送 /new 开启全新空白对话，确认继续？")
+                },
+                ThemeHelper.SheetAction("/clear  清空对话", "清理当前会话上下文重新开始") {
+                    confirmAndSendResetSlashCommand("/clear", "将在当前终端发送 /clear 清空当前上下文，确认继续？")
+                },
+                ThemeHelper.SheetAction("/compact  压缩上下文", "总结历史上下文以释放窗口空间") {
+                    dispatchSlashCommand("/compact")
+                },
+                ThemeHelper.SheetAction("/plan  规划模式", "填入 /plan ，复杂任务先出方案再执行") {
+                    applySlashPrefixToInput("/plan ")
+                },
+                ThemeHelper.SheetAction("/boost  深度模式", "填入 /boost ，多视角深入分析与验证") {
+                    applySlashPrefixToInput("/boost ")
+                },
+                ThemeHelper.SheetAction("/grill-me  需求澄清", "填入 /grill-me ，交互式对齐设计细节") {
+                    applySlashPrefixToInput("/grill-me ")
+                },
+                ThemeHelper.SheetAction("/rename  自定义 / 更新标题", "修改当前对话名称，或按最新话题自动更新") {
+                    showEditTitleSheet()
+                },
+                ThemeHelper.SheetAction("/  输入自定义指令 / Skill", "填入 / 快捷调用任意自定义 Skill") {
+                    applySlashPrefixToInput("/")
+                }
+            )
+        )
+    }
+
+    private fun showEditTitleSheet() {
+        if (isFinishing || isDestroyed) return
+        val cid = conversationId.trim()
+        if (cid.isBlank()) {
+            Toast.makeText(this, "请先发送首条消息生成对话后再修改标题", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val app = AgyChatApp.instance
+        if (app.getActiveHostId() != boundHostId || app.currentHostEpoch() != boundEpoch) {
+            return
+        }
+
+        val dp = resources.displayMetrics.density
+        val (sheet, root) = ThemeHelper.createStyledSheet(this)
+        root.addView(ThemeHelper.createSheetHeader(this, "对话标题", "自定义名称或按最新话题自动更新"))
+
+        val curTitle = binding.tvChatTitle.text?.toString().orEmpty()
+        val etTitle = ThemeHelper.createStyledEditText(this, "输入新标题（留空恢复默认）", curTitle)
+        etTitle.setSelection(etTitle.text.length)
+        root.addView(etTitle)
+
+        fun submitTitleChange(title: String, mode: String, okToast: String) {
+            val reqTag = HostTag(boundHostId, boundEpoch)
+            val targetCid = cid
+            val targetSession = warmSession
+            sheet.dismiss()
+            scope.launch {
+                try {
+                    val newTitle = withContext(Dispatchers.IO) {
+                        AgyChatApp.instance.api.updateConversationTitle(
+                            conversationId = targetCid,
+                            title = title,
+                            mode = mode,
+                            hostTag = reqTag
+                        )
+                    }
+                    if (isFinishing || isDestroyed ||
+                        AgyChatApp.instance.getActiveHostId() != reqTag.hostId ||
+                        AgyChatApp.instance.currentHostEpoch() != reqTag.epoch ||
+                        conversationId != targetCid
+                    ) {
+                        return@launch
+                    }
+                    val display = newTitle.ifBlank { curTitle }
+                    targetSession.title = display
+                    binding.tvChatTitle.text = display
+                    Toast.makeText(this@ChatActivity, okToast, Toast.LENGTH_SHORT).show()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    if (!isFinishing && !isDestroyed) {
+                        Toast.makeText(this@ChatActivity, "更新标题失败: ${t.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+
+        val quickRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, (12 * dp).toInt(), 0, 0)
+        }
+        val btnAuto = MaterialButton(
+            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = "自动更新标题"
+            textSize = 13f
+            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.accent_blue))
+            setOnClickListener {
+                submitTitleChange(title = "", mode = "auto", okToast = "已按最新话题自动更新标题")
+            }
+        }
+        val btnReset = MaterialButton(
+            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = "恢复默认"
+            textSize = 13f
+            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_secondary))
+            setOnClickListener {
+                submitTitleChange(title = "", mode = "reset", okToast = "已恢复默认标题")
+            }
+        }
+        quickRow.addView(btnAuto, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (6 * dp).toInt() })
+        quickRow.addView(btnReset, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = (6 * dp).toInt() })
+        root.addView(quickRow)
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, (10 * dp).toInt(), 0, 0)
+        }
+        val btnCancel = MaterialButton(
+            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = "取消"
+            textSize = 13.5f
+            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_secondary))
+            setOnClickListener { sheet.dismiss() }
+        }
+        val btnSave = MaterialButton(this).apply {
+            text = "保存标题"
+            textSize = 13.5f
+            setOnClickListener {
+                val input = etTitle.text.toString().trim()
+                if (input.isEmpty()) {
+                    submitTitleChange(title = "", mode = "reset", okToast = "已恢复默认标题")
+                } else {
+                    submitTitleChange(title = input, mode = "", okToast = "标题已更新")
+                }
+            }
+        }
+        btnRow.addView(btnCancel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (6 * dp).toInt() })
+        btnRow.addView(btnSave, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = (6 * dp).toInt() })
+        root.addView(btnRow)
+        sheet.setContentView(root)
+        sheet.show()
     }
 
     private fun openImagePicker() {
@@ -1464,16 +1687,18 @@ class ChatActivity : AppCompatActivity() {
 
         binding.btnAttachImage.isEnabled = !isSending && boundPid > 0L
         binding.btnAttachImage.alpha = if (binding.btnAttachImage.isEnabled) 1f else 0.45f
+        binding.btnSlashCommands.isEnabled = !isSending && boundPid > 0L
+        binding.btnSlashCommands.alpha = if (binding.btnSlashCommands.isEnabled) 1f else 0.45f
         binding.etMessage.isEnabled = !isSending
         renderPendingImagesPanel()
 
         // Show direct Alt+M steer button right next to Send when Agent is busy and user has text or images.
         binding.btnSteerSend.visibility = if (isRunning && hasPayload && boundPid > 0L && !isSending) View.VISIBLE else View.GONE
         binding.etMessage.hint = when {
-            isSending -> "正在上传图片并发送..."
-            hasImages -> "可添加图片说明（直接点发送即可）"
-            isRunning -> "输入追加消息（将进入队列，⚡可立即引导）"
-            else -> "输入消息..."
+            isSending -> "发送中…"
+            hasImages -> "添加图片说明…"
+            isRunning -> "追加消息…"
+            else -> "输入消息…"
         }
 
         when {
@@ -1619,14 +1844,14 @@ class ChatActivity : AppCompatActivity() {
         updateActionButton()
     }
 
-    private fun enqueueText(text: String) {
-        clearInputAndDraft()
+    private fun enqueueText(text: String, clearInput: Boolean = true) {
+        if (clearInput) clearInputAndDraft()
         ChatSessionStore.enqueuePrompt(warmSession, text)
         renderQueuePanel(scrollToNewest = true)
     }
 
-    private fun dispatchTextNow(text: String, steer: Boolean) {
-        clearInputAndDraft()
+    private fun dispatchTextNow(text: String, steer: Boolean, clearInput: Boolean = true) {
+        if (clearInput) clearInputAndDraft()
         userScrolledUp = false
         ChatSessionStore.dispatchNow(warmSession, text, steer = steer) { err ->
             Toast.makeText(this@ChatActivity, "发送失败: $err", Toast.LENGTH_LONG).show()
@@ -1768,6 +1993,9 @@ class ChatActivity : AppCompatActivity() {
         }
 
         box.addView(ThemeHelper.createFieldLabel(this, "常用功能"))
+        if (conversationId.isNotBlank()) {
+            addRow("修改 / 自动更新标题", "自定义对话名称，或按最新话题自动提炼") { showEditTitleSheet() }
+        }
         addRow("切换应用内终端视图", "直达实时 ConPTY 原始终端") { openEmbeddedTerminal() }
         addRow("会话监控", "查看 Context Token、后台任务与远端构建") { openMonitorSheet() }
         addRow("下载管理", "查看断点下载进度与本地文件") {

@@ -293,6 +293,22 @@ class AgyApiClient(
         postJson("$base/api/agy/bind", payload, hostTag)
     }
 
+    fun updateConversationTitle(
+        conversationId: String,
+        title: String = "",
+        mode: String = "",
+        hostTag: HostTag
+    ): String {
+        val base = requireBaseUrl()
+        val payload = JSONObject().apply {
+            put("conversation_id", conversationId)
+            if (title.isNotEmpty()) put("title", title)
+            if (mode.isNotEmpty()) put("mode", mode)
+        }
+        val resp = postJson("$base/api/agy/title", payload, hostTag)
+        return JSONObject(resp).optString("title", title)
+    }
+
     fun uploadDiagLog(
         report: String,
         device: String = "",
