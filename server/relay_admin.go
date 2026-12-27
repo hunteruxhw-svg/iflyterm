@@ -89,7 +89,13 @@ func (as *RelayAdminServer) Close() {
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	_ = as.httpSrv.Shutdown(ctx)
 	cancel()
-	_ = os.Remove(relayAdminInfoPath())
+	infoPath := relayAdminInfoPath()
+	if raw, err := os.ReadFile(infoPath); err == nil {
+		var cur adminInfoFile
+		if json.Unmarshal(raw, &cur) == nil && cur.PID == uint32(os.Getpid()) {
+			_ = os.Remove(infoPath)
+		}
+	}
 }
 
 func (as *RelayAdminServer) auth(next http.HandlerFunc) http.HandlerFunc {

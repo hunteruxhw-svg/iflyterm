@@ -20,6 +20,7 @@ func main() {
 		printUsage()
 		os.Exit(0)
 	}
+	maybeApplyStagedUpdateAndReexec(os.Args)
 	switch os.Args[1] {
 	case "run":
 		os.Exit(runMirror(os.Args[2:]))
@@ -39,6 +40,10 @@ func main() {
 		os.Exit(runRelayCLI(os.Args[2:]))
 	case "hook":
 		os.Exit(runHookCLI(os.Args[2:]))
+	case "upgrade", "update":
+		os.Exit(runUpgradeCLI(os.Args[2:]))
+	case "version", "-v", "--version":
+		os.Exit(runVersionCLI())
 	case "mcp", "mcp-diag":
 		os.Exit(runMCPServer(os.Args[2:]))
 	case "help", "-h", "--help":
@@ -68,6 +73,8 @@ func printUsage() {
   tailterm devices list|revoke <id>                                       查看或吊销已配对手机设备
   tailterm relay status|config                                            查看或配置公网中转服务端
   tailterm hook install|uninstall [--port 7681]                           安装或移除 CLI 生命周期 Hook
+  tailterm upgrade [--check] [--stage-only] [--force] [--no-restart]      检查并升级服务端到最新正式版本
+  tailterm version | --version | -v                                       查看当前服务端版本与待切换更新
 `, shellHint)
 }
 
@@ -134,6 +141,9 @@ func runMirror(args []string) int {
 		cols, rows, _ = getConsoleSize()
 		restoreConsole, isConsole = enterRawConsole()
 		defer restoreConsole()
+		if isConsole {
+			fmt.Fprintf(os.Stderr, "\x1b[90m[iFlyTerm %s]\x1b[0m\r\n", currentVersion())
+		}
 	}
 
 	pty, err := startTerminalPTY(cmdArgs, cwd, cols, rows)
@@ -245,25 +255,26 @@ func runWebDaemon(args []string) int {
 		return 1
 	}
 	webJSONPath := filepath.Join(stateRootDir(), "web.json")
-	readWebInfo := func() (pid uint32, addrs []string, token string, noAuth bool, alive bool) {
+	readWebInfo := func() (pid uint32, addrs []string, token string, noAuth bool, ver string, alive bool) {
 		raw, err := os.ReadFile(webJSONPath)
 		if err != nil {
-			return 0, nil, "", false, false
+			return 0, nil, "", false, "", false
 		}
 		var info struct {
-			PID    uint32   `json:"pid"`
-			Addrs  []string `json:"addrs"`
-			Token  string   `json:"token"`
-			NoAuth bool     `json:"no_auth"`
+			PID     uint32   `json:"pid"`
+			Addrs   []string `json:"addrs"`
+			Token   string   `json:"token"`
+			NoAuth  bool     `json:"no_auth"`
+			Version string   `json:"version"`
 		}
 		if json.Unmarshal(raw, &info) != nil {
-			return 0, nil, "", false, false
+			return 0, nil, "", false, "", false
 		}
 		if !isProcessAlive(info.PID) {
 			_ = os.Remove(webJSONPath)
-			return 0, nil, "", false, false
+			return 0, nil, "", false, "", false
 		}
-		return info.PID, info.Addrs, info.Token, info.NoAuth, true
+		return info.PID, info.Addrs, info.Token, info.NoAuth, info.Version, true
 	}
 
 	printAddrs := func(addrs []string, token string, noAuth bool) {
@@ -278,17 +289,20 @@ func runWebDaemon(args []string) int {
 
 	switch args[0] {
 	case "status":
-		pid, addrs, token, noAuth, alive := readWebInfo()
+		pid, addrs, token, noAuth, ver, alive := readWebInfo()
 		if !alive {
 			fmt.Println("wt-mirror web 守护进程未运行。")
 			return 1
 		}
-		fmt.Printf("wt-mirror web 守护进程运行中 (PID=%d)\n", pid)
+		if ver == "" {
+			ver = currentVersion()
+		}
+		fmt.Printf("iFlyTerm (wt-mirror) %s web 守护进程运行中 (PID=%d)\n", ver, pid)
 		printAddrs(addrs, token, noAuth)
 		return 0
 
 	case "stop":
-		pid, _, _, _, alive := readWebInfo()
+		pid, _, _, _, _, alive := readWebInfo()
 		if !alive {
 			fmt.Println("wt-mirror web 守护进程未运行。")
 			return 0
@@ -315,8 +329,11 @@ func runWebDaemon(args []string) int {
 		return 0
 
 	case "start":
-		if pid, addrs, token, noAuth, alive := readWebInfo(); alive {
-			fmt.Printf("wt-mirror web 守护进程已在运行 (PID=%d)\n", pid)
+		if pid, addrs, token, noAuth, ver, alive := readWebInfo(); alive {
+			if ver == "" {
+				ver = currentVersion()
+			}
+			fmt.Printf("iFlyTerm (wt-mirror) %s web 守护进程已在运行 (PID=%d)\n", ver, pid)
 			printAddrs(addrs, token, noAuth)
 			return 0
 		}
@@ -343,8 +360,11 @@ func runWebDaemon(args []string) int {
 		// Wait briefly for web.json to appear.
 		for i := 0; i < 30; i++ {
 			time.Sleep(100 * time.Millisecond)
-			if pid, addrs, token, noAuth, alive := readWebInfo(); alive {
-				fmt.Printf("已后台启动 wt-mirror web 守护进程 (PID=%d)\n", pid)
+			if pid, addrs, token, noAuth, ver, alive := readWebInfo(); alive {
+				if ver == "" {
+					ver = currentVersion()
+				}
+				fmt.Printf("已后台启动 iFlyTerm (wt-mirror) %s web 守护进程 (PID=%d)\n", ver, pid)
 				printAddrs(addrs, token, noAuth)
 				return 0
 			}

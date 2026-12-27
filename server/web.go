@@ -720,6 +720,7 @@ func runWebServer(args []string) int {
 	defer stopSignals()
 
 	agyMgr = registerAgyChatRoutes(rootCtx, mux, checkAuth, getCachedTitle)
+	startAutoUpdateLoop(rootCtx)
 
 	var addrs []string
 	if explicitBind != "" {
@@ -745,20 +746,33 @@ func runWebServer(args []string) int {
 		return 1
 	}
 
-	// Write PID/URL info for status command.
+	// Write PID/URL info for status and seamless upgrade restart.
+	myPID := os.Getpid()
 	webInfo := map[string]any{
-		"pid":     os.Getpid(),
+		"pid":     myPID,
 		"port":    port,
 		"addrs":   addrs,
 		"token":   token,
 		"no_auth": noAuth,
+		"args":    args,
+		"version": currentVersion(),
 	}
+	webJSONPath := filepath.Join(stateRootDir(), "web.json")
 	if b, err := json.MarshalIndent(webInfo, "", "  "); err == nil {
-		_ = os.WriteFile(filepath.Join(stateRootDir(), "web.json"), b, 0600)
+		_ = os.WriteFile(webJSONPath, b, 0600)
 	}
-	defer os.Remove(filepath.Join(stateRootDir(), "web.json"))
+	defer func() {
+		if raw, err := os.ReadFile(webJSONPath); err == nil {
+			var cur struct {
+				PID int `json:"pid"`
+			}
+			if json.Unmarshal(raw, &cur) == nil && cur.PID == myPID {
+				_ = os.Remove(webJSONPath)
+			}
+		}
+	}()
 
-	fmt.Println("wt-mirror Web 终端服务已启动（仅限本机与 Tailscale 网段访问）：")
+	fmt.Printf("iFlyTerm (wt-mirror) %s Web 终端服务已启动（仅限本机与 Tailscale 网段访问）：\n", currentVersion())
 	for _, a := range addrs {
 		if noAuth {
 			fmt.Printf("  http://%s/\n", a)

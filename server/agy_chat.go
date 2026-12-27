@@ -3021,13 +3021,18 @@ func registerAgyChatRoutes(
 		tabs, convs := mgr.listConversationsAndTabs(getCachedTitle)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"tabs":          tabs,
-			"conversations": convs,
-			"host_os":       runtime.GOOS,
-			"host_name":     sanitizedHostName(),
-			"server_time":   time.Now().UTC().Format(time.RFC3339),
-		})
+		resp := map[string]any{
+			"tabs":           tabs,
+			"conversations":  convs,
+			"host_os":        runtime.GOOS,
+			"host_name":      sanitizedHostName(),
+			"server_version": currentVersion(),
+			"server_time":    time.Now().UTC().Format(time.RFC3339),
+		}
+		if stagedVer := stagedUpdateVersionForAPI(); stagedVer != "" {
+			resp["staged_update_version"] = stagedVer
+		}
+		_ = json.NewEncoder(w).Encode(resp)
 	})
 
 	// Fetch chat messages for a conversation with backward pagination (before_seq + limit).

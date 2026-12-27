@@ -43,10 +43,12 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $ver = if ($env:REF_NAME -match '^v') { $env:REF_NAME } else { "dev-$($env:GIT_SHA.Substring(0, 7))" }
+          $shortSha = $env:GIT_SHA.Substring(0, 7)
+          $ldflags = "-s -w -X main.buildVersion=$ver -X main.buildCommit=$shortSha"
 
           $env:CGO_ENABLED = "0"
           $env:GOOS = "windows"; $env:GOARCH = "amd64"
-          go build -trimpath -ldflags "-s -w" -o dist/tailterm.exe .
+          go build -trimpath -ldflags $ldflags -o dist/tailterm.exe .
           go build -trimpath -ldflags "-s -w" -o dist/tailterm-relay-windows-amd64.exe ./cmd/tailterm-relay
 
           # Package Windows server bundle ZIP
@@ -97,10 +99,12 @@ jobs:
           if [[ ! "$VER" =~ ^v ]]; then
             VER="dev-${GIT_SHA::7}"
           fi
+          SHORT_SHA="${GIT_SHA::7}"
+          LDFLAGS="-s -w -X main.buildVersion=${VER} -X main.buildCommit=${SHORT_SHA}"
           for ARCH in amd64 arm64; do
             STAGE="dist/stage-linux-${ARCH}"
             mkdir -p "${STAGE}/scripts"
-            CGO_ENABLED=0 GOOS=linux GOARCH="${ARCH}" go build -trimpath -ldflags "-s -w" -o "${STAGE}/tailterm" .
+            CGO_ENABLED=0 GOOS=linux GOARCH="${ARCH}" go build -trimpath -ldflags "${LDFLAGS}" -o "${STAGE}/tailterm" .
             CGO_ENABLED=0 GOOS=linux GOARCH="${ARCH}" go build -trimpath -ldflags "-s -w" -o "dist/tailterm-relay-linux-${ARCH}" ./cmd/tailterm-relay
             cp scripts/install.sh "${STAGE}/scripts/install.sh"
             cp scripts/uninstall.sh "${STAGE}/scripts/uninstall.sh"
@@ -152,10 +156,12 @@ jobs:
           if [[ ! "$VER" =~ ^v ]]; then
             VER="dev-${GIT_SHA::7}"
           fi
+          SHORT_SHA="${GIT_SHA::7}"
+          LDFLAGS="-s -w -X main.buildVersion=${VER} -X main.buildCommit=${SHORT_SHA}"
           for ARCH in arm64 amd64; do
             STAGE="dist/stage-darwin-${ARCH}"
             mkdir -p "${STAGE}/scripts"
-            CGO_ENABLED=0 GOOS=darwin GOARCH="${ARCH}" go build -trimpath -ldflags "-s -w" -o "${STAGE}/tailterm" .
+            CGO_ENABLED=0 GOOS=darwin GOARCH="${ARCH}" go build -trimpath -ldflags "${LDFLAGS}" -o "${STAGE}/tailterm" .
             cp scripts/install.sh "${STAGE}/scripts/install.sh"
             cp scripts/uninstall.sh "${STAGE}/scripts/uninstall.sh"
             cp ../README.md "${STAGE}/README.md"

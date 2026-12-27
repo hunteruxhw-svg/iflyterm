@@ -1,0 +1,1511 @@
+package main
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"compress/gzip"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+var (
+	// buildVersion and buildCommit are injected at build time via -ldflags.
+	buildVersion = "dev"
+	buildCommit  = ""
+)
+
+const (
+	updateRepoSlug              = "kegechen/iflyterm"
+	updateAllowedDownloadPath   = "/" + updateRepoSlug + "/releases/download/"
+	updateReleaseAPIURL         = "https://api.github.com/repos/" + updateRepoSlug + "/releases/latest"
+	updateDefaultPrimaryProxy   = "https://gh.ifly.qzz.io/"
+	updateReexecGuardEnv        = "IFLYTERM_REEXEC_GUARD"
+	updateUnifiedLockName       = "update.lock"
+
+	updateCheckInterval    = 6 * time.Hour
+	maxReleaseMetadataSize = 2 * 1024 * 1024   // 2 MiB
+	maxChecksumsSize       = 256 * 1024        // 256 KiB
+	maxArchiveDownloadSize = 128 * 1024 * 1024 // 128 MiB
+	maxExtractedBinarySize = 128 * 1024 * 1024 // 128 MiB
+)
+
+var (
+	updatePublicProxies = []string{
+		"https://gh-proxy.com/",
+		"https://ghfast.top/",
+	}
+	safeReleaseTagRe = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+$`)
+
+	stagedAPICacheMu sync.Mutex
+	stagedAPICache   struct {
+		metaPath    string
+		metaModNano int64
+		metaSize    int64
+		binPath     string
+		binModNano  int64
+		binSize     int64
+		binSHA256   string
+		curVer      string
+		resultVer   string
+	}
+)
+
+type updateProxyTier struct {
+	Prefix             string
+	Label              string
+	TrustedForMetadata bool
+}
+
+type releaseAssetInfo struct {
+	VersionTag     string
+	ReleaseNotes   string
+	AssetName      string
+	AssetRawURL    string
+	AssetSize      int64
+	SHA256RawURL   string
+	ExpectedSHA256 string
+	CheckedVia     string
+}
+
+type stagedUpdateMeta struct {
+	Version      string    `json:"version"`
+	BinaryPath   string    `json:"binary_path"`
+	BinarySHA256 string    `json:"binary_sha256"`
+	AssetName    string    `json:"asset_name"`
+	AssetSHA256  string    `json:"asset_sha256"`
+	StagedAt     time.Time `json:"staged_at"`
+}
+
+type updateCheckState struct {
+	LastCheckedAt time.Time `json:"last_checked_at"`
+	LatestVersion string    `json:"latest_version,omitempty"`
+	LastError     string    `json:"last_error,omitempty"`
+}
+
+func currentVersion() string {
+	v := strings.TrimSpace(buildVersion)
+	if v == "" {
+		return "dev"
+	}
+	return v
+}
+
+func isDevVersion(v string) bool {
+	s := strings.ToLower(strings.TrimSpace(v))
+	return s == "" || s == "dev" || strings.HasPrefix(s, "dev-")
+}
+
+func isSafeReleaseTag(tag string) bool {
+	return safeReleaseTagRe.MatchString(strings.TrimSpace(tag))
+}
+
+func parseSemver(raw string) ([3]int, bool) {
+	var out [3]int
+	s := strings.TrimSpace(raw)
+	if strings.ContainsAny(s, "/\\") || strings.Contains(s, "..") {
+		return out, false
+	}
+	s = strings.TrimPrefix(strings.TrimPrefix(s, "v"), "V")
+	if idx := strings.IndexAny(s, "-+"); idx >= 0 {
+		s = s[:idx]
+	}
+	parts := strings.Split(s, ".")
+	if len(parts) != 3 {
+		return out, false
+	}
+	for i := 0; i < 3; i++ {
+		if parts[i] == "" {
+			return out, false
+		}
+		n, err := strconv.Atoi(parts[i])
+		if err != nil || n < 0 {
+			return out, false
+		}
+		out[i] = n
+	}
+	return out, true
+}
+
+func isNewerSemver(remote, current string) bool {
+	r, okR := parseSemver(remote)
+	c, okC := parseSemver(current)
+	if !okR || !okC {
+		return false
+	}
+	for i := 0; i < 3; i++ {
+		if r[i] != c[i] {
+			return r[i] > c[i]
+		}
+	}
+	return false
+}
+
+func isValidHexSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, c := range s {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidReleaseAssetURL(rawURL, tag, assetName string) bool {
+	if !isSafeReleaseTag(tag) || assetName == "" || strings.ContainsAny(assetName, "/\\") || strings.Contains(assetName, "..") {
+		return false
+	}
+	if strings.Contains(rawURL, "..") || strings.ContainsAny(rawURL, "\r\n\x00\\") {
+		return false
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	if !strings.EqualFold(u.Scheme, "https") || !strings.EqualFold(u.Host, "github.com") {
+		return false
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	wantPath := updateAllowedDownloadPath + tag + "/" + assetName
+	return u.Path == wantPath && u.EscapedPath() == wantPath
+}
+
+// normalizeHTTPSProxyPrefix validates an HTTPS proxy prefix (rejecting non-HTTPS schemes,
+// embedded credentials, query/fragment, or control characters).
+func normalizeHTTPSProxyPrefix(raw string) (string, bool) {
+	if strings.ContainsAny(raw, "\r\n\x00") {
+		return "", false
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", true
+	}
+	low := strings.ToLower(s)
+	if low == "direct" || low == "none" || low == "off" {
+		return "", true
+	}
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f {
+			return "", false
+		}
+	}
+	if strings.Contains(low, "://") {
+		if !strings.HasPrefix(low, "https://") {
+			return "", false
+		}
+	} else {
+		s = "https://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || strings.TrimSpace(u.Host) == "" {
+		return "", false
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", false
+	}
+	base := u.String()
+	if !strings.HasSuffix(base, "/") {
+		base += "/"
+	}
+	return base, true
+}
+
+func buildUpdateProxyTiers(customProxy string) ([]updateProxyTier, error) {
+	rawPrimary := strings.TrimSpace(customProxy)
+	if rawPrimary == "" {
+		if envP, ok := os.LookupEnv("IFLYTERM_GH_PROXY"); ok {
+			rawPrimary = strings.TrimSpace(envP)
+		} else {
+			rawPrimary = updateDefaultPrimaryProxy
+		}
+	}
+	primary, ok := normalizeHTTPSProxyPrefix(rawPrimary)
+	if !ok {
+		return nil, fmt.Errorf("无效的 HTTPS 代理前缀: %q（仅允许 https:// 且不含用户名或查询参数）", rawPrimary)
+	}
+
+	var tiers []updateProxyTier
+	seen := make(map[string]bool)
+	if primary != "" {
+		u, _ := url.Parse(primary)
+		host := primary
+		if u != nil && u.Host != "" {
+			host = u.Host
+		}
+		key := strings.ToLower(primary)
+		seen[key] = true
+		tiers = append(tiers, updateProxyTier{
+			Prefix:             primary,
+			Label:              host + " 加速",
+			TrustedForMetadata: true,
+		})
+	}
+	for _, pub := range updatePublicProxies {
+		norm, ok := normalizeHTTPSProxyPrefix(pub)
+		if !ok || norm == "" {
+			continue
+		}
+		key := strings.ToLower(norm)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		u, _ := url.Parse(norm)
+		host := norm
+		if u != nil && u.Host != "" {
+			host = u.Host
+		}
+		tiers = append(tiers, updateProxyTier{
+			Prefix:             norm,
+			Label:              "公共代理 (" + host + ")",
+			TrustedForMetadata: false,
+		})
+	}
+	tiers = append(tiers, updateProxyTier{
+		Prefix:             "",
+		Label:              "GitHub 直连",
+		TrustedForMetadata: true,
+	})
+	return tiers, nil
+}
+
+func buildUpdateTierURL(prefix, rawURL string) string {
+	if prefix == "" {
+		return rawURL
+	}
+	return prefix + rawURL
+}
+
+func newUpdateHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("重定向次数过多")
+			}
+			if !strings.EqualFold(req.URL.Scheme, "https") {
+				return fmt.Errorf("拒绝降级重定向到非 HTTPS 地址: %s", req.URL.Scheme)
+			}
+			return nil
+		},
+	}
+}
+
+func platformArchiveSpec(goos, goarch, tag string) (assetName, archiveKind, binaryName string, err error) {
+	if !isSafeReleaseTag(tag) {
+		return "", "", "", fmt.Errorf("无效的发布版本号: %q", tag)
+	}
+	switch goos {
+	case "windows":
+		if goarch != "amd64" {
+			return "", "", "", fmt.Errorf("暂不支持 %s/%s 自动升级", goos, goarch)
+		}
+		return fmt.Sprintf("iFlyTerm-server-%s-windows-amd64.zip", tag), "zip", "tailterm.exe", nil
+	case "linux":
+		if goarch != "amd64" && goarch != "arm64" {
+			return "", "", "", fmt.Errorf("暂不支持 %s/%s 自动升级", goos, goarch)
+		}
+		return fmt.Sprintf("iFlyTerm-server-%s-linux-%s.tar.gz", tag, goarch), "targz", "tailterm", nil
+	case "darwin":
+		if goarch != "amd64" && goarch != "arm64" {
+			return "", "", "", fmt.Errorf("暂不支持 %s/%s 自动升级", goos, goarch)
+		}
+		return fmt.Sprintf("iFlyTerm-server-%s-darwin-%s.tar.gz", tag, goarch), "targz", "tailterm", nil
+	default:
+		return "", "", "", fmt.Errorf("暂不支持 %s/%s 自动升级", goos, goarch)
+	}
+}
+
+// stateRootDirReadOnly computes the state root directory without creating directories or calling chmod.
+func stateRootDirReadOnly() string {
+	if envDir := strings.TrimSpace(os.Getenv("IFLYTERM_STATE_DIR")); envDir != "" {
+		return envDir
+	}
+	if envDir := strings.TrimSpace(os.Getenv("WT_MIRROR_STATE_DIR")); envDir != "" {
+		return envDir
+	}
+	if runtime.GOOS == "windows" {
+		base := os.Getenv("LOCALAPPDATA")
+		if base == "" {
+			home, _ := os.UserHomeDir()
+			return filepath.Join(home, ".wt-mirror")
+		}
+		return filepath.Join(base, "wt-mirror")
+	}
+	home, _ := os.UserHomeDir()
+	if strings.TrimSpace(home) == "" {
+		home = os.TempDir()
+	}
+	if runtime.GOOS == "darwin" {
+		return filepath.Join(home, "Library", "Application Support", "iFlyTerm")
+	}
+	if xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdg != "" && filepath.IsAbs(xdg) {
+		return filepath.Join(xdg, "iflyterm")
+	}
+	return filepath.Join(home, ".local", "state", "iflyterm")
+}
+
+func updatesDirReadOnly() string {
+	return filepath.Join(stateRootDirReadOnly(), "updates")
+}
+
+func stagedMetaPathReadOnly() string {
+	return filepath.Join(updatesDirReadOnly(), "staged.json")
+}
+
+func updatesDir() string {
+	d := filepath.Join(stateRootDir(), "updates")
+	_ = os.MkdirAll(d, 0700)
+	return d
+}
+
+func stagedMetaPath() string {
+	return filepath.Join(updatesDir(), "staged.json")
+}
+
+func checkStatePath() string {
+	return filepath.Join(updatesDir(), "check_state.json")
+}
+
+func loadCheckState() updateCheckState {
+	var st updateCheckState
+	raw, err := os.ReadFile(filepath.Join(updatesDirReadOnly(), "check_state.json"))
+	if err != nil {
+		return st
+	}
+	_ = json.Unmarshal(raw, &st)
+	return st
+}
+
+func saveCheckState(st updateCheckState) {
+	data, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = atomicWriteFile(checkStatePath(), append(data, '\n'))
+}
+
+func loadStagedMeta() (stagedUpdateMeta, bool) {
+	var meta stagedUpdateMeta
+	raw, err := os.ReadFile(stagedMetaPathReadOnly())
+	if err != nil {
+		return meta, false
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return meta, false
+	}
+	if !isSafeReleaseTag(meta.Version) || meta.BinaryPath == "" || !isValidHexSHA256(meta.BinarySHA256) {
+		return meta, false
+	}
+	return meta, true
+}
+
+func isDirectChildOfDir(filePath, dirPath string) bool {
+	if strings.TrimSpace(filePath) == "" || strings.TrimSpace(dirPath) == "" {
+		return false
+	}
+	cleanFile := filepath.Clean(filePath)
+	cleanDir := filepath.Clean(dirPath)
+	if !sameCleanDir(filepath.Dir(cleanFile), cleanDir) {
+		return false
+	}
+	base := filepath.Base(cleanFile)
+	if base == "" || base == "." || base == ".." {
+		return false
+	}
+	// Resolve symlinks on directory and file to prevent symlink/junction traversal.
+	resolvedDir, err := filepath.EvalSymlinks(cleanDir)
+	if err != nil {
+		return false
+	}
+	resolvedFile, err := filepath.EvalSymlinks(cleanFile)
+	if err != nil {
+		return false
+	}
+	return sameCleanDir(filepath.Dir(filepath.Clean(resolvedFile)), filepath.Clean(resolvedDir))
+}
+
+func clearStagedUpdateLocked() {
+	updDir := updatesDirReadOnly()
+	if meta, ok := loadStagedMeta(); ok {
+		if isDirectChildOfDir(meta.BinaryPath, updDir) {
+			_ = os.Remove(meta.BinaryPath)
+		}
+	}
+	_ = os.Remove(stagedMetaPathReadOnly())
+}
+
+func sha256File(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// verifyStagedBinary checks strict direct-child containment (with EvalSymlinks) and SHA-256 integrity.
+func verifyStagedBinary(meta stagedUpdateMeta) bool {
+	if !isSafeReleaseTag(meta.Version) || meta.BinaryPath == "" || !isValidHexSHA256(meta.BinarySHA256) {
+		return false
+	}
+	if !isDirectChildOfDir(meta.BinaryPath, updatesDirReadOnly()) {
+		return false
+	}
+	fi, err := os.Lstat(meta.BinaryPath)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() <= 0 || fi.Size() > maxExtractedBinarySize {
+		return false
+	}
+	got, err := sha256File(meta.BinaryPath)
+	if err != nil {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(strings.ToLower(got)), []byte(strings.ToLower(meta.BinarySHA256))) == 1
+}
+
+// acquireUpdateLock acquires a kernel-managed non-blocking exclusive lock under updatesDir.
+func acquireUpdateLock(name string) (func(), bool) {
+	lockPath := filepath.Join(updatesDir(), name)
+	return tryAcquireOSFileLock(lockPath)
+}
+
+func parseReleaseAPIJSON(body []byte, checkedVia, goos, goarch string) (*releaseAssetInfo, error) {
+	var raw struct {
+		TagName string `json:"tag_name"`
+		Body    string `json:"body"`
+		Assets  []struct {
+			Name               string `json:"name"`
+			BrowserDownloadURL string `json:"browser_download_url"`
+			Size               int64  `json:"size"`
+		} `json:"assets"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, err
+	}
+	tag := strings.TrimSpace(raw.TagName)
+	if !isSafeReleaseTag(tag) {
+		return nil, fmt.Errorf("无效的发布版本号: %q", tag)
+	}
+	wantAsset, _, _, err := platformArchiveSpec(goos, goarch, tag)
+	if err != nil {
+		return nil, err
+	}
+
+	info := &releaseAssetInfo{
+		VersionTag:   tag,
+		ReleaseNotes: strings.TrimSpace(raw.Body),
+		CheckedVia:   checkedVia,
+	}
+	for _, a := range raw.Assets {
+		name := strings.TrimSpace(a.Name)
+		dlURL := strings.TrimSpace(a.BrowserDownloadURL)
+		if strings.EqualFold(name, wantAsset) && isValidReleaseAssetURL(dlURL, tag, wantAsset) {
+			info.AssetName = wantAsset
+			info.AssetRawURL = dlURL
+			info.AssetSize = a.Size
+		} else if strings.EqualFold(name, "SHA256SUMS.txt") && isValidReleaseAssetURL(dlURL, tag, "SHA256SUMS.txt") {
+			info.SHA256RawURL = dlURL
+		}
+	}
+	if info.AssetRawURL == "" {
+		return nil, fmt.Errorf("Release %s 中未找到当前平台安装包 %s", tag, wantAsset)
+	}
+	if info.SHA256RawURL == "" {
+		return nil, fmt.Errorf("Release %s 缺少 SHA256SUMS.txt 校验文件", tag)
+	}
+	return info, nil
+}
+
+func parseSHA256Sums(content, targetAsset string) (string, bool) {
+	for _, rawLine := range strings.Split(content, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		digest := strings.ToLower(strings.TrimSpace(fields[0]))
+		name := strings.TrimPrefix(strings.TrimSpace(fields[len(fields)-1]), "*")
+		name = filepath.Base(strings.ReplaceAll(name, "\\", "/"))
+		if strings.EqualFold(name, targetAsset) && isValidHexSHA256(digest) {
+			return digest, true
+		}
+	}
+	return "", false
+}
+
+// fetchLatestServerRelease queries GitHub Release metadata and SHA256SUMS.txt ONLY
+// through trusted tiers (primary proxy or direct GitHub) so public mirrors cannot forge digests.
+func fetchLatestServerRelease(ctx context.Context, tiers []updateProxyTier) (*releaseAssetInfo, error) {
+	return fetchLatestServerReleaseWithClient(ctx, newUpdateHTTPClient(12*time.Second), updateReleaseAPIURL, tiers, runtime.GOOS, runtime.GOARCH)
+}
+
+func fetchLatestServerReleaseWithClient(
+	ctx context.Context,
+	client *http.Client,
+	apiRawURL string,
+	tiers []updateProxyTier,
+	goos, goarch string,
+) (*releaseAssetInfo, error) {
+	ua := "iFlyTerm-Server/" + currentVersion()
+
+	var lastErr error
+	var rel *releaseAssetInfo
+	for _, tier := range tiers {
+		if !tier.TrustedForMetadata {
+			continue
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, buildUpdateTierURL(tier.Prefix, apiRawURL), nil)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		req.Header.Set("User-Agent", ua)
+		req.Header.Set("Accept", "application/vnd.github+json")
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, maxReleaseMetadataSize+1))
+		_ = resp.Body.Close()
+		if rerr != nil {
+			lastErr = rerr
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			lastErr = fmt.Errorf("%s 返回 HTTP %d", tier.Label, resp.StatusCode)
+			continue
+		}
+		if int64(len(body)) > maxReleaseMetadataSize {
+			lastErr = fmt.Errorf("%s 元数据过大", tier.Label)
+			continue
+		}
+		parsed, perr := parseReleaseAPIJSON(body, tier.Label, goos, goarch)
+		if perr != nil {
+			lastErr = perr
+			continue
+		}
+		rel = parsed
+		break
+	}
+	if rel == nil {
+		if lastErr == nil {
+			lastErr = errors.New("无法获取最新版本信息")
+		}
+		return nil, lastErr
+	}
+
+	// Fetch authoritative SHA256SUMS.txt from trusted tiers only.
+	var shaErr error
+	for _, tier := range tiers {
+		if !tier.TrustedForMetadata {
+			continue
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, buildUpdateTierURL(tier.Prefix, rel.SHA256RawURL), nil)
+		if err != nil {
+			shaErr = err
+			continue
+		}
+		req.Header.Set("User-Agent", ua)
+		resp, err := client.Do(req)
+		if err != nil {
+			shaErr = err
+			continue
+		}
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, maxChecksumsSize+1))
+		_ = resp.Body.Close()
+		if rerr != nil {
+			shaErr = rerr
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			shaErr = fmt.Errorf("%s 读取 SHA256SUMS.txt 失败 (HTTP %d)", tier.Label, resp.StatusCode)
+			continue
+		}
+		if int64(len(body)) > maxChecksumsSize {
+			shaErr = errors.New("SHA256SUMS.txt 文件过大")
+			continue
+		}
+		digest, ok := parseSHA256Sums(string(body), rel.AssetName)
+		if !ok {
+			shaErr = fmt.Errorf("SHA256SUMS.txt 中未找到 %s 的有效 SHA-256 摘要", rel.AssetName)
+			continue
+		}
+		rel.ExpectedSHA256 = digest
+		return rel, nil
+	}
+	if shaErr == nil {
+		shaErr = errors.New("无法获取权威 SHA256SUMS.txt")
+	}
+	return nil, shaErr
+}
+
+// downloadAndVerifyArchive downloads the release archive across all tiers (primary -> public -> direct)
+// and verifies its SHA-256 against rel.ExpectedSHA256 Fail-Closed.
+func downloadAndVerifyArchive(ctx context.Context, rel *releaseAssetInfo, tiers []updateProxyTier, destPath string, progress func(string)) (string, error) {
+	return downloadAndVerifyArchiveWithClient(ctx, newUpdateHTTPClient(3*time.Minute), rel, tiers, destPath, progress)
+}
+
+func downloadAndVerifyArchiveWithClient(
+	ctx context.Context,
+	client *http.Client,
+	rel *releaseAssetInfo,
+	tiers []updateProxyTier,
+	destPath string,
+	progress func(string),
+) (string, error) {
+	if !isValidReleaseAssetURL(rel.AssetRawURL, rel.VersionTag, rel.AssetName) {
+		return "", errors.New("拒绝从非官方地址下载更新包")
+	}
+	if !isValidHexSHA256(rel.ExpectedSHA256) {
+		return "", errors.New("缺少合法的预期 SHA-256 摘要")
+	}
+	ua := "iFlyTerm-Server/" + currentVersion()
+
+	var lastErr error
+	for _, tier := range tiers {
+		if progress != nil {
+			progress(fmt.Sprintf("正在通过 %s 下载 %s ...", tier.Label, rel.AssetName))
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, buildUpdateTierURL(tier.Prefix, rel.AssetRawURL), nil)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		req.Header.Set("User-Agent", ua)
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			_ = resp.Body.Close()
+			lastErr = fmt.Errorf("%s 返回 HTTP %d", tier.Label, resp.StatusCode)
+			continue
+		}
+		_ = os.Remove(destPath)
+		out, cerr := os.OpenFile(destPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+		if cerr != nil {
+			_ = resp.Body.Close()
+			return "", cerr
+		}
+		h := sha256.New()
+		n, copyErr := io.Copy(io.MultiWriter(out, h), io.LimitReader(resp.Body, maxArchiveDownloadSize+1))
+		_ = resp.Body.Close()
+		closeErr := out.Close()
+		if copyErr != nil || closeErr != nil {
+			_ = os.Remove(destPath)
+			if copyErr != nil {
+				lastErr = copyErr
+			} else {
+				lastErr = closeErr
+			}
+			continue
+		}
+		if n > maxArchiveDownloadSize {
+			_ = os.Remove(destPath)
+			lastErr = errors.New("安装包超过最大体积限制")
+			continue
+		}
+		got := hex.EncodeToString(h.Sum(nil))
+		if subtle.ConstantTimeCompare([]byte(strings.ToLower(got)), []byte(strings.ToLower(rel.ExpectedSHA256))) != 1 {
+			_ = os.Remove(destPath)
+			lastErr = fmt.Errorf("%s 下载包 SHA-256 校验失败（期望 %s，实际 %s）", tier.Label, rel.ExpectedSHA256[:12], got[:12])
+			continue
+		}
+		return tier.Label, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("所有下载通道均失败")
+	}
+	return "", lastErr
+}
+
+func isRootBinaryEntry(entryName, wantBinary string) bool {
+	cleaned := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(entryName), "\\", "/"), "./")
+	if strings.Contains(cleaned, "/") || strings.Contains(cleaned, "..") {
+		return false
+	}
+	return strings.EqualFold(cleaned, wantBinary)
+}
+
+func extractBinaryFromArchive(archivePath, archiveKind, wantBinary, destBinPath string) (string, error) {
+	switch archiveKind {
+	case "zip":
+		zr, err := zip.OpenReader(archivePath)
+		if err != nil {
+			return "", err
+		}
+		defer zr.Close()
+		for _, f := range zr.File {
+			if f.FileInfo().IsDir() || !f.Mode().IsRegular() {
+				continue
+			}
+			if !isRootBinaryEntry(f.Name, wantBinary) {
+				continue
+			}
+			rc, err := f.Open()
+			if err != nil {
+				return "", err
+			}
+			sha, werr := writeExtractedBinary(rc, destBinPath)
+			_ = rc.Close()
+			return sha, werr
+		}
+		return "", fmt.Errorf("压缩包内未找到 %s", wantBinary)
+
+	case "targz":
+		f, err := os.Open(archivePath)
+		if err != nil {
+			return "", err
+		}
+		defer f.Close()
+		gr, err := gzip.NewReader(f)
+		if err != nil {
+			return "", err
+		}
+		defer gr.Close()
+		tr := tar.NewReader(gr)
+		for {
+			hdr, err := tr.Next()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				return "", err
+			}
+			if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+				continue
+			}
+			if !isRootBinaryEntry(hdr.Name, wantBinary) {
+				continue
+			}
+			return writeExtractedBinary(tr, destBinPath)
+		}
+		return "", fmt.Errorf("压缩包内未找到 %s", wantBinary)
+
+	default:
+		return "", fmt.Errorf("未知压缩格式: %s", archiveKind)
+	}
+}
+
+func writeExtractedBinary(src io.Reader, destPath string) (string, error) {
+	f, err := os.CreateTemp(filepath.Dir(destPath), ".extract-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	tmp := f.Name()
+	_ = f.Chmod(0700)
+	h := sha256.New()
+	n, copyErr := io.Copy(io.MultiWriter(f, h), io.LimitReader(src, maxExtractedBinarySize+1))
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if copyErr != nil || syncErr != nil || closeErr != nil || n == 0 || n > maxExtractedBinarySize {
+		_ = os.Remove(tmp)
+		if copyErr != nil {
+			return "", copyErr
+		}
+		if syncErr != nil {
+			return "", syncErr
+		}
+		if closeErr != nil {
+			return "", closeErr
+		}
+		return "", errors.New("解压出的二进制体积异常")
+	}
+	if err := os.Rename(tmp, destPath); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// downloadAndStageRelease downloads, SHA256-verifies, extracts, and atomically stages a release.
+// Caller MUST hold updateUnifiedLockName.
+func downloadAndStageRelease(ctx context.Context, rel *releaseAssetInfo, tiers []updateProxyTier, progress func(string)) (stagedUpdateMeta, string, error) {
+	if !isSafeReleaseTag(rel.VersionTag) {
+		return stagedUpdateMeta{}, "", fmt.Errorf("无效的发布版本号: %q", rel.VersionTag)
+	}
+	_, archiveKind, binaryName, err := platformArchiveSpec(runtime.GOOS, runtime.GOARCH, rel.VersionTag)
+	if err != nil {
+		return stagedUpdateMeta{}, "", err
+	}
+	updDir := updatesDir()
+	ext := ""
+	if runtime.GOOS == "windows" {
+		ext = ".exe"
+	}
+	stagedBinPath := filepath.Join(updDir, fmt.Sprintf("tailterm-%s%s", rel.VersionTag, ext))
+	if !sameCleanDir(filepath.Dir(filepath.Clean(stagedBinPath)), filepath.Clean(updDir)) {
+		return stagedUpdateMeta{}, "", errors.New("暂存路径异常")
+	}
+
+	// Reuse existing valid staged binary if version & asset SHA-256 already match.
+	if existing, ok := loadStagedMeta(); ok &&
+		strings.EqualFold(existing.Version, rel.VersionTag) &&
+		strings.EqualFold(existing.AssetSHA256, rel.ExpectedSHA256) &&
+		verifyStagedBinary(existing) {
+		return existing, "本地已暂存缓存", nil
+	}
+
+	tmpArchive := filepath.Join(updDir, fmt.Sprintf("download-%s-%s.tmp", rel.VersionTag, randomShortHex(4)))
+	defer os.Remove(tmpArchive)
+
+	usedVia, err := downloadAndVerifyArchive(ctx, rel, tiers, tmpArchive, progress)
+	if err != nil {
+		return stagedUpdateMeta{}, "", err
+	}
+	if progress != nil {
+		progress(fmt.Sprintf("SHA-256 校验通过 (%s)，正在解压...", rel.ExpectedSHA256[:12]))
+	}
+	binSHA, err := extractBinaryFromArchive(tmpArchive, archiveKind, binaryName, stagedBinPath)
+	if err != nil {
+		_ = os.Remove(stagedBinPath)
+		return stagedUpdateMeta{}, "", err
+	}
+
+	// Clean any older staged binaries before writing new staged.json.
+	if prev, ok := loadStagedMeta(); ok && prev.BinaryPath != stagedBinPath && isDirectChildOfDir(prev.BinaryPath, updDir) {
+		_ = os.Remove(prev.BinaryPath)
+	}
+
+	meta := stagedUpdateMeta{
+		Version:      rel.VersionTag,
+		BinaryPath:   stagedBinPath,
+		BinarySHA256: binSHA,
+		AssetName:    rel.AssetName,
+		AssetSHA256:  rel.ExpectedSHA256,
+		StagedAt:     time.Now().UTC(),
+	}
+	raw, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		return stagedUpdateMeta{}, "", err
+	}
+	if err := atomicWriteFile(stagedMetaPath(), append(raw, '\n')); err != nil {
+		return stagedUpdateMeta{}, "", err
+	}
+	return meta, usedVia, nil
+}
+
+func resolveCurrentExecutable() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil && resolved != "" {
+		return resolved, nil
+	}
+	return exe, nil
+}
+
+func randomShortHex(nBytes int) string {
+	b := make([]byte, nBytes)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// envWithSetVar returns a deduplicated copy of env with key=val set cleanly.
+func envWithSetVar(env []string, key, val string) []string {
+	out := make([]string, 0, len(env)+1)
+	prefix := key + "="
+	for _, kv := range env {
+		if runtime.GOOS == "windows" {
+			if len(kv) >= len(prefix) && strings.EqualFold(kv[:len(prefix)], prefix) {
+				continue
+			}
+		} else {
+			if strings.HasPrefix(kv, prefix) {
+				continue
+			}
+		}
+		out = append(out, kv)
+	}
+	return append(out, prefix+val)
+}
+
+// installBinaryOverTarget copies stagedBin into targetExe's directory while re-verifying its
+// SHA-256 against expectedSHA256 (eliminating TOCTOU between verify and install), then swaps atomically.
+func installBinaryOverTarget(stagedBin, expectedSHA256, targetExe string) error {
+	if !isValidHexSHA256(expectedSHA256) {
+		return errors.New("缺少合法的二进制 SHA-256 摘要")
+	}
+	targetDir := filepath.Dir(targetExe)
+	tmpPath := filepath.Join(targetDir, fmt.Sprintf(".iflyterm-upd-%s.tmp", randomShortHex(6)))
+	in, err := os.Open(stagedBin)
+	if err != nil {
+		return err
+	}
+	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0755)
+	if err != nil {
+		_ = in.Close()
+		return fmt.Errorf("无法写入目标目录 %s（请检查权限）: %w", targetDir, err)
+	}
+	h := sha256.New()
+	n, copyErr := io.Copy(io.MultiWriter(out, h), io.LimitReader(in, maxExtractedBinarySize+1))
+	_ = in.Close()
+	syncErr := out.Sync()
+	closeErr := out.Close()
+	if copyErr != nil || syncErr != nil || closeErr != nil || n == 0 || n > maxExtractedBinarySize {
+		_ = os.Remove(tmpPath)
+		if copyErr != nil {
+			return copyErr
+		}
+		if syncErr != nil {
+			return syncErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		return errors.New("复制新版本二进制体积异常")
+	}
+	gotSHA := hex.EncodeToString(h.Sum(nil))
+	if subtle.ConstantTimeCompare([]byte(strings.ToLower(gotSHA)), []byte(strings.ToLower(expectedSHA256))) != 1 {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("安装前 SHA-256 复核失败（期望 %s，实际 %s）", expectedSHA256[:12], gotSHA[:12])
+	}
+	_ = os.Chmod(tmpPath, 0755)
+
+	if runtime.GOOS != "windows" {
+		if err := os.Rename(tmpPath, targetExe); err != nil {
+			_ = os.Remove(tmpPath)
+			return err
+		}
+		return nil
+	}
+
+	backupPath := fmt.Sprintf("%s.old.%s-%s", targetExe, time.Now().Format("20060102-150405"), randomShortHex(2))
+	if err := os.Rename(targetExe, backupPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("重命名当前可执行文件失败: %w", err)
+	}
+	if err := os.Rename(tmpPath, targetExe); err != nil {
+		// Roll back immediately so targetExe is never missing.
+		_ = os.Rename(backupPath, targetExe)
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("替换可执行文件失败（已回滚）: %w", err)
+	}
+	// Best-effort cleanup of the old file (succeeds if not locked by other running tabs).
+	_ = os.Remove(backupPath)
+	return nil
+}
+
+// cleanupOldBackupBinaries removes leftover `.old.*` files created by previous Windows upgrades.
+func cleanupOldBackupBinaries(targetExe string) {
+	if runtime.GOOS != "windows" || targetExe == "" {
+		return
+	}
+	dir := filepath.Dir(targetExe)
+	prefix := strings.ToLower(filepath.Base(targetExe) + ".old.")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(e.Name()), prefix) {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
+}
+
+func shouldAutoApplyOnCommand(cmd string) bool {
+	switch strings.ToLower(strings.TrimSpace(cmd)) {
+	case "", "upgrade", "update", "version", "-v", "--version", "help", "-h", "--help", "hook", "mcp", "mcp-diag":
+		return false
+	default:
+		return true
+	}
+}
+
+func isAutoUpdateEnabled() (enabled bool, forceOnDev bool) {
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv("IFLYTERM_AUTO_UPDATE")))
+	switch raw {
+	case "0", "false", "off", "no", "disable", "disabled":
+		return false, false
+	case "force":
+		return true, true
+	default:
+		return true, false
+	}
+}
+
+// maybeApplyStagedUpdateAndReexec checks at CLI startup whether a verified newer version was
+// downloaded in the background. If so, it swaps the binary and seamlessly re-execs into the
+// new version (just like agy / Claude Code CLI). Fast-path when no update is staged is one Stat.
+func maybeApplyStagedUpdateAndReexec(args []string) {
+	if os.Getenv(updateReexecGuardEnv) == "1" {
+		// Clear guard immediately so child shells and daemon-spawned tabs do not inherit it.
+		_ = os.Unsetenv(updateReexecGuardEnv)
+		return
+	}
+	if len(args) < 2 || !shouldAutoApplyOnCommand(args[1]) {
+		return
+	}
+	// Fast path: single Stat with zero directory creation or ReadDir overhead.
+	if _, err := os.Stat(stagedMetaPathReadOnly()); err != nil {
+		return
+	}
+
+	unlock, locked := acquireUpdateLock(updateUnifiedLockName)
+	if !locked {
+		return
+	}
+	meta, ok := loadStagedMeta()
+	if !ok {
+		clearStagedUpdateLocked()
+		unlock()
+		return
+	}
+	if !isNewerSemver(meta.Version, currentVersion()) {
+		clearStagedUpdateLocked()
+		unlock()
+		return
+	}
+	if !verifyStagedBinary(meta) {
+		clearStagedUpdateLocked()
+		unlock()
+		return
+	}
+
+	targetExe, err := resolveCurrentExecutable()
+	if err != nil {
+		unlock()
+		return
+	}
+	if err := installBinaryOverTarget(meta.BinaryPath, meta.BinarySHA256, targetExe); err != nil {
+		unlock()
+		fmt.Fprintf(os.Stderr, "[update] 自动切换到 %s 失败，继续使用当前版本 (%s): %v\n", meta.Version, currentVersion(), err)
+		return
+	}
+	clearStagedUpdateLocked()
+	cleanupOldBackupBinaries(targetExe)
+	unlock()
+
+	fmt.Fprintf(os.Stderr, "[iFlyTerm] 已自动升级: %s -> %s\n", currentVersion(), meta.Version)
+	if code, ok := reexecUpdatedBinary(targetExe, args); ok {
+		os.Exit(code)
+	}
+}
+
+// startAutoUpdateLoop runs inside the long-lived `web` daemon to periodically check GitHub Releases
+// and silently stage verified updates for automatic switching on next startup.
+func startAutoUpdateLoop(ctx context.Context) {
+	if runtime.GOOS == "windows" {
+		if targetExe, err := resolveCurrentExecutable(); err == nil {
+			cleanupOldBackupBinaries(targetExe)
+		}
+	}
+	enabled, forceOnDev := isAutoUpdateEnabled()
+	if !enabled {
+		return
+	}
+	if isDevVersion(currentVersion()) && !forceOnDev {
+		return
+	}
+
+	runOnce := func() {
+		st := loadCheckState()
+		if !st.LastCheckedAt.IsZero() && time.Since(st.LastCheckedAt) < updateCheckInterval {
+			return
+		}
+		unlock, locked := acquireUpdateLock(updateUnifiedLockName)
+		if !locked {
+			return
+		}
+		defer unlock()
+
+		// Re-check timestamp under lock.
+		st = loadCheckState()
+		if !st.LastCheckedAt.IsZero() && time.Since(st.LastCheckedAt) < updateCheckInterval {
+			return
+		}
+
+		tiers, err := buildUpdateProxyTiers("")
+		if err != nil {
+			return
+		}
+		checkCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+		defer cancel()
+
+		rel, err := fetchLatestServerRelease(checkCtx, tiers)
+		st.LastCheckedAt = time.Now().UTC()
+		if err != nil {
+			st.LastError = err.Error()
+			saveCheckState(st)
+			return
+		}
+		st.LatestVersion = rel.VersionTag
+		st.LastError = ""
+		saveCheckState(st)
+
+		if !isNewerSemver(rel.VersionTag, currentVersion()) && !forceOnDev {
+			return
+		}
+		if existing, ok := loadStagedMeta(); ok &&
+			strings.EqualFold(existing.Version, rel.VersionTag) &&
+			strings.EqualFold(existing.AssetSHA256, rel.ExpectedSHA256) &&
+			verifyStagedBinary(existing) {
+			return
+		}
+		meta, via, err := downloadAndStageRelease(checkCtx, rel, tiers, nil)
+		if err != nil {
+			st.LastError = err.Error()
+			saveCheckState(st)
+			return
+		}
+		fmt.Printf("[update] 已后台下载并校验新版本 %s -> %s（来源: %s），下次启动或执行 tailterm upgrade 时自动切换。\n", currentVersion(), meta.Version, via)
+	}
+
+	go func() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(25 * time.Second):
+		}
+		runOnce()
+
+		ticker := time.NewTicker(updateCheckInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				runOnce()
+			}
+		}
+	}()
+}
+
+// stagedUpdateVersionForAPI returns the staged newer version tag if verified and ready.
+// Uses an in-process cache keyed by file metadata so high-frequency API polling never re-hashes ~15MB binaries.
+func stagedUpdateVersionForAPI() string {
+	metaPath := stagedMetaPathReadOnly()
+	mfi, err := os.Stat(metaPath)
+	if err != nil {
+		return ""
+	}
+	curVer := currentVersion()
+
+	stagedAPICacheMu.Lock()
+	if stagedAPICache.metaPath == metaPath &&
+		stagedAPICache.metaModNano == mfi.ModTime().UnixNano() &&
+		stagedAPICache.metaSize == mfi.Size() &&
+		stagedAPICache.curVer == curVer {
+		if stagedAPICache.resultVer == "" {
+			stagedAPICacheMu.Unlock()
+			return ""
+		}
+		if bfi, berr := os.Lstat(stagedAPICache.binPath); berr == nil &&
+			bfi.Mode().IsRegular() &&
+			bfi.ModTime().UnixNano() == stagedAPICache.binModNano &&
+			bfi.Size() == stagedAPICache.binSize {
+			res := stagedAPICache.resultVer
+			stagedAPICacheMu.Unlock()
+			return res
+		}
+	}
+	stagedAPICacheMu.Unlock()
+
+	meta, ok := loadStagedMeta()
+	resVer := ""
+	var binModNano, binSize int64
+	if ok && isNewerSemver(meta.Version, curVer) && verifyStagedBinary(meta) {
+		if bfi, berr := os.Lstat(meta.BinaryPath); berr == nil && bfi.Mode().IsRegular() {
+			resVer = meta.Version
+			binModNano = bfi.ModTime().UnixNano()
+			binSize = bfi.Size()
+		}
+	}
+
+	stagedAPICacheMu.Lock()
+	stagedAPICache.metaPath = metaPath
+	stagedAPICache.metaModNano = mfi.ModTime().UnixNano()
+	stagedAPICache.metaSize = mfi.Size()
+	stagedAPICache.binPath = meta.BinaryPath
+	stagedAPICache.binModNano = binModNano
+	stagedAPICache.binSize = binSize
+	stagedAPICache.binSHA256 = meta.BinarySHA256
+	stagedAPICache.curVer = curVer
+	stagedAPICache.resultVer = resVer
+	stagedAPICacheMu.Unlock()
+	return resVer
+}
+
+func runVersionCLI() int {
+	ver := currentVersion()
+	if buildCommit != "" {
+		fmt.Printf("iFlyTerm (tailterm) %s (%s, %s/%s)\n", ver, buildCommit, runtime.GOOS, runtime.GOARCH)
+	} else {
+		fmt.Printf("iFlyTerm (tailterm) %s (%s/%s)\n", ver, runtime.GOOS, runtime.GOARCH)
+	}
+	if meta, ok := loadStagedMeta(); ok && isNewerSemver(meta.Version, ver) && verifyStagedBinary(meta) {
+		fmt.Printf("已暂存待切换新版本: %s -> %s（下次启动自动生效，或运行 tailterm upgrade 立即生效）\n", ver, meta.Version)
+	}
+	return 0
+}
+
+func runUpgradeCLI(args []string) int {
+	checkOnly := false
+	stageOnly := false
+	force := false
+	noRestart := false
+	customProxy := ""
+
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--check", "-c":
+			checkOnly = true
+		case "--stage-only", "--download-only":
+			stageOnly = true
+		case "--force", "-f":
+			force = true
+		case "--no-restart":
+			noRestart = true
+		case "--proxy":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "错误: --proxy 缺少 HTTPS 代理地址")
+				return 2
+			}
+			i++
+			customProxy = args[i]
+		case "-h", "--help":
+			fmt.Println(`用法: tailterm upgrade [选项]
+
+选项:
+  --check, -c       仅检查最新版本，不下载也不安装
+  --stage-only      仅下载并校验暂存，下次启动时自动切换
+  --force, -f       即使当前已是同版本或开发版也强制重新下载安装
+  --no-restart      替换可执行文件后不自动重启运行中的 web 守护进程
+  --proxy <url>     临时指定 HTTPS 加速代理（或 "direct" 直连 GitHub）`)
+			return 0
+		default:
+			fmt.Fprintf(os.Stderr, "未知选项: %s\n", args[i])
+			return 2
+		}
+	}
+
+	tiers, err := buildUpdateProxyTiers(customProxy)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "代理配置错误: %v\n", err)
+		return 2
+	}
+
+	curVer := currentVersion()
+	fmt.Printf("当前版本: %s (%s/%s)\n", curVer, runtime.GOOS, runtime.GOARCH)
+	fmt.Println("正在检查最新正式版本...")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+
+	rel, err := fetchLatestServerRelease(ctx, tiers)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "检查更新失败: %v\n", err)
+		return 1
+	}
+
+	st := loadCheckState()
+	st.LastCheckedAt = time.Now().UTC()
+	st.LatestVersion = rel.VersionTag
+	st.LastError = ""
+	saveCheckState(st)
+
+	needsUpgrade := force || isDevVersion(curVer) || isNewerSemver(rel.VersionTag, curVer)
+	if !needsUpgrade {
+		fmt.Printf("当前已是最新版本 (%s，检查来源: %s)。\n", rel.VersionTag, rel.CheckedVia)
+		return 0
+	}
+
+	fmt.Printf("发现新版本: %s -> %s（检查来源: %s，安装包: %s）\n", curVer, rel.VersionTag, rel.CheckedVia, rel.AssetName)
+	if checkOnly {
+		if meta, ok := loadStagedMeta(); ok && strings.EqualFold(meta.Version, rel.VersionTag) && verifyStagedBinary(meta) {
+			fmt.Println("该版本已后台下载并校验就绪，下次启动自动切换，或运行 `tailterm upgrade` 立即生效。")
+		} else {
+			fmt.Println("运行 `tailterm upgrade` 立即升级，或 `tailterm upgrade --stage-only` 预下载待下次启动切换。")
+		}
+		return 0
+	}
+
+	unlock, locked := acquireUpdateLock(updateUnifiedLockName)
+	if !locked {
+		fmt.Fprintln(os.Stderr, "另一个升级任务正在进行中，请稍后再试。")
+		return 1
+	}
+	defer unlock()
+
+	meta, via, err := downloadAndStageRelease(ctx, rel, tiers, func(msg string) {
+		fmt.Println(" ", msg)
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "下载或校验失败: %v\n", err)
+		return 1
+	}
+	fmt.Printf("已准备版本 %s（下载来源: %s）。\n", meta.Version, via)
+
+	if stageOnly {
+		fmt.Println("已暂存更新包，下次启动终端或 web 服务时将自动切换到新版本。")
+		return 0
+	}
+
+	targetExe, err := resolveCurrentExecutable()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "无法定位当前可执行文件: %v\n", err)
+		return 1
+	}
+	if err := installBinaryOverTarget(meta.BinaryPath, meta.BinarySHA256, targetExe); err != nil {
+		fmt.Fprintf(os.Stderr, "安装新版本失败: %v\n", err)
+		return 1
+	}
+	clearStagedUpdateLocked()
+	cleanupOldBackupBinaries(targetExe)
+	fmt.Printf("已替换可执行文件: %s (%s -> %s)\n", targetExe, curVer, rel.VersionTag)
+
+	if !noRestart {
+		restartWebDaemonIfRunning(targetExe)
+	}
+	fmt.Printf("升级完成: %s -> %s\n", curVer, rel.VersionTag)
+	return 0
+}
+
+type savedWebDaemonInfo struct {
+	PID    uint32   `json:"pid"`
+	Port   int      `json:"port"`
+	NoAuth bool     `json:"no_auth"`
+	Args   []string `json:"args"`
+}
+
+func readRunningWebDaemonInfo() (savedWebDaemonInfo, bool) {
+	var info savedWebDaemonInfo
+	raw, err := os.ReadFile(filepath.Join(stateRootDirReadOnly(), "web.json"))
+	if err != nil {
+		return info, false
+	}
+	if err := json.Unmarshal(raw, &info); err != nil || info.PID == 0 {
+		return info, false
+	}
+	if !isProcessAlive(info.PID) {
+		return info, false
+	}
+	return info, true
+}
+
+func stopRunningWebDaemon(pid uint32) bool {
+	if _, err := callRelayAdmin("POST", "/admin/shutdown", nil, nil, 2*time.Second); err == nil {
+		for i := 0; i < 30; i++ {
+			if !isProcessAlive(pid) {
+				return true
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	if err := terminateSessionProcess(pid); err != nil {
+		return false
+	}
+	for i := 0; i < 20; i++ {
+		if !isProcessAlive(pid) {
+			return true
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return !isProcessAlive(pid)
+}
+
+func buildWebRestartArgs(info savedWebDaemonInfo) []string {
+	if len(info.Args) > 0 {
+		out := make([]string, len(info.Args))
+		copy(out, info.Args)
+		return out
+	}
+	var out []string
+	if info.Port > 0 {
+		out = append(out, "--port", strconv.Itoa(info.Port))
+	}
+	if info.NoAuth {
+		out = append(out, "--no-auth")
+	}
+	return out
+}
+
+func waitForNewWebDaemon(oldPID uint32, timeout time.Duration) (uint32, bool) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if newInfo, ok := readRunningWebDaemonInfo(); ok && newInfo.PID != 0 && newInfo.PID != oldPID {
+			return newInfo.PID, true
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	return 0, false
+}
+
+func restartWebDaemonIfRunning(targetExe string) {
+	info, running := readRunningWebDaemonInfo()
+	if !running {
+		return
+	}
+	fmt.Printf("检测到 web 守护进程正在运行 (PID=%d)，正在无缝重启以应用新版本（不影响活跃终端页签）...\n", info.PID)
+
+	// On Unix (macOS LaunchAgent with KeepAlive=true / Linux systemd --user), if the running PID
+	// is owned by the system service manager, restart directly via the manager to avoid stop+kickstart races.
+	if handled, desc := restartRunningManagedWebServiceDirect(info.PID, targetExe); handled {
+		if newPID, ok := waitForNewWebDaemon(info.PID, 6*time.Second); ok {
+			fmt.Printf("已通过 %s 重启新版 web 守护进程 (PID=%d)。\n", desc, newPID)
+		} else {
+			fmt.Printf("已通过 %s 触发新版 web 守护进程重启。\n", desc)
+		}
+		return
+	}
+
+	if !stopRunningWebDaemon(info.PID) {
+		fmt.Fprintln(os.Stderr, "[警告] 旧 web 守护进程未能及时退出，请手动重启 web 服务。")
+		return
+	}
+	_ = os.Remove(filepath.Join(stateRootDirReadOnly(), "web.json"))
+	_ = os.Remove(relayAdminInfoPath())
+
+	if restarted, desc := startManagedWebServiceAfterStop(targetExe); restarted {
+		if newPID, ok := waitForNewWebDaemon(info.PID, 5*time.Second); ok {
+			fmt.Printf("已通过 %s 重新拉起新版 web 守护进程 (PID=%d)。\n", desc, newPID)
+			return
+		}
+	}
+
+	restartArgs := append([]string{"start"}, buildWebRestartArgs(info)...)
+	if err := spawnDetachedWebStart(targetExe, restartArgs); err != nil {
+		fmt.Fprintf(os.Stderr, "[警告] 自动重启 web 守护进程失败: %v（请手动执行 web-daemon start）\n", err)
+		return
+	}
+	if newPID, ok := waitForNewWebDaemon(info.PID, 4*time.Second); ok {
+		fmt.Printf("新版 web 守护进程已启动 (PID=%d)。\n", newPID)
+		return
+	}
+	fmt.Println("已触发新版 web 守护进程启动，可稍后执行 `tailterm web-daemon status` 确认。")
+}

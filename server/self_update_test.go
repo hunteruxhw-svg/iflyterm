@@ -1,0 +1,539 @@
+package main
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestSemverAndDevComparison(t *testing.T) {
+	if !isNewerSemver("v0.5.2", "v0.5.1") {
+		t.Fatalf("expected v0.5.2 > v0.5.1")
+	}
+	if !isNewerSemver("0.6.0", "0.5.9") {
+		t.Fatalf("expected 0.6.0 > 0.5.9")
+	}
+	if !isNewerSemver("v1.0.0", "v0.9.9") {
+		t.Fatalf("expected v1.0.0 > v0.9.9")
+	}
+	if isNewerSemver("v0.5.1", "v0.5.1") {
+		t.Fatalf("same version must not be newer")
+	}
+	if isNewerSemver("v0.5.0", "v0.5.1") {
+		t.Fatalf("older version must not be newer")
+	}
+	if isNewerSemver("v0.5.2", "dev") {
+		t.Fatalf("dev version must not trigger auto-semver newer")
+	}
+	if isSafeReleaseTag("v9.9.9-../../../../evil") || isSafeReleaseTag("v0.5.2/../../x") {
+		t.Fatalf("path traversal tag must be rejected")
+	}
+	if !isSafeReleaseTag("v0.5.2") || !isSafeReleaseTag("0.5.2") {
+		t.Fatalf("valid release tags should pass isSafeReleaseTag")
+	}
+	if !isDevVersion("dev") || !isDevVersion("dev-5170008") || isDevVersion("v0.5.2") {
+		t.Fatalf("unexpected isDevVersion results")
+	}
+}
+
+func TestNormalizeHTTPSProxyPrefixAndTiers(t *testing.T) {
+	goodCases := map[string]string{
+		"":                        "",
+		"direct":                  "",
+		"none":                    "",
+		"gh.ifly.qzz.io":          "https://gh.ifly.qzz.io/",
+		"https://gh.ifly.qzz.io":  "https://gh.ifly.qzz.io/",
+		"https://gh.ifly.qzz.io/": "https://gh.ifly.qzz.io/",
+	}
+	for raw, want := range goodCases {
+		got, ok := normalizeHTTPSProxyPrefix(raw)
+		if !ok || got != want {
+			t.Fatalf("normalizeHTTPSProxyPrefix(%q) = (%q, %v), want (%q, true)", raw, got, ok, want)
+		}
+	}
+
+	badCases := []string{
+		"http://gh.ifly.qzz.io/",
+		"ftp://gh.ifly.qzz.io/",
+		"file:///etc/passwd",
+		"https://user:pass@gh.ifly.qzz.io/",
+		"https://gh.ifly.qzz.io/?q=1",
+		"https://gh.ifly.qzz.io/#frag",
+		"https://gh.ifly.qzz.io/\n",
+		"https://bad host/",
+	}
+	for _, raw := range badCases {
+		if got, ok := normalizeHTTPSProxyPrefix(raw); ok {
+			t.Fatalf("expected %q to be rejected, got %q", raw, got)
+		}
+	}
+
+	tiers, err := buildUpdateProxyTiers("https://gh.ifly.qzz.io/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tiers) < 3 {
+		t.Fatalf("expected at least 3 tiers (primary, public, direct), got %d", len(tiers))
+	}
+	if !tiers[0].TrustedForMetadata || tiers[0].Prefix != "https://gh.ifly.qzz.io/" {
+		t.Fatalf("tier 0 must be trusted primary proxy, got %+v", tiers[0])
+	}
+	for _, tier := range tiers[1 : len(tiers)-1] {
+		if tier.TrustedForMetadata {
+			t.Fatalf("public proxy %+v must NOT be trusted for metadata/SHA256", tier)
+		}
+	}
+	last := tiers[len(tiers)-1]
+	if !last.TrustedForMetadata || last.Prefix != "" {
+		t.Fatalf("final tier must be trusted direct GitHub, got %+v", last)
+	}
+}
+
+func TestParseReleaseAPIJSONAndSHA256Sums(t *testing.T) {
+	payload := `{
+		"tag_name": "v0.5.2",
+		"body": "fix stuff",
+		"assets": [
+			{
+				"name": "iFlyTerm-server-v0.5.2-windows-amd64.zip",
+				"browser_download_url": "https://github.com/kegechen/iflyterm/releases/download/v0.5.2/iFlyTerm-server-v0.5.2-windows-amd64.zip",
+				"size": 12345
+			},
+			{
+				"name": "iFlyTerm-server-v0.5.2-linux-arm64.tar.gz",
+				"browser_download_url": "https://github.com/kegechen/iflyterm/releases/download/v0.5.2/iFlyTerm-server-v0.5.2-linux-arm64.tar.gz",
+				"size": 12345
+			},
+			{
+				"name": "SHA256SUMS.txt",
+				"browser_download_url": "https://github.com/kegechen/iflyterm/releases/download/v0.5.2/SHA256SUMS.txt",
+				"size": 256
+			}
+		]
+	}`
+	relWin, err := parseReleaseAPIJSON([]byte(payload), "test", "windows", "amd64")
+	if err != nil {
+		t.Fatalf("parseReleaseAPIJSON(windows) failed: %v", err)
+	}
+	if relWin.AssetName != "iFlyTerm-server-v0.5.2-windows-amd64.zip" {
+		t.Fatalf("unexpected asset: %+v", relWin)
+	}
+	relLin, err := parseReleaseAPIJSON([]byte(payload), "test", "linux", "arm64")
+	if err != nil {
+		t.Fatalf("parseReleaseAPIJSON(linux/arm64) failed: %v", err)
+	}
+	if relLin.AssetName != "iFlyTerm-server-v0.5.2-linux-arm64.tar.gz" {
+		t.Fatalf("unexpected linux asset: %+v", relLin)
+	}
+
+	// Spoofed non-official download URL must be rejected.
+	spoofed := strings.ReplaceAll(payload, "https://github.com/kegechen/iflyterm/releases/download/", "https://evil.example.com/dl/")
+	if _, err := parseReleaseAPIJSON([]byte(spoofed), "test", "windows", "amd64"); err == nil {
+		t.Fatalf("expected spoofed download URL to be rejected")
+	}
+
+	// Path traversal inside download URL must be rejected.
+	traversalURL := "https://github.com/kegechen/iflyterm/releases/download/v0.5.2/../../../../../attacker/repo/releases/download/v1/x.zip"
+	if isValidReleaseAssetURL(traversalURL, "v0.5.2", "x.zip") {
+		t.Fatalf("expected path traversal URL to be rejected")
+	}
+
+	// Path traversal inside tag_name must be rejected.
+	badTagPayload := strings.ReplaceAll(payload, `"v0.5.2"`, `"v9.9.9-../../../../evil"`)
+	if _, err := parseReleaseAPIJSON([]byte(badTagPayload), "test", "windows", "amd64"); err == nil {
+		t.Fatalf("expected path traversal tag_name to be rejected")
+	}
+
+	wantHash := strings.Repeat("a1", 32)
+	sums := "# checksums\n" + wantHash + "  *iFlyTerm-server-v0.5.2-windows-amd64.zip\n" +
+		"not-a-valid-hash  iFlyTerm-server-v0.5.2-linux-arm64.tar.gz\n"
+	gotHash, ok := parseSHA256Sums(sums, "iFlyTerm-server-v0.5.2-windows-amd64.zip")
+	if !ok || gotHash != wantHash {
+		t.Fatalf("parseSHA256Sums failed: got (%q, %v), want %q", gotHash, ok, wantHash)
+	}
+	if _, ok := parseSHA256Sums(sums, "iFlyTerm-server-v0.5.2-linux-arm64.tar.gz"); ok {
+		t.Fatalf("invalid hex digest must be rejected")
+	}
+}
+
+func TestUpdateHTTPRedirectAndFailClosedFallback(t *testing.T) {
+	// 1. HTTPS -> HTTP downgrade redirect must be rejected by CheckRedirect.
+	plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("insecure"))
+	}))
+	defer plainSrv.Close()
+
+	tlsRedirectSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, plainSrv.URL+"/downgraded", http.StatusFound)
+	}))
+	defer tlsRedirectSrv.Close()
+
+	checkClient := newUpdateHTTPClient(5 * time.Second)
+	checkClient.Transport = tlsRedirectSrv.Client().Transport
+	if resp, err := checkClient.Get(tlsRedirectSrv.URL); err == nil {
+		_ = resp.Body.Close()
+		t.Fatalf("expected HTTPS->HTTP redirect downgrade to be rejected")
+	}
+
+	// 2. fetchLatestServerReleaseWithClient must NEVER call TrustedForMetadata=false tiers.
+	var untrustedHits atomic.Int32
+	untrustedSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		untrustedHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer untrustedSrv.Close()
+
+	goodZipBytes := []byte("verified-archive-payload-v0.5.2")
+	goodSum := sha256.Sum256(goodZipBytes)
+	goodHex := hex.EncodeToString(goodSum[:])
+
+	trustedSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/releases/latest") {
+			_, _ = w.Write([]byte(`{
+				"tag_name": "v0.5.2",
+				"assets": [
+					{"name":"iFlyTerm-server-v0.5.2-windows-amd64.zip","browser_download_url":"https://github.com/kegechen/iflyterm/releases/download/v0.5.2/iFlyTerm-server-v0.5.2-windows-amd64.zip","size":31},
+					{"name":"SHA256SUMS.txt","browser_download_url":"https://github.com/kegechen/iflyterm/releases/download/v0.5.2/SHA256SUMS.txt","size":120}
+				]
+			}`))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/SHA256SUMS.txt") {
+			_, _ = w.Write([]byte(goodHex + "  iFlyTerm-server-v0.5.2-windows-amd64.zip\n"))
+			return
+		}
+		_, _ = w.Write(goodZipBytes)
+	}))
+	defer trustedSrv.Close()
+
+	// Bad mirror returns tampered bytes; fallback trusted mirror returns valid bytes.
+	tamperedSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("tampered-evil-bytes"))
+	}))
+	defer tamperedSrv.Close()
+
+	// Share TLS test transport that accepts httptest certs (using trustedSrv client).
+	// Each httptest TLS server has its own cert, so test fetch with trustedSrv and download fallback via custom RoundTripper.
+	metaTiers := []updateProxyTier{
+		{Prefix: untrustedSrv.URL + "/", Label: "untrusted", TrustedForMetadata: false},
+		{Prefix: trustedSrv.URL + "/", Label: "trusted", TrustedForMetadata: true},
+	}
+	metaClient := newUpdateHTTPClient(5 * time.Second)
+	metaClient.Transport = trustedSrv.Client().Transport
+	rel, err := fetchLatestServerReleaseWithClient(context.Background(), metaClient, updateReleaseAPIURL, metaTiers, "windows", "amd64")
+	if err != nil {
+		t.Fatalf("fetchLatestServerReleaseWithClient failed: %v", err)
+	}
+	if untrustedHits.Load() != 0 {
+		t.Fatalf("untrusted public proxy must never be queried for release metadata, hits=%d", untrustedHits.Load())
+	}
+	if rel.ExpectedSHA256 != goodHex {
+		t.Fatalf("expected sha %s, got %s", goodHex, rel.ExpectedSHA256)
+	}
+
+	// 3. downloadAndVerifyArchiveWithClient: tier 0 serves tampered payload -> rejected -> falls back to tier 1.
+	var dlAttempt atomic.Int32
+	multiSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if dlAttempt.Add(1) == 1 {
+			_, _ = w.Write([]byte("corrupted-or-tampered-zip"))
+			return
+		}
+		_, _ = w.Write(goodZipBytes)
+	}))
+	defer multiSrv.Close()
+
+	dlClient := newUpdateHTTPClient(5 * time.Second)
+	dlClient.Transport = multiSrv.Client().Transport
+	destZip := filepath.Join(t.TempDir(), "dl.zip")
+	dlTiers := []updateProxyTier{
+		{Prefix: multiSrv.URL + "/bad/", Label: "bad-mirror"},
+		{Prefix: multiSrv.URL + "/good/", Label: "good-mirror"},
+	}
+	via, err := downloadAndVerifyArchiveWithClient(context.Background(), dlClient, rel, dlTiers, destZip, nil)
+	if err != nil {
+		t.Fatalf("expected fallback to good-mirror to succeed, got err=%v", err)
+	}
+	if via != "good-mirror" {
+		t.Fatalf("expected via=good-mirror, got %q", via)
+	}
+
+	// All tiers failing SHA-256 must leave no partial file behind.
+	allBadDest := filepath.Join(t.TempDir(), "fail.zip")
+	allBadTiers := []updateProxyTier{{Prefix: tamperedSrv.URL + "/", Label: "tampered"}}
+	badClient := newUpdateHTTPClient(5 * time.Second)
+	badClient.Transport = tamperedSrv.Client().Transport
+	if _, err := downloadAndVerifyArchiveWithClient(context.Background(), badClient, rel, allBadTiers, allBadDest, nil); err == nil {
+		t.Fatalf("expected tampered archive to fail SHA-256 verification")
+	}
+	if _, err := os.Stat(allBadDest); !os.IsNotExist(err) {
+		t.Fatalf("failed download must not leave unverified file behind")
+	}
+}
+
+func TestExtractBinaryFromZipAndTarGz(t *testing.T) {
+	tmp := t.TempDir()
+	binContent := []byte("fake-iflyterm-binary-payload-v0.5.2")
+	sum := sha256.Sum256(binContent)
+	wantSHA := hex.EncodeToString(sum[:])
+
+	// 1. ZIP archive with decoy traversal entry + real root tailterm.exe.
+	zipPath := filepath.Join(tmp, "bundle.zip")
+	zf, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(zf)
+	if w, err := zw.Create("../tailterm.exe"); err == nil {
+		_, _ = w.Write([]byte("evil-traversal"))
+	}
+	if w, err := zw.Create("nested/tailterm.exe"); err == nil {
+		_, _ = w.Write([]byte("evil-nested"))
+	}
+	w, err := zw.Create("tailterm.exe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(binContent); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = zf.Close()
+
+	outZipBin := filepath.Join(tmp, "extracted.exe")
+	gotSHA, err := extractBinaryFromArchive(zipPath, "zip", "tailterm.exe", outZipBin)
+	if err != nil {
+		t.Fatalf("extractBinaryFromArchive(zip) failed: %v", err)
+	}
+	if gotSHA != wantSHA {
+		t.Fatalf("zip extracted sha mismatch: got %s, want %s", gotSHA, wantSHA)
+	}
+
+	// 2. tar.gz archive with symlink decoy + real ./tailterm entry.
+	tgzPath := filepath.Join(tmp, "bundle.tar.gz")
+	tf, err := os.Create(tgzPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := gzip.NewWriter(tf)
+	tw := tar.NewWriter(gw)
+	_ = tw.WriteHeader(&tar.Header{
+		Name:     "tailterm",
+		Typeflag: tar.TypeSymlink,
+		Linkname: "/etc/passwd",
+		Mode:     0755,
+	})
+	if err := tw.WriteHeader(&tar.Header{
+		Name:     "./tailterm",
+		Typeflag: tar.TypeReg,
+		Size:     int64(len(binContent)),
+		Mode:     0755,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(binContent); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = tf.Close()
+
+	outTgzBin := filepath.Join(tmp, "extracted-unix")
+	gotSHA, err = extractBinaryFromArchive(tgzPath, "targz", "tailterm", outTgzBin)
+	if err != nil {
+		t.Fatalf("extractBinaryFromArchive(targz) failed: %v", err)
+	}
+	if gotSHA != wantSHA {
+		t.Fatalf("targz extracted sha mismatch: got %s, want %s", gotSHA, wantSHA)
+	}
+}
+
+func TestStagedVerificationInstallAndLock(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("LOCALAPPDATA", tmp)
+	t.Setenv("XDG_STATE_HOME", tmp)
+	t.Setenv("IFLYTERM_STATE_DIR", filepath.Join(tmp, "state"))
+
+	updDir := updatesDir()
+	stagedPath := filepath.Join(updDir, "tailterm-v0.5.2.exe")
+	newData := []byte("new-version-binary-bytes")
+	if err := os.WriteFile(stagedPath, newData, 0700); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(newData)
+	wantSHA := hex.EncodeToString(sum[:])
+	meta := stagedUpdateMeta{
+		Version:      "v0.5.2",
+		BinaryPath:   stagedPath,
+		BinarySHA256: wantSHA,
+		AssetName:    "iFlyTerm-server-v0.5.2-windows-amd64.zip",
+		AssetSHA256:  strings.Repeat("b2", 32),
+		StagedAt:     time.Now().UTC(),
+	}
+	if !verifyStagedBinary(meta) {
+		t.Fatalf("valid staged binary should pass verification")
+	}
+
+	// Path escape outside updatesDir or nested subdirectory must fail verification.
+	outsidePath := filepath.Join(tmp, "outside.exe")
+	_ = os.WriteFile(outsidePath, newData, 0700)
+	escaped := meta
+	escaped.BinaryPath = outsidePath
+	if verifyStagedBinary(escaped) {
+		t.Fatalf("staged binary outside updatesDir must be rejected")
+	}
+	nestedDir := filepath.Join(updDir, "sub")
+	_ = os.MkdirAll(nestedDir, 0700)
+	nestedPath := filepath.Join(nestedDir, "tailterm-v0.5.2.exe")
+	_ = os.WriteFile(nestedPath, newData, 0700)
+	nestedMeta := meta
+	nestedMeta.BinaryPath = nestedPath
+	if verifyStagedBinary(nestedMeta) {
+		t.Fatalf("nested subdirectory staged binary must be rejected")
+	}
+
+	// Tampered staged binary must fail Fail-Closed verification.
+	tampered := meta
+	tampered.BinarySHA256 = strings.Repeat("00", 32)
+	if verifyStagedBinary(tampered) {
+		t.Fatalf("tampered staged binary must fail SHA-256 check")
+	}
+
+	// installBinaryOverTarget must reject TOCTOU SHA-256 mismatch before touching targetExe.
+	targetExe := filepath.Join(tmp, "bin", "wt-mirror.exe")
+	if err := os.MkdirAll(filepath.Dir(targetExe), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(targetExe, []byte("old-binary"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := installBinaryOverTarget(stagedPath, strings.Repeat("ff", 32), targetExe); err == nil {
+		t.Fatalf("installBinaryOverTarget must fail when SHA-256 does not match")
+	}
+	stillOld, _ := os.ReadFile(targetExe)
+	if string(stillOld) != "old-binary" {
+		t.Fatalf("targetExe must remain intact after failed SHA-256 check, got %q", string(stillOld))
+	}
+
+	// Valid SHA-256 install succeeds.
+	if err := installBinaryOverTarget(stagedPath, wantSHA, targetExe); err != nil {
+		t.Fatalf("installBinaryOverTarget failed: %v", err)
+	}
+	gotBytes, err := os.ReadFile(targetExe)
+	if err != nil || string(gotBytes) != string(newData) {
+		t.Fatalf("installed binary content mismatch: err=%v got=%q", err, string(gotBytes))
+	}
+
+	// Leftover .old backup cleanup on Windows (and user .bak files are preserved).
+	if runtime.GOOS == "windows" {
+		leftover := targetExe + ".old.20261227-080000"
+		userBak := targetExe + ".bak.manual"
+		_ = os.WriteFile(leftover, []byte("old"), 0600)
+		_ = os.WriteFile(userBak, []byte("bak"), 0600)
+		cleanupOldBackupBinaries(targetExe)
+		if _, err := os.Stat(leftover); !os.IsNotExist(err) {
+			t.Fatalf("expected leftover .old backup to be cleaned up")
+		}
+		if _, err := os.Stat(userBak); err != nil {
+			t.Fatalf("user .bak file must NOT be deleted by updater")
+		}
+	}
+
+	// OS-level non-blocking exclusive lock test.
+	unlock, ok := acquireUpdateLock("test.lock")
+	if !ok {
+		t.Fatalf("first acquireUpdateLock should succeed")
+	}
+	if _, ok2 := acquireUpdateLock("test.lock"); ok2 {
+		t.Fatalf("second concurrent acquireUpdateLock must fail while lock is held")
+	}
+	unlock()
+	unlock3, ok3 := acquireUpdateLock("test.lock")
+	if !ok3 {
+		t.Fatalf("acquireUpdateLock should succeed after unlock")
+	}
+	unlock3()
+
+	// stagedUpdateVersionForAPI caching & buildVersion comparison.
+	origVer := buildVersion
+	t.Cleanup(func() { buildVersion = origVer })
+	buildVersion = "v0.5.1"
+	rawMeta, _ := json.Marshal(meta)
+	if err := atomicWriteFile(stagedMetaPath(), rawMeta); err != nil {
+		t.Fatal(err)
+	}
+	if got := stagedUpdateVersionForAPI(); got != "v0.5.2" {
+		t.Fatalf("stagedUpdateVersionForAPI = %q, want v0.5.2", got)
+	}
+	// Second call hits metadata cache cleanly.
+	if got := stagedUpdateVersionForAPI(); got != "v0.5.2" {
+		t.Fatalf("cached stagedUpdateVersionForAPI = %q, want v0.5.2", got)
+	}
+	buildVersion = "v0.5.2"
+	if got := stagedUpdateVersionForAPI(); got != "" {
+		t.Fatalf("stagedUpdateVersionForAPI when already on v0.5.2 = %q, want empty", got)
+	}
+}
+
+func TestAutoApplyCommandFilterEnvAndRestartArgs(t *testing.T) {
+	for _, skip := range []string{"", "upgrade", "update", "version", "-v", "--version", "help", "hook", "mcp", "mcp-diag"} {
+		if shouldAutoApplyOnCommand(skip) {
+			t.Fatalf("shouldAutoApplyOnCommand(%q) must be false", skip)
+		}
+	}
+	for _, apply := range []string{"run", "web", "web-daemon", "list", "attach", "pair"} {
+		if !shouldAutoApplyOnCommand(apply) {
+			t.Fatalf("shouldAutoApplyOnCommand(%q) must be true", apply)
+		}
+	}
+
+	t.Setenv("IFLYTERM_AUTO_UPDATE", "0")
+	if en, _ := isAutoUpdateEnabled(); en {
+		t.Fatalf("IFLYTERM_AUTO_UPDATE=0 must disable auto update")
+	}
+	t.Setenv("IFLYTERM_AUTO_UPDATE", "force")
+	if en, force := isAutoUpdateEnabled(); !en || !force {
+		t.Fatalf("IFLYTERM_AUTO_UPDATE=force must enable forceOnDev")
+	}
+
+	deduped := envWithSetVar([]string{"FOO=1", updateReexecGuardEnv + "=0", "BAR=2"}, updateReexecGuardEnv, "1")
+	count := 0
+	for _, kv := range deduped {
+		if strings.HasPrefix(kv, updateReexecGuardEnv+"=") {
+			count++
+			if kv != updateReexecGuardEnv+"=1" {
+				t.Fatalf("unexpected guard value: %q", kv)
+			}
+		}
+	}
+	if count != 1 {
+		t.Fatalf("expected exactly 1 deduplicated guard env entry, got %d (%v)", count, deduped)
+	}
+
+	args1 := buildWebRestartArgs(savedWebDaemonInfo{Args: []string{"--port", "8888", "--no-auth"}, Port: 7681})
+	if strings.Join(args1, " ") != "--port 8888 --no-auth" {
+		t.Fatalf("unexpected explicit restart args: %v", args1)
+	}
+	args2 := buildWebRestartArgs(savedWebDaemonInfo{Port: 7681, NoAuth: true})
+	if strings.Join(args2, " ") != "--port 7681 --no-auth" {
+		t.Fatalf("unexpected fallback restart args: %v", args2)
+	}
+}
