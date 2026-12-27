@@ -625,13 +625,15 @@ func parseClaudeJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyCo
 		}
 		var rec struct {
 			Type        string `json:"type"`
+			Subtype     string `json:"subtype"`
 			IsSidechain bool   `json:"isSidechain"`
 			Timestamp   string `json:"timestamp"`
 			Message     *struct {
-				Role    string          `json:"role"`
-				Model   string          `json:"model"`
-				Content json.RawMessage `json:"content"`
-				Usage   *struct {
+				Role       string          `json:"role"`
+				Model      string          `json:"model"`
+				StopReason string          `json:"stop_reason"`
+				Content    json.RawMessage `json:"content"`
+				Usage      *struct {
 					InputTokens              int `json:"input_tokens"`
 					CacheReadInputTokens     int `json:"cache_read_input_tokens"`
 					CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
@@ -639,7 +641,18 @@ func parseClaudeJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyCo
 				} `json:"usage"`
 			} `json:"message"`
 		}
-		if json.Unmarshal(line, &rec) != nil || rec.IsSidechain || rec.Message == nil {
+		if json.Unmarshal(line, &rec) != nil || rec.IsSidechain {
+			continue
+		}
+		if rec.Message == nil {
+			switch rec.Type {
+			case "api-request", "call-started":
+				runState = "running"
+			case "system":
+				if rec.Subtype == "turn_duration" || rec.Subtype == "stop_hook_summary" {
+					runState = "idle"
+				}
+			}
 			continue
 		}
 		seq++
@@ -789,12 +802,18 @@ func parseClaudeJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyCo
 					CreatedAt: rec.Timestamp,
 					Model:     rec.Message.Model,
 				})
-				runState = "idle"
+				if rec.Message.StopReason == "tool_use" {
+					runState = "running"
+				} else {
+					runState = "idle"
+				}
+			} else if len(thinkParts) > 0 {
+				runState = "running"
 			}
 		}
 	}
 
-	finalizeProviderRunStateAndStats(path, &runState, &stats)
+	finalizeProviderRunStateAndStats(path, items, &runState, &stats)
 	if limit > 0 && len(items) > limit {
 		items = items[len(items)-limit:]
 	}
@@ -959,6 +978,8 @@ func parsePiJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyContex
 					Model:     stats.Model,
 				})
 				runState = "idle"
+			} else if len(thinkParts) > 0 {
+				runState = "running"
 			}
 
 		case "toolResult":
@@ -979,7 +1000,7 @@ func parsePiJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyContex
 		}
 	}
 
-	finalizeProviderRunStateAndStats(path, &runState, &stats)
+	finalizeProviderRunStateAndStats(path, items, &runState, &stats)
 	if limit > 0 && len(items) > limit {
 		items = items[len(items)-limit:]
 	}
@@ -1116,7 +1137,7 @@ func parseCodexJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyCon
 						runState = "idle"
 					}
 				}
-			case "task_complete":
+			case "task_complete", "turn_aborted":
 				runState = "idle"
 			}
 
@@ -1146,6 +1167,8 @@ func parseCodexJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyCon
 						runState = "idle"
 					}
 				}
+			case "reasoning":
+				runState = "running"
 			case "function_call", "custom_tool_call":
 				rawArgs := ri.Arguments
 				if rawArgs == "" {
@@ -1180,7 +1203,7 @@ func parseCodexJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyCon
 		}
 	}
 
-	finalizeProviderRunStateAndStats(path, &runState, &stats)
+	finalizeProviderRunStateAndStats(path, items, &runState, &stats)
 	if limit > 0 && len(items) > limit {
 		items = items[len(items)-limit:]
 	}
@@ -1237,11 +1260,9 @@ func recomputeToolCardStatus(card *AgyChatItem) {
 	}
 }
 
-func finalizeProviderRunStateAndStats(path string, runState *string, stats *AgyContextStats) {
-	if fi, err := os.Stat(path); err == nil && time.Since(fi.ModTime()) > 2*time.Minute {
-		if *runState == "running" {
-			*runState = "idle"
-		}
+func finalizeProviderRunStateAndStats(path string, items []AgyChatItem, runState *string, stats *AgyContextStats) {
+	if fi, err := os.Stat(path); err == nil {
+		*runState = applyTranscriptIdleCutoff(*runState, fi.ModTime(), hasActiveRunningTool(items))
 	}
 	if stats.ContextLimit <= 0 {
 		stats.ContextLimit = estimateModelContextLimit(stats.Model)
@@ -1255,6 +1276,11 @@ func finalizeProviderRunStateAndStats(path string, runState *string, stats *AgyC
 // summarizeConversationMetaFast builds list-view metadata in <1ms even for multi-MB JSONL logs
 // by reading only head+tail windows when file size exceeds 512 KiB.
 func summarizeConversationMetaFast(convID string, fi os.FileInfo) AgyConversationSummary {
+	s, _ := summarizeConversationMetaFastWithToolState(convID, fi)
+	return s
+}
+
+func summarizeConversationMetaFastWithToolState(convID string, fi os.FileInfo) (AgyConversationSummary, bool) {
 	prov, rawID := splitConvID(convID)
 	s := AgyConversationSummary{
 		ConversationID: convID,
@@ -1265,23 +1291,24 @@ func summarizeConversationMetaFast(convID string, fi os.FileInfo) AgyConversatio
 	}
 	_, path := resolveSessionPath(convID)
 	if path == "" {
-		return s
+		return s, false
 	}
 	if fi.Size() <= 512*1024 {
 		items, runState, _, err := parseTranscriptByConvID(convID, 0)
 		if err != nil {
-			return s
+			return s, false
 		}
+		runningTool := hasActiveRunningTool(items)
 		s.RunState = deriveRichRunState(items, runState, fi.ModTime())
 		s.MessageCount = len(items)
 		s.Title, s.Preview = deriveTitleAndPreview(convID, items)
-		return s
+		return s, runningTool
 	}
 
 	// Fast head + tail scan for large JSONL transcripts (>512 KiB).
 	f, err := os.Open(path)
 	if err != nil {
-		return s
+		return s, false
 	}
 	defer f.Close()
 
@@ -1308,7 +1335,7 @@ func summarizeConversationMetaFast(convID string, fi os.FileInfo) AgyConversatio
 			tailBuf = tailBuf[idx+1:]
 		}
 	}
-	preview, tailState := quickExtractTailPreview(prov, tailBuf)
+	preview, tailState, tailRunningTool := quickExtractTailPreviewWithTool(prov, tailBuf)
 	if preview != "" {
 		s.Preview = preview
 	}
@@ -1322,9 +1349,7 @@ func summarizeConversationMetaFast(convID string, fi os.FileInfo) AgyConversatio
 			s.RunState = "error"
 		}
 	case "running":
-		if time.Since(fi.ModTime()) <= 8*time.Minute {
-			s.RunState = "running"
-		}
+		s.RunState = applyTranscriptIdleCutoff("running", fi.ModTime(), tailRunningTool)
 	default:
 		s.RunState = "idle"
 	}
@@ -1334,7 +1359,7 @@ func summarizeConversationMetaFast(convID string, fi os.FileInfo) AgyConversatio
 		est = 10
 	}
 	s.MessageCount = est
-	return s
+	return s, tailRunningTool
 }
 
 func quickExtractFirstUserText(prov string, chunk []byte) string {
@@ -1432,13 +1457,18 @@ func deriveRichRunState(items []AgyChatItem, baseState string, modTime time.Time
 			return "error"
 		}
 	}
-	if baseState == "running" && time.Since(modTime) <= 8*time.Minute {
-		return "running"
+	if baseState == "running" {
+		return applyTranscriptIdleCutoff("running", modTime, hasActiveRunningTool(items))
 	}
 	return "idle"
 }
 
 func quickExtractTailPreview(prov string, chunk []byte) (preview string, state string) {
+	p, st, _ := quickExtractTailPreviewWithTool(prov, chunk)
+	return p, st
+}
+
+func quickExtractTailPreviewWithTool(prov string, chunk []byte) (preview string, state string, runningTool bool) {
 	state = "idle"
 	sc := bufio.NewScanner(bytes.NewReader(chunk))
 	sc.Buffer(make([]byte, 32*1024), 2*1024*1024)
@@ -1454,6 +1484,7 @@ func quickExtractTailPreview(prov string, chunk []byte) (preview string, state s
 				stUp := strings.ToUpper(strings.TrimSpace(st.Status))
 				if stUp == "ERROR" || stUp == "FAILED" {
 					state = "error"
+					runningTool = false
 					if strings.TrimSpace(st.Content) != "" {
 						preview = "出错: " + truncateRunes(strings.ReplaceAll(strings.TrimSpace(st.Content), "\n", " "), 64)
 					}
@@ -1461,6 +1492,7 @@ func quickExtractTailPreview(prov string, chunk []byte) (preview string, state s
 				}
 				if st.Type == "PLANNER_RESPONSE" && strings.TrimSpace(st.Content) != "" && len(st.ToolCalls) == 0 {
 					preview = truncateRunes(strings.ReplaceAll(strings.TrimSpace(st.Content), "\n", " "), 72)
+					runningTool = false
 					if stUp == "RUNNING" {
 						state = "running"
 					} else {
@@ -1470,39 +1502,61 @@ func quickExtractTailPreview(prov string, chunk []byte) (preview string, state s
 					if txt, isSum := cleanUserInputContent(st.Content); !isSum && txt != "" {
 						preview = truncateRunes("我: "+strings.ReplaceAll(txt, "\n", " "), 72)
 						state = "running"
+						runningTool = false
 					}
 				} else if st.Type == "PLANNER_RESPONSE" && len(st.ToolCalls) > 0 {
 					lastTool := st.ToolCalls[len(st.ToolCalls)-1].Name
 					if isReviewToolName(lastTool) {
 						preview = "等待确认: " + lastTool
 						state = "needs_review"
+						runningTool = false
 					} else {
 						preview = "正在执行: " + lastTool
 						state = "running"
+						runningTool = true
 					}
 				} else if st.Type == "PLANNER_RESPONSE" && (stUp == "RUNNING" || strings.TrimSpace(st.Thinking) != "") {
 					state = "running"
+					runningTool = false
 				} else if st.Type == "SYSTEM_MESSAGE" || st.Type == "GENERIC" {
 					// Tool output returned or background/subagent wakeup arrived -> model is actively thinking next step.
 					state = "running"
+					runningTool = st.Type == "GENERIC" && stUp == "RUNNING"
 				}
 			}
 		case providerClaude:
 			var rec struct {
 				Type    string `json:"type"`
+				Subtype string `json:"subtype"`
 				IsError bool   `json:"isError"`
 				Message *struct {
-					Content json.RawMessage `json:"content"`
+					StopReason string          `json:"stop_reason"`
+					Content    json.RawMessage `json:"content"`
 				} `json:"message"`
 			}
-			if json.Unmarshal(line, &rec) == nil && rec.Message != nil {
+			if json.Unmarshal(line, &rec) == nil {
+				if rec.Message == nil {
+					switch rec.Type {
+					case "api-request", "call-started":
+						state = "running"
+						runningTool = false
+					case "system":
+						if rec.Subtype == "turn_duration" || rec.Subtype == "stop_hook_summary" {
+							state = "idle"
+							runningTool = false
+						}
+					}
+					continue
+				}
 				rawStr := string(rec.Message.Content)
 				if rec.Type == "assistant" {
 					if strings.Contains(rawStr, `"ExitPlanMode"`) || strings.Contains(rawStr, `"AskUserQuestion"`) {
 						state = "needs_review"
+						runningTool = false
 						preview = "等待确认/审核..."
 					} else if strings.Contains(rawStr, `"tool_use"`) {
 						state = "running"
+						runningTool = true
 						if txt := strings.TrimSpace(extractFlexContentText(rec.Message.Content)); txt != "" {
 							preview = truncateRunes(strings.ReplaceAll(txt, "\n", " "), 72)
 						} else {
@@ -1510,9 +1564,19 @@ func quickExtractTailPreview(prov string, chunk []byte) (preview string, state s
 						}
 					} else if txt := strings.TrimSpace(extractFlexContentText(rec.Message.Content)); txt != "" {
 						preview = truncateRunes(strings.ReplaceAll(txt, "\n", " "), 72)
-						state = "idle"
+						runningTool = false
+						if rec.Message.StopReason == "tool_use" {
+							state = "running"
+						} else {
+							state = "idle"
+						}
+					} else if strings.Contains(rawStr, `"thinking"`) {
+						state = "running"
+						runningTool = false
+						preview = "思考中..."
 					}
 				} else if rec.Type == "user" {
+					runningTool = false
 					if strings.Contains(rawStr, `"tool_result"`) {
 						state = "running"
 					} else if txt := strings.TrimSpace(extractFlexContentText(rec.Message.Content)); txt != "" {
@@ -1522,6 +1586,7 @@ func quickExtractTailPreview(prov string, chunk []byte) (preview string, state s
 				}
 				if rec.IsError {
 					state = "error"
+					runningTool = false
 				}
 			}
 		case providerPi:
@@ -1535,8 +1600,9 @@ func quickExtractTailPreview(prov string, chunk []byte) (preview string, state s
 			if json.Unmarshal(line, &rec) == nil && rec.Type == "message" && rec.Message != nil {
 				rawStr := string(rec.Message.Content)
 				if rec.Message.Role == "assistant" {
-					if strings.Contains(rawStr, `"toolCall"`) {
+					if strings.Contains(rawStr, `"toolCall"`) || strings.Contains(rawStr, `"tool_use"`) {
 						state = "running"
+						runningTool = true
 						if txt := strings.TrimSpace(extractFlexContentText(rec.Message.Content)); txt != "" {
 							preview = truncateRunes(strings.ReplaceAll(txt, "\n", " "), 72)
 						} else {
@@ -1545,13 +1611,20 @@ func quickExtractTailPreview(prov string, chunk []byte) (preview string, state s
 					} else if txt := strings.TrimSpace(extractFlexContentText(rec.Message.Content)); txt != "" {
 						preview = truncateRunes(strings.ReplaceAll(txt, "\n", " "), 72)
 						state = "idle"
+						runningTool = false
+					} else if strings.Contains(rawStr, `"thinking"`) {
+						state = "running"
+						runningTool = false
+						preview = "思考中..."
 					}
 				} else if rec.Message.Role == "toolResult" {
 					state = "running"
+					runningTool = false
 				} else if rec.Message.Role == "user" {
 					if txt := strings.TrimSpace(extractFlexContentText(rec.Message.Content)); txt != "" {
 						preview = truncateRunes("我: "+strings.ReplaceAll(txt, "\n", " "), 72)
 						state = "running"
+						runningTool = false
 					}
 				}
 			}
@@ -1560,24 +1633,51 @@ func quickExtractTailPreview(prov string, chunk []byte) (preview string, state s
 				Type    string          `json:"type"`
 				Payload json.RawMessage `json:"payload"`
 			}
-			if json.Unmarshal(line, &rec) == nil && rec.Type == "event_msg" {
-				var ev struct {
-					Type    string `json:"type"`
-					Message string `json:"message"`
-				}
-				if json.Unmarshal(rec.Payload, &ev) == nil {
-					if ev.Type == "agent_message" && strings.TrimSpace(ev.Message) != "" {
-						preview = truncateRunes(strings.ReplaceAll(ev.Message, "\n", " "), 72)
-						state = "idle"
-					} else if ev.Type == "user_message" && strings.TrimSpace(ev.Message) != "" {
-						preview = truncateRunes("我: "+strings.ReplaceAll(ev.Message, "\n", " "), 72)
-						state = "running"
-					} else if ev.Type == "error" || ev.Type == "task_failed" {
-						state = "error"
+			if json.Unmarshal(line, &rec) == nil {
+				switch rec.Type {
+				case "event_msg":
+					var ev struct {
+						Type    string `json:"type"`
+						Message string `json:"message"`
+					}
+					if json.Unmarshal(rec.Payload, &ev) == nil {
+						if ev.Type == "agent_message" && strings.TrimSpace(ev.Message) != "" {
+							preview = truncateRunes(strings.ReplaceAll(ev.Message, "\n", " "), 72)
+							state = "idle"
+							runningTool = false
+						} else if ev.Type == "user_message" && strings.TrimSpace(ev.Message) != "" {
+							preview = truncateRunes("我: "+strings.ReplaceAll(ev.Message, "\n", " "), 72)
+							state = "running"
+							runningTool = false
+						} else if ev.Type == "task_complete" || ev.Type == "turn_aborted" {
+							state = "idle"
+							runningTool = false
+						} else if ev.Type == "error" || ev.Type == "task_failed" {
+							state = "error"
+							runningTool = false
+						}
+					}
+				case "response_item":
+					var ri struct {
+						Type string `json:"type"`
+						Name string `json:"name"`
+					}
+					if json.Unmarshal(rec.Payload, &ri) == nil {
+						switch ri.Type {
+						case "function_call", "custom_tool_call":
+							state = "running"
+							runningTool = true
+							if ri.Name != "" {
+								preview = "正在执行: " + ri.Name
+							}
+						case "function_call_output", "custom_tool_call_output", "reasoning":
+							state = "running"
+							runningTool = false
+						}
 					}
 				}
 			}
 		}
 	}
-	return preview, state
+	return preview, state, runningTool
 }

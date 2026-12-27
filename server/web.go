@@ -295,9 +295,11 @@ func runWebServer(args []string) (exitCode int) {
 	legacyRetry := newLegacyRetryManager()
 	defer legacyRetry.Close()
 
-	// Cache titles observed from live WS streams or legacy session peeks.
+	// Cache titles observed from live WS streams or legacy session peeks (with short TTL on peeks
+	// so stale "✦ ..." idle titles never stick after a session resumes running).
 	var titleMu sync.Mutex
 	titleCache := make(map[uint32]string)
+	titleCacheAt := make(map[uint32]time.Time)
 	setCachedTitle := func(pid uint32, title string) {
 		title = strings.TrimSpace(title)
 		if title == "" {
@@ -305,12 +307,29 @@ func runWebServer(args []string) (exitCode int) {
 		}
 		titleMu.Lock()
 		titleCache[pid] = title
+		titleCacheAt[pid] = time.Now()
 		titleMu.Unlock()
 	}
 	getCachedTitle := func(pid uint32) string {
 		titleMu.Lock()
 		defer titleMu.Unlock()
-		return titleCache[pid]
+		t := titleCache[pid]
+		if t == "" || time.Since(titleCacheAt[pid]) > 20*time.Second {
+			return ""
+		}
+		return t
+	}
+	getCachedTitleFresh := func(pid uint32, maxAge time.Duration) (string, bool) {
+		titleMu.Lock()
+		defer titleMu.Unlock()
+		t := titleCache[pid]
+		if t == "" {
+			return "", false
+		}
+		if maxAge > 0 && time.Since(titleCacheAt[pid]) > maxAge {
+			return t, false
+		}
+		return t, true
 	}
 
 	mux := http.NewServeMux()
@@ -459,11 +478,13 @@ func runWebServer(args []string) (exitCode int) {
 			info := s.Info
 			livePIDs[info.PID] = true
 			if info.Title == "" || strings.EqualFold(info.Title, info.Shell) {
-				if cached := getCachedTitle(info.PID); cached != "" {
+				if cached, fresh := getCachedTitleFresh(info.PID, 5*time.Second); fresh {
 					info.Title = cached
 				} else if peeked := peekSessionTitle(s.File); peeked != "" {
 					setCachedTitle(info.PID, peeked)
 					info.Title = peeked
+				} else if cached != "" {
+					info.Title = cached
 				}
 			} else {
 				setCachedTitle(info.PID, info.Title)
@@ -478,6 +499,7 @@ func runWebServer(args []string) (exitCode int) {
 		for pid := range titleCache {
 			if !livePIDs[pid] {
 				delete(titleCache, pid)
+				delete(titleCacheAt, pid)
 			}
 		}
 		titleMu.Unlock()

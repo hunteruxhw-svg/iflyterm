@@ -108,19 +108,21 @@ type agyBinding struct {
 }
 
 type cachedMeta struct {
-	size    int64
-	modNano int64
-	summary AgyConversationSummary
+	size           int64
+	modNano        int64
+	hasRunningTool bool
+	summary        AgyConversationSummary
 }
 
 type cachedTranscript struct {
-	size     int64
-	modNano  int64
-	items    []AgyChatItem
-	runState string
-	lastSeq  int
-	title    string
-	accessed time.Time
+	size           int64
+	modNano        int64
+	hasRunningTool bool
+	items          []AgyChatItem
+	runState       string
+	lastSeq        int
+	title          string
+	accessed       time.Time
 }
 
 type agyManager struct {
@@ -128,6 +130,7 @@ type agyManager struct {
 	persistMu       sync.Mutex
 	bindingsByWT    map[uint32]agyBinding // wt_pid -> binding
 	liveTitleByWT   map[uint32]string     // wt_pid -> latest live OSC title
+	liveTitleAtByWT map[uint32]time.Time  // wt_pid -> timestamp of liveTitleByWT entry
 	customTitles    map[string]string     // convID -> custom or auto-refreshed title
 	cmdCache        map[uint32]string     // agy_pid -> cmdline
 	cmdCacheAt      time.Time
@@ -141,6 +144,7 @@ func newAgyManager() *agyManager {
 	m := &agyManager{
 		bindingsByWT:    make(map[uint32]agyBinding),
 		liveTitleByWT:   make(map[uint32]string),
+		liveTitleAtByWT: make(map[uint32]time.Time),
 		customTitles:    make(map[string]string),
 		cmdCache:        make(map[uint32]string),
 		lastFreshScanAt: make(map[uint32]time.Time),
@@ -153,12 +157,63 @@ func newAgyManager() *agyManager {
 	return m
 }
 
+const (
+	runningThinkingIdleCutoff = 5 * time.Minute
+	runningToolIdleCutoff     = 10 * time.Minute
+	hookRunningStaleCutoff    = 5 * time.Minute
+)
+
+func hasActiveRunningTool(items []AgyChatItem) bool {
+	if len(items) == 0 {
+		return false
+	}
+	last := items[len(items)-1]
+	if last.Role != "tool" {
+		return false
+	}
+	if last.Status == "running" {
+		return true
+	}
+	for _, t := range last.Tools {
+		if t.Status == "running" {
+			return true
+		}
+	}
+	return false
+}
+
+func applyTranscriptIdleCutoff(runState string, modTime time.Time, hasRunningTool bool) string {
+	if runState != "running" || modTime.IsZero() {
+		return runState
+	}
+	cutoff := runningThinkingIdleCutoff
+	if hasRunningTool {
+		cutoff = runningToolIdleCutoff
+	}
+	if time.Since(modTime) > cutoff {
+		return "idle"
+	}
+	return "running"
+}
+
+func freshHookRunState(runState string, updatedAt time.Time) string {
+	if runState == "running" && !updatedAt.IsZero() && time.Since(updatedAt) > hookRunningStaleCutoff {
+		return "idle"
+	}
+	return runState
+}
+
 func isRunningTitle(title string) bool {
 	t := strings.TrimSpace(title)
 	if t == "" {
 		return false
 	}
-	for _, prefix := range []string{"⟳", "⏳", "🔄", "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "◐", "◓", "◑", "◒"} {
+	for _, prefix := range []string{
+		"⟳", "⏳", "🔄",
+		"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏",
+		"◐", "◓", "◑", "◒",
+		"✶", "✻", "✽", "✢", "⠁", "⠂", "⠐", "⠈", "⠠", "⠄",
+	} {
 		if strings.HasPrefix(t, prefix) {
 			return true
 		}
@@ -171,19 +226,51 @@ func isIdleTitle(title string) bool {
 	return strings.HasPrefix(t, "✦")
 }
 
+// resolveEffectiveRunState is the single source of truth shared across /api/agy/conversations,
+// /api/agy/chat, /ws/agy/chat, and server auto-drain queue so list badges, chat typing footer,
+// and offline queue dispatch never disagree on whether a session is running or idle.
+func resolveEffectiveRunState(transcriptState, hookState, liveTitle string) string {
+	switch {
+	case transcriptState == "needs_review" || hookState == "needs_review":
+		return "needs_review"
+	case transcriptState == "error" || hookState == "error":
+		return "error"
+	case isRunningTitle(liveTitle):
+		return "running"
+	case transcriptState == "running":
+		// Trust an explicit idle Stop hook paired with an explicit idle ✦ title (e.g. user pressed Ctrl+C);
+		// otherwise a live thinking/tool-executing transcript is always running.
+		if hookState == "idle" && isIdleTitle(liveTitle) {
+			return "idle"
+		}
+		return "running"
+	case hookState == "running":
+		if isIdleTitle(liveTitle) && transcriptState == "idle" {
+			return "idle"
+		}
+		return "running"
+	default:
+		return "idle"
+	}
+}
+
 func (m *agyManager) liveTitle(wtPID uint32, getCachedTitle func(uint32) string) string {
 	if wtPID == 0 {
 		return ""
 	}
 	if getCachedTitle != nil {
-		if t := strings.TrimSpace(getCachedTitle(wtPID)); t != "" {
-			return t
+		if ct := strings.TrimSpace(getCachedTitle(wtPID)); ct != "" && !isGenericShellTitle(ct) {
+			return ct
 		}
 	}
 	m.mu.RLock()
-	t := m.liveTitleByWT[wtPID]
+	t := strings.TrimSpace(m.liveTitleByWT[wtPID])
+	at := m.liveTitleAtByWT[wtPID]
 	m.mu.RUnlock()
-	return t
+	if t != "" && !at.IsZero() && time.Since(at) <= 20*time.Second {
+		return t
+	}
+	return ""
 }
 
 func agyBrainDir() string {
@@ -1718,15 +1805,9 @@ func parseAgyTranscript(convID string, limit int) ([]AgyChatItem, string, int, e
 	}
 
 	// Allow longer silence (up to 10 min) when a tool call is still active (e.g. remote builds);
-	// otherwise mark stale running sessions idle after 3 minutes of inactivity.
-	idleCutoff := 3 * time.Minute
-	if len(items) > 0 && items[len(items)-1].Role == "tool" && items[len(items)-1].Status == "running" {
-		idleCutoff = 10 * time.Minute
-	}
-	if info, err := os.Stat(path); err == nil && time.Since(info.ModTime()) > idleCutoff {
-		if runState == "running" {
-			runState = "idle"
-		}
+	// otherwise mark stale running sessions idle after 5 minutes of inactivity.
+	if info, err := os.Stat(path); err == nil {
+		runState = applyTranscriptIdleCutoff(runState, info.ModTime(), hasActiveRunningTool(items))
 	}
 
 	if limit > 0 && len(items) > limit {
@@ -1800,6 +1881,7 @@ func (m *agyManager) getParsedTranscript(convID string) (cachedTranscript, error
 
 	m.mu.RLock()
 	if c, ok := m.transcriptCache[convID]; ok && c.size == size && c.modNano == modNano {
+		c.runState = applyTranscriptIdleCutoff(c.runState, fi.ModTime(), c.hasRunningTool)
 		m.mu.RUnlock()
 		return c, nil
 	}
@@ -1809,19 +1891,24 @@ func (m *agyManager) getParsedTranscript(convID string) (cachedTranscript, error
 	if err != nil {
 		return cachedTranscript{}, err
 	}
+	runningTool := hasActiveRunningTool(items)
+	runState = applyTranscriptIdleCutoff(runState, fi.ModTime(), runningTool)
+	richRunState := deriveRichRunState(items, runState, fi.ModTime())
 	title, preview := deriveTitleAndPreview(convID, items)
 	entry := cachedTranscript{
-		size:     size,
-		modNano:  modNano,
-		items:    items,
-		runState: runState,
-		lastSeq:  lastSeq,
-		title:    title,
-		accessed: time.Now(),
+		size:           size,
+		modNano:        modNano,
+		hasRunningTool: runningTool,
+		items:          items,
+		runState:       runState,
+		lastSeq:        lastSeq,
+		title:          title,
+		accessed:       time.Now(),
 	}
 	meta := cachedMeta{
-		size:    size,
-		modNano: modNano,
+		size:           size,
+		modNano:        modNano,
+		hasRunningTool: runningTool,
 		summary: AgyConversationSummary{
 			ConversationID: convID,
 			Provider:       prov,
@@ -1829,7 +1916,7 @@ func (m *agyManager) getParsedTranscript(convID string) (cachedTranscript, error
 			Preview:        preview,
 			UpdatedAt:      fi.ModTime().UTC().Format(time.RFC3339),
 			MessageCount:   len(items),
-			RunState:       runState,
+			RunState:       richRunState,
 		},
 	}
 
@@ -1863,20 +1950,18 @@ func (m *agyManager) summarizeConversationMetaCached(convID string, fi os.FileIn
 	m.mu.RLock()
 	if c, ok := m.metaCache[convID]; ok && c.size == size && c.modNano == modNano {
 		s := c.summary
-		if s.RunState == "running" && time.Since(fi.ModTime()) > 2*time.Minute {
-			s.RunState = "idle"
-		}
+		s.RunState = applyTranscriptIdleCutoff(s.RunState, fi.ModTime(), c.hasRunningTool)
 		m.mu.RUnlock()
 		return s
 	}
 	m.mu.RUnlock()
 
-	s := summarizeConversationMetaFast(convID, fi)
+	s, runningTool := summarizeConversationMetaFastWithToolState(convID, fi)
 	m.mu.Lock()
 	if len(m.metaCache) > 256 {
 		m.metaCache = make(map[string]cachedMeta)
 	}
-	m.metaCache[convID] = cachedMeta{size: size, modNano: modNano, summary: s}
+	m.metaCache[convID] = cachedMeta{size: size, modNano: modNano, hasRunningTool: runningTool, summary: s}
 	m.mu.Unlock()
 	return s
 }
@@ -1975,7 +2060,7 @@ func (m *agyManager) resolveBindingFast(convID string, pidNum int, getCachedTitl
 				candidateConv = b.ConversationID
 				boundPID = b.WTPID
 				boundAgentPID = b.AgentPID
-				hookRunState = b.RunState
+				hookRunState = freshHookRunState(b.RunState, b.UpdatedAt)
 			}
 		}
 	} else if resolvedConv != "" {
@@ -1984,7 +2069,7 @@ func (m *agyManager) resolveBindingFast(convID string, pidNum int, getCachedTitl
 			if !b.Cleared && b.ConversationID == resolvedConv && alive && sameSessionStart(b.SessionStartedAt, liveStart) {
 				boundPID = pid
 				boundAgentPID = b.AgentPID
-				hookRunState = b.RunState
+				hookRunState = freshHookRunState(b.RunState, b.UpdatedAt)
 				break
 			}
 		}
@@ -2188,10 +2273,13 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 	for k, v := range m.bindingsByWT {
 		savedBindings[k] = v
 	}
+	nowTitles := time.Now()
 	m.liveTitleByWT = make(map[uint32]string, len(liveSessions))
+	m.liveTitleAtByWT = make(map[uint32]time.Time, len(liveSessions))
 	for _, ls := range liveSessions {
 		if t := strings.TrimSpace(ls.Info.Title); t != "" {
 			m.liveTitleByWT[ls.Info.PID] = t
+			m.liveTitleAtByWT[ls.Info.PID] = nowTitles
 		}
 	}
 	m.mu.Unlock()
@@ -2321,11 +2409,7 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 				tab.BindSource = "cmdline"
 			}
 			if hasSaved && b.ConversationID == cmdCID && b.RunState != "" {
-				if b.RunState == "running" && time.Since(b.UpdatedAt) > 3*time.Minute {
-					tab.RunState = "idle"
-				} else {
-					tab.RunState = b.RunState
-				}
+				tab.RunState = freshHookRunState(b.RunState, b.UpdatedAt)
 			}
 			usedConvs[cmdCID] = true
 			if !hasSaved || b.ConversationID != cmdCID || (ap.PID != 0 && b.AgentPID != ap.PID) || b.SessionStartedAt.IsZero() {
@@ -2357,11 +2441,7 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 				}
 				if b.RunState != "" {
 					// Avoid stale hook "running" stuck forever if Stop hook wasn't delivered.
-					if b.RunState == "running" && time.Since(b.UpdatedAt) > 3*time.Minute {
-						tab.RunState = "idle"
-					} else {
-						tab.RunState = b.RunState
-					}
+					tab.RunState = freshHookRunState(b.RunState, b.UpdatedAt)
 				}
 				usedConvs[b.ConversationID] = true
 				if (ap.PID != 0 && b.AgentPID == 0) || b.SessionStartedAt.IsZero() || b.Provider == "" {
@@ -2507,28 +2587,9 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 		if cid := tabs[i].ConversationID; cid != "" {
 			if c, ok := convByID[cid]; ok {
 				c.BoundPID = tabs[i].WTPID
-				// Priority: needs_review > error > running > idle.
-				switch {
-				case c.RunState == "needs_review" || tabs[i].RunState == "needs_review":
-					tabs[i].RunState = "needs_review"
-					c.RunState = "needs_review"
-				case c.RunState == "error" || tabs[i].RunState == "error":
-					tabs[i].RunState = "error"
-					c.RunState = "error"
-				case isRunningTitle(tabs[i].Title):
-					tabs[i].RunState = "running"
-					c.RunState = "running"
-				case c.RunState == "running" || tabs[i].RunState == "running":
-					// If OSC title explicitly shows ✦ (idle) and transcript is idle, trust idle over stale hook.
-					if isIdleTitle(tabs[i].Title) && c.RunState == "idle" {
-						tabs[i].RunState = "idle"
-					} else {
-						tabs[i].RunState = "running"
-						c.RunState = "running"
-					}
-				default:
-					tabs[i].RunState = "idle"
-				}
+				eff := resolveEffectiveRunState(c.RunState, tabs[i].RunState, tabs[i].Title)
+				tabs[i].RunState = eff
+				c.RunState = eff
 				tabs[i].Preview = c.Preview
 				tabs[i].UpdatedAt = c.UpdatedAt
 				if ct := titleOverrides[cid]; ct != "" {
@@ -3434,10 +3495,8 @@ func registerAgyChatRoutes(
 			http.Error(w, "读取对话日志失败: "+err.Error(), http.StatusNotFound)
 			return
 		}
-		runState := parsed.runState
-		if hookRunState == "running" {
-			runState = "running"
-		}
+		liveTitle := mgr.liveTitle(boundPID, getCachedTitle)
+		runState := resolveEffectiveRunState(parsed.runState, hookRunState, liveTitle)
 		pageItems, hasMore := sliceChatItems(parsed.items, beforeSeq, limit)
 		respType := "snapshot"
 		if beforeSeq > 0 {
@@ -3910,7 +3969,8 @@ func registerAgyChatRoutes(
 			customTitle := mgr.getCustomTitle(cid)
 			convSwitched := sentInitial && (cid != lastSentConvID || lastSentEmpty)
 			sig := fmt.Sprintf("%s:%d:%d:%s:%s:%d", cid, fi.Size(), fi.ModTime().UnixNano(), titleHint, customTitle, qRev)
-			if !force && !convSwitched && sig == lastSig && bpid == lastSentBound && (hookRun == "" || hookRun == lastSentRun) {
+			mayHaveTimedOut := lastSentRun == "running" && time.Since(fi.ModTime()) > runningThinkingIdleCutoff
+			if !force && !convSwitched && !mayHaveTimedOut && sig == lastSig && bpid == lastSentBound && (hookRun == "" || hookRun == lastSentRun) {
 				return true
 			}
 			parsed, err := mgr.getParsedTranscript(cid)
@@ -3921,12 +3981,7 @@ func registerAgyChatRoutes(
 			if chatTitle == "" {
 				chatTitle = parsed.title
 			}
-			runState := parsed.runState
-			if hookRun == "running" || titleHint == "R" {
-				runState = "running"
-			} else if titleHint == "I" && parsed.runState == "idle" {
-				runState = "idle"
-			}
+			runState := resolveEffectiveRunState(parsed.runState, hookRun, liveTitle)
 
 			var outItems []AgyChatItem
 			var hasMore bool

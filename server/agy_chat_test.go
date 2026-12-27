@@ -679,3 +679,114 @@ func TestCustomTitlesAndLatestTopicSummary(t *testing.T) {
 		t.Fatalf("summarizeLatestTopicTitle = %q, want latest meaningful topic", got)
 	}
 }
+
+func TestUnifiedRunStateThinkingAndCacheConsistency(t *testing.T) {
+	// 1. Unified effective run state: thinking/tool transcript stays running unless explicit idle hook + ✦ title.
+	if got := resolveEffectiveRunState("running", "", "pwsh.exe"); got != "running" {
+		t.Fatalf("running transcript with plain shell title should be running, got %q", got)
+	}
+	if got := resolveEffectiveRunState("running", "", "✦ old title"); got != "running" {
+		t.Fatalf("running transcript without idle hook should not be overridden by stale ✦ title, got %q", got)
+	}
+	if got := resolveEffectiveRunState("running", "idle", "✦ finished"); got != "idle" {
+		t.Fatalf("explicit idle hook + ✦ title should resolve idle, got %q", got)
+	}
+	if got := resolveEffectiveRunState("idle", "running", "⠐ Thinking"); got != "running" {
+		t.Fatalf("spinner prefix ⠐ should resolve running, got %q", got)
+	}
+	if got := resolveEffectiveRunState("idle", "", "✳ Claude Code"); got != "idle" {
+		t.Fatalf("Claude Code static idle prefix ✳ must stay idle, got %q", got)
+	}
+	if got := resolveEffectiveRunState("idle", "", "空闲状态还是有点奇怪，思考/处理中...也算空闲状态吗"); got != "idle" {
+		t.Fatalf("user prompt text mentioning thinking must NOT falsely trigger isRunningTitle, got %q", got)
+	}
+
+	// 2. Unified cutoff: 3m old thinking/running-tool session MUST remain running (not flipped to idle at 2m).
+	threeMinAgo := time.Now().Add(-3 * time.Minute)
+	if got := applyTranscriptIdleCutoff("running", threeMinAgo, false); got != "running" {
+		t.Fatalf("3m thinking session should stay running under 5m cutoff, got %q", got)
+	}
+	sevenMinAgo := time.Now().Add(-7 * time.Minute)
+	if got := applyTranscriptIdleCutoff("running", sevenMinAgo, true); got != "running" {
+		t.Fatalf("7m active tool session should stay running under 10m cutoff, got %q", got)
+	}
+	if got := applyTranscriptIdleCutoff("running", sevenMinAgo, false); got != "idle" {
+		t.Fatalf("7m silent thinking session should expire to idle after 5m, got %q", got)
+	}
+
+	// 3. Claude thinking-only and stop_reason="tool_use" mid-turn messages must stay running.
+	tmp := t.TempDir()
+	claudeThinking := filepath.Join(tmp, "claude-thinking.jsonl")
+	rawClaude := strings.Join([]string{
+		`{"type":"user","timestamp":"2026-12-27T04:00:00Z","message":{"role":"user","content":"analyze this"}}`,
+		`{"type":"assistant","timestamp":"2026-12-27T04:00:01Z","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"thinking","thinking":"deep reasoning..."}]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(claudeThinking, []byte(rawClaude), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, stClaude, _, _, err := parseClaudeJSONL(claudeThinking, 0)
+	if err != nil || stClaude != "running" {
+		t.Fatalf("claude thinking-only turn should be running, got state=%q err=%v", stClaude, err)
+	}
+	if _, qState, _ := quickExtractTailPreviewWithTool(providerClaude, []byte(rawClaude)); qState != "running" {
+		t.Fatalf("quickExtractTailPreviewWithTool claude thinking-only = %q, want running", qState)
+	}
+
+	claudeMidText := filepath.Join(tmp, "claude-mid.jsonl")
+	rawMid := strings.Join([]string{
+		`{"type":"user","timestamp":"2026-12-27T04:00:00Z","message":{"role":"user","content":"check logs"}}`,
+		`{"type":"assistant","timestamp":"2026-12-27T04:00:01Z","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"text","text":"Let me inspect the logs first."}]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(claudeMidText, []byte(rawMid), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, stMid, _, _, err := parseClaudeJSONL(claudeMidText, 0)
+	if err != nil || stMid != "running" {
+		t.Fatalf("claude stop_reason=tool_use text should stay running, got state=%q err=%v", stMid, err)
+	}
+
+	// 4. getParsedTranscript cache hit MUST re-evaluate idle cutoff when modTime ages out.
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", tmp)
+	convID := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	tp := agyTranscriptPath(convID)
+	if err := os.MkdirAll(filepath.Dir(tp), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rawAgy := `{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"hello"}` + "\n"
+	if err := os.WriteFile(tp, []byte(rawAgy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mgr := newAgyManager()
+	c1, err := mgr.getParsedTranscript(convID)
+	if err != nil || c1.runState != "running" {
+		t.Fatalf("fresh USER_INPUT transcript should be running, got state=%q err=%v", c1.runState, err)
+	}
+	// Backdate mtime beyond 5m while keeping same size; verify cachedTranscript & metaCache both expire to idle.
+	oldTime := time.Now().Add(-6 * time.Minute)
+	if err := os.Chtimes(tp, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate cache hit directly by preserving exact modNano while aging out.
+	fi, err := os.Stat(tp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.mu.Lock()
+	mgr.transcriptCache[convID] = cachedTranscript{
+		size:           fi.Size(),
+		modNano:        fi.ModTime().UnixNano(),
+		hasRunningTool: false,
+		items:          c1.items,
+		runState:       "running",
+		lastSeq:        1,
+	}
+	mgr.mu.Unlock()
+	c2, err := mgr.getParsedTranscript(convID)
+	if err != nil || c2.runState != "idle" {
+		t.Fatalf("aged cached transcript should re-evaluate to idle, got state=%q err=%v", c2.runState, err)
+	}
+	meta := mgr.summarizeConversationMetaCached(convID, fi)
+	if meta.RunState != "idle" {
+		t.Fatalf("aged cached meta should match idle, got %q", meta.RunState)
+	}
+}

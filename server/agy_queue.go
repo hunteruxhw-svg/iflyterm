@@ -461,12 +461,9 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 		}
 
 		liveTitle := mgr.liveTitle(bpid, getCachedTitle)
-		if hookRun == "running" || isRunningTitle(liveTitle) {
-			continue
-		}
-
 		curTotalItems := 0
 		hasTranscript := false
+		transcriptState := "idle"
 		if isValidConvID(cid) {
 			parsed, err := mgr.getParsedTranscript(cid)
 			if err != nil {
@@ -476,9 +473,7 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 			} else {
 				hasTranscript = true
 				curTotalItems = len(parsed.items)
-				if parsed.runState == "running" {
-					continue
-				}
+				transcriptState = parsed.runState
 				if findPendingQuestion(parsed.items) != nil {
 					// Never inject a queued prompt while an interactive ask_question picker is open.
 					continue
@@ -489,6 +484,9 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 					continue
 				}
 			}
+		}
+		if resolveEffectiveRunState(transcriptState, hookRun, liveTitle) != "idle" {
+			continue
 		}
 		// Blank tab / not-yet-written transcript: also respect queueDispatchGrace to avoid double-sending.
 		if !hasTranscript && !tr.at.IsZero() && now.Sub(tr.at) < queueDispatchGrace {
