@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestSoundPackDiscoveryAndSafeFileServing(t *testing.T) {
@@ -145,17 +146,52 @@ func TestSoundPackDiscoveryAndSafeFileServing(t *testing.T) {
 	}
 }
 
-func TestPromoteRunStateForSubagents(t *testing.T) {
-	if got := promoteRunStateForSubagents("idle", 1); got != "running" {
+func TestPromoteRunStateForActivity(t *testing.T) {
+	if got := promoteRunStateForActivity("idle", 0, 1); got != "running" {
 		t.Fatalf("expected idle + running subagent -> running, got %q", got)
 	}
-	if got := promoteRunStateForSubagents("needs_review", 2); got != "needs_review" {
+	if got := promoteRunStateForActivity("idle", 2, 0); got != "running" {
+		t.Fatalf("expected idle + running bg task -> running, got %q", got)
+	}
+	if got := promoteRunStateForActivity("needs_review", 1, 2); got != "needs_review" {
 		t.Fatalf("expected needs_review preserved, got %q", got)
 	}
-	if got := promoteRunStateForSubagents("error", 1); got != "error" {
+	if got := promoteRunStateForActivity("error", 1, 1); got != "error" {
 		t.Fatalf("expected error preserved, got %q", got)
 	}
-	if got := promoteRunStateForSubagents("idle", 0); got != "idle" {
-		t.Fatalf("expected idle + 0 subagents -> idle, got %q", got)
+	if got := promoteRunStateForActivity("idle", 0, 0); got != "idle" {
+		t.Fatalf("expected idle + 0 activity -> idle, got %q", got)
+	}
+
+	// Daemon tasks must not be counted as blocking/running turn activity.
+	tasks := []AgyBgTask{
+		{TaskID: "t1", Status: "running", IsDaemon: true},
+		{TaskID: "t2", Status: "running", IsDaemon: false},
+		{TaskID: "t3", Status: "done", IsDaemon: false},
+	}
+	if got := countRunningTasks(tasks); got != 1 {
+		t.Fatalf("expected 1 non-daemon running task, got %d", got)
+	}
+
+	// Stale non-daemon tasks with empty StartedAt & missing LogPath must expire via transcriptMod fallback.
+	oldMod := time.Now().Add(-15 * time.Minute)
+	staleTasks := []AgyBgTask{
+		{TaskID: "stale", Status: "running", IsDaemon: false},
+		{TaskID: "daemon", Status: "running", IsDaemon: true},
+	}
+	refreshTaskLogStats(staleTasks, oldMod)
+	for _, st := range staleTasks {
+		if st.TaskID == "stale" && st.Status != "done" {
+			t.Fatalf("expected stale non-daemon task to expire to done, got %q", st.Status)
+		}
+		if st.TaskID == "daemon" && st.Status != "running" {
+			t.Fatalf("expected daemon task to remain running, got %q", st.Status)
+		}
+	}
+
+	// Non-agy providers must fast-skip with zero tasks/subagents.
+	ts := newTelemetryStore()
+	if rt, rs := ts.getActivityCounts("claude:abc12345"); rt != 0 || rs != 0 {
+		t.Fatalf("expected non-agy provider to return (0,0), got (%d,%d)", rt, rs)
 	}
 }

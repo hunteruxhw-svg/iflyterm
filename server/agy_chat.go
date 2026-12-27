@@ -131,6 +131,7 @@ type cachedTranscript struct {
 type agyManager struct {
 	mu              sync.RWMutex
 	persistMu       sync.Mutex
+	telemetry       *telemetryStore
 	bindingsByWT    map[uint32]agyBinding // wt_pid -> binding
 	liveTitleByWT   map[uint32]string     // wt_pid -> latest live OSC title
 	liveTitleAtByWT map[uint32]time.Time  // wt_pid -> timestamp of liveTitleByWT entry
@@ -2844,6 +2845,10 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 			if c, ok := convByID[cid]; ok {
 				c.BoundPID = tabs[i].WTPID
 				eff := resolveEffectiveRunState(c.RunState, tabs[i].RunState, tabs[i].Title)
+				if eff == "idle" && m.telemetry != nil {
+					rt, rs := m.telemetry.getActivityCounts(cid)
+					eff = promoteRunStateForActivity(eff, rt, rs)
+				}
 				tabs[i].RunState = eff
 				c.RunState = eff
 				tabs[i].Preview = c.Preview
@@ -3418,6 +3423,7 @@ func registerAgyChatRoutes(
 ) *agyManager {
 	mgr := newAgyManager()
 	telemetry := newTelemetryStore()
+	mgr.telemetry = telemetry
 	slashCatalog := newSlashCatalogStore()
 	soundPacks := newSoundPackStore()
 	diag := newDiagHub()
@@ -3713,19 +3719,6 @@ func registerAgyChatRoutes(
 			return
 		}
 		tabs, convs := mgr.listConversationsAndTabs(getCachedTitle)
-		for i := range tabs {
-			if cid := tabs[i].ConversationID; cid != "" && tabs[i].RunState == "idle" {
-				if telemetry.countRunningSubagents(cid) > 0 {
-					tabs[i].RunState = "running"
-					for j := range convs {
-						if convs[j].ConversationID == cid && convs[j].RunState == "idle" {
-							convs[j].RunState = "running"
-							break
-						}
-					}
-				}
-			}
-		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		resp := map[string]any{
@@ -3812,10 +3805,8 @@ func registerAgyChatRoutes(
 			return
 		}
 		liveTitle := mgr.liveTitle(boundPID, getCachedTitle)
-		ctxStats, bgTasks := telemetry.getForConversation(convID)
-		runningTasks := countRunningTasks(bgTasks)
-		runningSubagents := telemetry.countRunningSubagents(convID)
-		runState := promoteRunStateForSubagents(resolveEffectiveRunState(parsed.runState, hookRunState, liveTitle), runningSubagents)
+		ctxStats, _, runningTasks, runningSubagents := telemetry.getActivitySummary(convID)
+		runState := promoteRunStateForActivity(resolveEffectiveRunState(parsed.runState, hookRunState, liveTitle), runningTasks, runningSubagents)
 		pageItems, hasMore := sliceChatItems(parsed.items, beforeSeq, limit)
 		respType := "snapshot"
 		if beforeSeq > 0 {
@@ -4294,9 +4285,7 @@ func registerAgyChatRoutes(
 					fullSigSize = ffi.Size()
 				}
 			}
-			ctxStats, bgTasks := telemetry.getForConversation(cid)
-			runningTasks := countRunningTasks(bgTasks)
-			runningSubagents := telemetry.countRunningSubagents(cid)
+			ctxStats, _, runningTasks, runningSubagents := telemetry.getActivitySummary(cid)
 			sig := fmt.Sprintf("%s:%d:%d:%d:%s:%s:%d:%d:%d", cid, fi.Size(), fi.ModTime().UnixNano(), fullSigSize, titleHint, customTitle, qRev, runningTasks, runningSubagents)
 			mayHaveTimedOut := lastSentRun == "running" && time.Since(fi.ModTime()) > runningThinkingIdleCutoff
 			if !force && !convSwitched && !mayHaveTimedOut && sig == lastSig && bpid == lastSentBound && (hookRun == "" || hookRun == lastSentRun) {
@@ -4310,7 +4299,7 @@ func registerAgyChatRoutes(
 			if chatTitle == "" {
 				chatTitle = parsed.title
 			}
-			runState := promoteRunStateForSubagents(resolveEffectiveRunState(parsed.runState, hookRun, liveTitle), runningSubagents)
+			runState := promoteRunStateForActivity(resolveEffectiveRunState(parsed.runState, hookRun, liveTitle), runningTasks, runningSubagents)
 
 			var outItems []AgyChatItem
 			var hasMore bool

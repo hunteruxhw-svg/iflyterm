@@ -485,7 +485,12 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 				}
 			}
 		}
-		if resolveEffectiveRunState(transcriptState, hookRun, liveTitle) != "idle" {
+		effRunState := resolveEffectiveRunState(transcriptState, hookRun, liveTitle)
+		if effRunState == "idle" && mgr.telemetry != nil && isValidConvID(cid) {
+			rt, rs := mgr.telemetry.getActivityCounts(cid)
+			effRunState = promoteRunStateForActivity(effRunState, rt, rs)
+		}
+		if effRunState != "idle" {
 			continue
 		}
 		// Blank tab / not-yet-written transcript: also respect queueDispatchGrace to avoid double-sending.

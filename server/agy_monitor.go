@@ -64,6 +64,7 @@ type AgyBgTask struct {
 	TaskID      string `json:"task_id"`
 	Description string `json:"description"`
 	Status      string `json:"status"` // "running" | "done" | "failed"
+	IsDaemon    bool   `json:"is_daemon,omitempty"`
 	ExitCode    *int   `json:"exit_code,omitempty"`
 	Duration    string `json:"duration,omitempty"`
 	LogPath     string `json:"log_path,omitempty"`
@@ -264,7 +265,7 @@ func (ts *telemetryStore) getFullForConversation(convID string) (AgyContextStats
 		ctxCopy := c.ctx
 		metaCopy := cloneTranscriptMeta(c.meta)
 		ts.mu.RUnlock()
-		refreshTaskLogStats(tasksCopy)
+		refreshTaskLogStats(tasksCopy, fi.ModTime())
 		return ctxCopy, tasksCopy, metaCopy
 	}
 	ts.mu.RUnlock()
@@ -277,7 +278,7 @@ func (ts *telemetryStore) getFullForConversation(convID string) (AgyContextStats
 	} else {
 		ctxStats, tasks = parseTelemetryByConvID(convID)
 	}
-	refreshTaskLogStats(tasks)
+	refreshTaskLogStats(tasks, fi.ModTime())
 
 	ts.mu.Lock()
 	if len(ts.byConv) > 128 {
@@ -374,7 +375,11 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 
 	tasksByID := make(map[string]*AgyBgTask)
 	var taskOrder []string
-	var pendingRunSummaries []string
+	type pendingRunCall struct {
+		summary  string
+		isDaemon bool
+	}
+	var pendingRunCalls []pendingRunCall
 	var pendingSubCalls []pendingSubagentCall
 
 	ensureSubRef := func(subID string) *parentSubagentRef {
@@ -421,7 +426,7 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 
 		switch {
 		case st.Type == "USER_INPUT" && st.Source == "USER_EXPLICIT":
-			pendingRunSummaries = nil
+			pendingRunCalls = nil
 			pendingSubCalls = nil
 			if strings.Contains(st.Content, "<CONTEXT_SUMMARY>") {
 				stats.CompactCount++
@@ -431,7 +436,7 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 		case st.Type == "CHECKPOINT":
 			stats.CompactCount++
 		case st.Type == "PLANNER_RESPONSE":
-			pendingRunSummaries = nil
+			pendingRunCalls = nil
 			pendingSubCalls = nil
 			if st.Model != "" {
 				stats.Model = st.Model
@@ -446,9 +451,30 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 			for _, tc := range st.ToolCalls {
 				switch tc.Name {
 				case "run_command":
+					summary := ""
 					if v, ok := tc.Args["toolSummary"]; ok {
-						if s := cleanArgString(v); s != "" {
-							pendingRunSummaries = append(pendingRunSummaries, s)
+						summary = cleanArgString(v)
+					}
+					isDaemon := false
+					if d, ok := tc.Args["IsDaemon"].(bool); ok {
+						isDaemon = d
+					}
+					pendingRunCalls = append(pendingRunCalls, pendingRunCall{
+						summary:  summary,
+						isDaemon: isDaemon,
+					})
+				case "manage_task":
+					action := strings.ToLower(cleanArgString(tc.Args["Action"]))
+					if action == "kill" {
+						rawTID := cleanArgString(tc.Args["TaskId"])
+						if idx := strings.LastIndex(rawTID, "/"); idx >= 0 {
+							rawTID = rawTID[idx+1:]
+						}
+						if t, ok := tasksByID[rawTID]; ok && t.Status == "running" {
+							t.Status = "done"
+							if st.CreatedAt != "" {
+								t.UpdatedAt = st.CreatedAt
+							}
 						}
 					}
 				case "invoke_subagent":
@@ -480,9 +506,11 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 					continue
 				}
 				fallbackSum := ""
-				if len(pendingRunSummaries) > 0 {
-					fallbackSum = pendingRunSummaries[0]
-					pendingRunSummaries = pendingRunSummaries[1:]
+				isDaemon := false
+				if len(pendingRunCalls) > 0 {
+					fallbackSum = pendingRunCalls[0].summary
+					isDaemon = pendingRunCalls[0].isDaemon
+					pendingRunCalls = pendingRunCalls[1:]
 				}
 				desc := extractTaskDescription(st.Content, fallbackSum, tid)
 				logPath := filepath.Join(agyBrainDir(), convID, ".system_generated", "tasks", tid+".log")
@@ -500,6 +528,7 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 					TaskID:      tid,
 					Description: desc,
 					Status:      "running",
+					IsDaemon:    isDaemon,
 					LogPath:     logPath,
 					StartedAt:   st.CreatedAt,
 					UpdatedAt:   st.CreatedAt,
@@ -1051,7 +1080,9 @@ func (ts *telemetryStore) discoverSessionFamily(
 	return out, subCount, btwCount
 }
 
-func refreshTaskLogStats(tasks []AgyBgTask) {
+const staleBgTaskCutoff = 10 * time.Minute
+
+func refreshTaskLogStats(tasks []AgyBgTask, transcriptMod time.Time) {
 	now := time.Now()
 	for i := range tasks {
 		var lastTouch time.Time
@@ -1060,7 +1091,7 @@ func refreshTaskLogStats(tasks []AgyBgTask) {
 				lastTouch = ts
 			}
 		}
-		if tasks[i].LogPath != "" {
+		if tasks[i].LogPath != "" && (tasks[i].Status == "running" || tasks[i].LogBytes == 0) {
 			if fi, err := os.Stat(tasks[i].LogPath); err == nil {
 				tasks[i].LogBytes = fi.Size()
 				tasks[i].UpdatedAt = fi.ModTime().UTC().Format(time.RFC3339)
@@ -1069,8 +1100,11 @@ func refreshTaskLogStats(tasks []AgyBgTask) {
 				}
 			}
 		}
-		// Prevent historical stale/killed tasks (e.g. from previous days/sessions) from staying marked "running".
-		if tasks[i].Status == "running" && !lastTouch.IsZero() && now.Sub(lastTouch) > 20*time.Minute {
+		if lastTouch.IsZero() && !transcriptMod.IsZero() {
+			lastTouch = transcriptMod
+		}
+		// Prevent historical stale/killed tasks (including missing timestamps) from staying stuck in "running".
+		if tasks[i].Status == "running" && !tasks[i].IsDaemon && !lastTouch.IsZero() && now.Sub(lastTouch) > staleBgTaskCutoff {
 			tasks[i].Status = "done"
 		}
 	}
@@ -1085,25 +1119,15 @@ func refreshTaskLogStats(tasks []AgyBgTask) {
 func countRunningTasks(tasks []AgyBgTask) int {
 	n := 0
 	for _, t := range tasks {
-		if t.Status == "running" {
+		if t.Status == "running" && !t.IsDaemon {
 			n++
 		}
 	}
 	return n
 }
 
-// countRunningSubagents quickly inspects direct child subagents referenced by convID
-// (using cached parent metadata + mtime-cached side-thread metadata, no directory scan).
-func (ts *telemetryStore) countRunningSubagents(convID string) int {
-	if !isValidConvID(convID) {
-		return 0
-	}
-	prov, rawRootID := splitConvID(convID)
-	if prov != providerAgy || rawRootID == "" {
-		return 0
-	}
-	_, _, rootMeta := ts.getFullForConversation(convID)
-	if len(rootMeta.subOrder) == 0 {
+func (ts *telemetryStore) countRunningSubagentsFromMeta(rawRootID string, rootMeta agyTranscriptMeta) int {
+	if rawRootID == "" || len(rootMeta.subOrder) == 0 {
 		return 0
 	}
 	running := 0
@@ -1124,8 +1148,33 @@ func (ts *telemetryStore) countRunningSubagents(convID string) int {
 	return running
 }
 
-func promoteRunStateForSubagents(runState string, runningSubagents int) string {
-	if runState == "idle" && runningSubagents > 0 {
+// getActivitySummary fetches telemetry, background tasks, and running task/subagent counts in a single pass.
+func (ts *telemetryStore) getActivitySummary(convID string) (AgyContextStats, []AgyBgTask, int, int) {
+	ctxStats, bgTasks, rootMeta := ts.getFullForConversation(convID)
+	runningTasks := countRunningTasks(bgTasks)
+	prov, rawRootID := splitConvID(convID)
+	runningSubagents := 0
+	if prov == providerAgy {
+		runningSubagents = ts.countRunningSubagentsFromMeta(rawRootID, rootMeta)
+	}
+	return ctxStats, bgTasks, runningTasks, runningSubagents
+}
+
+// getActivityCounts returns active non-daemon background task & subagent counts with zero work for non-agy providers.
+func (ts *telemetryStore) getActivityCounts(convID string) (int, int) {
+	if ts == nil || !isValidConvID(convID) {
+		return 0, 0
+	}
+	prov, rawRootID := splitConvID(convID)
+	if prov != providerAgy || rawRootID == "" {
+		return 0, 0
+	}
+	_, bgTasks, rootMeta := ts.getFullForConversation(convID)
+	return countRunningTasks(bgTasks), ts.countRunningSubagentsFromMeta(rawRootID, rootMeta)
+}
+
+func promoteRunStateForActivity(runState string, runningTasks, runningSubagents int) string {
+	if runState == "idle" && (runningTasks > 0 || runningSubagents > 0) {
 		return "running"
 	}
 	return runState
