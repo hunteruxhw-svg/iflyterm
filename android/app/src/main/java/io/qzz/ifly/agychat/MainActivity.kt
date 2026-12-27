@@ -19,7 +19,9 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
+import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.PopupWindow
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -74,6 +76,9 @@ class MainActivity : AppCompatActivity() {
     private var currentAuthUrl: String = ""
     private var lastLoadedOk = false
     private var lastFetchError: String = ""
+    private var lastFetchRttMs: Int = 0
+    private var addMenuPopup: PopupWindow? = null
+    private var networkStatusSheet: com.google.android.material.bottomsheet.BottomSheetDialog? = null
     private var appVersionLabel: String = ""
     private var appVersionFull: String = ""
     private var latestPayload: ConversationsPayload? = null
@@ -91,6 +96,7 @@ class MainActivity : AppCompatActivity() {
             isFetchingConversations = false
             lastLoadedOk = false
             lastFetchError = ""
+            lastFetchRttMs = 0
             latestPayload = null
             currentAuthUrl = ""
             visibleHistoryLimit = 8
@@ -247,14 +253,7 @@ class MainActivity : AppCompatActivity() {
             loadConversations(showErrors = true)
         }
         binding.btnHostSwitcher.setOnClickListener { showHostManagerSheet() }
-        binding.btnTsnetStatus.setOnClickListener {
-            val active = app.getActiveHost()
-            if (active != null) {
-                showHostEditorSheet(active)
-            } else {
-                showHostManagerSheet()
-            }
-        }
+        binding.btnNetworkSignal.setOnClickListener { showNetworkStatusSheet() }
         binding.btnAuthSettings.setOnClickListener {
             val active = app.getActiveHost()
             if (active != null) showHostEditorSheet(active) else showHostManagerSheet()
@@ -274,19 +273,8 @@ class MainActivity : AppCompatActivity() {
             loadConversations(showErrors = true)
         }
         binding.btnOpenAuthUrl.setOnClickListener { openAuthInBrowser() }
-        binding.btnMainMonitor.setOnClickListener {
-            MonitorSheetHelper.show(context = this, scope = scope)
-        }
-        binding.btnNewChat.setOnClickListener { showNewChatDialog() }
+        binding.btnAddMenu.setOnClickListener { showAddPopoverMenu(it) }
         binding.btnMainMore.setOnClickListener { showMainMoreMenu() }
-        binding.btnMainTerminal.setOnClickListener {
-            startActivity(
-                Intent(this, TerminalActivity::class.java).apply {
-                    putExtra(TerminalActivity.EXTRA_HOST_ID, app.getActiveHostId())
-                    putExtra(TerminalActivity.EXTRA_TITLE, "${app.getActiveHostName()} · 实时终端")
-                }
-            )
-        }
 
         binding.etSearch.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
@@ -340,10 +328,6 @@ class MainActivity : AppCompatActivity() {
 
         val toolItems = listOf(
             GlobalMoreSheetHelper.MenuItem.Action(
-                title = "构建与任务监控",
-                subtitle = "查看本机与 rbuild / winbuild 构建状态"
-            ) { MonitorSheetHelper.show(context = this, scope = scope) },
-            GlobalMoreSheetHelper.MenuItem.Action(
                 title = "新建终端对话",
                 subtitle = "在当前主机启动新的 AI 终端标签"
             ) { showNewChatDialog() },
@@ -351,12 +335,7 @@ class MainActivity : AppCompatActivity() {
                 title = "打开原始终端视图",
                 subtitle = "直达实时 ConPTY Web 终端"
             ) {
-                startActivity(
-                    Intent(this, TerminalActivity::class.java).apply {
-                        putExtra(TerminalActivity.EXTRA_HOST_ID, app.getActiveHostId())
-                        putExtra(TerminalActivity.EXTRA_TITLE, "${app.getActiveHostName()} · 实时终端")
-                    }
-                )
+                openRawTerminal()
             }
         )
 
@@ -664,13 +643,277 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
+        addMenuPopup?.dismiss()
+        addMenuPopup = null
         pollJob?.cancel()
     }
 
     override fun onDestroy() {
+        addMenuPopup?.dismiss()
+        addMenuPopup = null
+        networkStatusSheet?.dismiss()
+        networkStatusSheet = null
         AgyChatApp.instance.removeHostSwitchListener(hostSwitchListener)
         super.onDestroy()
         scope.cancel()
+    }
+
+    private fun openRawTerminal() {
+        val app = AgyChatApp.instance
+        startActivity(
+            Intent(this, TerminalActivity::class.java).apply {
+                putExtra(TerminalActivity.EXTRA_HOST_ID, app.getActiveHostId())
+                putExtra(TerminalActivity.EXTRA_TITLE, "${app.getActiveHostName()} · 实时终端")
+            }
+        )
+    }
+
+    private fun showAddPopoverMenu(anchor: View) {
+        if (isFinishing || isDestroyed || !anchor.isAttachedToWindow) return
+        addMenuPopup?.dismiss()
+        val dp = resources.displayMetrics.density
+        val margin = (12 * dp).toInt()
+        val rootW = anchor.rootView.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val popupW = (188 * dp).toInt().coerceAtMost((rootW - margin * 2).coerceAtLeast((136 * dp).toInt()))
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.bg_popover_menu)
+            outlineProvider = android.view.ViewOutlineProvider.BACKGROUND
+            clipToOutline = true
+            setPadding(0, (6 * dp).toInt(), 0, (6 * dp).toInt())
+        }
+
+        data class PopItem(val iconRes: Int, val label: String, val onClick: () -> Unit)
+        val items = listOf(
+            PopItem(R.drawable.ic_chat_new, "新建对话") { showNewChatDialog() },
+            PopItem(R.drawable.ic_terminal, "打开实时终端") { openRawTerminal() },
+            PopItem(R.drawable.ic_qr_scan, "扫码添加主机") { launchQrScanner() },
+            PopItem(R.drawable.ic_host_pc, "主机管理与切换") { showHostManagerSheet() }
+        )
+
+        val popup = PopupWindow(
+            container,
+            popupW,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            true
+        ).apply {
+            isOutsideTouchable = true
+            elevation = 12f * dp
+            setBackgroundDrawable(ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_popover_menu))
+        }
+
+        items.forEachIndexed { idx, item ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                val outVal = android.util.TypedValue()
+                theme.resolveAttribute(android.R.attr.selectableItemBackground, outVal, true)
+                setBackgroundResource(outVal.resourceId)
+                setPadding((15 * dp).toInt(), (11 * dp).toInt(), (15 * dp).toInt(), (11 * dp).toInt())
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    popup.dismiss()
+                    item.onClick()
+                }
+            }
+            val iv = ImageView(this).apply {
+                setImageResource(item.iconRes)
+                setColorFilter(ContextCompat.getColor(this@MainActivity, R.color.icon_primary))
+            }
+            val tv = TextView(this).apply {
+                text = item.label
+                textSize = 14f
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
+            }
+            row.addView(iv, LinearLayout.LayoutParams((19 * dp).toInt(), (19 * dp).toInt()).apply {
+                marginEnd = (12 * dp).toInt()
+            })
+            row.addView(tv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            container.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+            if (idx < items.lastIndex) {
+                val divider = View(this).apply {
+                    setBackgroundColor(ContextCompat.getColor(this@MainActivity, R.color.border_subtle))
+                    alpha = 0.55f
+                }
+                container.addView(
+                    divider,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (0.6f * dp).toInt().coerceAtLeast(1)).apply {
+                        marginStart = (46 * dp).toInt()
+                        marginEnd = (12 * dp).toInt()
+                    }
+                )
+            }
+        }
+
+        popup.setOnDismissListener {
+            if (addMenuPopup === popup) addMenuPopup = null
+        }
+        addMenuPopup = popup
+
+        // Window-relative positioning safe across RTL, split-screen, and narrow windows
+        val loc = IntArray(2)
+        anchor.getLocationInWindow(loc)
+        val isRtl = anchor.layoutDirection == View.LAYOUT_DIRECTION_RTL
+        val desiredLeft = if (isRtl) margin else (rootW - margin - popupW).coerceAtLeast(margin)
+        popup.showAsDropDown(anchor, desiredLeft - loc[0], (6 * dp).toInt(), Gravity.TOP or Gravity.LEFT)
+    }
+
+    private fun showNetworkStatusSheet() {
+        if (isFinishing || isDestroyed) return
+        networkStatusSheet?.dismiss()
+        val app = AgyChatApp.instance
+        val active = app.getActiveHost()
+        if (active == null) {
+            showHostManagerSheet()
+            return
+        }
+        val st = app.getActiveTunnelStatus()
+        val dp = resources.displayMetrics.density
+        val (sheet, root) = ThemeHelper.createStyledSheet(this)
+        networkStatusSheet = sheet
+        sheet.setOnDismissListener {
+            if (networkStatusSheet === sheet) networkStatusSheet = null
+        }
+
+        val effectiveRtt = when {
+            active.mode == ConnectionMode.RELAY && st.rttMs > 0 -> st.rttMs
+            active.mode == ConnectionMode.TSNET && st.rttMs > 0 -> st.rttMs
+            lastFetchRttMs > 0 -> lastFetchRttMs
+            else -> 0
+        }
+        val qualityLabel = when {
+            effectiveRtt <= 0 -> ""
+            effectiveRtt < 120 -> " · 信号优 (${effectiveRtt}ms)"
+            effectiveRtt < 350 -> " · 信号中 (${effectiveRtt}ms)"
+            else -> " · 信号弱 (${effectiveRtt}ms)"
+        }
+        val modeTag = when (active.mode) {
+            ConnectionMode.RELAY -> "公网加密中转 (E2EE)"
+            ConnectionMode.TSNET -> "内置 Tailscale (TS)"
+            ConnectionMode.DIRECT -> "局域网直连 (LAN)"
+        }
+        val stateIncludesFetchError = (active.mode == ConnectionMode.DIRECT && lastFetchError.isNotBlank()) ||
+            (active.mode != ConnectionMode.DIRECT && st.state == "running" && lastFetchError.isNotBlank())
+        val stateDesc = when {
+            app.isPairingInProgress && !app.hasServerConfigured() -> "正在完成设备配对..."
+            active.mode == ConnectionMode.DIRECT -> when {
+                lastFetchError.isNotBlank() -> "网络异常：$lastFetchError"
+                lastLoadedOk -> "直连在线$qualityLabel"
+                else -> "正在连接直连地址..."
+            }
+            st.state == "running" && lastFetchError.isNotBlank() -> "隧道已连，但接口请求失败：$lastFetchError"
+            st.state == "running" -> "在线$qualityLabel"
+            st.state == "pc_offline" -> "主机离线（等待电脑上线）"
+            st.state == "needs_login" -> "需要完成 Tailscale 授权登录"
+            st.state == "revoked" -> "当前设备证书已被电脑吊销"
+            st.state == "error" -> "网络波动，正在自动重连..."
+            else -> "正在建立加密通道..."
+        }
+
+        root.addView(
+            ThemeHelper.createSheetHeader(
+                this,
+                "连接状态 · ${active.name}",
+                modeTag
+            )
+        )
+
+        val infoCard = TextView(this).apply {
+            text = buildString {
+                append("状态：$stateDesc\n")
+                when (active.mode) {
+                    ConnectionMode.RELAY -> {
+                        if (active.relayDeviceId.isNotBlank()) append("设备 ID：${active.relayDeviceId}\n")
+                        if (st.deviceFp.length >= 16) append("手机指纹：${st.deviceFp.take(10)}...${st.deviceFp.takeLast(6)}\n")
+                    }
+                    ConnectionMode.TSNET -> {
+                        if (st.tailscaleIp.isNotBlank()) append("Tailscale IP：${st.tailscaleIp}\n")
+                        append("目标地址：${active.tsTargetAddr}\n")
+                    }
+                    ConnectionMode.DIRECT -> {
+                        append("目标地址：${active.directUrl}\n")
+                    }
+                }
+                val err = if (stateIncludesFetchError) st.lastError else lastFetchError.ifBlank { st.lastError }
+                if (err.isNotBlank()) {
+                    append("最近错误：$err")
+                }
+            }.trim()
+            textSize = 12.5f
+            setLineSpacing(0f, 1.32f)
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
+            setBackgroundResource(R.drawable.bg_tool_card)
+            setPadding((14 * dp).toInt(), (12 * dp).toInt(), (14 * dp).toInt(), (12 * dp).toInt())
+        }
+        root.addView(
+            infoCard,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = (12 * dp).toInt()
+            }
+        )
+
+        val primaryRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val btnReconnect = com.google.android.material.button.MaterialButton(this).apply {
+            text = "立即重连刷新"
+            textSize = 13f
+            setOnClickListener {
+                sheet.dismiss()
+                lastFetchError = ""
+                app.pokeNetworkAsync()
+                if (refreshStatusUi()) {
+                    loadConversations(showErrors = true)
+                }
+            }
+        }
+        val btnEditHost = com.google.android.material.button.MaterialButton(
+            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = "连接设置"
+            textSize = 13f
+            setOnClickListener {
+                sheet.dismiss()
+                showHostEditorSheet(active)
+            }
+        }
+        primaryRow.addView(btnReconnect, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f).apply { marginEnd = (8 * dp).toInt() })
+        primaryRow.addView(btnEditHost, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        root.addView(primaryRow)
+
+        val secondaryRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, (6 * dp).toInt(), 0, 0)
+        }
+        val btnSwitch = com.google.android.material.button.MaterialButton(
+            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = "切换 / 管理主机"
+            textSize = 12.5f
+            setOnClickListener {
+                sheet.dismiss()
+                showHostManagerSheet()
+            }
+        }
+        val btnDiag = com.google.android.material.button.MaterialButton(
+            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = "连接诊断日志"
+            textSize = 12.5f
+            setOnClickListener {
+                sheet.dismiss()
+                startActivity(Intent(this@MainActivity, DiagLogActivity::class.java))
+            }
+        }
+        secondaryRow.addView(btnSwitch, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (8 * dp).toInt() })
+        secondaryRow.addView(btnDiag, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        root.addView(secondaryRow)
+
+        sheet.setContentView(root)
+        sheet.show()
     }
 
     private fun startPolling() {
@@ -691,7 +934,7 @@ class MainActivity : AppCompatActivity() {
     private fun refreshStatusUi(): Boolean {
         val app = AgyChatApp.instance
         if (app.isPairingInProgress && !app.hasServerConfigured()) {
-            setStatusPill("配对中...", R.color.status_amber)
+            setNetworkSignal(NetworkSignalState.RECONNECTING, "", "配对中")
             binding.cardAuthBanner.visibility = View.GONE
             updateConnectingCard(
                 show = !lastLoadedOk,
@@ -706,12 +949,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (!app.hasServerConfigured()) {
-            setStatusPill("未添加主机", R.color.status_amber)
+            setNetworkSignal(NetworkSignalState.OFFLINE, "", "未添加主机")
             binding.cardAuthBanner.visibility = View.GONE
             updateConnectingCard(
                 show = !lastLoadedOk,
                 step1 = "○  1. 在 Windows / macOS / Linux 运行 iflyterm pair --relay（或 pair）",
-                step2 = "○  2. 点击下方「扫码配对」或顶部「添加主机」管理多台电脑",
+                step2 = "○  2. 点击下方「扫码配对」或右上角「+」添加多台电脑",
                 step3 = "○  3. 自动建立端到端加密隧道并随时一键切换主机",
                 headline = "欢迎使用 iFlyTerm · 请添加电脑主机",
                 detail = "支持 Windows / macOS / Linux，以及公网加密中转 (E2EE)、内置 Tailscale、直连三种模式。",
@@ -722,7 +965,12 @@ class MainActivity : AppCompatActivity() {
 
         when (app.getConnectionMode()) {
             ConnectionMode.DIRECT -> {
-                setStatusPill("直连模式", R.color.accent_blue)
+                val directSignal = when {
+                    lastFetchError.isNotBlank() -> NetworkSignalState.ERROR
+                    !lastLoadedOk -> NetworkSignalState.RECONNECTING
+                    else -> signalStateForRtt(lastFetchRttMs)
+                }
+                setNetworkSignal(directSignal, "LAN", "局域网直连 · ${signalDesc(directSignal, lastFetchRttMs)}")
                 binding.cardAuthBanner.visibility = View.GONE
                 updateConnectingCard(
                     show = !lastLoadedOk,
@@ -739,10 +987,11 @@ class MainActivity : AppCompatActivity() {
             ConnectionMode.RELAY -> {
                 val st = app.getActiveTunnelStatus()
                 val pcLabel = app.getActiveHostName()
+                val rtt = if (st.rttMs > 0) st.rttMs else lastFetchRttMs
                 return when (st.state) {
                     "running" -> {
-                        val pill = if (st.rttMs > 0) "中转在线 · ${st.rttMs}ms" else "中转在线"
-                        setStatusPill(pill, R.color.status_green)
+                        val sig = if (lastFetchError.isNotBlank()) NetworkSignalState.ERROR else signalStateForRtt(rtt)
+                        setNetworkSignal(sig, "", "公网中转 · ${signalDesc(sig, rtt)}")
                         binding.cardAuthBanner.visibility = View.GONE
                         val detailMsg = listOf(lastFetchError, st.lastError)
                             .firstOrNull { it.isNotBlank() }
@@ -759,7 +1008,7 @@ class MainActivity : AppCompatActivity() {
                         true
                     }
                     "revoked" -> {
-                        setStatusPill("设备已吊销", R.color.status_red)
+                        setNetworkSignal(NetworkSignalState.ERROR, "", "设备已吊销")
                         DiagLogStore.recordFailureSnapshot(this, "relay_device_revoked")
                         binding.cardAuthBanner.visibility = View.VISIBLE
                         binding.tvAuthTitle.text = "此设备已被「$pcLabel」吊销"
@@ -771,7 +1020,7 @@ class MainActivity : AppCompatActivity() {
                         false
                     }
                     "pc_offline" -> {
-                        setStatusPill("主机离线", R.color.status_amber)
+                        setNetworkSignal(NetworkSignalState.OFFLINE, "", "主机离线")
                         binding.cardAuthBanner.visibility = View.GONE
                         updateConnectingCard(
                             show = !lastLoadedOk,
@@ -785,7 +1034,7 @@ class MainActivity : AppCompatActivity() {
                         false
                     }
                     "error" -> {
-                        setStatusPill("重连中...", R.color.status_amber)
+                        setNetworkSignal(NetworkSignalState.RECONNECTING, "", "网络波动 · 重连中")
                         DiagLogStore.recordFailureSnapshot(this, "relay_state_error:${st.lastError}")
                         binding.cardAuthBanner.visibility = View.GONE
                         updateConnectingCard(
@@ -794,13 +1043,13 @@ class MainActivity : AppCompatActivity() {
                             step2 = "○  2. 重建 TLS 1.3 双向钉扎加密隧道",
                             step3 = "○  3. 同步「$pcLabel」终端会话列表",
                             headline = "连接中（自动重试）",
-                            detail = st.lastError.ifBlank { "点击右上角状态胶囊可查看连接详情" },
+                            detail = st.lastError.ifBlank { "点击右上角网络图标可查看连接详情" },
                             inProgress = true
                         )
                         false
                     }
                     else -> {
-                        setStatusPill("中转连接中...", R.color.status_amber)
+                        setNetworkSignal(NetworkSignalState.RECONNECTING, "", "中转连接中")
                         binding.cardAuthBanner.visibility = View.GONE
                         updateConnectingCard(
                             show = !lastLoadedOk,
@@ -819,10 +1068,12 @@ class MainActivity : AppCompatActivity() {
             ConnectionMode.TSNET -> {
                 val st = app.getActiveTunnelStatus()
                 val pcLabel = app.getActiveHostName()
+                val rtt = if (st.rttMs > 0) st.rttMs else lastFetchRttMs
                 currentAuthUrl = st.authUrl
                 return when (st.state) {
                     "running" -> {
-                        setStatusPill("TS 在线", R.color.status_green)
+                        val sig = if (lastFetchError.isNotBlank()) NetworkSignalState.ERROR else signalStateForRtt(rtt)
+                        setNetworkSignal(sig, "TS", "Tailscale · ${signalDesc(sig, rtt)}")
                         binding.cardAuthBanner.visibility = View.GONE
                         val detailMsg = listOf(lastFetchError, st.lastError)
                             .firstOrNull { it.isNotBlank() }
@@ -839,7 +1090,7 @@ class MainActivity : AppCompatActivity() {
                         true
                     }
                     "needs_login" -> {
-                        setStatusPill("需登录 TS", R.color.status_amber)
+                        setNetworkSignal(NetworkSignalState.OFFLINE, "TS", "需登录 Tailscale")
                         binding.cardAuthBanner.visibility = View.VISIBLE
                         binding.tvAuthTitle.text = "首次使用需登录内置 Tailscale"
                         binding.tvAuthDesc.text = if (st.authUrl.isNotBlank()) {
@@ -853,7 +1104,7 @@ class MainActivity : AppCompatActivity() {
                         false
                     }
                     "error" -> {
-                        setStatusPill("重连中...", R.color.status_amber)
+                        setNetworkSignal(NetworkSignalState.RECONNECTING, "TS", "Tailscale 重连中")
                         DiagLogStore.recordFailureSnapshot(this, "tsnet_state_error:${st.lastError}")
                         binding.cardAuthBanner.visibility = View.GONE
                         updateConnectingCard(
@@ -862,13 +1113,13 @@ class MainActivity : AppCompatActivity() {
                             step2 = "○  2. 重建 Tailnet 加密隧道",
                             step3 = "○  3. 同步「$pcLabel」终端会话列表",
                             headline = "连接中（自动重试）",
-                            detail = st.lastError.ifBlank { "点击右上角状态胶囊可查看连接详情" },
+                            detail = st.lastError.ifBlank { "点击右上角网络图标可查看连接详情" },
                             inProgress = true
                         )
                         false
                     }
                     else -> {
-                        setStatusPill("连接中...", R.color.status_amber)
+                        setNetworkSignal(NetworkSignalState.RECONNECTING, "TS", "Tailscale 连接中")
                         binding.cardAuthBanner.visibility = View.GONE
                         updateConnectingCard(
                             show = !lastLoadedOk,
@@ -925,18 +1176,24 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun setStatusPill(text: String, colorRes: Int) {
-        val color = ContextCompat.getColor(this, colorRes)
-        binding.tvTsnetStatus.text = text
-        binding.tvTsnetStatus.setTextColor(
-            if (colorRes == R.color.status_amber || colorRes == R.color.status_red) {
-                color
-            } else {
-                ContextCompat.getColor(this, R.color.text_primary)
-            }
-        )
-        val dot = binding.viewStatusDot.background as? GradientDrawable
-        dot?.setColor(color)
+    private fun signalStateForRtt(rttMs: Int): NetworkSignalState = when {
+        rttMs <= 0 -> NetworkSignalState.ONLINE_STRONG
+        rttMs < 120 -> NetworkSignalState.ONLINE_STRONG
+        rttMs < 350 -> NetworkSignalState.ONLINE_MEDIUM
+        else -> NetworkSignalState.ONLINE_WEAK
+    }
+
+    private fun signalDesc(state: NetworkSignalState, rttMs: Int): String = when (state) {
+        NetworkSignalState.ONLINE_STRONG -> if (rttMs > 0) "信号优 ${rttMs}ms" else "在线"
+        NetworkSignalState.ONLINE_MEDIUM -> "信号中 ${rttMs}ms"
+        NetworkSignalState.ONLINE_WEAK -> "信号弱 ${rttMs}ms"
+        NetworkSignalState.RECONNECTING -> "重连中"
+        NetworkSignalState.OFFLINE -> "离线"
+        NetworkSignalState.ERROR -> "网络异常"
+    }
+
+    private fun setNetworkSignal(state: NetworkSignalState, badge: String, label: String) {
+        binding.btnNetworkSignal.setNetworkState(state, badge, "网络状态：$label")
     }
 
     private fun openAuthInBrowser() {
@@ -968,7 +1225,7 @@ class MainActivity : AppCompatActivity() {
         val myFetchSeq = ++fetchSeq
         isFetchingConversations = true
         fetchJob = scope.launch {
-            val t0 = System.currentTimeMillis()
+            val t0 = android.os.SystemClock.elapsedRealtime()
             try {
                 val payload = withContext(Dispatchers.IO) {
                     app.api.fetchConversations(hostTag = HostTag(reqHostId, reqEpoch))
@@ -976,7 +1233,7 @@ class MainActivity : AppCompatActivity() {
                 if (app.currentHostEpoch() != reqEpoch || app.getActiveHostId() != reqHostId) {
                     return@launch
                 }
-                val ms = System.currentTimeMillis() - t0
+                val ms = (android.os.SystemClock.elapsedRealtime() - t0).coerceIn(1L, 60_000L)
                 if (!lastLoadedOk || lastFetchError.isNotBlank()) {
                     DiagLogStore.log(
                         "API",
@@ -1009,6 +1266,8 @@ class MainActivity : AppCompatActivity() {
                 updateHostHeaderUi()
                 lastLoadedOk = true
                 lastFetchError = ""
+                lastFetchRttMs = ms.toInt().coerceAtLeast(1)
+                refreshStatusUi()
                 ChatSessionStore.putCachedConversations(reqHostId, payload)
                 binding.cardConnecting.visibility = View.GONE
                 renderPayload(payload)
@@ -1017,16 +1276,14 @@ class MainActivity : AppCompatActivity() {
             } catch (t: Throwable) {
                 if (t is CancellationException || t is HostSwitchingException) return@launch
                 if (app.currentHostEpoch() != reqEpoch || app.getActiveHostId() != reqHostId) return@launch
-                val ms = System.currentTimeMillis() - t0
+                val ms = (android.os.SystemClock.elapsedRealtime() - t0).coerceAtLeast(0L)
                 lastFetchError = t.message ?: "连接超时"
                 DiagLogStore.log("API", "fetchConversations FAIL in ${ms}ms: ${t.javaClass.simpleName}: $lastFetchError")
                 DiagLogStore.recordFailureSnapshot(app, "fetchConversations:$lastFetchError")
                 if (showErrors) {
                     Toast.makeText(this@MainActivity, "刷新失败: $lastFetchError", Toast.LENGTH_SHORT).show()
                 }
-                if (!lastLoadedOk) {
-                    refreshStatusUi()
-                }
+                refreshStatusUi()
             } finally {
                 if (app.currentHostEpoch() == reqEpoch && fetchSeq == myFetchSeq) {
                     isFetchingConversations = false
