@@ -18,7 +18,8 @@ import java.util.concurrent.Executors
 data class QueuedPrompt(
     val id: String = UUID.randomUUID().toString(),
     val text: String,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val syncedToServer: Boolean = false
 )
 
 data class OptimisticPrompt(
@@ -38,6 +39,8 @@ data class OptimisticPrompt(
 object ChatSessionStore {
     private const val MAX_CACHED_CHATS = 16
     private const val WARM_WS_TTL_MS = 60_000L
+    private const val MAX_QUEUE_ITEMS = 30
+    private const val MAX_QUEUE_TEXT_CHARS = 65536
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val sendExecutor = Executors.newSingleThreadExecutor { r ->
@@ -71,6 +74,16 @@ object ChatSessionStore {
             }
         }
         toClose.forEach { closeWsInternal(it) }
+        val ed = draftPrefs.edit()
+        val p1 = "$hostId::"
+        val p2 = "queue::$hostId::"
+        val p3 = "qdel::$hostId::"
+        for (k in draftPrefs.all.keys) {
+            if (k.startsWith(p1) || k.startsWith(p2) || k.startsWith(p3)) {
+                ed.remove(k)
+            }
+        }
+        ed.apply()
     }
 
     private val draftPrefs: SharedPreferences
@@ -99,6 +112,12 @@ object ChatSessionStore {
         var draftText: String = ""
         val queuedPrompts = mutableListOf<QueuedPrompt>()
         var queueExpanded: Boolean = true
+        var serverQueueSupported: Boolean = false
+        val pendingDeleteQueueIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+        @Volatile
+        var flushingUnsyncedQueue: Boolean = false
+        @Volatile
+        var flushingDeletes: Boolean = false
         val optimisticPrompts = mutableListOf<OptimisticPrompt>()
         var dispatchingQueue: Boolean = false
 
@@ -206,6 +225,54 @@ object ChatSessionStore {
         return "queue::${sessionKey(hostId, conversationId, wtPid)}"
     }
 
+    private fun pendingDeleteKey(hostId: String, conversationId: String, wtPid: Long): String {
+        return "qdel::${sessionKey(hostId, conversationId, wtPid)}"
+    }
+
+    private fun loadPendingDeletesFor(
+        conversationId: String,
+        wtPid: Long,
+        hostId: String
+    ): Set<String> {
+        if (hostId.isBlank()) return emptySet()
+        val out = LinkedHashSet<String>()
+        val keys = buildList {
+            if (conversationId.isNotBlank()) add("qdel::$hostId::conv:$conversationId")
+            if (wtPid > 0L) add("qdel::$hostId::pid:$wtPid")
+        }
+        for (k in keys) {
+            val raw = draftPrefs.getString(k, null)?.takeIf { it.isNotBlank() } ?: continue
+            runCatching {
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val id = arr.optString(i, "").trim()
+                    if (id.isNotEmpty()) out.add(id)
+                }
+            }
+        }
+        return out
+    }
+
+    private fun persistPendingDeletes(session: WarmSession) {
+        if (session.hostId.isBlank()) return
+        val primaryKey = pendingDeleteKey(session.hostId, session.conversationId, session.boundPid)
+        val pidKey = if (session.boundPid > 0L) "qdel::${session.hostId}::pid:${session.boundPid}" else ""
+        val ed = draftPrefs.edit()
+        val ids = session.pendingDeleteQueueIds.toList()
+        if (ids.isEmpty()) {
+            ed.remove(primaryKey)
+            if (pidKey.isNotEmpty()) ed.remove(pidKey)
+        } else {
+            val arr = JSONArray()
+            ids.take(100).forEach { arr.put(it) }
+            ed.putString(primaryKey, arr.toString())
+            if (session.conversationId.isNotBlank() && pidKey.isNotEmpty() && pidKey != primaryKey) {
+                ed.remove(pidKey)
+            }
+        }
+        ed.apply()
+    }
+
     private fun loadQueuedFor(
         conversationId: String,
         wtPid: Long,
@@ -230,7 +297,8 @@ object ChatSessionStore {
                         QueuedPrompt(
                             id = o.optString("id", UUID.randomUUID().toString()),
                             text = txt,
-                            createdAt = o.optLong("created_at", System.currentTimeMillis())
+                            createdAt = o.optLong("created_at", System.currentTimeMillis()),
+                            syncedToServer = o.optBoolean("synced_to_server", false)
                         )
                     )
                 }
@@ -255,6 +323,7 @@ object ChatSessionStore {
                         put("id", q.id)
                         put("text", q.text)
                         put("created_at", q.createdAt)
+                        put("synced_to_server", q.syncedToServer)
                     }
                 )
             }
@@ -291,7 +360,11 @@ object ChatSessionStore {
                     this.boundPid = wtPid
                     this.title = fallbackTitle
                     this.draftText = getDraftFor(conversationId, wtPid, hostId)
-                    this.queuedPrompts.addAll(loadQueuedFor(conversationId, wtPid, hostId))
+                    this.pendingDeleteQueueIds.addAll(loadPendingDeletesFor(conversationId, wtPid, hostId))
+                    this.queuedPrompts.addAll(
+                        loadQueuedFor(conversationId, wtPid, hostId)
+                            .filter { !this.pendingDeleteQueueIds.contains(it.id) }
+                    )
                 }
                 sessions[key] = s
             } else {
@@ -308,8 +381,11 @@ object ChatSessionStore {
                     val persisted = getDraftFor(s.conversationId, s.boundPid, hostId)
                     if (persisted.isNotEmpty()) s.draftText = persisted
                 }
+                val persistedDels = loadPendingDeletesFor(s.conversationId, s.boundPid, hostId)
+                if (persistedDels.isNotEmpty()) s.pendingDeleteQueueIds.addAll(persistedDels)
                 if (s.queuedPrompts.isEmpty()) {
                     val persistedQueue = loadQueuedFor(s.conversationId, s.boundPid, hostId)
+                        .filter { !s.pendingDeleteQueueIds.contains(it.id) }
                     if (persistedQueue.isNotEmpty()) s.queuedPrompts.addAll(persistedQueue)
                 }
             }
@@ -363,19 +439,285 @@ object ChatSessionStore {
         }
     }
 
-    fun enqueuePrompt(session: WarmSession, text: String) {
-        session.queuedPrompts.add(QueuedPrompt(text = text))
+    fun enqueuePrompt(session: WarmSession, text: String): String? {
+        if (text.length > MAX_QUEUE_TEXT_CHARS) {
+            return "单条排队消息超过 64 KB 上限，请精简后再试"
+        }
+        if (session.queuedPrompts.size >= MAX_QUEUE_ITEMS) {
+            return "待发送队列已满（最多 $MAX_QUEUE_ITEMS 条）"
+        }
+        val item = QueuedPrompt(text = text, syncedToServer = false)
+        session.queuedPrompts.add(item)
         persistQueue(session)
         session.listener?.onSessionUpdated(session, isIncremental = true)
+        flushUnsyncedQueue(session)
+        return null
     }
 
     fun removeQueuedPrompt(session: WarmSession, id: String): QueuedPrompt? {
         val idx = session.queuedPrompts.indexOfFirst { it.id == id }
         if (idx < 0) return null
         val removed = session.queuedPrompts.removeAt(idx)
+        val shouldSyncDelete = removed.syncedToServer || session.serverQueueSupported || session.flushingUnsyncedQueue
+        if (shouldSyncDelete) {
+            session.pendingDeleteQueueIds.add(id)
+            persistPendingDeletes(session)
+        }
         persistQueue(session)
         session.listener?.onSessionUpdated(session, isIncremental = true)
+
+        if (shouldSyncDelete) {
+            flushPendingDeletes(session)
+        }
         return removed
+    }
+
+    fun clearQueuedPrompts(session: WarmSession) {
+        if (session.queuedPrompts.isEmpty()) return
+        val shouldSyncClear = session.serverQueueSupported ||
+            session.flushingUnsyncedQueue ||
+            session.queuedPrompts.any { it.syncedToServer }
+        if (shouldSyncClear) {
+            session.pendingDeleteQueueIds.addAll(session.queuedPrompts.map { it.id })
+            persistPendingDeletes(session)
+        }
+        session.queuedPrompts.clear()
+        persistQueue(session)
+        session.listener?.onSessionUpdated(session, isIncremental = true)
+
+        if (shouldSyncClear) {
+            flushPendingDeletes(session)
+        }
+    }
+
+    fun flushPendingDeletes(session: WarmSession) {
+        val app = AgyChatApp.instance
+        val expectedHostId = session.hostId
+        if (expectedHostId != app.getActiveHostId()) return
+        if (session.flushingDeletes) return
+        val ids = session.pendingDeleteQueueIds.toList()
+        if (ids.isEmpty()) return
+        if (session.conversationId.isBlank() && session.boundPid <= 0L) return
+
+        val expectedEpoch = app.currentHostEpoch()
+        val pid = session.boundPid
+        val convId = session.conversationId
+        val tag = HostTag(expectedHostId, expectedEpoch)
+        session.flushingDeletes = true
+
+        sendExecutor.execute {
+            var hadTransientError = false
+            val confirmed = mutableListOf<String>()
+            var latestServerList: List<QueuedPrompt>? = null
+            try {
+                for (id in ids) {
+                    if (app.getActiveHostId() != expectedHostId || app.currentHostEpoch() != expectedEpoch) {
+                        hadTransientError = true
+                        break
+                    }
+                    try {
+                        latestServerList = app.api.removeServerQueueItem(pid, convId, id, hostTag = tag)
+                        confirmed.add(id)
+                    } catch (t: Throwable) {
+                        val m = t.message.orEmpty()
+                        if (m.contains("HTTP 404") || m.contains("HTTP 405")) {
+                            confirmed.add(id)
+                        } else {
+                            hadTransientError = true
+                            break
+                        }
+                    }
+                }
+            } finally {
+                val finalList = latestServerList
+                mainHandler.post {
+                    if (confirmed.isNotEmpty()) {
+                        session.pendingDeleteQueueIds.removeAll(confirmed.toSet())
+                        persistPendingDeletes(session)
+                    }
+                    if (finalList != null && app.getActiveHostId() == expectedHostId && app.currentHostEpoch() == expectedEpoch) {
+                        session.serverQueueSupported = true
+                        reconcileServerQueueLocked(session, finalList)
+                        session.listener?.onSessionUpdated(session, isIncremental = true)
+                    }
+                    session.flushingDeletes = false
+                    if (!hadTransientError && session.pendingDeleteQueueIds.isNotEmpty() &&
+                        app.getActiveHostId() == expectedHostId && app.currentHostEpoch() == expectedEpoch
+                    ) {
+                        flushPendingDeletes(session)
+                    }
+                }
+            }
+        }
+    }
+
+    fun steerQueuedPrompt(
+        session: WarmSession,
+        id: String,
+        onSuccess: (() -> Unit)? = null,
+        onError: ((String) -> Unit)? = null
+    ) {
+        val idx = session.queuedPrompts.indexOfFirst { it.id == id }
+        if (idx < 0) return
+        val item = session.queuedPrompts[idx]
+
+        if (!session.serverQueueSupported || !item.syncedToServer) {
+            val removed = removeQueuedPrompt(session, id) ?: return
+            dispatchNow(session, removed.text, steer = true, onError = onError)
+            onSuccess?.invoke()
+            return
+        }
+
+        val app = AgyChatApp.instance
+        val expectedHostId = session.hostId
+        val expectedEpoch = app.currentHostEpoch()
+        if (expectedHostId != app.getActiveHostId()) {
+            onError?.invoke("已切换主机，无法向旧主机发送消息")
+            return
+        }
+
+        session.queuedPrompts.removeAt(idx)
+        session.pendingDeleteQueueIds.add(id)
+        persistPendingDeletes(session)
+        persistQueue(session)
+        val opt = OptimisticPrompt(text = item.text, status = "sending", isSteer = true)
+        session.optimisticPrompts.add(opt)
+        session.runState = "running"
+        session.listener?.onSessionUpdated(session, isIncremental = true)
+
+        val pid = session.boundPid
+        val convId = session.conversationId
+        val tag = HostTag(expectedHostId, expectedEpoch)
+        sendExecutor.execute {
+            try {
+                if (app.getActiveHostId() != expectedHostId || app.currentHostEpoch() != expectedEpoch) {
+                    throw IllegalStateException("已切换主机")
+                }
+                val serverList = app.api.steerServerQueueItem(pid, convId, id, item.text, hostTag = tag)
+                mainHandler.post {
+                    session.pendingDeleteQueueIds.remove(id)
+                    persistPendingDeletes(session)
+                    opt.status = "sent"
+                    if (app.getActiveHostId() == expectedHostId && app.currentHostEpoch() == expectedEpoch) {
+                        reconcileServerQueueLocked(session, serverList)
+                    }
+                    session.listener?.onSessionUpdated(session, isIncremental = true)
+                    onSuccess?.invoke()
+                }
+            } catch (t: Throwable) {
+                val msg = t.message ?: "引导发送失败"
+                val alreadyGone = msg.contains("HTTP 404")
+                mainHandler.post {
+                    session.pendingDeleteQueueIds.remove(id)
+                    persistPendingDeletes(session)
+                    // Always remove the temporary optimistic bubble; on non-404 failure restore item back
+                    // into the queue so there is a single source of truth with zero double-send risk.
+                    session.optimisticPrompts.remove(opt)
+                    if (!alreadyGone && session.queuedPrompts.none { it.id == item.id }) {
+                        session.queuedPrompts.add(0, item)
+                        persistQueue(session)
+                    }
+                    session.listener?.onSessionUpdated(session, isIncremental = true)
+                    if (!alreadyGone) {
+                        onError?.invoke(msg)
+                    }
+                }
+            }
+        }
+    }
+
+    fun flushUnsyncedQueue(session: WarmSession) {
+        val app = AgyChatApp.instance
+        val expectedHostId = session.hostId
+        if (expectedHostId != app.getActiveHostId()) return
+        if (session.flushingUnsyncedQueue) return
+        val pending = session.queuedPrompts.filter { !it.syncedToServer && !session.pendingDeleteQueueIds.contains(it.id) }
+        if (pending.isEmpty()) return
+        if (session.conversationId.isBlank() && session.boundPid <= 0L) return
+
+        val expectedEpoch = app.currentHostEpoch()
+        val pid = session.boundPid
+        val convId = session.conversationId
+        val tag = HostTag(expectedHostId, expectedEpoch)
+        session.flushingUnsyncedQueue = true
+
+        sendExecutor.execute {
+            var latestServerList: List<QueuedPrompt>? = null
+            var hadTransientError = false
+            var unsupportedServer = false
+            try {
+                for (item in pending) {
+                    if (app.getActiveHostId() != expectedHostId || app.currentHostEpoch() != expectedEpoch) {
+                        hadTransientError = true
+                        break
+                    }
+                    if (session.pendingDeleteQueueIds.contains(item.id)) {
+                        continue
+                    }
+                    try {
+                        latestServerList = app.api.enqueueServerPrompt(
+                            wtPid = pid,
+                            conversationId = convId,
+                            text = item.text,
+                            id = item.id,
+                            hostTag = tag
+                        )
+                    } catch (t: Throwable) {
+                        val m = t.message.orEmpty()
+                        if (m.contains("HTTP 404") || m.contains("HTTP 405")) {
+                            unsupportedServer = true
+                        } else {
+                            hadTransientError = true
+                        }
+                        break
+                    }
+                }
+            } finally {
+                val finalList = latestServerList
+                mainHandler.post {
+                    if (unsupportedServer) {
+                        session.serverQueueSupported = false
+                        maybeAutoDispatchQueue(session)
+                    } else if (finalList != null && app.getActiveHostId() == expectedHostId && app.currentHostEpoch() == expectedEpoch) {
+                        session.serverQueueSupported = true
+                        reconcileServerQueueLocked(session, finalList)
+                        session.listener?.onSessionUpdated(session, isIncremental = true)
+                    }
+                    session.flushingUnsyncedQueue = false
+                    if (!unsupportedServer && !hadTransientError &&
+                        app.getActiveHostId() == expectedHostId && app.currentHostEpoch() == expectedEpoch &&
+                        session.queuedPrompts.any { !it.syncedToServer && !session.pendingDeleteQueueIds.contains(it.id) }
+                    ) {
+                        flushUnsyncedQueue(session)
+                    }
+                    if (session.pendingDeleteQueueIds.isNotEmpty() &&
+                        app.getActiveHostId() == expectedHostId && app.currentHostEpoch() == expectedEpoch
+                    ) {
+                        flushPendingDeletes(session)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun reconcileServerQueueLocked(session: WarmSession, serverList: List<QueuedPrompt>) {
+        val merged = mutableListOf<QueuedPrompt>()
+        val seen = HashSet<String>()
+        for (srv in serverList) {
+            if (session.pendingDeleteQueueIds.contains(srv.id)) continue
+            if (seen.add(srv.id)) {
+                merged.add(srv.copy(syncedToServer = true))
+            }
+        }
+        // Preserve any unsynced local outbox items that haven't reached the server yet.
+        for (loc in session.queuedPrompts) {
+            if (!loc.syncedToServer && !session.pendingDeleteQueueIds.contains(loc.id) && seen.add(loc.id)) {
+                merged.add(loc)
+            }
+        }
+        session.queuedPrompts.clear()
+        session.queuedPrompts.addAll(merged)
+        persistQueue(session)
     }
 
     /** Immediately sends text (normal Enter or Alt+M steer) with strict HostTag isolation. */
@@ -447,9 +789,14 @@ object ChatSessionStore {
     private fun maybeAutoDispatchQueue(session: WarmSession) {
         val app = AgyChatApp.instance
         if (session.hostId != app.getActiveHostId()) return
+        // When connected to a server with /api/agy/queue support, the PC daemon's auto-drain loop is
+        // authoritative so we never double-send from the mobile client.
+        if (session.serverQueueSupported) return
         if (session.runState != "idle") return
+        if (session.pendingQuestion != null) return
         if (session.boundPid <= 0L) return
         if (session.queuedPrompts.isEmpty()) return
+        if (session.queuedPrompts.first().syncedToServer) return
         if (session.dispatchingQueue) return
         if (session.optimisticPrompts.any { it.status == "sending" }) return
 
@@ -558,6 +905,8 @@ object ChatSessionStore {
                             if (session.wsGeneration != myGen || session.ws !== webSocket) return@post
                             session.wsConnected = true
                             session.retryDelayMs = 2_000L
+                            flushPendingDeletes(session)
+                            flushUnsyncedQueue(session)
                             session.listener?.onSessionUpdated(session, isIncremental = true)
                         }
                     }
@@ -731,6 +1080,28 @@ object ChatSessionStore {
                     recentUserTexts.contains(opt.text.trim()) ||
                         (opt.status == "sent" && now - opt.createdAt > 15_000L)
                     )
+            }
+        }
+
+        if (snap.queuedPrompts != null) {
+            session.serverQueueSupported = true
+            // Prune tombstones that are already absent from the server's authoritative queue
+            // (when no in-flight enqueue could re-add them).
+            if (session.pendingDeleteQueueIds.isNotEmpty() && !session.flushingUnsyncedQueue) {
+                val serverIds = snap.queuedPrompts.map { it.id }.toHashSet()
+                val stillOnServer = session.pendingDeleteQueueIds.filter { serverIds.contains(it) }
+                if (stillOnServer.size != session.pendingDeleteQueueIds.size) {
+                    session.pendingDeleteQueueIds.clear()
+                    session.pendingDeleteQueueIds.addAll(stillOnServer)
+                    persistPendingDeletes(session)
+                }
+                if (session.pendingDeleteQueueIds.isNotEmpty()) {
+                    flushPendingDeletes(session)
+                }
+            }
+            reconcileServerQueueLocked(session, snap.queuedPrompts)
+            if (session.queuedPrompts.any { !it.syncedToServer }) {
+                flushUnsyncedQueue(session)
             }
         }
 

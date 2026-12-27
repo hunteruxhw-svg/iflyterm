@@ -28,11 +28,53 @@ data class AgyConversationSummary(
     val runState: String
 )
 
+data class ServerRollbackInfo(
+    val fromVersion: String = "",
+    val toVersion: String = "",
+    val reason: String = "",
+    val at: String = ""
+)
+
+data class ServerHealthInfo(
+    val hostId: String = "",
+    val hostOs: String = "",
+    val hostName: String = "",
+    val serverVersion: String = "",
+    val stagedUpdateVersion: String = "",
+    val lkgVersion: String = "",
+    val frozenVersions: List<String> = emptyList(),
+    val lastRollback: ServerRollbackInfo? = null,
+    val updatedAtMs: Long = 0L
+)
+
+data class FsCompleteEntry(
+    val name: String,
+    val path: String,
+    val isDir: Boolean,
+    val size: Long = 0L
+)
+
+data class FsCompletePayload(
+    val os: String = "",
+    val sep: String = "/",
+    val baseDir: String = "",
+    val parentDir: String = "",
+    val homeDir: String = "",
+    val defaultCwd: String = "",
+    val entries: List<FsCompleteEntry> = emptyList(),
+    val truncated: Boolean = false
+)
+
 data class ConversationsPayload(
     val tabs: List<AgyTabSummary>,
     val conversations: List<AgyConversationSummary>,
     val hostOs: String = "",
-    val hostName: String = ""
+    val hostName: String = "",
+    val serverVersion: String = "",
+    val stagedUpdateVersion: String = "",
+    val lkgVersion: String = "",
+    val frozenVersions: List<String> = emptyList(),
+    val lastRollback: ServerRollbackInfo? = null
 )
 
 data class AgyChatTool(
@@ -156,7 +198,8 @@ data class ChatSnapshot(
     val items: List<AgyChatItem>,
     val pendingQuestion: AgyPendingQuestion? = null,
     val context: AgyContextStats? = null,
-    val runningTasksCount: Int = 0
+    val runningTasksCount: Int = 0,
+    val queuedPrompts: List<QueuedPrompt>? = null
 )
 
 object AgyJsonParser {
@@ -199,11 +242,90 @@ object AgyJsonParser {
                 )
             )
         }
+        val frozenList = mutableListOf<String>()
+        val fArr = root.optJSONArray("frozen_versions")
+        if (fArr != null) {
+            for (i in 0 until fArr.length()) {
+                val v = fArr.optString(i, "").trim()
+                if (v.isNotEmpty()) frozenList.add(v)
+            }
+        }
+        val rbObj = root.optJSONObject("last_rollback")
+        val lastRollback = rbObj?.let {
+            val fromV = it.optString("from_version", "").trim()
+            val toV = it.optString("to_version", "").trim()
+            if (fromV.isNotEmpty() || toV.isNotEmpty()) {
+                ServerRollbackInfo(
+                    fromVersion = fromV,
+                    toVersion = toV,
+                    reason = it.optString("reason", ""),
+                    at = it.optString("at", "")
+                )
+            } else null
+        }
         return ConversationsPayload(
             tabs = tabs,
             conversations = convs,
             hostOs = root.optString("host_os", ""),
-            hostName = root.optString("host_name", "")
+            hostName = root.optString("host_name", ""),
+            serverVersion = root.optString("server_version", ""),
+            stagedUpdateVersion = root.optString("staged_update_version", ""),
+            lkgVersion = root.optString("lkg_version", ""),
+            frozenVersions = frozenList,
+            lastRollback = lastRollback
+        )
+    }
+
+    fun parseQueuedPrompts(arr: JSONArray?): List<QueuedPrompt> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<QueuedPrompt>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val txt = o.optString("text", "")
+            if (txt.isNotBlank()) {
+                out.add(
+                    QueuedPrompt(
+                        id = o.optString("id", "").ifBlank { "srv-$i" },
+                        text = txt,
+                        createdAt = o.optLong("created_at", System.currentTimeMillis()),
+                        syncedToServer = true
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    fun parseFsComplete(raw: String): FsCompletePayload {
+        val root = JSONObject(raw)
+        val entries = mutableListOf<FsCompleteEntry>()
+        val arr = root.optJSONArray("entries") ?: JSONArray()
+        val maxEntries = 100
+        val cap = minOf(arr.length(), maxEntries)
+        for (i in 0 until cap) {
+            val o = arr.optJSONObject(i) ?: continue
+            val name = o.optString("name", "")
+            val path = o.optString("path", "")
+            if (name.isNotBlank() && path.isNotBlank()) {
+                entries.add(
+                    FsCompleteEntry(
+                        name = name,
+                        path = path,
+                        isDir = o.optBoolean("is_dir", false),
+                        size = o.optLong("size", 0L)
+                    )
+                )
+            }
+        }
+        return FsCompletePayload(
+            os = root.optString("os", ""),
+            sep = root.optString("sep", "/").ifBlank { "/" },
+            baseDir = root.optString("base_dir", ""),
+            parentDir = root.optString("parent_dir", ""),
+            homeDir = root.optString("home_dir", ""),
+            defaultCwd = root.optString("default_cwd", ""),
+            entries = entries,
+            truncated = root.optBoolean("truncated", false) || arr.length() > maxEntries
         )
     }
 
@@ -274,6 +396,11 @@ object AgyJsonParser {
 
         val contextObj = root.optJSONObject("context")
         val contextStats = contextObj?.let { parseContextStats(it) }
+        val queuedPrompts = if (root.has("queued_prompts") && !root.isNull("queued_prompts")) {
+            parseQueuedPrompts(root.optJSONArray("queued_prompts"))
+        } else {
+            null
+        }
 
         return ChatSnapshot(
             type = root.optString("type", "snapshot"),
@@ -288,7 +415,8 @@ object AgyJsonParser {
             items = items,
             pendingQuestion = pendingQuestion,
             context = contextStats,
-            runningTasksCount = root.optInt("running_tasks_count", 0)
+            runningTasksCount = root.optInt("running_tasks_count", 0),
+            queuedPrompts = queuedPrompts
         )
     }
 

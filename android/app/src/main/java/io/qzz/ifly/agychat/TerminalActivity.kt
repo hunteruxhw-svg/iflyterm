@@ -1,13 +1,19 @@
 package io.qzz.ifly.agychat
 
 import android.annotation.SuppressLint
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.util.Base64
+import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.View
+import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.webkit.CookieManager
 import android.webkit.JsResult
@@ -18,8 +24,11 @@ import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsAnimationCompat
@@ -30,6 +39,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * In-app raw Windows Terminal WebView powered by the embedded tsnet local proxy
@@ -40,6 +51,8 @@ class TerminalActivity : AppCompatActivity() {
         const val EXTRA_HOST_ID = "host_id"
         const val EXTRA_WT_PID = "wt_pid"
         const val EXTRA_TITLE = "title"
+        private const val PREF_SHORTCUT_BAR_VISIBLE = "term_shortcut_bar_visible"
+        private const val MAX_PASTE_CHARS = 65536
     }
 
     private lateinit var binding: ActivityTerminalBinding
@@ -90,6 +103,7 @@ class TerminalActivity : AppCompatActivity() {
             loadTerminalPage()
         }
         binding.btnTermMore.setOnClickListener { showTerminalMoreMenu() }
+        setupShortcutKeyBar()
 
         app.addHostSwitchListener(hostSwitchListener)
         configureWebView()
@@ -143,7 +157,12 @@ class TerminalActivity : AppCompatActivity() {
     }
 
     private fun showTerminalMoreMenu() {
+        val barVisible = binding.barTermKeys.visibility == View.VISIBLE
         val termItems = mutableListOf<GlobalMoreSheetHelper.MenuItem>(
+            GlobalMoreSheetHelper.MenuItem.Action(
+                title = if (barVisible) "隐藏虚拟快捷键栏" else "显示虚拟快捷键栏",
+                subtitle = "底部 Esc / Tab / Ctrl+C / 方向键 / 粘贴快捷栏"
+            ) { setShortcutBarVisible(!barVisible) },
             GlobalMoreSheetHelper.MenuItem.Action(
                 title = "刷新终端连接",
                 subtitle = "探测隧道并重新加载 ConPTY 终端"
@@ -464,6 +483,140 @@ class TerminalActivity : AppCompatActivity() {
                 "window.wtMirrorOnImeSettled && window.wtMirrorOnImeSettled();",
                 null
             )
+        }
+    }
+
+    private fun setupShortcutKeyBar() {
+        val visible = AgyChatApp.instance.prefs.getBoolean(PREF_SHORTCUT_BAR_VISIBLE, true)
+        binding.barTermKeys.visibility = if (visible) View.VISIBLE else View.GONE
+        binding.btnHideTermKeys.setOnClickListener { setShortcutBarVisible(false) }
+
+        val dp = resources.displayMetrics.density
+        val container = binding.llTermKeyChips
+        container.removeAllViews()
+
+        val keys = listOf(
+            Triple("Esc", "\u001b", "esc"),
+            Triple("Tab", "\t", ""),
+            Triple("Ctrl+C", "\u0003", "ctrl_c"),
+            Triple("Ctrl+D", "\u0004", ""),
+            Triple("↑", "\u001b[A", ""),
+            Triple("↓", "\u001b[B", ""),
+            Triple("←", "\u001b[D", ""),
+            Triple("→", "\u001b[C", ""),
+            Triple("Ctrl+L", "\u000c", ""),
+            Triple("Enter", "\r", "enter")
+        )
+        for ((label, seq, fallbackCtrl) in keys) {
+            container.addView(buildShortcutKeyChip(label, dp) {
+                sendRawTerminalInput(seq, fallbackCtrl)
+            })
+        }
+        container.addView(buildShortcutKeyChip("粘贴", dp) {
+            pasteClipboardToTerminal()
+        })
+    }
+
+    private fun buildShortcutKeyChip(label: String, dp: Float, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            textSize = 12f
+            gravity = Gravity.CENTER
+            setTextColor(ContextCompat.getColor(this@TerminalActivity, R.color.text_primary))
+            setBackgroundResource(R.drawable.bg_pill)
+            setPadding((11 * dp).toInt(), (5 * dp).toInt(), (11 * dp).toInt(), (5 * dp).toInt())
+            isClickable = true
+            isFocusable = true
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                (30 * dp).toInt()
+            ).apply {
+                marginEnd = (6 * dp).toInt()
+            }
+            setOnClickListener {
+                it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                onClick()
+            }
+        }
+    }
+
+    private fun setShortcutBarVisible(visible: Boolean) {
+        AgyChatApp.instance.prefs.edit().putBoolean(PREF_SHORTCUT_BAR_VISIBLE, visible).apply()
+        binding.barTermKeys.visibility = if (visible) View.VISIBLE else View.GONE
+        scheduleWebImeSettled()
+    }
+
+    private fun pasteClipboardToTerminal() {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        val clip = cm.primaryClip
+        if (clip == null || clip.itemCount <= 0) {
+            Toast.makeText(this, "剪贴板为空", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val raw = clip.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+        if (raw.isEmpty()) {
+            Toast.makeText(this, "剪贴板为空", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (raw.length > MAX_PASTE_CHARS) {
+            Toast.makeText(this, "剪贴板文本超过 64 KB，已拒绝粘贴以防止终端卡死", Toast.LENGTH_LONG).show()
+            return
+        }
+        // Strip unexpected ASCII control chars (ESC, Ctrl+C, etc.) while keeping tab/CR/LF.
+        val cleaned = buildString(raw.length) {
+            for (ch in raw) {
+                val code = ch.code
+                if (code == 0x09 || code == 0x0A || code == 0x0D || (code >= 0x20 && code != 0x7F)) {
+                    append(ch)
+                }
+            }
+        }
+        if (cleaned.isEmpty()) {
+            Toast.makeText(this, "剪贴板仅包含控制字符，已拦截粘贴", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val hasNewline = cleaned.contains('\n') || cleaned.contains('\r')
+        if (hasNewline) {
+            val previewLines = cleaned.replace("\r\n", "\n").replace('\r', '\n').lines()
+            val preview = previewLines.take(4).joinToString("\n") { it.take(120) } +
+                if (previewLines.size > 4) "\n…（共 ${previewLines.size} 行）" else ""
+            ThemeHelper.showConfirmSheet(
+                context = this,
+                title = "确认粘贴多行文本到终端？",
+                subtitle = "包含换行符，粘贴后可能立即回车执行命令",
+                message = preview,
+                positiveText = "确认粘贴",
+                onPositive = {
+                    sendRawTerminalInput(cleaned, fallbackControl = "")
+                }
+            )
+            return
+        }
+        sendRawTerminalInput(cleaned, fallbackControl = "")
+    }
+
+    private fun sendRawTerminalInput(seq: String, fallbackControl: String) {
+        if (!::binding.isInitialized || webViewDestroyed || isFinishing || isDestroyed) return
+        val app = AgyChatApp.instance
+        if (app.getActiveHostId() != boundHostId || app.currentHostEpoch() != boundEpoch) return
+        if (seq.length > MAX_PASTE_CHARS) return
+        // Base64 transport avoids all JS string-literal escaping edge cases (including U+2028/U+2029).
+        val b64 = Base64.encodeToString(seq.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        val js = "(function(){if(typeof window.wtMirrorSendInput==='function'){var bin=atob('$b64');var bytes=new Uint8Array(bin.length);for(var i=0;i<bin.length;i++){bytes[i]=bin.charCodeAt(i);}var txt=new TextDecoder('utf-8').decode(bytes);return window.wtMirrorSendInput(txt)?'ok':'fail';}return 'missing';})();"
+        runCatching {
+            binding.webViewTerminal.evaluateJavascript(js) { rawRes ->
+                val res = rawRes?.trim('"').orEmpty()
+                if (res == "missing" && fallbackControl.isNotBlank() && wtPid > 0L) {
+                    val tag = HostTag(boundHostId, boundEpoch)
+                    scope.launch {
+                        runCatching {
+                            withContext(Dispatchers.IO) {
+                                AgyChatApp.instance.api.sendControl(wtPid, "", fallbackControl, hostTag = tag)
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

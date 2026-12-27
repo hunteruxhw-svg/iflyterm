@@ -19,6 +19,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -65,8 +66,10 @@ import io.qzz.ifly.agychat.databinding.ItemChatUserBinding
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.URLDecoder
@@ -112,6 +115,28 @@ class ChatActivity : AppCompatActivity() {
     private val pageSize = 25
     private val pendingImageUris = mutableListOf<Uri>()
     private val maxPendingImages = 4
+    private var chatSearchMatches: List<Int> = emptyList()
+    private var chatSearchIndex: Int = -1
+    private var chatSearchJob: Job? = null
+
+    private val previewFileLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        if (res.resultCode == RESULT_OK) {
+            val app = AgyChatApp.instance
+            val resHostId = res.data?.getStringExtra(FilePreviewActivity.EXTRA_HOST_ID).orEmpty()
+            if ((resHostId.isNotBlank() && resHostId != boundHostId) ||
+                app.getActiveHostId() != boundHostId ||
+                app.currentHostEpoch() != boundEpoch
+            ) {
+                return@registerForActivityResult
+            }
+            val quoted = res.data?.getStringExtra(FilePreviewActivity.EXTRA_QUOTED_PATH).orEmpty().trim()
+            if (quoted.isNotEmpty() && !isFinishing && !isDestroyed) {
+                insertQuotedPathIntoInput(formatDisplayPath(quoted))
+            }
+        }
+    }
 
     private val pickImagesLauncher = registerForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(4)
@@ -333,6 +358,51 @@ class ChatActivity : AppCompatActivity() {
             warmSession.queueExpanded = !warmSession.queueExpanded
             renderQueuePanel()
         }
+        binding.tvQueueClear.setOnClickListener {
+            val count = warmSession.queuedPrompts.size
+            if (count == 0) return@setOnClickListener
+            ThemeHelper.showConfirmSheet(
+                context = this,
+                title = "清空待发送队列？",
+                message = "确定清空当前会话的 $count 条待发送消息吗？此操作会同步清空电脑端托管队列。",
+                positiveText = "清空队列",
+                isDangerous = true,
+                onPositive = {
+                    ChatSessionStore.clearQueuedPrompts(warmSession)
+                    Toast.makeText(this, "已清空待发送队列", Toast.LENGTH_SHORT).show()
+                }
+            )
+        }
+        binding.btnChatSearchClose.setOnClickListener { closeChatSearch() }
+        binding.btnChatSearchPrev.setOnClickListener { stepChatSearch(-1) }
+        binding.btnChatSearchNext.setOnClickListener { stepChatSearch(1) }
+        binding.etChatSearch.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_SEARCH) {
+                hideKeyboard()
+                if (chatSearchMatches.isNotEmpty()) {
+                    stepChatSearch(-1)
+                } else {
+                    updateChatSearchMatches(binding.etChatSearch.text?.toString().orEmpty(), jumpToLatest = true)
+                }
+                true
+            } else {
+                false
+            }
+        }
+        binding.etChatSearch.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                val query = s?.toString().orEmpty()
+                chatSearchJob?.cancel()
+                chatSearchJob = scope.launch {
+                    delay(120L)
+                    if (!isFinishing && !isDestroyed && binding.barChatSearch.visibility == View.VISIBLE) {
+                        updateChatSearchMatches(query, jumpToLatest = true)
+                    }
+                }
+            }
+        })
 
         // Restore per-session unsent draft text before attaching TextWatcher.
         if (warmSession.draftText.isNotEmpty()) {
@@ -428,6 +498,117 @@ class ChatActivity : AppCompatActivity() {
         binding.etMessage.setText(combined)
         binding.etMessage.setSelection(combined.length)
         binding.etMessage.requestFocus()
+    }
+
+    private fun insertQuotedPathIntoInput(rawDisplayPath: String) {
+        val sanitized = buildString(rawDisplayPath.length) {
+            for (ch in rawDisplayPath) {
+                if (ch.code >= 0x20 && ch.code != 0x7F) append(ch)
+            }
+        }.trim()
+        if (sanitized.isEmpty()) return
+        val displayPath = if (sanitized.any { it.isWhitespace() } && !sanitized.startsWith("\"")) {
+            "\"$sanitized\""
+        } else {
+            sanitized
+        }
+        if (activeSessionKind != "main" || boundPid <= 0L) {
+            copyToClipboard(displayPath)
+            Toast.makeText(this, "当前会话不可输入，已复制路径到剪贴板", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val editable = binding.etMessage.text
+        val cur = editable.toString()
+        val rawStart = binding.etMessage.selectionStart
+        val rawEnd = binding.etMessage.selectionEnd
+        val start = if (rawStart < 0) cur.length else rawStart.coerceIn(0, cur.length)
+        val end = if (rawEnd < 0) start else rawEnd.coerceIn(start, cur.length)
+        val needLeadingSpace = start > 0 && !cur[start - 1].isWhitespace()
+        val needTrailingSpace = end == cur.length || !cur[end].isWhitespace()
+        val token = buildString {
+            if (needLeadingSpace) append(' ')
+            append(displayPath)
+            if (needTrailingSpace) append(' ')
+        }
+        editable.replace(start, end, token)
+        binding.etMessage.setSelection((start + token.length).coerceAtMost(binding.etMessage.text.length))
+        binding.etMessage.requestFocus()
+        Toast.makeText(this, "已引用路径到输入框", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun openChatSearch() {
+        binding.barChatSearch.visibility = View.VISIBLE
+        binding.etChatSearch.requestFocus()
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.showSoftInput(binding.etChatSearch, InputMethodManager.SHOW_IMPLICIT)
+        updateChatSearchMatches(binding.etChatSearch.text?.toString().orEmpty(), jumpToLatest = false)
+    }
+
+    private fun closeChatSearch() {
+        chatSearchJob?.cancel()
+        binding.barChatSearch.visibility = View.GONE
+        binding.etChatSearch.setText("")
+        chatSearchMatches = emptyList()
+        chatSearchIndex = -1
+        binding.tvChatSearchCount.text = "0/0"
+        hideKeyboard()
+    }
+
+    private fun refreshActiveSearchIfOpen() {
+        if (binding.barChatSearch.visibility != View.VISIBLE) return
+        val q = binding.etChatSearch.text?.toString().orEmpty().trim()
+        if (q.isEmpty()) return
+        chatSearchMatches = adapter.findMatchingAdapterPositions(q)
+        if (chatSearchMatches.isEmpty()) {
+            chatSearchIndex = -1
+            binding.tvChatSearchCount.text = "0/0"
+        } else {
+            chatSearchIndex = chatSearchIndex.coerceIn(0, chatSearchMatches.lastIndex)
+            binding.tvChatSearchCount.text = "${chatSearchIndex + 1}/${chatSearchMatches.size}"
+        }
+    }
+
+    private fun updateChatSearchMatches(rawQuery: String, jumpToLatest: Boolean) {
+        val q = rawQuery.trim()
+        if (q.isEmpty()) {
+            chatSearchMatches = emptyList()
+            chatSearchIndex = -1
+            binding.tvChatSearchCount.text = "0/0"
+            return
+        }
+        chatSearchMatches = adapter.findMatchingAdapterPositions(q)
+        if (chatSearchMatches.isEmpty()) {
+            chatSearchIndex = -1
+            binding.tvChatSearchCount.text = "0/0"
+            return
+        }
+        chatSearchIndex = if (jumpToLatest) chatSearchMatches.lastIndex else chatSearchIndex.coerceIn(0, chatSearchMatches.lastIndex)
+        jumpToCurrentSearchMatch()
+    }
+
+    private fun stepChatSearch(delta: Int) {
+        if (chatSearchMatches.isEmpty()) {
+            Toast.makeText(this, "已加载消息中未找到匹配内容", Toast.LENGTH_SHORT).show()
+            return
+        }
+        chatSearchIndex = (chatSearchIndex + delta + chatSearchMatches.size) % chatSearchMatches.size
+        jumpToCurrentSearchMatch()
+    }
+
+    private fun jumpToCurrentSearchMatch() {
+        if (chatSearchIndex !in chatSearchMatches.indices) return
+        val targetPos = chatSearchMatches[chatSearchIndex]
+        binding.tvChatSearchCount.text = "${chatSearchIndex + 1}/${chatSearchMatches.size}"
+        val lm = binding.rvMessages.layoutManager as? LinearLayoutManager ?: return
+        val topOffset = (48 * resources.displayMetrics.density).toInt()
+        lm.scrollToPositionWithOffset(targetPos, topOffset)
+        binding.rvMessages.post {
+            val vh = binding.rvMessages.findViewHolderForAdapterPosition(targetPos)
+            val v = vh?.itemView ?: return@post
+            v.animate().cancel()
+            v.alpha = 0.45f
+            v.animate().alpha(1f).setDuration(380L).start()
+        }
     }
 
     private fun showSendOptionsDialog(text: String) {
@@ -916,6 +1097,9 @@ class ChatActivity : AppCompatActivity() {
         if (!forceResetBlank && newConvId == conversationId) {
             return
         }
+        if (binding.barChatSearch.visibility == View.VISIBLE) {
+            closeChatSearch()
+        }
         ChatSessionStore.saveDraft(warmSession, binding.etMessage.text.toString())
         ChatSessionStore.releaseTabBinding(warmSession, sessionListener)
 
@@ -1042,15 +1226,16 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun openInAppPreviewRemote(remotePath: String, fileName: String) {
-        startActivity(Intent(this, FilePreviewActivity::class.java).apply {
+        previewFileLauncher.launch(Intent(this, FilePreviewActivity::class.java).apply {
             putExtra(FilePreviewActivity.EXTRA_HOST_ID, boundHostId)
             putExtra(FilePreviewActivity.EXTRA_REMOTE_PATH, remotePath)
             putExtra(FilePreviewActivity.EXTRA_FILE_NAME, fileName)
+            putExtra(FilePreviewActivity.EXTRA_ALLOW_QUOTE, true)
         })
     }
 
     private fun openInAppPreviewLocal(uri: Uri, fileName: String, forceImage: Boolean = false) {
-        startActivity(Intent(this, FilePreviewActivity::class.java).apply {
+        previewFileLauncher.launch(Intent(this, FilePreviewActivity::class.java).apply {
             putExtra(FilePreviewActivity.EXTRA_LOCAL_URI, uri.toString())
             if (fileName.isNotBlank()) {
                 putExtra(FilePreviewActivity.EXTRA_FILE_NAME, fileName)
@@ -1127,24 +1312,104 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun showManualDownloadDialog() {
-        ThemeHelper.showInputSheet(
+        val dp = resources.displayMetrics.density
+        val (sheet, root) = ThemeHelper.createStyledSheet(this)
+        root.addView(
+            ThemeHelper.createSheetHeader(
+                this,
+                "浏览与下载电脑文件",
+                "输入路径或直接点击下方目录/文件快速定位"
+            )
+        )
+
+        val initialSeed = cwd.trim().let { c ->
+            when {
+                c.isEmpty() -> ""
+                c.endsWith("/") || c.endsWith("\\") -> c
+                c.contains('\\') -> "$c\\"
+                else -> "$c/"
+            }
+        }
+        val etPath = ThemeHelper.createStyledEditText(
+            this,
+            "例如 C:\\workspace\\demo\\report.pdf 或 /Users/me/report.pdf",
+            initialSeed
+        )
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, (4 * dp).toInt(), 0, (4 * dp).toInt())
+        }
+        box.addView(ThemeHelper.createFieldLabel(this, "电脑文件路径（点击目录进入，点击文件选中）"))
+        box.addView(etPath)
+
+        val extraQuick = if (cwd.isNotBlank()) listOf("当前会话目录" to cwd) else emptyList()
+        val completer = PathCompletionHelper(
             context = this,
-            title = "下载电脑上的文件",
-            subtitle = "输入电脑上的完整文件路径或 file:/// 链接",
-            fields = listOf(
-                ThemeHelper.SheetInputField(
-                    label = "文件路径",
-                    hint = "例如 C:\\workspace\\demo\\report.pdf 或 /Users/me/report.pdf"
-                )
-            ),
-            positiveText = "开始下载"
-        ) { values ->
-            val p = values.firstOrNull().orEmpty().trim()
-            if (p.isNotEmpty()) {
+            scope = scope,
+            editText = etPath,
+            mode = "all",
+            hostTag = HostTag(boundHostId, boundEpoch),
+            extraQuickPaths = extraQuick
+        )
+        box.addView(
+            completer.container,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (8 * dp).toInt()
+            }
+        )
+        val scroll = android.widget.ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(box)
+        }
+        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, (12 * dp).toInt(), 0, 0)
+        }
+        val btnPreview = MaterialButton(
+            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = "应用内预览"
+            textSize = 13f
+            setOnClickListener {
+                val p = etPath.text.toString().trim()
+                if (p.isEmpty() || p.endsWith("/") || p.endsWith("\\")) {
+                    Toast.makeText(this@ChatActivity, "请先选择具体文件", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                val name = formatDisplayPath(p).substringAfterLast('\\').substringAfterLast('/').ifBlank { "file" }
+                hideKeyboard()
+                sheet.dismiss()
+                openInAppPreviewRemote(p, name)
+            }
+        }
+        val btnDownload = MaterialButton(this).apply {
+            text = "开始下载"
+            textSize = 13.5f
+            setOnClickListener {
+                val p = etPath.text.toString().trim()
+                if (p.isEmpty() || p.endsWith("/") || p.endsWith("\\")) {
+                    Toast.makeText(this@ChatActivity, "请先输入或选择具体文件路径", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
                 val name = formatDisplayPath(p).substringAfterLast('\\').substringAfterLast('/')
+                hideKeyboard()
+                sheet.dismiss()
                 startDownloadFile(p, name.ifBlank { "file" })
             }
         }
+        actions.addView(btnPreview, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (8 * dp).toInt() })
+        actions.addView(btnDownload, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f))
+        root.addView(actions)
+
+        sheet.setContentView(root)
+        sheet.setOnDismissListener {
+            completer.dispose()
+            hideKeyboard()
+        }
+        sheet.show()
     }
 
     private fun formatDisplayPath(raw: String): String {
@@ -1204,6 +1469,7 @@ class ChatActivity : AppCompatActivity() {
                 if (added > 0 && firstPos >= 0) {
                     lm.scrollToPositionWithOffset(firstPos + added, topOffset)
                 }
+                refreshActiveSearchIfOpen()
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Throwable) {
@@ -1266,6 +1532,7 @@ class ChatActivity : AppCompatActivity() {
         updateModeBars()
         renderQueuePanel()
         updatePendingQuestionUi(warmSession.pendingQuestion)
+        refreshActiveSearchIfOpen()
     }
 
     private fun renderQueuePanel(scrollToNewest: Boolean = false) {
@@ -1278,24 +1545,27 @@ class ChatActivity : AppCompatActivity() {
         binding.panelQueue.visibility = View.VISIBLE
         val online = boundPid > 0L
         val expanded = warmSession.queueExpanded
-        binding.tvQueueHeader.text = if (online) {
-            "待发送队列 (${queued.size})"
-        } else {
-            "待发送队列 (${queued.size} · 离线暂存)"
+        val unsyncedCount = queued.count { !it.syncedToServer }
+        val allSynced = unsyncedCount == 0 && warmSession.serverQueueSupported
+        binding.tvQueueHeader.text = when {
+            allSynced && online -> "待发送队列 (${queued.size} · 电脑托管 · 离线可续发)"
+            online && unsyncedCount > 0 && warmSession.serverQueueSupported -> "待发送队列 (${queued.size} · 待同步 $unsyncedCount)"
+            online -> "待发送队列 (${queued.size} · 本地已持久保存)"
+            else -> "待发送队列 (${queued.size} · 本地离线暂存)"
         }
         binding.tvQueueToggle.text = if (expanded) "收起 ▾" else "展开 ▸"
 
         if (!expanded) {
             binding.scrollQueueItems.visibility = View.GONE
-            lastQueueRenderKey = "collapsed:${queued.size}:$online"
+            lastQueueRenderKey = "collapsed:${queued.size}:$online:$unsyncedCount:${warmSession.serverQueueSupported}"
             return
         }
 
         binding.scrollQueueItems.visibility = View.VISIBLE
         val renderKey = buildString {
-            append("expanded:").append(online).append(':')
+            append("expanded:").append(online).append(':').append(warmSession.serverQueueSupported).append(':')
             for (q in queued) {
-                append(q.id).append(':').append(q.text.hashCode()).append('|')
+                append(q.id).append(':').append(q.syncedToServer).append(':').append(q.text.hashCode()).append('|')
             }
         }
         if (renderKey == lastQueueRenderKey) {
@@ -1338,7 +1608,8 @@ class ChatActivity : AppCompatActivity() {
             ).apply { bottomMargin = (5 * dp).toInt() }
 
             val tvText = TextView(this).apply {
-                text = q.text.replace('\n', ' ')
+                val prefix = if (!q.syncedToServer && warmSession.serverQueueSupported) "[待同步] " else ""
+                text = prefix + q.text.replace('\n', ' ')
                 maxLines = 2
                 ellipsize = android.text.TextUtils.TruncateAt.END
                 textSize = 13f
@@ -1351,10 +1622,20 @@ class ChatActivity : AppCompatActivity() {
                 setPadding((6 * dp).toInt(), (6 * dp).toInt(), (6 * dp).toInt(), (6 * dp).toInt())
                 setOnClickListener {
                     it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                    val removed = ChatSessionStore.removeQueuedPrompt(warmSession, q.id)
-                    if (removed != null) {
-                        dispatchTextNow(removed.text, steer = true)
-                    }
+                    ChatSessionStore.steerQueuedPrompt(
+                        session = warmSession,
+                        id = q.id,
+                        onSuccess = {
+                            if (!isFinishing && !isDestroyed) {
+                                Toast.makeText(this@ChatActivity, "⚡ 已引导发送 (Alt+M)", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        onError = { err ->
+                            if (!isFinishing && !isDestroyed) {
+                                Toast.makeText(this@ChatActivity, "引导发送失败: $err", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    )
                 }
             }
             val btnEdit = ImageButton(this).apply {
@@ -1382,8 +1663,8 @@ class ChatActivity : AppCompatActivity() {
             val iconSize = (34 * dp).toInt()
             if (online) {
                 row.addView(btnSteer, LinearLayout.LayoutParams(iconSize, iconSize))
-                row.addView(btnEdit, LinearLayout.LayoutParams(iconSize, iconSize))
             }
+            row.addView(btnEdit, LinearLayout.LayoutParams(iconSize, iconSize))
             row.addView(btnDel, LinearLayout.LayoutParams(iconSize, iconSize))
             container.addView(row, lp)
         }
@@ -1705,6 +1986,9 @@ class ChatActivity : AppCompatActivity() {
             (rootConversationId.isNotBlank() && entry.conversationId == rootConversationId)
         if (targetIsMain && activeSessionKind == "main") return
         if (!targetIsMain && entry.conversationId == conversationId && entry.kind == activeSessionKind) return
+        if (binding.barChatSearch.visibility == View.VISIBLE) {
+            closeChatSearch()
+        }
 
         // Persist current session's scroll position and (for main session) unsent draft without breaking its tab binding.
         if (activeSessionKind == "main") {
@@ -1925,6 +2209,11 @@ class ChatActivity : AppCompatActivity() {
             return
         }
         binding.btnSend.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+        if (!warmSession.wsConnected && !hasImages) {
+            enqueueText(text)
+            Toast.makeText(this, "当前网络暂未连接，已保存到本地队列，联网后自动同步电脑发送", Toast.LENGTH_SHORT).show()
+            return
+        }
         if (runState == "running") {
             sendWithOptionalImages(text, steer = false, enqueue = true)
         } else {
@@ -2026,8 +2315,12 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun enqueueText(text: String, clearInput: Boolean = true) {
+        val err = ChatSessionStore.enqueuePrompt(warmSession, text)
+        if (err != null) {
+            Toast.makeText(this, err, Toast.LENGTH_LONG).show()
+            return
+        }
         if (clearInput) clearInputAndDraft()
-        ChatSessionStore.enqueuePrompt(warmSession, text)
         renderQueuePanel(scrollToNewest = true)
     }
 
@@ -2078,24 +2371,135 @@ class ChatActivity : AppCompatActivity() {
 
     private fun showCustomResumeDialog() {
         val app = AgyChatApp.instance
-        ThemeHelper.showInputSheet(
-            context = this,
-            title = "自定义命令恢复对话",
-            subtitle = "指定恢复时在目标主机终端运行的 CLI 命令与目录",
-            fields = listOf(
-                ThemeHelper.SheetInputField("启动命令", "例如 claude / codex / pi / agy", app.getLaunchCommand()),
-                ThemeHelper.SheetInputField("附加参数（可选）", "例如 --model ...", app.getLaunchArgs()),
-                ThemeHelper.SheetInputField("工作目录", "目标主机工作目录", cwd)
-            ),
-            positiveText = "恢复对话"
-        ) { values ->
-            val cmd = values.getOrNull(0).orEmpty().trim().ifEmpty { AgyChatApp.DEFAULT_LAUNCH_CMD }
-            val args = values.getOrNull(1).orEmpty().trim()
-            val targetCwd = values.getOrNull(2).orEmpty().trim().ifEmpty { cwd }
-            app.saveLaunchDefaults(cmd, args, targetCwd)
-            cwd = targetCwd
-            resumeConversation(cmd, args, targetCwd)
+        val dp = resources.displayMetrics.density
+        val (sheet, root) = ThemeHelper.createStyledSheet(this)
+        root.addView(
+            ThemeHelper.createSheetHeader(
+                this,
+                "自定义命令恢复对话",
+                "指定恢复时在目标主机终端运行的 CLI 命令与目录"
+            )
+        )
+
+        val etCmd = ThemeHelper.createStyledEditText(this, "例如 claude / codex / pi / agy", app.getLaunchCommand())
+        val etArgs = ThemeHelper.createStyledEditText(this, "例如 --model ...", app.getLaunchArgs())
+        val etCwd = ThemeHelper.createStyledEditText(this, "目标主机工作目录", cwd)
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, (4 * dp).toInt(), 0, (4 * dp).toInt())
         }
+
+        val recentPresets = app.getRecentLaunchPresets(boundHostId)
+        if (recentPresets.isNotEmpty()) {
+            box.addView(ThemeHelper.createFieldLabel(this, "最近常用命令组合"))
+            val scrollPresets = android.widget.HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+            }
+            val rowPresets = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, (2 * dp).toInt(), 0, (8 * dp).toInt())
+            }
+            for (rp in recentPresets) {
+                val chip = TextView(this).apply {
+                    text = rp.displayLabel()
+                    textSize = 12f
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.accent_blue))
+                    setBackgroundResource(R.drawable.bg_pill)
+                    setPadding((10 * dp).toInt(), (5 * dp).toInt(), (10 * dp).toInt(), (5 * dp).toInt())
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        etCmd.setText(rp.command)
+                        etCmd.setSelection(rp.command.length)
+                        etArgs.setText(rp.args)
+                        etArgs.setSelection(rp.args.length)
+                    }
+                }
+                rowPresets.addView(
+                    chip,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        marginEnd = (6 * dp).toInt()
+                    }
+                )
+            }
+            scrollPresets.addView(rowPresets)
+            box.addView(scrollPresets)
+        }
+
+        box.addView(ThemeHelper.createFieldLabel(this, "启动命令"))
+        box.addView(etCmd)
+        box.addView(ThemeHelper.createFieldLabel(this, "附加参数（可选）"))
+        box.addView(etArgs)
+        box.addView(ThemeHelper.createFieldLabel(this, "工作目录（输入或点击下方目录补全）"))
+        box.addView(etCwd)
+
+        val extraQuick = if (cwd.isNotBlank()) listOf("当前目录" to cwd) else emptyList()
+        val completer = PathCompletionHelper(
+            context = this,
+            scope = scope,
+            editText = etCwd,
+            mode = "dir",
+            hostTag = HostTag(boundHostId, boundEpoch),
+            extraQuickPaths = extraQuick
+        )
+        box.addView(
+            completer.container,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (8 * dp).toInt()
+            }
+        )
+
+        val scroll = android.widget.ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(box)
+        }
+        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, (12 * dp).toInt(), 0, 0)
+        }
+        val btnCancel = MaterialButton(
+            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = "取消"
+            textSize = 13.5f
+            setOnClickListener {
+                hideKeyboard()
+                sheet.dismiss()
+            }
+        }
+        val btnResume = MaterialButton(this).apply {
+            text = "恢复对话"
+            textSize = 13.5f
+            setOnClickListener {
+                hideKeyboard()
+                sheet.dismiss()
+                if (app.getActiveHostId() != boundHostId || app.currentHostEpoch() != boundEpoch) {
+                    Toast.makeText(this@ChatActivity, "主机已切换，已取消恢复", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                val cmd = etCmd.text.toString().trim().ifEmpty { AgyChatApp.DEFAULT_LAUNCH_CMD }
+                val args = etArgs.text.toString().trim()
+                val targetCwd = etCwd.text.toString().trim().ifEmpty { cwd }
+                app.saveLaunchDefaults(cmd, args, targetCwd)
+                cwd = targetCwd
+                resumeConversation(cmd, args, targetCwd)
+            }
+        }
+        actions.addView(btnCancel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (10 * dp).toInt() })
+        actions.addView(btnResume, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.5f))
+        root.addView(actions)
+
+        sheet.setContentView(root)
+        sheet.setOnDismissListener {
+            completer.dispose()
+            hideKeyboard()
+        }
+        sheet.show()
     }
 
     private fun resumeConversation(command: String, args: String, targetCwd: String) {
@@ -2149,6 +2553,12 @@ class ChatActivity : AppCompatActivity() {
                 ) { showEditTitleSheet() }
             )
         }
+        sessionItems.add(
+            GlobalMoreSheetHelper.MenuItem.Action(
+                title = "搜索本会话消息",
+                subtitle = "按关键词检索并快速定位到对应消息"
+            ) { openChatSearch() }
+        )
         sessionItems.add(
             GlobalMoreSheetHelper.MenuItem.Action(
                 title = "会话与任务监控",
@@ -2332,6 +2742,35 @@ class ChatMessageAdapter(
     private var showTypingFooter = false
 
     fun oldestSeq(): Int? = items.firstOrNull()?.seq
+
+    fun findMatchingAdapterPositions(rawQuery: String): List<Int> {
+        val q = rawQuery.trim()
+        if (q.isEmpty()) return emptyList()
+        val headerOffset = if (showHeader) 1 else 0
+        val matches = mutableListOf<Int>()
+        fun itemMatches(it: AgyChatItem): Boolean {
+            if (it.content.contains(q, ignoreCase = true)) return true
+            if (it.thinking.contains(q, ignoreCase = true)) return true
+            for (t in it.tools) {
+                if (t.name.contains(q, ignoreCase = true) ||
+                    t.summary.contains(q, ignoreCase = true) ||
+                    t.argsPreview.contains(q, ignoreCase = true) ||
+                    t.outputPreview.contains(q, ignoreCase = true)
+                ) return true
+            }
+            return false
+        }
+        displayRows.forEachIndexed { idx, row ->
+            val hit = when (row) {
+                is DisplayRow.Single -> itemMatches(row.item)
+                is DisplayRow.ToolGroup -> row.items.any { itemMatches(it) }
+            }
+            if (hit) {
+                matches.add(headerOffset + idx)
+            }
+        }
+        return matches
+    }
 
     private fun buildDisplayRows(src: List<AgyChatItem>): List<DisplayRow> {
         if (src.isEmpty()) return emptyList()

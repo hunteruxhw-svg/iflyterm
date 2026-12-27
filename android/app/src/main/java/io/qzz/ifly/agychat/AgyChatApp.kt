@@ -18,7 +18,11 @@ import io.qzz.ifly.agychat.data.DownloadTaskStore
 import io.qzz.ifly.agychat.data.DuplicateHostMatch
 import io.qzz.ifly.agychat.data.HostProfile
 import io.qzz.ifly.agychat.data.HostStore
+import io.qzz.ifly.agychat.data.ServerHealthInfo
 import io.qzz.ifly.agychat.data.SessionNotifier
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 import io.qzz.ifly.agychat.tsnet.RelayPairResult
 import io.qzz.ifly.agychat.tsnet.TsnetBridge
 import io.qzz.ifly.agychat.tsnet.TsnetStatus
@@ -219,6 +223,27 @@ class AgyChatApp : Application() {
     fun getRelayDeviceId(): String = getActiveHost()?.relayDeviceId.orEmpty()
     fun getRelayPcName(): String = getActiveHost()?.name.orEmpty()
 
+    data class LaunchPreset(val command: String, val args: String = "") {
+        fun displayLabel(): String = if (args.isBlank()) command else "$command $args"
+    }
+
+    private val serverHealthByHost = ConcurrentHashMap<String, ServerHealthInfo>()
+
+    fun updateServerHealth(info: ServerHealthInfo) {
+        if (info.hostId.isBlank()) return
+        serverHealthByHost[info.hostId] = info
+    }
+
+    fun getServerHealth(hostId: String = getActiveHostId()): ServerHealthInfo? {
+        if (hostId.isBlank()) return null
+        return serverHealthByHost[hostId]
+    }
+
+    fun clearServerHealth(hostId: String) {
+        if (hostId.isBlank()) return
+        serverHealthByHost.remove(hostId)
+    }
+
     fun getLaunchCommand(): String = getActiveHost()?.launchCmd?.ifBlank { DEFAULT_LAUNCH_CMD } ?: DEFAULT_LAUNCH_CMD
     fun getLaunchArgs(): String = getActiveHost()?.launchArgs.orEmpty()
     fun getLaunchCwd(): String = getActiveHost()?.launchCwd.orEmpty()
@@ -227,7 +252,71 @@ class AgyChatApp : Application() {
         val activeId = getActiveHostId()
         if (activeId.isNotBlank()) {
             HostStore.updateLaunchDefaults(activeId, command, args, cwd)
+            recordRecentLaunchPreset(command, args, activeId)
+            recordRecentCwd(cwd, activeId)
         }
+    }
+
+    fun getRecentCwds(hostId: String = getActiveHostId()): List<String> {
+        if (hostId.isBlank()) return emptyList()
+        val raw = prefs.getString("recent_cwds::$hostId", null).orEmpty()
+        if (raw.isBlank()) return emptyList()
+        val out = mutableListOf<String>()
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val s = arr.optString(i, "").trim()
+                if (s.isNotEmpty() && !out.contains(s)) out.add(s)
+            }
+        }
+        return out.take(MAX_RECENT_ITEMS)
+    }
+
+    fun recordRecentCwd(cwd: String, hostId: String = getActiveHostId()) {
+        val clean = cwd.trim()
+        if (hostId.isBlank() || clean.isEmpty()) return
+        val list = getRecentCwds(hostId).toMutableList()
+        list.removeAll { it.equals(clean, ignoreCase = true) }
+        list.add(0, clean)
+        val arr = JSONArray()
+        list.take(MAX_RECENT_ITEMS).forEach { arr.put(it) }
+        prefs.edit().putString("recent_cwds::$hostId", arr.toString()).apply()
+    }
+
+    fun getRecentLaunchPresets(hostId: String = getActiveHostId()): List<LaunchPreset> {
+        if (hostId.isBlank()) return emptyList()
+        val raw = prefs.getString("recent_presets::$hostId", null).orEmpty()
+        if (raw.isBlank()) return emptyList()
+        val out = mutableListOf<LaunchPreset>()
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val cmd = o.optString("command", "").trim()
+                val args = o.optString("args", "").trim()
+                if (cmd.isNotEmpty()) {
+                    out.add(LaunchPreset(cmd, args))
+                }
+            }
+        }
+        return out.take(MAX_RECENT_ITEMS)
+    }
+
+    fun recordRecentLaunchPreset(command: String, args: String, hostId: String = getActiveHostId()) {
+        val cmd = command.trim()
+        val argStr = args.trim()
+        if (hostId.isBlank() || cmd.isEmpty()) return
+        val list = getRecentLaunchPresets(hostId).toMutableList()
+        list.removeAll { it.command == cmd && it.args == argStr }
+        list.add(0, LaunchPreset(cmd, argStr))
+        val arr = JSONArray()
+        list.take(MAX_RECENT_ITEMS).forEach { p ->
+            arr.put(JSONObject().apply {
+                put("command", p.command)
+                put("args", p.args)
+            })
+        }
+        prefs.edit().putString("recent_presets::$hostId", arr.toString()).apply()
     }
 
     private fun registerForegroundWatcher() {
@@ -431,6 +520,11 @@ class AgyChatApp : Application() {
     fun deleteHostAsync(hostId: String) {
         val wasActive = getActiveHostId() == hostId
         val nextActiveId = HostStore.deleteHost(hostId)
+        serverHealthByHost.remove(hostId)
+        prefs.edit()
+            .remove("recent_cwds::$hostId")
+            .remove("recent_presets::$hostId")
+            .apply()
         ChatSessionStore.clearHostCache(hostId)
         ChatImageHelper.clearHostThumbnails(hostId)
         DiagLogStore.clearHostOfflineErrors(hostId)
@@ -802,5 +896,6 @@ class AgyChatApp : Application() {
         const val DEFAULT_HOSTNAME = "iflyterm-android"
         const val DEFAULT_LAUNCH_CMD = "agy"
         const val DEFAULT_LAUNCH_CWD = ""
+        private const val MAX_RECENT_ITEMS = 5
     }
 }

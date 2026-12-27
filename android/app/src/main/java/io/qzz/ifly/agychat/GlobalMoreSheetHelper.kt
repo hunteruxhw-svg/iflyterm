@@ -128,6 +128,35 @@ object GlobalMoreSheetHelper {
                 }
             )
         }
+        val app = AgyChatApp.instance
+        val serverHealth = app.getServerHealth()
+        if (serverHealth != null && (serverHealth.serverVersion.isNotBlank() ||
+                serverHealth.frozenVersions.isNotEmpty() || serverHealth.lastRollback != null)
+        ) {
+            val statusSummary = when {
+                serverHealth.frozenVersions.isNotEmpty() -> "⚠ 已冻结 ${serverHealth.frozenVersions.joinToString(", ")}"
+                serverHealth.lastRollback != null -> "⚠ 已回退至 ${serverHealth.lastRollback.toVersion}"
+                serverHealth.stagedUpdateVersion.isNotBlank() -> "待升级 ${serverHealth.stagedUpdateVersion}"
+                else -> "运行正常"
+            }
+            sysItems.add(
+                MenuItem.Action(
+                    title = "当前主机服务端状态",
+                    value = serverHealth.serverVersion.ifBlank { "已连接" },
+                    subtitle = buildString {
+                        append(app.getActiveHostName())
+                        append(" · ")
+                        append(statusSummary)
+                        if (serverHealth.lkgVersion.isNotBlank()) {
+                            append(" · 稳定备份 ${serverHealth.lkgVersion}")
+                        }
+                    },
+                    isDangerous = serverHealth.frozenVersions.isNotEmpty()
+                ) {
+                    showAboutSheet(context, scope)
+                }
+            )
+        }
         sysItems.add(
             MenuItem.Action(
                 title = "关于 iFlyTerm",
@@ -195,9 +224,95 @@ object GlobalMoreSheetHelper {
         })
         root.addView(hero)
 
-        val versionCopyText = "iFlyTerm v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE}) / Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})"
+        val app = AgyChatApp.instance
+        val serverHealth = app.getServerHealth()
+        val versionCopyText = buildString {
+            append("iFlyTerm v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE}) / Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
+            if (serverHealth != null && serverHealth.serverVersion.isNotBlank()) {
+                append("\nHost: ${app.getActiveHostName()} (${serverHealth.hostOs.ifBlank { "unknown" }})")
+                append("\nServer: ${serverHealth.serverVersion}")
+                if (serverHealth.lkgVersion.isNotBlank()) append(" | LKG: ${serverHealth.lkgVersion}")
+                if (serverHealth.stagedUpdateVersion.isNotBlank()) append(" | Staged: ${serverHealth.stagedUpdateVersion}")
+                if (serverHealth.frozenVersions.isNotEmpty()) append(" | Frozen: ${serverHealth.frozenVersions.joinToString(",")}")
+                serverHealth.lastRollback?.let { rb ->
+                    append("\nLast Rollback: ${rb.fromVersion} -> ${rb.toVersion} (${rb.reason})")
+                }
+            }
+        }
 
         val body = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        if (serverHealth != null && (serverHealth.serverVersion.isNotBlank() ||
+                serverHealth.lkgVersion.isNotBlank() || serverHealth.frozenVersions.isNotEmpty() ||
+                serverHealth.lastRollback != null)
+        ) {
+            val hostStatusItems = mutableListOf<MenuItem>()
+            hostStatusItems.add(
+                MenuItem.Action(
+                    title = "当前主机服务端版本",
+                    value = serverHealth.serverVersion.ifBlank { "未知" },
+                    subtitle = buildString {
+                        append(app.getActiveHostName())
+                        if (serverHealth.hostOs.isNotBlank()) append(" (${serverHealth.hostOs})")
+                        if (serverHealth.stagedUpdateVersion.isNotBlank()) {
+                            append(" · 已预下载 ${serverHealth.stagedUpdateVersion}")
+                        }
+                    },
+                    showChevron = false,
+                    dismissOnClick = false,
+                    onClick = null
+                )
+            )
+            hostStatusItems.add(
+                MenuItem.Action(
+                    title = "已校验稳定备份 (LKG)",
+                    value = serverHealth.lkgVersion.ifBlank { "尚未生成" },
+                    subtitle = "升级异常时自动回退至该版本",
+                    showChevron = false,
+                    dismissOnClick = false,
+                    onClick = null
+                )
+            )
+            if (serverHealth.frozenVersions.isNotEmpty()) {
+                hostStatusItems.add(
+                    MenuItem.Action(
+                        title = "已冻结异常版本",
+                        value = serverHealth.frozenVersions.joinToString(", "),
+                        subtitle = "已阻止自动升级该版本；可在电脑执行 iflyterm upgrade --unfreeze all 解除",
+                        isDangerous = true,
+                        showChevron = false,
+                        dismissOnClick = false,
+                        onClick = null
+                    )
+                )
+            }
+            serverHealth.lastRollback?.let { rb ->
+                hostStatusItems.add(
+                    MenuItem.Action(
+                        title = "最近一次自动回退",
+                        value = "${rb.fromVersion} → ${rb.toVersion}",
+                        subtitle = buildString {
+                            if (rb.reason.isNotBlank()) append(rb.reason)
+                            if (rb.at.isNotBlank()) {
+                                if (isNotEmpty()) append(" · ")
+                                append(rb.at.take(19).replace('T', ' '))
+                            }
+                        },
+                        isDangerous = true,
+                        showChevron = false,
+                        dismissOnClick = false,
+                        onClick = null
+                    )
+                )
+            }
+            body.addView(
+                buildGroupSection(
+                    context = context,
+                    sheet = sheet,
+                    group = MenuGroup(title = "当前主机健康与升级保护", items = hostStatusItems),
+                    isFirst = true
+                )
+            )
+        }
         body.addView(
             buildGroupSection(
                 context = context,
@@ -232,7 +347,9 @@ object GlobalMoreSheetHelper {
                         )
                     )
                 ),
-                isFirst = true
+                isFirst = serverHealth == null || (serverHealth.serverVersion.isBlank() &&
+                    serverHealth.lkgVersion.isBlank() && serverHealth.frozenVersions.isEmpty() &&
+                    serverHealth.lastRollback == null)
             )
         )
         val supportItems = mutableListOf<MenuItem>(

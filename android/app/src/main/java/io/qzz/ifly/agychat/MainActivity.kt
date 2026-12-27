@@ -42,6 +42,7 @@ import io.qzz.ifly.agychat.data.DiagSyncAgent
 import io.qzz.ifly.agychat.data.DuplicateHostMatch
 import io.qzz.ifly.agychat.data.HostProfile
 import io.qzz.ifly.agychat.data.HostStore
+import io.qzz.ifly.agychat.data.ServerHealthInfo
 import io.qzz.ifly.agychat.data.SessionNotifier
 import io.qzz.ifly.agychat.databinding.ActivityMainBinding
 import io.qzz.ifly.agychat.databinding.ItemConversationBinding
@@ -380,10 +381,19 @@ class MainActivity : AppCompatActivity() {
         } else {
             val osTag = if (active.osHint.isNotBlank()) "[${active.osBadge()}] " else ""
             binding.tvHostSwitcher.text = "$osTag${active.name} ▾"
-            binding.tvAppVersion.text = if (count > 1) {
-                "$appVersionLabel · 共 ${count} 台主机"
-            } else {
-                appVersionLabel
+            val health = app.getServerHealth(active.id)
+            val serverVerTag = health?.serverVersion?.takeIf { it.isNotBlank() }?.let { " · 服务端 $it" }.orEmpty()
+            val healthWarn = when {
+                health != null && health.frozenVersions.isNotEmpty() -> " · ⚠ 已冻结 ${health.frozenVersions.size} 版"
+                health?.lastRollback != null -> " · ⚠ 已自动回退"
+                health != null && health.stagedUpdateVersion.isNotBlank() -> " · 待升级 ${health.stagedUpdateVersion}"
+                else -> ""
+            }
+            binding.tvAppVersion.text = buildString {
+                append(appVersionLabel)
+                if (serverVerTag.isNotEmpty()) append(serverVerTag)
+                if (healthWarn.isNotEmpty()) append(healthWarn)
+                else if (count > 1) append(" · 共 ${count} 台主机")
             }
         }
     }
@@ -975,8 +985,28 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (payload.hostOs.isNotBlank() || payload.hostName.isNotBlank()) {
                     HostStore.updateHostMetaFromServer(reqHostId, payload.hostOs, payload.hostName)
-                    updateHostHeaderUi()
                 }
+                if (payload.serverVersion.isNotBlank() || payload.lkgVersion.isNotBlank() ||
+                    payload.frozenVersions.isNotEmpty() || payload.lastRollback != null ||
+                    payload.stagedUpdateVersion.isNotBlank()
+                ) {
+                    app.updateServerHealth(
+                        ServerHealthInfo(
+                            hostId = reqHostId,
+                            hostOs = payload.hostOs,
+                            hostName = payload.hostName,
+                            serverVersion = payload.serverVersion,
+                            stagedUpdateVersion = payload.stagedUpdateVersion,
+                            lkgVersion = payload.lkgVersion,
+                            frozenVersions = payload.frozenVersions,
+                            lastRollback = payload.lastRollback,
+                            updatedAtMs = System.currentTimeMillis()
+                        )
+                    )
+                } else {
+                    app.clearServerHealth(reqHostId)
+                }
+                updateHostHeaderUi()
                 lastLoadedOk = true
                 lastFetchError = ""
                 ChatSessionStore.putCachedConversations(reqHostId, payload)
@@ -1403,6 +1433,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showNewChatDialog() {
         val app = AgyChatApp.instance
+        val sheetTag = app.currentHostTag()
         val activeHost = app.getActiveHost()
         val dp = resources.displayMetrics.density
         val (sheet, root) = ThemeHelper.createStyledSheet(this)
@@ -1494,6 +1525,49 @@ class MainActivity : AppCompatActivity() {
         }
         box.addView(presetScroll)
 
+        // Per-host recent command+args combinations (up to 5)
+        val recentPresets = app.getRecentLaunchPresets(sheetTag.hostId)
+        if (recentPresets.isNotEmpty()) {
+            box.addView(ThemeHelper.createFieldLabel(this, "最近常用命令组合（点击一键填入）"))
+            val recentScroll = android.widget.HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+            }
+            val recentRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, (2 * dp).toInt(), 0, (8 * dp).toInt())
+            }
+            for (rp in recentPresets) {
+                val chip = TextView(this).apply {
+                    text = rp.displayLabel()
+                    textSize = 12f
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_blue))
+                    setBackgroundResource(R.drawable.bg_pill)
+                    setPadding((11 * dp).toInt(), (6 * dp).toInt(), (11 * dp).toInt(), (6 * dp).toInt())
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        etCommand.setText(rp.command)
+                        etCommand.setSelection(rp.command.length)
+                        etArgs.setText(rp.args)
+                        etArgs.setSelection(rp.args.length)
+                        refreshChips()
+                        updatePreview()
+                    }
+                }
+                recentRow.addView(
+                    chip,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { marginEnd = (6 * dp).toInt() }
+                )
+            }
+            recentScroll.addView(recentRow)
+            box.addView(recentScroll)
+        }
+
         val watcher = object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
@@ -1511,8 +1585,23 @@ class MainActivity : AppCompatActivity() {
         box.addView(etCommand)
         box.addView(ThemeHelper.createFieldLabel(this, "附加参数（可选）"))
         box.addView(etArgs)
-        box.addView(ThemeHelper.createFieldLabel(this, "工作目录"))
+        box.addView(ThemeHelper.createFieldLabel(this, "工作目录（输入或点击下方目录实时补全）"))
         box.addView(etCwd)
+
+        val pathCompleter = PathCompletionHelper(
+            context = this,
+            scope = scope,
+            editText = etCwd,
+            mode = "dir",
+            hostTag = sheetTag
+        )
+        box.addView(
+            pathCompleter.container,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (8 * dp).toInt()
+            }
+        )
+
         box.addView(
             tvPreview,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -1545,7 +1634,12 @@ class MainActivity : AppCompatActivity() {
             textSize = 13.5f
             setOnClickListener {
                 hideKeyboard(root)
-                val reqTag = app.currentHostTag()
+                if (app.currentHostEpoch() != sheetTag.epoch || app.getActiveHostId() != sheetTag.hostId) {
+                    sheet.dismiss()
+                    Toast.makeText(this@MainActivity, "主机已切换，已取消本次创建", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                val reqTag = sheetTag
                 val cmd = etCommand.text.toString().trim().ifEmpty { AgyChatApp.DEFAULT_LAUNCH_CMD }
                 val args = etArgs.text.toString().trim()
                 val cwd = etCwd.text.toString().trim().ifEmpty { AgyChatApp.DEFAULT_LAUNCH_CWD }
@@ -1593,7 +1687,10 @@ class MainActivity : AppCompatActivity() {
         root.addView(actions)
 
         sheet.setContentView(root)
-        sheet.setOnDismissListener { hideKeyboard(root) }
+        sheet.setOnDismissListener {
+            pathCompleter.dispose()
+            hideKeyboard(root)
+        }
         sheet.show()
     }
 

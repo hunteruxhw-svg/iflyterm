@@ -48,6 +48,8 @@ class FilePreviewActivity : AppCompatActivity() {
         const val EXTRA_LOCAL_URI = "local_uri"
         const val EXTRA_FILE_NAME = "file_name"
         const val EXTRA_FORCE_IMAGE = "force_image"
+        const val EXTRA_ALLOW_QUOTE = "allow_quote"
+        const val EXTRA_QUOTED_PATH = "quoted_path"
         private const val MAX_TEXT_PREVIEW_BYTES = 1024 * 1024 // 1 MB cap for smooth mobile rendering
         private const val MAX_IMAGE_PREVIEW_BYTES = 12 * 1024 * 1024 // 12 MB cap for safe image decoding
         private const val MAX_IMAGE_EDGE_PX = 3072
@@ -65,6 +67,7 @@ class FilePreviewActivity : AppCompatActivity() {
     private var localUriStr: String = ""
     private var fileName: String = "文件"
     private var forceImage: Boolean = false
+    private var allowQuote: Boolean = false
     private var imageBaseMeta: String = ""
     private var rawText: String = ""
     private var loadedBytes: ByteArray? = null
@@ -88,6 +91,7 @@ class FilePreviewActivity : AppCompatActivity() {
         remotePath = intent.getStringExtra(EXTRA_REMOTE_PATH).orEmpty()
         localUriStr = intent.getStringExtra(EXTRA_LOCAL_URI).orEmpty()
         forceImage = intent.getBooleanExtra(EXTRA_FORCE_IMAGE, false)
+        allowQuote = intent.getBooleanExtra(EXTRA_ALLOW_QUOTE, false)
         if (remotePath.isNotBlank()) {
             boundHostId = intent.getStringExtra(EXTRA_HOST_ID).orEmpty().ifBlank { app.getActiveHostId() }
             boundEpoch = app.currentHostEpoch()
@@ -615,6 +619,33 @@ class FilePreviewActivity : AppCompatActivity() {
     private fun showPreviewMoreMenu() {
         val fileItems = mutableListOf<GlobalMoreSheetHelper.MenuItem>()
         if (remotePath.isNotBlank()) {
+            if (allowQuote) {
+                fileItems.add(
+                    GlobalMoreSheetHelper.MenuItem.Action(
+                        title = "引用路径到对话",
+                        subtitle = "一键将电脑文件路径插入对话输入框"
+                    ) {
+                        setResult(
+                            RESULT_OK,
+                            Intent().apply {
+                                putExtra(EXTRA_HOST_ID, boundHostId)
+                                putExtra(EXTRA_QUOTED_PATH, remotePath)
+                            }
+                        )
+                        finish()
+                    }
+                )
+            }
+            fileItems.add(
+                GlobalMoreSheetHelper.MenuItem.Action(
+                    title = "复制电脑路径",
+                    subtitle = remotePath
+                ) {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("remote_path", remotePath))
+                    Toast.makeText(this, "已复制电脑路径", Toast.LENGTH_SHORT).show()
+                }
+            )
             fileItems.add(
                 GlobalMoreSheetHelper.MenuItem.Action(
                     title = "保存到下载目录",

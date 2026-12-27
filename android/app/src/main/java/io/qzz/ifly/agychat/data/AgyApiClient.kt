@@ -212,6 +212,93 @@ class AgyApiClient(
         postJson("$base/api/agy/send", payload, hostTag)
     }
 
+    fun completeHostPath(
+        query: String,
+        mode: String = "dir",
+        limit: Int = 30,
+        hostTag: HostTag
+    ): FsCompletePayload {
+        val base = requireBaseUrl()
+        val qEnc = URLEncoder.encode(query, "UTF-8")
+        val mEnc = URLEncoder.encode(mode, "UTF-8")
+        val req = newReq("$base/api/fs/complete?q=$qEnc&mode=$mEnc&limit=$limit", hostTag).get().build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}: ${raw.take(160)}")
+            }
+            return AgyJsonParser.parseFsComplete(raw)
+        }
+    }
+
+    fun enqueueServerPrompt(
+        wtPid: Long,
+        conversationId: String,
+        text: String,
+        id: String,
+        hostTag: HostTag
+    ): List<QueuedPrompt> {
+        val base = requireBaseUrl()
+        val payload = JSONObject().apply {
+            put("pid", wtPid)
+            put("conversation_id", conversationId)
+            put("text", text)
+            if (id.isNotBlank()) put("id", id)
+        }
+        val raw = postJson("$base/api/agy/queue", payload, hostTag)
+        return AgyJsonParser.parseQueuedPrompts(JSONObject(raw).optJSONArray("queued_prompts"))
+    }
+
+    fun steerServerQueueItem(
+        wtPid: Long,
+        conversationId: String,
+        id: String,
+        text: String = "",
+        hostTag: HostTag
+    ): List<QueuedPrompt> {
+        val base = requireBaseUrl()
+        val payload = JSONObject().apply {
+            put("pid", wtPid)
+            put("conversation_id", conversationId)
+            put("id", id)
+            if (text.isNotBlank()) put("text", text)
+            put("steer_now", true)
+        }
+        val raw = putJson("$base/api/agy/queue", payload, hostTag)
+        return AgyJsonParser.parseQueuedPrompts(JSONObject(raw).optJSONArray("queued_prompts"))
+    }
+
+    fun removeServerQueueItem(
+        wtPid: Long,
+        conversationId: String,
+        id: String,
+        hostTag: HostTag
+    ): List<QueuedPrompt> {
+        val base = requireBaseUrl()
+        val payload = JSONObject().apply {
+            put("pid", wtPid)
+            put("conversation_id", conversationId)
+            put("id", id)
+        }
+        val raw = deleteJson("$base/api/agy/queue", payload, hostTag)
+        return AgyJsonParser.parseQueuedPrompts(JSONObject(raw).optJSONArray("queued_prompts"))
+    }
+
+    fun clearServerQueue(
+        wtPid: Long,
+        conversationId: String,
+        hostTag: HostTag
+    ): List<QueuedPrompt> {
+        val base = requireBaseUrl()
+        val payload = JSONObject().apply {
+            put("pid", wtPid)
+            put("conversation_id", conversationId)
+            put("clear_all", true)
+        }
+        val raw = deleteJson("$base/api/agy/queue", payload, hostTag)
+        return AgyJsonParser.parseQueuedPrompts(JSONObject(raw).optJSONArray("queued_prompts"))
+    }
+
     fun closeTab(wtPid: Long, hostTag: HostTag) {
         val base = requireBaseUrl()
         val req = newReq("$base/api/sessions?pid=$wtPid", hostTag).delete().build()
@@ -408,6 +495,32 @@ class AgyApiClient(
     private fun postJson(url: String, body: JSONObject, hostTag: HostTag): String {
         val req = newReq(url, hostTag)
             .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}: ${raw.take(200)}")
+            }
+            return raw
+        }
+    }
+
+    private fun putJson(url: String, body: JSONObject, hostTag: HostTag): String {
+        val req = newReq(url, hostTag)
+            .put(body.toString().toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}: ${raw.take(200)}")
+            }
+            return raw
+        }
+    }
+
+    private fun deleteJson(url: String, body: JSONObject, hostTag: HostTag): String {
+        val req = newReq(url, hostTag)
+            .delete(body.toString().toRequestBody(jsonMedia))
             .build()
         client.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
