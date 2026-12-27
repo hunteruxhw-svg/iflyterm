@@ -188,7 +188,26 @@ data class AgySlashCommand(
     val source: String = "",
     val needsArgs: Boolean = false,
     val confirm: Boolean = false,
+    val interactiveTui: Boolean = false,
     val args: List<AgySlashArgOption> = emptyList()
+)
+
+data class AgySoundClip(
+    val file: String,
+    val label: String = ""
+)
+
+data class AgySoundPack(
+    val name: String,
+    val displayName: String,
+    val language: String = "",
+    val categories: Map<String, List<AgySoundClip>> = emptyMap()
+)
+
+data class AgySoundPacksPayload(
+    val available: Boolean = false,
+    val defaultPack: String = "",
+    val packs: List<AgySoundPack> = emptyList()
 )
 
 data class MonitorPayload(
@@ -218,6 +237,7 @@ data class ChatSnapshot(
     val pendingQuestion: AgyPendingQuestion? = null,
     val context: AgyContextStats? = null,
     val runningTasksCount: Int = 0,
+    val runningSubagentsCount: Int = 0,
     val queuedPrompts: List<QueuedPrompt>? = null
 )
 
@@ -435,6 +455,7 @@ object AgyJsonParser {
             pendingQuestion = pendingQuestion,
             context = contextStats,
             runningTasksCount = root.optInt("running_tasks_count", 0),
+            runningSubagentsCount = root.optInt("running_subagents_count", 0),
             queuedPrompts = queuedPrompts
         )
     }
@@ -582,10 +603,59 @@ object AgyJsonParser {
                     source = o.optString("source", ""),
                     needsArgs = o.optBoolean("needs_args", false),
                     confirm = o.optBoolean("confirm", false),
+                    interactiveTui = o.optBoolean("interactive_tui", false),
                     args = parseSlashArgs(o.optJSONArray("args"))
                 )
             )
         }
         return out
+    }
+
+    fun parseSoundPacks(raw: String): AgySoundPacksPayload {
+        val root = JSONObject(raw)
+        val packsArr = root.optJSONArray("packs") ?: JSONArray()
+        val packs = ArrayList<AgySoundPack>(packsArr.length())
+        for (i in 0 until packsArr.length()) {
+            val po = packsArr.optJSONObject(i) ?: continue
+            val name = po.optString("name", "").trim()
+            if (name.isEmpty()) continue
+            val display = po.optString("display_name", "").trim().ifBlank { name }
+            val lang = po.optString("language", "").trim()
+            val catsObj = po.optJSONObject("categories")
+            val cats = LinkedHashMap<String, List<AgySoundClip>>()
+            if (catsObj != null) {
+                val keys = catsObj.keys()
+                while (keys.hasNext()) {
+                    val catKey = keys.next()
+                    val arr = catsObj.optJSONArray(catKey) ?: continue
+                    val clips = ArrayList<AgySoundClip>(arr.length())
+                    for (j in 0 until arr.length()) {
+                        val co = arr.optJSONObject(j) ?: continue
+                        val f = co.optString("file", "").trim()
+                        if (f.isNotEmpty()) {
+                            clips.add(AgySoundClip(file = f, label = co.optString("label", "")))
+                        }
+                    }
+                    if (clips.isNotEmpty()) {
+                        cats[catKey] = clips
+                    }
+                }
+            }
+            if (cats.isNotEmpty()) {
+                packs.add(
+                    AgySoundPack(
+                        name = name,
+                        displayName = display,
+                        language = lang,
+                        categories = cats
+                    )
+                )
+            }
+        }
+        return AgySoundPacksPayload(
+            available = root.optBoolean("available", packs.isNotEmpty()) && packs.isNotEmpty(),
+            defaultPack = root.optString("default_pack", "").trim(),
+            packs = packs
+        )
     }
 }

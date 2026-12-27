@@ -77,37 +77,71 @@ object SlashCompletionHelper {
         )
         return when (provider.lowercase(Locale.US)) {
             "claude" -> listOf(
-                AgySlashCommand("/mcp", "mcp", "MCP 服务管理", "查看、重启、启用或禁用 MCP Server", "builtin", "claude", needsArgs = true, args = mcpArgs),
+                AgySlashCommand("/resume", "resume", "恢复 / 搜索历史会话", "打开交互列表搜索并切换历史对话", "builtin", "claude", interactiveTui = true),
+                AgySlashCommand("/mcp", "mcp", "MCP 服务管理", "查看、重启、启用或禁用 MCP Server", "builtin", "claude", needsArgs = true, interactiveTui = true, args = mcpArgs),
+                AgySlashCommand("/model", "model", "切换模型", "交互选择或切换当前使用的模型", "builtin", "claude", needsArgs = true, interactiveTui = true, args = listOf(
+                    AgySlashArgOption("sonnet", "Sonnet", "均衡速度与推理能力"),
+                    AgySlashArgOption("opus", "Opus", "复杂任务高强度推理"),
+                    AgySlashArgOption("haiku", "Haiku", "轻量快速响应")
+                )),
                 AgySlashCommand("/plan", "plan", "规划模式", "先制定分步计划再执行改动", "builtin", "claude", needsArgs = true),
                 AgySlashCommand("/compact", "compact", "压缩上下文", "总结当前会话以释放上下文窗口", "builtin", "claude"),
                 AgySlashCommand("/clear", "clear", "清空对话", "清理当前上下文重新开始对话", "builtin", "claude", confirm = true),
-                AgySlashCommand("/context", "context", "上下文用量", "查看当前会话 Token 与上下文分布", "builtin", "claude"),
-                AgySlashCommand("/cost", "cost", "费用统计", "查看本次会话的 Token 消耗与费用", "builtin", "claude"),
-                AgySlashCommand("/model", "model", "切换模型", "查看或切换当前使用的模型", "builtin", "claude", needsArgs = true),
+                AgySlashCommand("/config", "config", "配置与偏好", "打开交互设置面板调整偏好项", "builtin", "claude", interactiveTui = true),
+                AgySlashCommand("/permissions", "permissions", "权限管理", "查看与调整工具调用审批权限规则", "builtin", "claude", interactiveTui = true),
+                AgySlashCommand("/agents", "agents", "子代理管理", "查看与切换自定义 Agent 及子代理", "builtin", "claude", interactiveTui = true),
+                AgySlashCommand("/hooks", "hooks", "Hook 管理", "查看或配置生命周期事件 Hook", "builtin", "claude", interactiveTui = true),
+                AgySlashCommand("/theme", "theme", "切换终端主题", "交互选择 CLI 终端配色主题", "builtin", "claude", interactiveTui = true),
+                AgySlashCommand("/rewind", "rewind", "回退检查点", "交互回退到先前的对话与代码检查点", "builtin", "claude", interactiveTui = true),
+                AgySlashCommand("/context", "context", "上下文用量", "查看当前会话 Token 与上下文分布", "builtin", "claude", interactiveTui = true),
+                AgySlashCommand("/cost", "cost", "费用统计", "查看本次会话的 Token 消耗与费用", "builtin", "claude", interactiveTui = true),
                 AgySlashCommand("/review", "review", "代码评审", "对当前改动或 PR 进行代码审查", "builtin", "claude", needsArgs = true),
+                AgySlashCommand("/memory", "memory", "记忆管理", "查看或编辑 CLAUDE.md 持久化记忆", "builtin", "claude", interactiveTui = true),
+                AgySlashCommand("/status", "status", "会话状态", "查看版本、模型、账号与连接状态", "builtin", "claude", interactiveTui = true),
+                AgySlashCommand("/doctor", "doctor", "环境自检", "检查 Claude Code 安装与配置健康状态", "builtin", "claude", interactiveTui = true),
+                AgySlashCommand("/init", "init", "初始化项目指南", "为当前仓库生成 CLAUDE.md 项目规范", "builtin", "claude"),
+                AgySlashCommand("/help", "help", "查看帮助", "显示所有可用斜杠命令与快捷键", "builtin", "claude", interactiveTui = true),
+                AgySlashCommand("/exit", "exit", "退出会话", "退出当前终端里的 CLI 会话", "builtin", "claude", confirm = true),
                 AgySlashCommand("/rename", "rename", "自定义 / 更新标题", "修改当前对话名称，或按最新话题自动更新", "builtin", "app")
             )
             "codex" -> listOf(
+                AgySlashCommand("/resume", "resume", "恢复 / 搜索历史会话", "打开交互列表搜索并恢复历史会话", "builtin", "codex", interactiveTui = true),
                 AgySlashCommand("/new", "new", "新建对话", "开启一个全新的空白会话", "builtin", "codex", confirm = true),
                 AgySlashCommand("/clear", "clear", "清空对话", "清理当前上下文重新开始", "builtin", "codex", confirm = true),
                 AgySlashCommand("/compact", "compact", "压缩上下文", "总结历史消息释放上下文窗口", "builtin", "codex"),
-                AgySlashCommand("/diff", "diff", "查看 Git Diff", "展示当前工作区未提交的改动差异", "builtin", "codex"),
+                AgySlashCommand("/model", "model", "切换模型", "交互切换推理模型与思考强度", "builtin", "codex", interactiveTui = true),
+                AgySlashCommand("/approvals", "approvals", "审批模式", "调整命令执行与文件写入审批策略", "builtin", "codex", needsArgs = true, interactiveTui = true, args = listOf(
+                    AgySlashArgOption("suggest", "建议模式", "执行前询问确认"),
+                    AgySlashArgOption("auto-edit", "自动编辑", "自动改文件，命令需确认"),
+                    AgySlashArgOption("full-auto", "全自动", "沙箱内自动执行命令与修改")
+                )),
+                AgySlashCommand("/permissions", "permissions", "权限与沙箱", "查看或调整沙箱与审批策略", "builtin", "codex", interactiveTui = true),
+                AgySlashCommand("/mcp", "mcp", "MCP 服务管理", "查看或管理已配置的 MCP Server", "builtin", "codex", needsArgs = true, interactiveTui = true, args = mcpArgs),
+                AgySlashCommand("/diff", "diff", "查看 Git Diff", "展示当前工作区未提交的改动差异", "builtin", "codex", interactiveTui = true),
                 AgySlashCommand("/review", "review", "代码评审", "审查当前分支或工作区改动", "builtin", "codex", needsArgs = true),
-                AgySlashCommand("/model", "model", "切换模型", "切换推理模型与思考强度", "builtin", "codex"),
+                AgySlashCommand("/status", "status", "会话状态", "查看模型、上下文与工作目录状态", "builtin", "codex", interactiveTui = true),
+                AgySlashCommand("/exit", "exit", "退出会话", "退出当前终端里的 Codex 会话", "builtin", "codex", confirm = true),
                 AgySlashCommand("/rename", "rename", "自定义 / 更新标题", "修改当前对话名称，或按最新话题自动更新", "builtin", "app")
             )
             "pi" -> listOf(
+                AgySlashCommand("/resume", "resume", "恢复 / 搜索历史会话", "打开交互列表搜索并切换历史会话", "builtin", "pi", interactiveTui = true),
                 AgySlashCommand("/new", "new", "新建对话", "开启全新空白会话", "builtin", "pi", confirm = true),
                 AgySlashCommand("/compact", "compact", "压缩上下文", "压缩当前上下文历史", "builtin", "pi"),
-                AgySlashCommand("/model", "model", "切换模型", "查看或切换当前模型", "builtin", "pi"),
-                AgySlashCommand("/session", "session", "会话信息", "查看当前会话路径与统计信息", "builtin", "pi"),
-                AgySlashCommand("/tree", "tree", "会话分支树", "浏览并切换会话分支树", "builtin", "pi"),
-                AgySlashCommand("/fork", "fork", "分叉会话", "从当前节点分叉出新会话", "builtin", "pi"),
+                AgySlashCommand("/model", "model", "切换模型", "交互查看或切换当前模型", "builtin", "pi", interactiveTui = true),
+                AgySlashCommand("/settings", "settings", "配置偏好", "打开交互设置面板调整选项", "builtin", "pi", interactiveTui = true),
+                AgySlashCommand("/session", "session", "会话信息", "查看当前会话路径与统计信息", "builtin", "pi", interactiveTui = true),
+                AgySlashCommand("/tree", "tree", "会话分支树", "交互浏览并切换会话分支树", "builtin", "pi", interactiveTui = true),
+                AgySlashCommand("/fork", "fork", "分叉会话", "交互选择节点分叉出新会话", "builtin", "pi", interactiveTui = true),
+                AgySlashCommand("/reload", "reload", "重载配置与扩展", "重新加载本地 Skill、扩展与主题", "builtin", "pi"),
+                AgySlashCommand("/hotkeys", "hotkeys", "查看快捷键", "显示终端内置快捷键列表", "builtin", "pi", interactiveTui = true),
+                AgySlashCommand("/exit", "exit", "退出会话", "退出当前终端里的 Pi 会话", "builtin", "pi", confirm = true),
                 AgySlashCommand("/rename", "rename", "自定义 / 更新标题", "修改当前对话名称，或按最新话题自动更新", "builtin", "app")
             )
             else -> listOf(
+                AgySlashCommand("/resume", "resume", "恢复 / 搜索历史会话", "打开终端交互会话选择器，支持搜索、分组与切换", "builtin", "agy", interactiveTui = true),
                 AgySlashCommand("/btw", "btw", "旁路提问", "不打断当前主线，开启旁路快速提问", "builtin", "agy", needsArgs = true),
-                AgySlashCommand("/mcp", "mcp", "MCP 服务管理", "查看、重启、启用或禁用 MCP Server", "builtin", "agy", needsArgs = true, args = mcpArgs),
+                AgySlashCommand("/mcp", "mcp", "MCP 服务管理", "查看、重启、启用或禁用 MCP Server", "builtin", "agy", needsArgs = true, interactiveTui = true, args = mcpArgs),
+                AgySlashCommand("/model", "model", "切换模型", "打开交互列表切换当前对话使用的模型与思考强度", "builtin", "agy", interactiveTui = true),
                 AgySlashCommand("/plan", "plan", "规划模式", "复杂任务先做分步方案设计再执行", "builtin", "agy", needsArgs = true),
                 AgySlashCommand("/boost", "boost", "深度模式", "深度思考、多视角分析与严格验证", "builtin", "agy", needsArgs = true),
                 AgySlashCommand("/grill-me", "grill-me", "需求澄清", "通过交互式追问对齐关键设计决策", "builtin", "agy", needsArgs = true),
@@ -115,10 +149,34 @@ object SlashCompletionHelper {
                 AgySlashCommand("/compact", "compact", "压缩上下文", "总结历史上下文以释放窗口空间", "builtin", "agy"),
                 AgySlashCommand("/new", "new", "新建对话", "在当前终端开启全新空白对话", "builtin", "agy", confirm = true),
                 AgySlashCommand("/clear", "clear", "清空对话", "清理当前会话上下文重新开始", "builtin", "agy", confirm = true),
+                AgySlashCommand("/config", "config", "交互配置面板", "打开全屏配置面板修改 settings.json 偏好项", "builtin", "agy", interactiveTui = true),
+                AgySlashCommand("/settings", "settings", "打开设置面板", "同 /config，交互调整 CLI 偏好、权限与界面", "builtin", "agy", interactiveTui = true),
+                AgySlashCommand("/permissions", "permissions", "权限与沙箱管理", "交互配置工具调用权限、审批边界与沙箱规则", "builtin", "agy", interactiveTui = true),
+                AgySlashCommand("/agents", "agents", "Agent 管理面板", "切换自定义 Agent 或查看后台子代理", "builtin", "agy", interactiveTui = true),
+                AgySlashCommand("/skills", "skills", "查看已加载 Skill", "打开列表查看与检索当前工作区可用 Skill", "builtin", "agy", interactiveTui = true),
+                AgySlashCommand("/hooks", "hooks", "Hook 钩子管理", "查看与配置工具执行生命周期 Hook", "builtin", "agy", interactiveTui = true),
+                AgySlashCommand("/plugin", "plugin", "插件管理", "安装、启用、禁用或查看已装插件", "builtin", "agy", needsArgs = true, interactiveTui = true, args = listOf(
+                    AgySlashArgOption("list", "列出插件", "查看已安装的插件清单"),
+                    AgySlashArgOption("install", "安装插件", "安装指定插件"),
+                    AgySlashArgOption("uninstall", "卸载插件", "卸载指定插件"),
+                    AgySlashArgOption("enable", "启用插件", "启用指定插件"),
+                    AgySlashArgOption("disable", "禁用插件", "禁用指定插件")
+                )),
+                AgySlashCommand("/theme", "theme", "切换终端主题", "交互选择 CLI 终端配色主题", "builtin", "agy", interactiveTui = true, args = listOf(
+                    AgySlashArgOption("system", "跟随系统", "自动适配系统明暗主题"),
+                    AgySlashArgOption("light", "浅色主题", "切换为浅色配色"),
+                    AgySlashArgOption("dark", "深色主题", "切换为深色配色")
+                )),
+                AgySlashCommand("/usage", "usage", "用量与额度统计", "查看当前账号配额、5 小时/周用量汇总", "builtin", "agy", interactiveTui = true),
+                AgySlashCommand("/credits", "credits", "AI 积分余额", "查看剩余 AI Credits 及充值入口", "builtin", "agy", interactiveTui = true),
+                AgySlashCommand("/statusline", "statusline", "状态栏配置", "交互开关或定制终端底部状态栏元素", "builtin", "agy", interactiveTui = true),
+                AgySlashCommand("/title", "title", "终端标题配置", "配置动态窗口标题或自定义标题脚本", "builtin", "agy", interactiveTui = true),
                 AgySlashCommand("/schedule", "schedule", "定时与周期任务", "设置一次性定时器或周期巡检计划", "builtin", "agy", needsArgs = true),
                 AgySlashCommand("/browser", "browser", "浏览器模式", "搜索网页或自动化交互 Web 应用", "builtin", "agy", needsArgs = true),
                 AgySlashCommand("/teamwork", "teamwork", "团队多代理模式", "大型任务拆分给多个自治代理协同完成", "builtin", "agy", needsArgs = true),
                 AgySlashCommand("/learn", "learn", "沉淀规则经验", "把刚解决的偏好或规则持久化到记忆中", "builtin", "agy", needsArgs = true),
+                AgySlashCommand("/help", "help", "帮助与快捷键", "显示全部可用斜杠命令与快捷键列表", "builtin", "agy", interactiveTui = true),
+                AgySlashCommand("/exit", "exit", "退出会话", "退出当前终端里的 CLI 会话", "builtin", "agy", confirm = true),
                 AgySlashCommand("/rename", "rename", "自定义 / 更新标题", "修改当前对话名称，或按最新话题自动更新", "builtin", "app")
             )
         }
@@ -182,6 +240,8 @@ object SlashCompletionHelper {
             if (ranked.isEmpty()) return null
             val rows = ranked.map { cmd ->
                 val badge = when {
+                    cmd.interactiveTui && cmd.args.isNotEmpty() -> "终端交互 · +参数"
+                    cmd.interactiveTui -> "终端交互"
                     cmd.category == "builtin" && cmd.args.isNotEmpty() -> "内置 · +参数"
                     cmd.category == "builtin" -> "内置"
                     cmd.source == "workspace" -> "工作区"
@@ -493,9 +553,15 @@ object SlashCompletionHelper {
                     } else {
                         topRow.addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
                     }
-                    if (cmd.args.isNotEmpty()) {
+                    val sheetBadge = when {
+                        cmd.interactiveTui && cmd.args.isNotEmpty() -> "交互 · +参数 ›"
+                        cmd.interactiveTui -> "终端交互 ›"
+                        cmd.args.isNotEmpty() -> "+参数 ›"
+                        else -> ""
+                    }
+                    if (sheetBadge.isNotEmpty()) {
                         topRow.addView(TextView(activity).apply {
-                            text = "+参数 ›"
+                            text = sheetBadge
                             textSize = 10.5f
                             setTextColor(ContextCompat.getColor(activity, R.color.accent_blue))
                             setBackgroundResource(R.drawable.bg_badge_version)

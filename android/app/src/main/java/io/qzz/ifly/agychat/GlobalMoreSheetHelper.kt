@@ -24,6 +24,7 @@ import androidx.lifecycle.LifecycleOwner
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import io.qzz.ifly.agychat.data.AppUpdateManager
+import io.qzz.ifly.agychat.data.SoundEffectManager
 import kotlinx.coroutines.CoroutineScope
 
 /**
@@ -98,8 +99,17 @@ object GlobalMoreSheetHelper {
 
         allGroups.add(
             MenuGroup(
-                title = "外观与显示",
-                items = listOf(MenuItem.ThemeSelector)
+                title = "外观与音效",
+                items = listOf(
+                    MenuItem.ThemeSelector,
+                    MenuItem.Action(
+                        title = "手机端语音音效",
+                        value = SoundEffectManager.summaryBadgeText(),
+                        subtitle = "独立于电脑播放，可复用电脑端语音包并支持试听"
+                    ) {
+                        SoundSettingsSheetHelper.show(context, scope)
+                    }
+                )
             )
         )
 
@@ -447,8 +457,10 @@ object GlobalMoreSheetHelper {
             if (bs != null) {
                 bs.setBackgroundColor(Color.TRANSPARENT)
                 BottomSheetBehavior.from(bs).apply {
-                    state = BottomSheetBehavior.STATE_EXPANDED
+                    peekHeight = context.resources.displayMetrics.heightPixels
+                    isFitToContents = true
                     skipCollapsed = true
+                    state = BottomSheetBehavior.STATE_EXPANDED
                 }
             }
         }

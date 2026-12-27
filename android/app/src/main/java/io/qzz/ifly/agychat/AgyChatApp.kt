@@ -20,6 +20,7 @@ import io.qzz.ifly.agychat.data.HostProfile
 import io.qzz.ifly.agychat.data.HostStore
 import io.qzz.ifly.agychat.data.ServerHealthInfo
 import io.qzz.ifly.agychat.data.SessionNotifier
+import io.qzz.ifly.agychat.data.SoundEffectManager
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
@@ -168,6 +169,7 @@ class AgyChatApp : Application() {
         DiagLogStore.init(this)
         HostStore.initAndMigrate(this, prefs)
         DownloadTaskStore.init(this)
+        SoundEffectManager.init(this)
         TsnetBridge.registerNetworkWatcher(this)
         registerForegroundWatcher()
 
@@ -319,6 +321,8 @@ class AgyChatApp : Application() {
         prefs.edit().putString("recent_presets::$hostId", arr.toString()).apply()
     }
 
+    fun isAppInForeground(): Boolean = startedActivities.get() > 0
+
     private fun registerForegroundWatcher() {
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             override fun onActivityStarted(activity: Activity) {
@@ -453,6 +457,7 @@ class AgyChatApp : Application() {
         api.onHostSwitched()
         DiagSyncAgent.onHostSwitched(targetHostId, epoch)
         SessionNotifier.onHostSwitched(targetHostId, epoch)
+        SoundEffectManager.onHostSwitched()
         runCatching { CookieManager.getInstance().removeAllCookies(null) }
         runCatching { WebStorage.getInstance().deleteAllData() }
         val broadcast = Runnable {
@@ -508,6 +513,7 @@ class AgyChatApp : Application() {
     ): HostProfile {
         val saved = HostStore.upsertHost(profile, relayTokenUpdate)
         SlashCompletionHelper.clearHostCache(saved.id)
+        SoundEffectManager.clearHostCache(saved.id)
         DiagLogStore.log(
             "HostStore",
             "upsert id=${saved.id} name=${saved.name} mode=${saved.mode.prefValue} switch=$switchToIt"
@@ -529,6 +535,7 @@ class AgyChatApp : Application() {
         ChatSessionStore.clearHostCache(hostId)
         ChatImageHelper.clearHostThumbnails(hostId)
         SlashCompletionHelper.clearHostCache(hostId)
+        SoundEffectManager.clearHostCache(hostId)
         DiagLogStore.clearHostOfflineErrors(hostId)
         DiagLogStore.log("HostStore", "deleted host=$hostId wasActive=$wasActive nextActive=$nextActiveId")
         if (wasActive) {

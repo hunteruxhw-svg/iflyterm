@@ -75,15 +75,39 @@
             android:scaleType="centerInside"
             android:src="@drawable/ic_terminal" />
 
-        <ImageButton
-            android:id="@+id/btnChatMonitor"
-            android:layout_width="36dp"
-            android:layout_height="36dp"
-            android:background="?attr/selectableItemBackgroundBorderless"
-            android:contentDescription="会话与构建监控"
-            android:padding="7dp"
-            android:scaleType="centerInside"
-            android:src="@drawable/ic_monitor" />
+        <FrameLayout
+            android:id="@+id/flChatMonitor"
+            android:layout_width="38dp"
+            android:layout_height="38dp">
+
+            <ImageButton
+                android:id="@+id/btnChatMonitor"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
+                android:layout_gravity="center"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="会话与构建监控"
+                android:padding="7dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_monitor" />
+
+            <TextView
+                android:id="@+id/tvMonitorBadge"
+                android:layout_width="wrap_content"
+                android:layout_height="15dp"
+                android:layout_gravity="top|end"
+                android:layout_marginTop="2dp"
+                android:layout_marginEnd="1dp"
+                android:background="@drawable/bg_circle_send"
+                android:gravity="center"
+                android:minWidth="15dp"
+                android:paddingStart="4dp"
+                android:paddingEnd="4dp"
+                android:textColor="@android:color/white"
+                android:textSize="9.5sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+        </FrameLayout>
 
         <ImageButton
             android:id="@+id/btnMoreActions"

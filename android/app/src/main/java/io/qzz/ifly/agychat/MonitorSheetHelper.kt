@@ -48,11 +48,18 @@ object MonitorSheetHelper {
         }
     }
 
-    fun formatCompactSubtitleTelemetry(ctx: AgyContextStats?, runningTasks: Int): String {
+    fun formatCompactSubtitleTelemetry(
+        ctx: AgyContextStats?,
+        runningTasks: Int,
+        runningSubagents: Int = 0
+    ): String {
         val parts = mutableListOf<String>()
         if (ctx != null && ctx.contextUsed > 0 && ctx.contextLimit > 0) {
             val pct = String.format(Locale.US, "%.0f%%", ctx.contextPercent.coerceIn(0.0, 100.0))
             parts.add("Ctx $pct (${formatTokens(ctx.contextUsed)}/${formatTokens(ctx.contextLimit)})")
+        }
+        if (runningSubagents > 0) {
+            parts.add("${runningSubagents}个子Agent")
         }
         if (runningTasks > 0) {
             parts.add("${runningTasks}个后台任务")

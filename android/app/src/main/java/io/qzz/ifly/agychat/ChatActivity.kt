@@ -1,6 +1,8 @@
 package io.qzz.ifly.agychat
 
 import android.Manifest
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -124,6 +126,8 @@ class ChatActivity : AppCompatActivity() {
     private var slashCatalogJob: Job? = null
     private var slashDismissedText: String = ""
     private var lastSlashRenderKey: String = ""
+    private var monitorPulseAnim: ObjectAnimator? = null
+    private var lastMonitorActiveCount: Int = -1
 
     private val previewFileLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -862,6 +866,76 @@ class ChatActivity : AppCompatActivity() {
         binding.scrollSlashSuggest.scrollTo(0, 0)
     }
 
+    private fun findInteractiveTuiCommand(rawText: String): AgySlashCommand? {
+        val trimmed = rawText.trim()
+        if (!trimmed.startsWith("/") || trimmed.contains('\n')) return null
+        val tokens = trimmed.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) return null
+        val cmdName = tokens[0].removePrefix("/").lowercase(Locale.ROOT)
+        val catalog = slashCatalog.ifEmpty { SlashCompletionHelper.defaultLocalCatalog(activeProviderName()) }
+        val matched = catalog.firstOrNull { it.name.equals(cmdName, ignoreCase = true) } ?: return null
+        if (!matched.interactiveTui) return null
+        // Bare interactive command (e.g. "/resume", "/model", "/config", "/mcp") always opens TUI overlay;
+        // "/resume <query>" also opens the interactive searchable session picker.
+        return if (tokens.size == 1 || cmdName == "resume") matched else null
+    }
+
+    private fun dispatchInteractiveTuiCommand(cmd: String, clearInput: Boolean = true) {
+        if (!isSlashActionAllowed()) return
+        if (!warmSession.wsConnected || runState == "running") {
+            Toast.makeText(
+                this,
+                "交互式终端指令需在线且空闲时执行，请等待当前任务完成或直接切入终端",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        val targetPid = boundPid
+        val targetConv = conversationId
+        val reqTag = HostTag(boundHostId, boundEpoch)
+        isSending = true
+        updateActionButton()
+        scope.launch {
+            try {
+                // Send directly without inserting optimistic chat bubbles or flipping session.runState,
+                // because TUI overlay commands (/resume, /config, /model, etc.) do not start an Agent turn.
+                withContext(Dispatchers.IO) {
+                    AgyChatApp.instance.api.sendPrompt(
+                        wtPid = targetPid,
+                        conversationId = targetConv,
+                        text = cmd,
+                        mode = "",
+                        hostTag = reqTag
+                    )
+                }
+                if (isFinishing || isDestroyed ||
+                    AgyChatApp.instance.getActiveHostId() != reqTag.hostId ||
+                    AgyChatApp.instance.currentHostEpoch() != reqTag.epoch
+                ) {
+                    return@launch
+                }
+                if (clearInput) {
+                    clearInputAndDraft()
+                }
+                Toast.makeText(this@ChatActivity, "已发送 $cmd，正切到终端以便搜索与选择", Toast.LENGTH_SHORT).show()
+                if (isActivityStarted && boundPid == targetPid && targetPid > 0L) {
+                    openEmbeddedTerminal()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                if (t !is HostSwitchingException && !isFinishing && !isDestroyed) {
+                    Toast.makeText(this@ChatActivity, "发送 $cmd 失败: ${t.message}", Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                isSending = false
+                if (!isFinishing && !isDestroyed) {
+                    updateActionButton()
+                }
+            }
+        }
+    }
+
     private fun showSlashCommandsSheet() {
         if (!isSlashActionAllowed()) {
             Toast.makeText(this, "请先在电脑终端恢复对话后再使用斜杠指令", Toast.LENGTH_SHORT).show()
@@ -882,6 +956,9 @@ class ChatActivity : AppCompatActivity() {
                         cmd.command,
                         "将在当前终端发送 ${cmd.command}（${cmd.description.ifBlank { cmd.title }}），确认继续？"
                     )
+                }
+                cmd.interactiveTui && cmd.args.isEmpty() -> {
+                    dispatchInteractiveTuiCommand(cmd.command, clearInput = false)
                 }
                 !cmd.needsArgs && cmd.args.isEmpty() -> {
                     dispatchSlashCommand(cmd.command)
@@ -1338,6 +1415,7 @@ class ChatActivity : AppCompatActivity() {
 
     override fun onStop() {
         isActivityStarted = false
+        stopMonitorPulse()
         SessionNotifier.clearActiveChat()
         if (::warmSession.isInitialized && ::binding.isInitialized) {
             // Persist draft unconditionally on exit (main session only).
@@ -1357,6 +1435,7 @@ class ChatActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        stopMonitorPulse()
         slashCatalogJob?.cancel()
         AgyChatApp.instance.removeHostSwitchListener(hostSwitchListener)
         if (::warmSession.isInitialized) {
@@ -1524,8 +1603,9 @@ class ChatActivity : AppCompatActivity() {
                 topMargin = (8 * dp).toInt()
             }
         )
-        val scroll = android.widget.ScrollView(this).apply {
+        val scroll = androidx.core.widget.NestedScrollView(this).apply {
             isVerticalScrollBarEnabled = false
+            isNestedScrollingEnabled = true
             addView(box)
         }
         root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -2268,13 +2348,17 @@ class ChatActivity : AppCompatActivity() {
 
         val telemetry = MonitorSheetHelper.formatCompactSubtitleTelemetry(
             warmSession.contextStats,
-            warmSession.runningTasksCount
+            warmSession.runningTasksCount,
+            warmSession.runningSubagentsCount
         )
+        val hasRunningSubagents = !isSide && warmSession.runningSubagentsCount > 0
         val baseStatus = when {
             isSide && activeSessionKind == "btw" -> "/btw 旁路"
             isSide && runState == "running" -> "● 子 Agent 运行中"
             isSide -> "子 Agent"
+            !online && hasRunningSubagents -> "● 子 Agent 运行中"
             !online -> "历史对话"
+            runState == "running" && hasRunningSubagents -> "● 运行中（子 Agent）"
             runState == "running" -> "● 思考/执行中"
             else -> "在线"
         }
@@ -2285,7 +2369,9 @@ class ChatActivity : AppCompatActivity() {
                 isSide && activeSessionKind == "btw" -> "/btw 旁路对话 · 点击标题切换会话"
                 isSide && runState == "running" -> "● 子 Agent 思考/执行中..."
                 isSide -> "子 Agent 会话（只读）· 点击标题切换会话"
+                !online && hasRunningSubagents -> "● 子 Agent 仍在后台运行中..."
                 !online -> "历史对话（只读）· 点击下方可恢复到终端"
+                runState == "running" && hasRunningSubagents -> "● 子 Agent 思考/执行中..."
                 runState == "running" -> "● 思考/执行中..."
                 else -> "在线 · 实时双向同步"
             }
@@ -2293,10 +2379,50 @@ class ChatActivity : AppCompatActivity() {
         binding.tvChatSubtitle.setTextColor(
             ContextCompat.getColor(
                 this,
-                if ((online || isSide) && runState == "running") R.color.accent_blue else R.color.text_secondary
+                if ((online || isSide || hasRunningSubagents) && (runState == "running" || hasRunningSubagents)) R.color.accent_blue else R.color.text_secondary
             )
         )
+        updateMonitorIndicator(warmSession.runningTasksCount, warmSession.runningSubagentsCount)
         updateActionButton()
+    }
+
+    private fun stopMonitorPulse() {
+        monitorPulseAnim?.cancel()
+        monitorPulseAnim = null
+        if (::binding.isInitialized) {
+            binding.btnChatMonitor.alpha = 1f
+        }
+        lastMonitorActiveCount = -1
+    }
+
+    private fun updateMonitorIndicator(runningTasks: Int, runningSubagents: Int) {
+        if (!::binding.isInitialized) return
+        val activeCount = runningTasks + runningSubagents
+        if (activeCount == lastMonitorActiveCount && (activeCount == 0 || monitorPulseAnim?.isRunning == true)) {
+            return
+        }
+        lastMonitorActiveCount = activeCount
+        if (activeCount > 0) {
+            val accent = ContextCompat.getColor(this, R.color.accent_blue)
+            binding.btnChatMonitor.imageTintList = android.content.res.ColorStateList.valueOf(accent)
+            binding.tvMonitorBadge.text = if (activeCount > 9) "9+" else activeCount.toString()
+            binding.tvMonitorBadge.visibility = View.VISIBLE
+            if (isActivityStarted && (monitorPulseAnim == null || monitorPulseAnim?.isRunning != true)) {
+                monitorPulseAnim?.cancel()
+                monitorPulseAnim = ObjectAnimator.ofFloat(binding.btnChatMonitor, View.ALPHA, 1f, 0.35f).apply {
+                    duration = 750L
+                    repeatMode = ValueAnimator.REVERSE
+                    repeatCount = ValueAnimator.INFINITE
+                    start()
+                }
+            }
+        } else {
+            monitorPulseAnim?.cancel()
+            monitorPulseAnim = null
+            binding.btnChatMonitor.alpha = 1f
+            binding.btnChatMonitor.imageTintList = null
+            binding.tvMonitorBadge.visibility = View.GONE
+        }
     }
 
     private fun updateActionButton() {
@@ -2388,6 +2514,8 @@ class ChatActivity : AppCompatActivity() {
         }
         if (runState == "running") {
             sendWithOptionalImages(text, steer = false, enqueue = true)
+        } else if (!hasImages && findInteractiveTuiCommand(text) != null) {
+            dispatchInteractiveTuiCommand(text, clearInput = true)
         } else {
             sendWithOptionalImages(text, steer = false, enqueue = false)
         }
@@ -2624,8 +2752,9 @@ class ChatActivity : AppCompatActivity() {
             }
         )
 
-        val scroll = android.widget.ScrollView(this).apply {
+        val scroll = androidx.core.widget.NestedScrollView(this).apply {
             isVerticalScrollBarEnabled = false
+            isNestedScrollingEnabled = true
             addView(box)
         }
         root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))

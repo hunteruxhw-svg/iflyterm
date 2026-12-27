@@ -24,11 +24,16 @@ object SessionNotifier {
     private const val CHANNEL_ID = "iflyterm_session_events"
     private const val DEDUP_WINDOW_MS = 25_000L
 
+    private data class PolledTabState(
+        val convId: String,
+        val runState: String
+    )
+
     private val pollLock = Any()
     private var currentPollHostId: String = ""
     private var currentPollEpoch: Long = 0L
     private var pollSeeded: Boolean = false
-    private val lastPolledState = HashMap<String, String>() // "$hostId:$wtPid" -> runState
+    private val lastPolledState = HashMap<String, PolledTabState>() // "$hostId:$wtPid" -> state
 
     @Volatile
     private var activeHostId: String = ""
@@ -78,8 +83,19 @@ object SessionNotifier {
         }
     }
 
+    /** Keeps tab-poll baseline synchronized with live Chat WS updates so returning to MainActivity never replays sounds. */
+    fun syncStateFromWs(hostId: String, wtPid: Long, conversationId: String, runState: String) {
+        if (hostId.isBlank() || wtPid <= 0L) return
+        val cur = runState.ifBlank { "idle" }
+        synchronized(pollLock) {
+            if (hostId != currentPollHostId) return
+            lastPolledState["$hostId:$wtPid"] = PolledTabState(conversationId.trim(), cur)
+        }
+    }
+
     fun onTabsPolled(context: Context, hostId: String, epoch: Long, tabs: List<AgyTabSummary>) {
         val toNotify = mutableListOf<Pair<String, AgyTabSummary>>()
+        val toSound = mutableListOf<Pair<String, AgyTabSummary>>()
         synchronized(pollLock) {
             if (hostId != currentPollHostId || epoch != currentPollEpoch) return
             val liveKeys = HashSet<String>(tabs.size)
@@ -88,20 +104,38 @@ object SessionNotifier {
                 val key = "$hostId:${t.wtPid}"
                 liveKeys.add(key)
                 val cur = t.runState.ifBlank { "idle" }
-                val prev = lastPolledState.put(key, cur)
-                if (!pollSeeded || prev == null || prev == cur) continue
+                val conv = t.conversationId.trim()
+                val prev = lastPolledState.put(key, PolledTabState(conv, cur))
+                if (!pollSeeded || prev == null) continue
+                // If the same terminal tab switched to a different conversation (/clear or /resume), update baseline only.
+                if (prev.convId.isNotBlank() && conv.isNotBlank() && prev.convId != conv) continue
+                if (prev.runState == cur) continue
                 val ev = when {
                     cur == "needs_review" -> "needs_review"
                     cur == "error" -> "error"
-                    prev == "running" && cur == "idle" -> "completed"
+                    prev.runState == "running" && cur == "idle" -> "completed"
                     else -> ""
                 }
                 if (ev.isNotEmpty()) {
                     toNotify.add(ev to t)
                 }
+                val soundCat = when {
+                    cur == "needs_review" -> SoundEffectManager.CAT_INPUT_REQUIRED
+                    cur == "error" -> SoundEffectManager.CAT_ERROR
+                    prev.runState == "running" && cur == "idle" -> SoundEffectManager.CAT_COMPLETE
+                    prev.runState != "running" && cur == "running" -> SoundEffectManager.CAT_ACKNOWLEDGE
+                    else -> ""
+                }
+                if (soundCat.isNotEmpty()) {
+                    toSound.add(soundCat to t)
+                }
             }
             lastPolledState.keys.removeAll { it !in liveKeys }
             pollSeeded = true
+        }
+        for ((soundCat, t) in toSound) {
+            val sKey = if (t.conversationId.isNotBlank()) "conv:${t.conversationId}" else "pid:${t.wtPid}"
+            SoundEffectManager.onSessionEvent(context, hostId, sKey, soundCat)
         }
         val hostName = HostStore.getHost(hostId)?.name.orEmpty()
         for ((ev, t) in toNotify) {
@@ -133,6 +167,19 @@ object SessionNotifier {
         val appCtx = context.applicationContext
         val resolvedHostId = hostId.ifBlank { AgyChatApp.instance.getActiveHostId() }
         val resolvedHostName = hostName.ifBlank { HostStore.getHost(resolvedHostId)?.name.orEmpty() }
+
+        // Trigger mobile sound effect for server-pushed session_event (covers background & non-active tabs;
+        // deduplicated in SoundEffectManager against live WS & tab polling).
+        val pushedSoundCat = when (event) {
+            "needs_review" -> SoundEffectManager.CAT_INPUT_REQUIRED
+            "error" -> SoundEffectManager.CAT_ERROR
+            "completed" -> SoundEffectManager.CAT_COMPLETE
+            else -> ""
+        }
+        if (pushedSoundCat.isNotEmpty()) {
+            val sKey = if (conversationId.isNotBlank()) "conv:$conversationId" else "pid:$wtPid"
+            SoundEffectManager.onSessionEvent(appCtx, resolvedHostId, sKey, pushedSoundCat)
+        }
 
         // Suppress notification ONLY if user is actively viewing this exact (hostId, session).
         val viewingSame = resolvedHostId == activeHostId && (

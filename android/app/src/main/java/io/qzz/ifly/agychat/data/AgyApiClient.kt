@@ -520,6 +520,59 @@ class AgyApiClient(
         }
     }
 
+    fun fetchSoundPacks(
+        refresh: Boolean = false,
+        hostTag: HostTag
+    ): AgySoundPacksPayload {
+        val base = requireBaseUrl()
+        val qs = if (refresh) "?refresh=1" else ""
+        val req = newReq("$base/api/agy/sound-packs$qs", hostTag).get().build()
+        client.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}: ${body.take(160)}")
+            }
+            return AgyJsonParser.parseSoundPacks(body)
+        }
+    }
+
+    fun downloadSoundFile(
+        pack: String,
+        file: String,
+        hostTag: HostTag
+    ): ByteArray {
+        val base = requireBaseUrl()
+        val qs = "pack=${URLEncoder.encode(pack, "UTF-8")}&file=${URLEncoder.encode(file, "UTF-8")}"
+        val req = newReq("$base/api/agy/sound-file?$qs", hostTag).get().build()
+        client.newCall(req).execute().use { resp ->
+            val maxBytes = 2 * 1024 * 1024
+            if (!resp.isSuccessful) {
+                val errPreview = runCatching { resp.peekBody(256).string() }.getOrDefault("").take(120)
+                throw IOException("HTTP ${resp.code}: $errPreview")
+            }
+            val body = resp.body ?: throw IOException("空音频响应")
+            val contentLen = body.contentLength()
+            if (contentLen > maxBytes) {
+                throw IOException("音频文件超过 2MB 上限")
+            }
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            body.byteStream().use { ins ->
+                while (true) {
+                    val n = ins.read(buf)
+                    if (n <= 0) break
+                    if (out.size() + n > maxBytes) {
+                        throw IOException("音频文件超过 2MB 上限")
+                    }
+                    out.write(buf, 0, n)
+                }
+            }
+            val bytes = out.toByteArray()
+            if (bytes.isEmpty()) throw IOException("音频文件为空")
+            return bytes
+        }
+    }
+
     private fun postJson(url: String, body: JSONObject, hostTag: HostTag): String {
         val req = newReq(url, hostTag)
             .post(body.toString().toRequestBody(jsonMedia))

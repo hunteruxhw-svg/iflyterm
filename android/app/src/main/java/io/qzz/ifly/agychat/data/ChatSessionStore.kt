@@ -105,6 +105,8 @@ object ChatSessionStore {
         var pendingQuestion: AgyPendingQuestion? = null
         var contextStats: AgyContextStats? = null
         var runningTasksCount: Int = 0
+        var runningSubagentsCount: Int = 0
+        var needsStateResync: Boolean = false
         val items = mutableListOf<AgyChatItem>()
         val expandedToolIds = mutableSetOf<String>()
         val expandedThinkingIds = mutableSetOf<String>()
@@ -735,9 +737,15 @@ object ChatSessionStore {
             return
         }
 
+        val prevRunState = session.runState
+        val wasIdle = prevRunState != "running"
         val opt = OptimisticPrompt(text = text, status = "sending", isSteer = steer)
         session.optimisticPrompts.add(opt)
         session.runState = "running"
+        if (wasIdle && !text.trim().startsWith("/")) {
+            val sKey = baseSessionKey(session.conversationId, session.boundPid)
+            SoundEffectManager.onSessionEvent(app, session.hostId, sKey, SoundEffectManager.CAT_ACKNOWLEDGE)
+        }
         session.listener?.onSessionUpdated(session, isIncremental = true)
 
         val pid = session.boundPid
@@ -764,6 +772,11 @@ object ChatSessionStore {
                 mainHandler.post {
                     opt.status = "failed"
                     opt.errorMsg = msg
+                    if (wasIdle && session.runState == "running" &&
+                        session.optimisticPrompts.none { it.status == "sending" }
+                    ) {
+                        session.runState = prevRunState
+                    }
                     session.listener?.onSessionUpdated(session, isIncremental = true)
                     onError?.invoke(msg)
                 }
@@ -1031,8 +1044,36 @@ object ChatSessionStore {
         if (snap.title.isNotBlank()) {
             session.title = snap.title
         }
+        val wasInitialized = session.initialized
+        val wasResyncing = session.needsStateResync
+        val prevRunState = session.runState
+        val prevPendingQuestion = session.pendingQuestion
         session.runState = snap.runState
         session.pendingQuestion = snap.pendingQuestion
+        session.runningSubagentsCount = snap.runningSubagentsCount
+        if (snap.type == "snapshot") {
+            session.needsStateResync = false
+        }
+        SessionNotifier.syncStateFromWs(session.hostId, session.boundPid, session.conversationId, snap.runState)
+        if (wasInitialized && !wasResyncing && !snapCleared && !promotedFromBlank) {
+            val sKey = baseSessionKey(session.conversationId, session.boundPid)
+            val app = AgyChatApp.instance
+            when {
+                (prevRunState != "needs_review" && snap.runState == "needs_review") ||
+                    (prevPendingQuestion == null && snap.pendingQuestion != null) -> {
+                    SoundEffectManager.onSessionEvent(app, session.hostId, sKey, SoundEffectManager.CAT_INPUT_REQUIRED)
+                }
+                prevRunState != "error" && snap.runState == "error" -> {
+                    SoundEffectManager.onSessionEvent(app, session.hostId, sKey, SoundEffectManager.CAT_ERROR)
+                }
+                prevRunState == "running" && snap.runState == "idle" -> {
+                    SoundEffectManager.onSessionEvent(app, session.hostId, sKey, SoundEffectManager.CAT_COMPLETE)
+                }
+                prevRunState != "running" && snap.runState == "running" -> {
+                    SoundEffectManager.onSessionEvent(app, session.hostId, sKey, SoundEffectManager.CAT_ACKNOWLEDGE)
+                }
+            }
+        }
         if (snapCleared) {
             session.contextStats = null
             session.expandedToolIds.clear()
@@ -1111,6 +1152,7 @@ object ChatSessionStore {
 
     private fun closeWsInternal(session: WarmSession) {
         session.wsGeneration++
+        session.needsStateResync = true
         session.idleCloseRunnable?.let { mainHandler.removeCallbacks(it) }
         session.idleCloseRunnable = null
         session.reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
