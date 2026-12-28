@@ -150,7 +150,7 @@ $hookFiles = @(
     $agyHooksJson,
     (Join-Path $env:USERPROFILE '.claude\settings.json')
 ) | Select-Object -Unique
-$ourHookPattern = '(?i)(?:agy-wt-bridge\.ps1|iflyterm-hook\.sh|hook\s+notify\b.*(?:iflyterm|wt-mirror|tailterm|--port\s+\d+.*--event|--event\s+\S+.*--port))'
+$ourHookPattern = '(?i)(?:agy-wt-bridge\.ps1|iflyterm-hook\.sh|(?:iflyterm|wt-mirror|tailterm).*hook\s+notify\b|hook\s+notify\b.*(?:--port\s+\d+.*--event|--event\s+\S+.*--port))'
 foreach ($hooksJson in $hookFiles) {
     if (-not (Test-Path $hooksJson)) { continue }
     try {

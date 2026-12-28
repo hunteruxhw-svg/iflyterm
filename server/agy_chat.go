@@ -5045,6 +5045,16 @@ func registerAgyChatRoutes(
 			http.Error(w, "invalid json", http.StatusBadRequest)
 			return
 		}
+		if req.Control == "" {
+			if strings.TrimSpace(req.Text) == "" {
+				http.Error(w, "empty text", http.StatusBadRequest)
+				return
+			}
+			if len(req.Text) > maxDirectPromptBytes {
+				http.Error(w, fmt.Sprintf("prompt too large (%d bytes > %d max)", len(req.Text), maxDirectPromptBytes), http.StatusRequestEntityTooLarge)
+				return
+			}
+		}
 		targetCID, targetPID, werr := mgr.resolveWriteTarget(req.ConversationID, req.PID, getCachedTitle)
 		if werr != nil {
 			http.Error(w, werr.Error(), http.StatusConflict)

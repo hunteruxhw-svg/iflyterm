@@ -319,6 +319,7 @@ func remoteUpgradeForwardedEnv() [][2]string {
 		"IFLYTERM_STATE_DIR",
 		"WT_MIRROR_STATE_DIR",
 		"IFLYTERM_AUTO_UPDATE",
+		"IFLYTERM_AUTH_URL",
 		"XDG_STATE_HOME",
 		"HTTPS_PROXY",
 		"HTTP_PROXY",

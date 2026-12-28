@@ -220,15 +220,33 @@ func extractHookConvID(envConvID string, stdin *os.File) string {
 	}
 	// Fallback for massive PreToolUse payloads truncated at maxHookStdinBytes:
 	// session_id / conversation_id appear near the start of Claude Code JSON stdin.
-	if m := hookConvIDFallbackRe.FindSubmatch(raw); len(m) == 2 {
-		if cid := strings.TrimSpace(string(m[1])); cid != "" {
-			return cid
+	// Restrict to the first 2KB and pick whichever valid field appears earliest so a nested
+	// tool_input "conversation_id" cannot hijack the top-level "session_id".
+	scan := raw
+	if len(scan) > 2048 {
+		scan = scan[:2048]
+	}
+	convIdx := hookConvIDFallbackRe.FindSubmatchIndex(scan)
+	sessIdx := hookSessionIDFallbackRe.FindSubmatchIndex(scan)
+	convPos, convVal := -1, ""
+	if len(convIdx) == 4 {
+		if cid := strings.TrimSpace(string(scan[convIdx[2]:convIdx[3]])); cid != "" {
+			convPos = convIdx[0]
+			convVal = cid
 		}
 	}
-	if m := hookSessionIDFallbackRe.FindSubmatch(raw); len(m) == 2 {
-		if sid := strings.TrimSpace(string(m[1])); sid != "" {
-			return "claude:" + sid
+	sessPos, sessVal := -1, ""
+	if len(sessIdx) == 4 {
+		if sid := strings.TrimSpace(string(scan[sessIdx[2]:sessIdx[3]])); sid != "" {
+			sessPos = sessIdx[0]
+			sessVal = "claude:" + sid
 		}
+	}
+	if convPos >= 0 && (sessPos < 0 || convPos <= sessPos) {
+		return convVal
+	}
+	if sessPos >= 0 {
+		return sessVal
 	}
 	return ""
 }

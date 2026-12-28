@@ -222,11 +222,19 @@ func TestComputeConsoleInputModeAndWriteSyncPolicies(t *testing.T) {
 	if ctrl.mouseOn {
 		t.Fatalf("expected mouseOn=false after allowlisted TUI disappeared past probe interval")
 	}
-
-	// Re-enter cleanly and exit via ?1049l.
-	ctrl.WriteWithMouseSync([]byte("\x1b[?1049l"))
+	if ctrl.tracker.AltScreen() {
+		t.Fatalf("expected tracker.AltScreen() cleared after force-kill recovery")
+	}
+	// Starting an allowlisted process (e.g. normal node script) back in normal shell
+	// must NOT re-enable mouse mode until a fresh ?1049h arrives.
 	tuiRunning = true
 	now = now.Add(600 * time.Millisecond)
+	ctrl.WriteWithMouseSync([]byte("node script output\r\n"))
+	if ctrl.mouseOn {
+		t.Fatalf("normal shell node process must not re-trigger mouse mode after force-kill recovery")
+	}
+
+	// Re-enter cleanly and exit via ?1049l.
 	ctrl.WriteWithMouseSync([]byte("\x1b[?1049h"))
 	ctrl.WriteWithMouseSync([]byte("\x1b[?1049l"))
 
@@ -237,7 +245,7 @@ func TestComputeConsoleInputModeAndWriteSyncPolicies(t *testing.T) {
 		"write:frame1",
 		"write:PS> ",
 		"mode:off",
-		"write:\x1b[?1049l",
+		"write:node script output\r\n",
 		"mode:on",
 		"write:\x1b[?1049h",
 		"write:\x1b[?1049l",
@@ -285,19 +293,21 @@ func TestComputeConsoleInputModeAndWriteSyncPolicies(t *testing.T) {
 		t.Fatalf("alt policy must enable mouse mode on alt-screen regardless of allowlist")
 	}
 
-	// 4) Restore while mouse is active must emit mouse-reset sequence, restore origIn, and block post-restore writes.
+	// 4) Restore while mouse & alt-screen are active must emit mouse-reset + alt-screen exit,
+	// restore origIn|enableExtendedFlags (when origIn has private bits), and block post-restore writes.
 	var restoreEvents []string
 	altCtrl.writeOutFn = func(b []byte) { restoreEvents = append(restoreEvents, "write:"+string(b)) }
+	wantRestoreMode := origIn | enableExtendedFlags
 	altCtrl.setModeFn = func(m uint32) {
-		if m == origIn {
+		if m == wantRestoreMode {
 			restoreEvents = append(restoreEvents, "mode:orig")
 		}
 	}
 	altCtrl.Restore()
 	altCtrl.WriteWithMouseSync([]byte("ignored-after-restore"))
 	altCtrl.WriteStdout([]byte("also-ignored"))
-	wantRestore := []string{"write:\x1b[?1000;1002;1003;1006l", "mode:orig"}
-	if len(restoreEvents) != len(wantRestore) || restoreEvents[0] != wantRestore[0] || restoreEvents[1] != wantRestore[1] {
+	wantRestore := []string{"write:\x1b[?1000;1002;1003;1006l", "write:\x1b[?1049l", "mode:orig"}
+	if len(restoreEvents) != len(wantRestore) || restoreEvents[0] != wantRestore[0] || restoreEvents[1] != wantRestore[1] || restoreEvents[2] != wantRestore[2] {
 		t.Fatalf("unexpected restore events: got %#v, want %#v", restoreEvents, wantRestore)
 	}
 

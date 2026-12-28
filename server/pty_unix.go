@@ -222,11 +222,13 @@ func (p *unixPTY) Close() error {
 }
 
 type rawConsoleController struct {
-	isConsole bool
-	mu        sync.Mutex
-	fd        int
-	oldState  *term.State
-	restored  bool
+	isConsole  bool
+	mu         sync.Mutex
+	fd         int
+	oldState   *term.State
+	restored   bool
+	tracker    vtMouseModeTracker
+	writeOutFn func([]byte)
 }
 
 func enterRawConsole() *rawConsoleController {
@@ -251,6 +253,17 @@ func (c *rawConsoleController) IsConsole() bool {
 
 func (c *rawConsoleController) SetProcessRootPID(uint32) {}
 
+func (c *rawConsoleController) writeStdoutLocked(b []byte) {
+	if len(b) == 0 {
+		return
+	}
+	if c.writeOutFn != nil {
+		c.writeOutFn(b)
+		return
+	}
+	_, _ = os.Stdout.Write(b)
+}
+
 func (c *rawConsoleController) WriteStdout(b []byte) {
 	if len(b) == 0 {
 		return
@@ -264,11 +277,24 @@ func (c *rawConsoleController) WriteStdout(b []byte) {
 	if c.restored {
 		return
 	}
-	_, _ = os.Stdout.Write(b)
+	c.writeStdoutLocked(b)
 }
 
 func (c *rawConsoleController) WriteWithMouseSync(chunk []byte) {
-	c.WriteStdout(chunk)
+	if len(chunk) == 0 {
+		return
+	}
+	if c == nil {
+		_, _ = os.Stdout.Write(chunk)
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.restored {
+		return
+	}
+	c.tracker.Feed(chunk)
+	c.writeStdoutLocked(chunk)
 }
 
 func (c *rawConsoleController) Restore() {
@@ -280,8 +306,18 @@ func (c *rawConsoleController) Restore() {
 	if c.restored {
 		return
 	}
+	wasMouse := c.tracker.ExplicitMouse()
+	wasAlt := c.tracker.AltScreen()
 	c.restored = true
-	_ = term.Restore(c.fd, c.oldState)
+	if wasMouse {
+		c.writeStdoutLocked([]byte("\x1b[?1000;1002;1003;1006l"))
+	}
+	if wasAlt {
+		c.writeStdoutLocked([]byte("\x1b[?1049l"))
+	}
+	if c.oldState != nil {
+		_ = term.Restore(c.fd, c.oldState)
+	}
 }
 
 func getConsoleSize() (cols, rows uint16, ok bool) {
