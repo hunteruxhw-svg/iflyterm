@@ -34,6 +34,8 @@ const (
 	msgPong        byte = 12
 	msgRetryState  byte = 13
 	msgRetryCtrl   byte = 14
+	msgSecretIn    byte = 15
+	msgSecretResp  byte = 16
 
 	maxFrameSize = 4 * 1024 * 1024
 )
@@ -64,6 +66,7 @@ type SessionInfo struct {
 	LastActivity     time.Time       `json:"last_activity"`
 	AutoRetryCapable bool            `json:"auto_retry_capable,omitempty"`
 	SnapLimitCapable bool            `json:"snap_limit_capable,omitempty"`
+	SecretCapable    bool            `json:"secret_capable,omitempty"`
 	AutoRetry        *AutoRetryState `json:"auto_retry,omitempty"`
 }
 

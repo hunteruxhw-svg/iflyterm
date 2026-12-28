@@ -146,6 +146,7 @@ type agyManager struct {
 	persistMu       sync.Mutex
 	telemetry       *telemetryStore
 	teams           *agyTeamTracker
+	authPrompts     *authPromptManager
 	bindingsByWT    map[uint32]agyBinding // wt_pid -> binding
 	liveTitleByWT   map[uint32]string     // wt_pid -> latest live OSC title
 	liveTitleAtByWT map[uint32]time.Time  // wt_pid -> timestamp of liveTitleByWT entry
@@ -178,6 +179,7 @@ func newAgyManager() *agyManager {
 		transcriptCache: make(map[string]cachedTranscript),
 		subscribers:     make(map[chan struct{}]struct{}),
 	}
+	m.authPrompts = newAuthPromptManager(m.notify)
 	m.loadBindings()
 	m.loadCustomTitles()
 	return m
@@ -4092,6 +4094,96 @@ func sendAgyQuestionAnswers(wtPID uint32, questions []AgyQuestion, answers []agy
 	return sendStepsToWTBroker(wtPID, steps...)
 }
 
+func sendRawSecretToWTBroker(wtPID uint32, raw []byte) error {
+	if wtPID == 0 || len(raw) == 0 {
+		return fmt.Errorf("invalid secret write target")
+	}
+	return sendStepsToWTBroker(wtPID, brokerWriteStep{data: raw})
+}
+
+// sendSecretToWTBroker delivers a secret line via msgSecretIn so the target broker checks
+// real-time PTY echo state atomically under ptyWriteMu right before writing to the PTY.
+func sendSecretToWTBroker(wtPID uint32, raw []byte, confirmEchoOn bool) error {
+	if wtPID == 0 || len(raw) == 0 {
+		return fmt.Errorf("invalid secret write target")
+	}
+	var chosen *SessionFile
+	for _, sf := range loadLiveSessionFiles() {
+		if sf.PID == wtPID {
+			cp := sf
+			chosen = &cp
+			break
+		}
+	}
+	if chosen == nil {
+		return fmt.Errorf("未找到目标终端会话 (PID %d)", wtPID)
+	}
+	return sendSecretToBrokerAddr(chosen.Addr, chosen.Token, raw, confirmEchoOn)
+}
+
+func sendSecretToBrokerAddr(addr, token string, raw []byte, confirmEchoOn bool) error {
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		return fmt.Errorf("连接终端 broker 失败: %w", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
+
+	authPayload, _ := json.Marshal(authRequest{
+		Token:    token,
+		ReadOnly: false,
+		NoSnap:   true,
+		NoOut:    true,
+		Client:   "agy-secret",
+	})
+	if err := writeFrame(conn, msgAuth, authPayload); err != nil {
+		return err
+	}
+	ftyp, _, err := readFrame(conn)
+	if err != nil || ftyp != msgAuthOK {
+		return fmt.Errorf("终端 broker 认证失败")
+	}
+
+	frameBuf := make([]byte, 1+len(raw))
+	// Bit 0 = requireEchoDisabled (matches broker.go msgSecretIn).
+	if !confirmEchoOn {
+		frameBuf[0] = 0x01
+	}
+	copy(frameBuf[1:], raw)
+	defer clear(frameBuf)
+
+	if err := writeFrame(conn, msgSecretIn, frameBuf); err != nil {
+		return err
+	}
+	const ackToken = "sec-ack"
+	if err := writeFrame(conn, msgPing, []byte(ackToken)); err != nil {
+		return err
+	}
+	for {
+		ft, fp, rerr := readFrame(conn)
+		if rerr != nil {
+			return fmt.Errorf("等待终端凭据确认失败: %w", rerr)
+		}
+		if ft == msgSecretResp {
+			resp := string(fp)
+			if resp == "ok" {
+				return nil
+			}
+			if strings.HasPrefix(resp, "echo_confirm_required") {
+				return errAuthEchoConfirmReq
+			}
+			return fmt.Errorf("终端拒绝凭据写入 (%s)", resp)
+		}
+		if ft == msgPong && string(fp) == ackToken {
+			// Legacy broker that does not understand msgSecretIn: fail-closed unless explicitly confirmed.
+			if !confirmEchoOn {
+				return errAuthEchoConfirmReq
+			}
+			return sendStepsToBrokerAddr(addr, token, brokerWriteStep{data: raw})
+		}
+	}
+}
+
 func sendAgyControl(wtPID uint32, control string) error {
 	switch strings.ToLower(strings.TrimSpace(control)) {
 	case "ctrl_c", "interrupt":
@@ -4599,6 +4691,9 @@ func registerAgyChatRoutes(
 	mgr.setOnTabCleared(func(wtPID uint32) {
 		drafts.ClearByPID(wtPID)
 		pins.ClearByPID(wtPID)
+		if mgr.authPrompts != nil {
+			mgr.authPrompts.Cancel("", wtPID, false, nil)
+		}
 	})
 	hookToken := loadOrCreateHookToken()
 	diag.registerRoutes(mux, checkAuth)
@@ -4843,8 +4938,7 @@ func registerAgyChatRoutes(
 		handleAgyUpload(w, r)
 	})
 
-	// Loopback-only hook receiver called by local CLI hooks (SessionStart / PreToolUse / Stop).
-	mux.HandleFunc("/api/agy/hook", func(w http.ResponseWriter, r *http.Request) {
+	verifyLoopbackHook := func(w http.ResponseWriter, r *http.Request) bool {
 		host, _, err := net.SplitHostPort(r.RemoteAddr)
 		if err != nil {
 			host = r.RemoteAddr
@@ -4852,23 +4946,35 @@ func registerAgyChatRoutes(
 		ip := net.ParseIP(host)
 		if ip == nil || !ip.IsLoopback() {
 			http.Error(w, "loopback only", http.StatusForbidden)
-			return
+			return false
 		}
-		// Reject browser CORS/CSRF requests and reverse-proxied (e.g. Tailscale Serve) requests.
+		// Reject requests arriving through E2EE relay, CORS/CSRF, or reverse proxies.
+		if _, isRelay := RelayAuthFromContext(r.Context()); isRelay {
+			http.Error(w, "direct loopback hook only", http.StatusForbidden)
+			return false
+		}
 		if r.Header.Get("Origin") != "" ||
 			r.Header.Get("X-Forwarded-For") != "" ||
 			r.Header.Get("X-Forwarded-Host") != "" ||
 			r.Header.Get("Tailscale-User-Login") != "" {
 			http.Error(w, "direct loopback hook only", http.StatusForbidden)
-			return
+			return false
 		}
 		if r.Method != http.MethodPost {
 			http.Error(w, "POST only", http.StatusMethodNotAllowed)
-			return
+			return false
 		}
 		gotTok := strings.TrimSpace(r.Header.Get("X-Hook-Token"))
 		if subtle.ConstantTimeCompare([]byte(gotTok), []byte(hookToken)) != 1 {
 			http.Error(w, "unauthorized hook token", http.StatusUnauthorized)
+			return false
+		}
+		return true
+	}
+
+	// Loopback-only hook receiver called by local CLI hooks (SessionStart / PreToolUse / Stop).
+	mux.HandleFunc("/api/agy/hook", func(w http.ResponseWriter, r *http.Request) {
+		if !verifyLoopbackHook(w, r) {
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
@@ -4886,11 +4992,231 @@ func registerAgyChatRoutes(
 		w.WriteHeader(http.StatusNoContent)
 	})
 
+	// Loopback-only internal auth prompt event from local broker tabs (pty_secret / oauth_handoff).
+	mux.HandleFunc("/api/agy/internal/auth-event", func(w http.ResponseWriter, r *http.Request) {
+		if !verifyLoopbackHook(w, r) {
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
+		var req struct {
+			WTPID  uint32             `json:"wt_pid"`
+			Action string             `json:"action"` // "open" | "clear"
+			Prompt *PendingAuthPrompt `json:"prompt"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		switch strings.ToLower(strings.TrimSpace(req.Action)) {
+		case "open":
+			if req.Prompt != nil {
+				mgr.authPrompts.OpenBrokerEvent(req.WTPID, *req.Prompt)
+			}
+		case "clear":
+			mgr.authPrompts.ClearBrokerEvent(req.WTPID)
+		default:
+			http.Error(w, "invalid action", http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	// Loopback-only internal askpass long-poll called by `iflyterm-askpass` (SSH_ASKPASS / GIT_ASKPASS).
+	mux.HandleFunc("/api/agy/internal/askpass", func(w http.ResponseWriter, r *http.Request) {
+		if !verifyLoopbackHook(w, r) {
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 8*1024)
+		var req struct {
+			WTPID       uint32 `json:"wt_pid"`
+			Prompt      string `json:"prompt"`
+			ProcessName string `json:"process_name"`
+			Force       bool   `json:"force"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		secret, ok, err := mgr.authPrompts.OpenAskpass(r.Context(), req.WTPID, req.Prompt, req.ProcessName, req.Force)
+		if secret != nil {
+			defer clear(secret)
+		}
+		if errors.Is(err, errNoActiveMobileClient) {
+			http.Error(w, "no active mobile client", http.StatusServiceUnavailable)
+			return
+		}
+		if errors.Is(err, errAuthPromptTimeout) {
+			http.Error(w, "timeout", http.StatusRequestTimeout)
+			return
+		}
+		if err != nil || !ok {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(secret)
+	})
+
+	// Query active memory-only auth prompt for a terminal PID (used by TerminalActivity and fallback).
+	mux.HandleFunc("/api/agy/auth/pending", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		if r.Method != http.MethodGet {
+			http.Error(w, "GET only", http.StatusMethodNotAllowed)
+			return
+		}
+		mgr.authPrompts.TouchMobileActivity()
+		pidVal, err := strconv.ParseUint(strings.TrimSpace(r.URL.Query().Get("pid")), 10, 32)
+		if err != nil || pidVal == 0 {
+			http.Error(w, "invalid pid", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":                  true,
+			"pending_auth_prompt": mgr.authPrompts.GetForWT(uint32(pidVal)),
+		})
+	})
+
+	// Submit ephemeral secret credentials via sideband (never persisted or logged).
+	mux.HandleFunc("/api/agy/auth/submit", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST only", http.StatusMethodNotAllowed)
+			return
+		}
+		mgr.authPrompts.TouchMobileActivity()
+		r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
+		var req struct {
+			PromptID      string            `json:"prompt_id"`
+			WTPID         uint32            `json:"wt_pid"`
+			ManualMode    bool              `json:"manual_mode"`
+			ConfirmEchoOn bool              `json:"confirm_echo_on"`
+			Values        map[string]string `json:"values"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		status, err := mgr.authPrompts.Submit(
+			req.PromptID,
+			req.WTPID,
+			req.ManualMode,
+			req.ConfirmEchoOn,
+			req.Values,
+			sendSecretToWTBroker,
+		)
+		if err != nil {
+			code := "error"
+			if errors.Is(err, errAuthEchoConfirmReq) {
+				code = "echo_confirm_required"
+			} else if errors.Is(err, errAuthPromptNotFound) {
+				code = "expired"
+			}
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":    false,
+				"code":  code,
+				"error": err.Error(),
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	})
+
+	// Cancel an active auth prompt (optionally sending Ctrl+C for pty_secret).
+	mux.HandleFunc("/api/agy/auth/cancel", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST only", http.StatusMethodNotAllowed)
+			return
+		}
+		mgr.authPrompts.TouchMobileActivity()
+		r.Body = http.MaxBytesReader(w, r.Body, 4*1024)
+		var req struct {
+			PromptID  string `json:"prompt_id"`
+			WTPID     uint32 `json:"wt_pid"`
+			SendCtrlC bool   `json:"send_ctrl_c"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		canceled := mgr.authPrompts.Cancel(req.PromptID, req.WTPID, req.SendCtrlC, sendRawSecretToWTBroker)
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "canceled": canceled})
+	})
+
+	// Forward a validated localhost OAuth callback URL (e.g. wrangler login) once to desktop loopback.
+	mux.HandleFunc("/api/agy/auth/oauth-callback", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST only", http.StatusMethodNotAllowed)
+			return
+		}
+		mgr.authPrompts.TouchMobileActivity()
+		r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
+		var req struct {
+			PromptID    string `json:"prompt_id"`
+			WTPID       uint32 `json:"wt_pid"`
+			CallbackURL string `json:"callback_url"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		selfPort := uint16(discoverLocalWebPort())
+		if la, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && la != nil {
+			if _, pStr, perr := net.SplitHostPort(la.String()); perr == nil {
+				if p, err := strconv.Atoi(pStr); err == nil && p > 0 && p < 65536 {
+					selfPort = uint16(p)
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		code, summary, err := mgr.authPrompts.ForwardOAuthCallback(
+			req.PromptID,
+			req.WTPID,
+			req.CallbackURL,
+			selfPort,
+			collectForbiddenOAuthPorts(),
+		)
+		if err != nil {
+			w.WriteHeader(code)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":    false,
+				"error": err.Error(),
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":          true,
+			"http_status": code,
+			"message":     summary,
+		})
+	})
+
 	// List all active tabs and recent agy conversations.
 	mux.HandleFunc("/api/agy/conversations", func(w http.ResponseWriter, r *http.Request) {
 		if !checkAuth(w, r) {
 			return
 		}
+		mgr.authPrompts.TouchMobileActivity()
 		tabs, convs := mgr.listConversationsAndTabs(getCachedTitle)
 		if mgr.teams != nil {
 			nowTeam := time.Now()
@@ -5007,18 +5333,19 @@ func registerAgyChatRoutes(
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"type":             "snapshot",
-				"conversation_id":  "",
-				"title":            "新对话",
-				"bound_pid":        boundPID,
-				"run_state":        "idle",
-				"items":            []AgyChatItem{},
-				"queued_prompts":   queues.List("", boundPID),
-				"draft_text":       curDraft.Text,
-				"draft_updated_at": curDraft.UpdatedAt,
-				"last_seq":         0,
-				"total_count":      0,
-				"has_more":         false,
+				"type":                "snapshot",
+				"conversation_id":     "",
+				"title":               "新对话",
+				"bound_pid":           boundPID,
+				"run_state":           "idle",
+				"items":               []AgyChatItem{},
+				"queued_prompts":      queues.List("", boundPID),
+				"draft_text":          curDraft.Text,
+				"draft_updated_at":    curDraft.UpdatedAt,
+				"pending_auth_prompt": mgr.authPrompts.GetForWT(boundPID),
+				"last_seq":            0,
+				"total_count":         0,
+				"has_more":            false,
 			})
 			return
 		}
@@ -5042,6 +5369,7 @@ func registerAgyChatRoutes(
 					"queued_prompts":      queues.List(convID, boundPID),
 					"draft_text":          curDraft.Text,
 					"draft_updated_at":    curDraft.UpdatedAt,
+					"pending_auth_prompt": mgr.authPrompts.GetForWT(boundPID),
 					"last_seq":            0,
 					"total_count":         0,
 					"has_more":            false,
@@ -5085,6 +5413,7 @@ func registerAgyChatRoutes(
 			"total_count":             len(parsed.items),
 			"has_more":                hasMore,
 			"pending_question":        pendingQ,
+			"pending_auth_prompt":     mgr.authPrompts.GetForWT(boundPID),
 			"context":                 ctxStats,
 			"running_tasks_count":     runningTasks,
 			"running_subagents_count": runningSubagents,
@@ -5561,11 +5890,16 @@ func registerAgyChatRoutes(
 		var lastQueueRev uint64
 		var lastDraftAt int64
 		var lastDraftLen int
+		var lastAuthPromptID string
 		var sentInitial bool
 		var lastTotalCount int
 
-		sendEmptySnapshot := func(cid, prov string, bpid uint32, curDraft ServerSessionDraft) bool {
+		sendEmptySnapshot := func(cid, prov string, bpid uint32, curDraft ServerSessionDraft, pendingAuth *PendingAuthPrompt) bool {
 			qRev := queues.Revision()
+			authID := ""
+			if pendingAuth != nil {
+				authID = pendingAuth.PromptID
+			}
 			lastSig = ""
 			lastSentConvID = cid
 			lastSentEmpty = true
@@ -5575,6 +5909,7 @@ func registerAgyChatRoutes(
 			lastQueueRev = qRev
 			lastDraftAt = curDraft.UpdatedAt
 			lastDraftLen = len(curDraft.Text)
+			lastAuthPromptID = authID
 			lastTotalCount = 0
 			sentInitial = true
 			payload, _ := json.Marshal(map[string]any{
@@ -5588,6 +5923,7 @@ func registerAgyChatRoutes(
 				"queued_prompts":      queues.List(cid, bpid),
 				"draft_text":          curDraft.Text,
 				"draft_updated_at":    curDraft.UpdatedAt,
+				"pending_auth_prompt": pendingAuth,
 				"has_more":            false,
 				"total_count":         0,
 				"running_tasks_count": 0,
@@ -5596,27 +5932,33 @@ func registerAgyChatRoutes(
 		}
 
 		pushUpdate := func(force bool) bool {
+			mgr.authPrompts.TouchMobileActivity()
 			cid, bpid, hookRun := resolveTarget()
 			qRev := queues.Revision()
 			curDraft := drafts.Get(cid, bpid)
-			draftChanged := curDraft.UpdatedAt != lastDraftAt || len(curDraft.Text) != lastDraftLen
+			pendingAuth := mgr.authPrompts.GetForWT(bpid)
+			authID := ""
+			if pendingAuth != nil {
+				authID = pendingAuth.PromptID
+			}
+			draftChanged := curDraft.UpdatedAt != lastDraftAt || len(curDraft.Text) != lastDraftLen || authID != lastAuthPromptID
 			if !isValidConvID(cid) {
 				if force || !sentInitial || !lastSentEmpty || lastSentConvID != "" || bpid != lastSentBound || qRev != lastQueueRev || draftChanged {
-					return sendEmptySnapshot("", "", bpid, curDraft)
+					return sendEmptySnapshot("", "", bpid, curDraft, pendingAuth)
 				}
 				return true
 			}
 			prov, tp := resolveSessionPath(cid)
 			if tp == "" {
 				if bpid != 0 && (force || !sentInitial || !lastSentEmpty || lastSentConvID != cid || bpid != lastSentBound || qRev != lastQueueRev || draftChanged) {
-					return sendEmptySnapshot(cid, prov, bpid, curDraft)
+					return sendEmptySnapshot(cid, prov, bpid, curDraft, pendingAuth)
 				}
 				return true
 			}
 			fi, err := os.Stat(tp)
 			if err != nil {
 				if bpid != 0 && os.IsNotExist(err) && (force || !sentInitial || !lastSentEmpty || lastSentConvID != cid || bpid != lastSentBound || qRev != lastQueueRev || draftChanged) {
-					return sendEmptySnapshot(cid, prov, bpid, curDraft)
+					return sendEmptySnapshot(cid, prov, bpid, curDraft, pendingAuth)
 				}
 				return true
 			}
@@ -5637,7 +5979,7 @@ func registerAgyChatRoutes(
 				}
 			}
 			ctxStats, _, runningTasks, runningSubagents := telemetry.getActivitySummary(cid)
-			sig := fmt.Sprintf("%s:%d:%d:%d:%s:%s:%d:%d:%d:%d:%d", cid, fi.Size(), fi.ModTime().UnixNano(), fullSigSize, titleHint, customTitle, qRev, curDraft.UpdatedAt, len(curDraft.Text), runningTasks, runningSubagents)
+			sig := fmt.Sprintf("%s:%d:%d:%d:%s:%s:%d:%d:%d:%d:%d:%s", cid, fi.Size(), fi.ModTime().UnixNano(), fullSigSize, titleHint, customTitle, qRev, curDraft.UpdatedAt, len(curDraft.Text), runningTasks, runningSubagents, authID)
 			mayHaveTimedOut := lastSentRun == "running" && time.Since(fi.ModTime()) > runningThinkingIdleCutoff
 			if !force && !convSwitched && !mayHaveTimedOut && sig == lastSig && bpid == lastSentBound && (hookRun == "" || hookRun == lastSentRun) {
 				return true
@@ -5680,12 +6022,13 @@ func registerAgyChatRoutes(
 			_, _ = h.Write(rawQueue)
 			_, _ = h.Write(rawDraft)
 			sum := h.Sum(nil)
-			curHash := fmt.Sprintf("%s|%d|%s|%d|%s|%d|%d|%x", cid, bpid, runState, len(parsed.items), chatTitle, runningTasks, runningSubagents, sum)
+			curHash := fmt.Sprintf("%s|%d|%s|%d|%s|%d|%d|%s|%x", cid, bpid, runState, len(parsed.items), chatTitle, runningTasks, runningSubagents, authID, sum)
 			if !force && !convSwitched && sentInitial && curHash == lastTailHash && runState == lastSentRun && bpid == lastSentBound {
 				lastSig = sig
 				lastQueueRev = qRev
 				lastDraftAt = curDraft.UpdatedAt
 				lastDraftLen = len(curDraft.Text)
+				lastAuthPromptID = authID
 				return true
 			}
 			lastSig = sig
@@ -5697,6 +6040,7 @@ func registerAgyChatRoutes(
 			lastQueueRev = qRev
 			lastDraftAt = curDraft.UpdatedAt
 			lastDraftLen = len(curDraft.Text)
+			lastAuthPromptID = authID
 			lastTotalCount = len(parsed.items)
 			sentInitial = true
 
@@ -5715,6 +6059,7 @@ func registerAgyChatRoutes(
 				"draft_text":              curDraft.Text,
 				"draft_updated_at":        curDraft.UpdatedAt,
 				"pending_question":        findPendingQuestion(parsed.items),
+				"pending_auth_prompt":     pendingAuth,
 				"context":                 ctxStats,
 				"running_tasks_count":     runningTasks,
 				"running_subagents_count": runningSubagents,

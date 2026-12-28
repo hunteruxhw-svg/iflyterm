@@ -14,6 +14,7 @@ type terminalPTY interface {
 	Close() error
 	ChildPID() uint32
 	WaitExit() int
+	EchoState() string // "disabled" | "enabled" | "unknown"
 }
 
 // setEnvDedup replaces or appends env vars cleanly without leaving duplicate keys

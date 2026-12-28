@@ -290,6 +290,29 @@ func isAllowedHost(hostHeader string, extraAllowed map[string]bool) bool {
 	return false
 }
 
+// isRemoteOrMobileClient distinguishes mobile app / remote relay / LAN clients from a
+// local desktop web browser tab so local desktop browsing never hijacks GIT_ASKPASS/SSH_ASKPASS.
+func isRemoteOrMobileClient(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if _, isRelay := RelayAuthFromContext(r.Context()); isRelay {
+		return true
+	}
+	if r.URL != nil && r.URL.Query().Get("embed") == "1" {
+		return true
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(strings.Trim(strings.TrimSpace(host), "[]"))
+	if ip == nil {
+		return false
+	}
+	return !ip.IsLoopback()
+}
+
 // isSameOrigin blocks cross-site browser requests (CSWSH/CSRF) while allowing
 // direct navigation and same-origin WebSocket connections with zero UX friction.
 func isSameOrigin(r *http.Request) bool {
@@ -763,6 +786,10 @@ func runWebServer(args []string) (exitCode int) {
 		brokerRetryCapable := authInfo.AutoRetryCapable
 		brokerSnapLimitCapable := authInfo.SnapLimitCapable
 		_ = ws.WriteFrame(wsOpText, append([]byte(`{"type":"info","data":`), append(fpay, '}')...))
+		isRemoteClient := isRemoteOrMobileClient(r)
+		if !readOnly && isRemoteClient && agyMgr != nil && agyMgr.authPrompts != nil {
+			agyMgr.authPrompts.TouchMobileActivity()
+		}
 
 		sendRetryStateWS := func(st AutoRetryState) {
 			msg, merr := json.Marshal(map[string]any{
@@ -965,6 +992,9 @@ func runWebServer(args []string) (exitCode int) {
 			if op == wsOpBinary {
 				if len(data) > 0 {
 					if !wsReadOnly {
+						if isRemoteClient && agyMgr != nil && agyMgr.authPrompts != nil {
+							agyMgr.authPrompts.TouchMobileActivity()
+						}
 						if !brokerRetryCapable {
 							legacyRetry.OnUserInput(chosen.Info.PID, data)
 						}
@@ -1124,8 +1154,10 @@ func runWebServer(args []string) (exitCode int) {
 	}
 
 	securedHandler := withSecurityHeaders(mux)
+	baseCtxFn := func(net.Listener) context.Context { return rootCtx }
 	srv := &http.Server{
 		Handler:           securedHandler,
+		BaseContext:       baseCtxFn,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -1134,6 +1166,7 @@ func runWebServer(args []string) (exitCode int) {
 	if relayMgr != nil {
 		relayHTTP = &http.Server{
 			Handler:           securedHandler,
+			BaseContext:       baseCtxFn,
 			ConnContext:       InjectRelayConnContext,
 			ReadHeaderTimeout: 10 * time.Second,
 			MaxHeaderBytes:    64 * 1024,

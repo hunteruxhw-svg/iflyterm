@@ -285,7 +285,7 @@ func (w *autoRetryWatcher) RetryNow() {
 
 // Feed ingests raw ConPTY output bytes. Designed to be fast and non-blocking on the hot path.
 func (w *autoRetryWatcher) Feed(raw []byte) {
-	if !w.cfg.Enabled || len(raw) == 0 {
+	if len(raw) == 0 {
 		return
 	}
 
@@ -294,7 +294,13 @@ func (w *autoRetryWatcher) Feed(raw []byte) {
 		w.mu.Unlock()
 		return
 	}
+	// Always keep the virtual text screen updated so SnapshotScreenLines() works even when
+	// auto-retry triggering itself is disabled (e.g. WT_MIRROR_AUTO_RETRY=0).
 	w.screen.Feed(raw)
+	if !w.cfg.Enabled {
+		w.mu.Unlock()
+		return
+	}
 
 	// While a countdown is actively running, keep screen updated but do not re-trigger.
 	if w.state.Status == "counting" {
@@ -1307,4 +1313,27 @@ func (s *vtTextScreen) ScanError(pattern string) (count int, latestSig string) {
 	}
 	latestSig = strings.Join(prevParts, " | ") + " || " + errLine
 	return count, latestSig
+}
+
+// SnapshotScreenLines returns visible lines (preserving trailing spaces trimmed per row),
+// the 0-based cursor row index, and terminal column width.
+func (s *vtTextScreen) SnapshotScreenLines() ([]string, int, int) {
+	out := make([]string, len(s.lines))
+	for i, row := range s.lines {
+		out[i] = strings.TrimRight(string(row), " ")
+	}
+	return out, s.curRow, s.cols
+}
+
+// SnapshotScreenLines safely snapshots the live VT screen lines for auth prompt detection.
+func (w *autoRetryWatcher) SnapshotScreenLines() ([]string, int, int) {
+	if w == nil {
+		return nil, 0, 0
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.screen == nil {
+		return nil, 0, 0
+	}
+	return w.screen.SnapshotScreenLines()
 }

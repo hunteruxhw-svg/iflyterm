@@ -16,14 +16,21 @@ import (
 )
 
 func main() {
+	// Busybox multi-call entrypoint for SSH_ASKPASS / GIT_ASKPASS (single space-free executable path).
+	if len(os.Args) >= 1 && isAskpassInvocation(os.Args[0]) {
+		os.Exit(runAskpassCLI(os.Args[1:]))
+	}
 	if len(os.Args) < 2 {
 		printUsage()
 		os.Exit(0)
 	}
-	// Ultra-fast path for CLI lifecycle hooks: bypass startup guard and update re-exec checks
-	// so every hook invocation completes in ~15ms with zero state-file contention.
+	// Ultra-fast path for CLI lifecycle hooks & askpass: bypass startup guard and update re-exec
+	// checks so invocations complete immediately with zero state-file contention.
 	if os.Args[1] == "hook" && len(os.Args) >= 3 && strings.EqualFold(os.Args[2], "notify") {
 		os.Exit(runHookNotify(os.Args[3:]))
+	}
+	if os.Args[1] == "askpass" {
+		os.Exit(runAskpassCLI(os.Args[2:]))
 	}
 	guardDecision := evaluateStartupGuard(os.Args)
 	maybeApplyStagedUpdateAndReexec(os.Args)
@@ -81,6 +88,7 @@ func printUsage() {
   iflyterm devices list|revoke <id>                                       查看或吊销已配对手机设备
   iflyterm relay status|login|hosts|unbind|transfer|refresh|config        管理官方中转通行证、主机名额或自建中转配置
   iflyterm hook install|uninstall|notify [--port 7681]                    安装、移除或触发 CLI 生命周期 Hook
+  iflyterm askpass [提示文案]                                             作为 SSH_ASKPASS/GIT_ASKPASS 桥接手机安全密码输入
   iflyterm upgrade [--check] [--stage-only] [--force] [--no-restart]      检查并升级服务端到最新正式版本
   iflyterm rollback [--no-restart] [--no-freeze]                          回退到升级前自动备份的上一个稳定版本
   iflyterm version | --version | -v                                       查看当前服务端版本与待切换更新

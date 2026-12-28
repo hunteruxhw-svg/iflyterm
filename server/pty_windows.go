@@ -139,9 +139,14 @@ func startConPTY(cmdline string, cwd string, cols, rows uint16) (*conPTY, error)
 		}
 	}
 
-	// Mark environment so child processes can optionally detect mirror wrapper without side effects.
-	env := os.Environ()
-	env = append(env, "WT_MIRROR_ACTIVE=1")
+	// Mark environment so child processes can detect mirror wrapper and invoke askpass when mobile is active.
+	envOverrides := map[string]string{
+		"WT_MIRROR_ACTIVE": "1",
+	}
+	for k, v := range askpassEnvOverrides() {
+		envOverrides[k] = v
+	}
+	env := setEnvDedup(os.Environ(), envOverrides, true)
 	envBlock := make([]uint16, 0, 4096)
 	for _, kv := range env {
 		u, uerr := windows.UTF16FromString(kv)
@@ -273,6 +278,11 @@ func (p *conPTY) ChildPID() uint32 {
 
 func (p *conPTY) WaitExit() int {
 	return p.Wait()
+}
+
+func (p *conPTY) EchoState() string {
+	// Windows ConPTY does not expose inner console ECHO mode to the host process.
+	return "unknown"
 }
 
 func (p *conPTY) Wait() int {

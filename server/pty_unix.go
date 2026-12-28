@@ -88,6 +88,9 @@ func startTerminalPTY(argv []string, cwd string, cols, rows uint16) (terminalPTY
 			envOverrides["LANG"] = "C.UTF-8"
 		}
 	}
+	for k, v := range askpassEnvOverrides() {
+		envOverrides[k] = v
+	}
 	cmd.Env = setEnvDedup(os.Environ(), envOverrides, false)
 
 	// Let creack/pty own SysProcAttr (Setsid/Setctty/Ctty) cleanly across Linux & macOS.
@@ -182,6 +185,28 @@ func (p *unixPTY) ChildPID() uint32 {
 func (p *unixPTY) WaitExit() int {
 	<-p.waitDone
 	return p.exitCode
+}
+
+func (p *unixPTY) EchoState() string {
+	p.mu.Lock()
+	if p.closed || p.ptmx == nil {
+		p.mu.Unlock()
+		return "unknown"
+	}
+	ptmx := p.ptmx
+	p.mu.Unlock()
+
+	sc, err := ptmx.SyscallConn()
+	if err != nil {
+		return "unknown"
+	}
+	state := "unknown"
+	if cerr := sc.Control(func(fd uintptr) {
+		state = queryUnixPTYEchoState(fd)
+	}); cerr != nil {
+		return "unknown"
+	}
+	return state
 }
 
 func (p *unixPTY) Close() error {

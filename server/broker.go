@@ -4,6 +4,7 @@ import (
 	"crypto/subtle"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -46,8 +47,9 @@ type sessionBroker struct {
 	ring          *vtRingBuffer
 	oscTracker    oscStateTracker
 	queryStripper terminalQueryStripper
-	pty           terminalPTY
-	autoRetry  *autoRetryWatcher
+	pty         terminalPTY
+	autoRetry   *autoRetryWatcher
+	authWatcher *authPromptWatcher
 
 	onLocalTitle func(title string)
 
@@ -104,7 +106,16 @@ func newSessionBroker(p terminalPTY, title, shell, cwd string, localCols, localR
 		int(localCols), int(localRows),
 		defaultAutoRetryConfig(),
 		func() bool {
-			return hasProcessInTree(b.childPID, "agy")
+			if !hasProcessInTree(b.childPID, "agy") {
+				return false
+			}
+			if b.pty.EchoState() == "disabled" {
+				return false
+			}
+			if b.authWatcher != nil && b.authWatcher.HasActivePrompt() {
+				return false
+			}
+			return true
 		},
 		func(data []byte) error {
 			b.TouchActivity()
@@ -121,6 +132,9 @@ func newSessionBroker(p terminalPTY, title, shell, cwd string, localCols, localR
 		b.TouchActivity()
 		b.ptyWriteMu.Lock()
 		defer b.ptyWriteMu.Unlock()
+		if b.pty.EchoState() == "disabled" || (b.authWatcher != nil && b.authWatcher.HasActivePrompt()) {
+			return errors.New("skipped auto-retry while terminal is waiting for secret input")
+		}
 		if len(prompt) > 0 {
 			if _, err := b.pty.Write(prompt); err != nil {
 				return err
@@ -136,6 +150,21 @@ func newSessionBroker(p terminalPTY, title, shell, cwd string, localCols, localR
 		}
 		return nil
 	})
+	b.authWatcher = newAuthPromptWatcher(
+		b.pid,
+		func() ([]string, int, int) {
+			if b.autoRetry != nil {
+				return b.autoRetry.SnapshotScreenLines()
+			}
+			return nil, 0, 0
+		},
+		func() string {
+			return b.pty.EchoState()
+		},
+		func() string {
+			return findForegroundProcess(b.childPID, b.shell)
+		},
+	)
 	go b.acceptLoop()
 	return b, nil
 }
@@ -157,6 +186,9 @@ func (b *sessionBroker) Close() {
 	_ = b.ln.Close()
 	if b.autoRetry != nil {
 		b.autoRetry.Close()
+	}
+	if b.authWatcher != nil {
+		b.authWatcher.Close()
 	}
 	for _, c := range clients {
 		c.close()
@@ -182,6 +214,9 @@ func (b *sessionBroker) OnLocalInput(data []byte) {
 	b.TouchActivity()
 	if b.autoRetry != nil {
 		b.autoRetry.OnUserInput(data)
+	}
+	if b.authWatcher != nil && isMeaningfulUserInput(data) {
+		b.authWatcher.OnInput()
 	}
 }
 
@@ -306,6 +341,7 @@ func (b *sessionBroker) SnapshotInfo() SessionInfo {
 		LastActivity:     lastAct,
 		AutoRetryCapable: true,
 		SnapLimitCapable: true,
+		SecretCapable:    true,
 		AutoRetry:        retryPtr,
 	}
 }
@@ -324,6 +360,9 @@ func (b *sessionBroker) Broadcast(raw []byte) {
 	b.ring.Write(filtered)
 	if b.autoRetry != nil {
 		b.autoRetry.Feed(filtered)
+	}
+	if b.authWatcher != nil {
+		b.authWatcher.OnOutput()
 	}
 	b.TouchActivity()
 
@@ -501,13 +540,63 @@ func (b *sessionBroker) handleConn(conn net.Conn) {
 				if b.autoRetry != nil {
 					b.autoRetry.OnUserInput(mpay)
 				}
+				if b.authWatcher != nil && isMeaningfulUserInput(mpay) {
+					b.authWatcher.OnInput()
+				}
 				b.ptyWriteMu.Lock()
 				_, werr := b.pty.Write(mpay)
 				b.ptyWriteMu.Unlock()
+				clear(mpay)
 				if werr != nil {
 					return
 				}
+			} else {
+				clear(mpay)
 			}
+		case msgSecretIn:
+			sendSecretResp := func(status string) {
+				timer := time.NewTimer(2 * time.Second)
+				select {
+				case client.send <- brokerFrame{typ: msgSecretResp, data: []byte(status)}:
+				case <-client.done:
+				case <-timer.C:
+				}
+				timer.Stop()
+			}
+			b.mu.Lock()
+			ro := client.readonly
+			b.mu.Unlock()
+			if ro || len(mpay) < 2 {
+				clear(mpay)
+				sendSecretResp("rejected")
+				continue
+			}
+			requireEchoDisabled := (mpay[0] & 1) != 0
+			secretBytes := mpay[1:]
+			b.ptyWriteMu.Lock()
+			if requireEchoDisabled {
+				if st := b.pty.EchoState(); st != "disabled" {
+					b.ptyWriteMu.Unlock()
+					clear(mpay)
+					sendSecretResp("echo_confirm_required:" + st)
+					continue
+				}
+			}
+			_, werr := b.pty.Write(secretBytes)
+			b.ptyWriteMu.Unlock()
+			clear(mpay)
+			if werr != nil {
+				sendSecretResp("write_error")
+				return
+			}
+			b.TouchActivity()
+			if b.autoRetry != nil {
+				b.autoRetry.OnUserInput([]byte("\r"))
+			}
+			if b.authWatcher != nil {
+				b.authWatcher.OnInput()
+			}
+			sendSecretResp("ok")
 		case msgRetryCtrl:
 			b.mu.Lock()
 			ro := client.readonly

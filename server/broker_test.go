@@ -25,6 +25,7 @@ type fakeBrokerPTY struct {
 	writeEvents []fakeBrokerPTYWriteEvent
 	writeDelay  func(idx int, p []byte) time.Duration
 	writeErr    error
+	echoState   string
 	cols        uint16
 	rows        uint16
 }
@@ -70,7 +71,29 @@ func (f *fakeBrokerPTY) Size() (uint16, uint16) {
 }
 func (f *fakeBrokerPTY) Close() error    { return nil }
 func (f *fakeBrokerPTY) ChildPID() uint32 { return 0 }
-func (f *fakeBrokerPTY) WaitExit() int   { return 0 }
+func (f *fakeBrokerPTY) WaitExit() int     { return 0 }
+func (f *fakeBrokerPTY) EchoState() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.echoState != "" {
+		return f.echoState
+	}
+	return "unknown"
+}
+func (f *fakeBrokerPTY) setEchoState(s string) {
+	f.mu.Lock()
+	f.echoState = s
+	f.mu.Unlock()
+}
+func (f *fakeBrokerPTY) writesSnapshot() []byte {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []byte
+	for _, chunk := range f.written {
+		out = append(out, chunk...)
+	}
+	return out
+}
 
 func newTestBroker(t *testing.T, pty terminalPTY) *sessionBroker {
 	t.Helper()
