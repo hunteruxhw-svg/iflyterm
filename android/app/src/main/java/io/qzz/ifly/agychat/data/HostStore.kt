@@ -31,6 +31,7 @@ data class HostProfile(
     val relayNodeId: String = "",
     val relayPcFp: String = "",
     val relayDeviceId: String = "",
+    val relaySub: String = "", // non-empty for official ift1 passport hosts routed via RelayAccountStore
     // TSNET
     val tsTargetAddr: String = "",
     val tsTargetHost: String = "",
@@ -271,17 +272,28 @@ object HostStore {
         updated
     }
 
-    fun upsertHost(profile: HostProfile, relayTokenUpdate: String? = null): HostProfile = synchronized(lock) {
+    fun upsertHost(profile: HostProfile, relayTokenUpdate: String? = null, stateDir: String = ""): HostProfile = synchronized(lock) {
         val safeId = if (isValidHostId(profile.id)) profile.id else newHostId()
+        val trimmedRelayUrl = profile.relayUrl.trim()
+        val rawSub = profile.relaySub.trim()
+        // Enforce strict official-domain isolation: clear relaySub when not RELAY, when manually
+        // setting a static token, or when relayUrl does not belong to the official domain/directory.
+        val resolvedSub = if (
+            profile.mode == ConnectionMode.RELAY &&
+            relayTokenUpdate.isNullOrBlank() &&
+            rawSub.isNotEmpty() &&
+            RelayAccountStore.isOfficialRelayUrl(stateDir, trimmedRelayUrl)
+        ) rawSub else ""
         val clean = profile.copy(
             id = safeId,
             name = sanitizeName(profile.name, 64).ifBlank {
                 defaultNameFor(profile.mode, "", profile.relayNodeId, profile.tsTargetAddr, profile.tsTargetHost, profile.directUrl)
             },
-            relayUrl = profile.relayUrl.trim(),
+            relayUrl = trimmedRelayUrl,
             relayNodeId = profile.relayNodeId.trim().lowercase(Locale.US),
             relayPcFp = profile.relayPcFp.trim().lowercase(Locale.US),
             relayDeviceId = profile.relayDeviceId.trim(),
+            relaySub = resolvedSub,
             tsTargetAddr = profile.tsTargetAddr.trim(),
             tsTargetHost = profile.tsTargetHost.trim(),
             tsHostname = profile.tsHostname.trim().ifBlank { AgyChatApp.DEFAULT_HOSTNAME },
@@ -378,6 +390,30 @@ object HostStore {
         val ctx = appContext ?: return false
         if (!isValidHostId(hostId)) return false
         return writeHostSecretAtomic(ctx, hostId, token)
+    }
+
+    /** Removes legacy per-host secret.json when a host migrates to official RelayAccountStore (relaySub). */
+    fun clearHostSecretFile(hostId: String) {
+        val ctx = appContext ?: return
+        if (!isValidHostId(hostId)) return
+        runCatching {
+            hostSecretFile(ctx, hostId)?.let { f -> if (f.exists()) f.delete() }
+        }
+    }
+
+    /**
+     * Resolves the effective Relay credential with strict official-domain isolation:
+     * official relaySub ONLY resolves passports.json when host.relayUrl is verified official;
+     * otherwise falls back to per-host secret.json (never sends an official passport to a non-official URL).
+     */
+    fun resolveEffectiveRelayToken(host: HostProfile, stateDir: String = ""): String {
+        if (host.mode == ConnectionMode.RELAY && host.relaySub.isNotBlank()) {
+            if (!RelayAccountStore.isOfficialRelayUrl(stateDir, host.relayUrl)) {
+                return ""
+            }
+            return RelayAccountStore.getAccount(host.relaySub)?.passport.orEmpty()
+        }
+        return getRelayToken(host.id)
     }
 
     fun normalizeUrlForDedup(raw: String, defaultScheme: String = "http"): String {
@@ -508,6 +544,7 @@ object HostStore {
         put("relay_node_id", p.relayNodeId)
         put("relay_pc_fp", p.relayPcFp)
         put("relay_device_id", p.relayDeviceId)
+        put("relay_sub", p.relaySub)
         put("ts_target_addr", p.tsTargetAddr)
         put("ts_target_host", p.tsTargetHost)
         put("ts_hostname", p.tsHostname)
@@ -530,6 +567,7 @@ object HostStore {
             relayNodeId = o.optString("relay_node_id", "").trim().lowercase(Locale.US),
             relayPcFp = o.optString("relay_pc_fp", "").trim().lowercase(Locale.US),
             relayDeviceId = o.optString("relay_device_id", "").trim(),
+            relaySub = o.optString("relay_sub", "").trim(),
             tsTargetAddr = o.optString("ts_target_addr", "").trim(),
             tsTargetHost = o.optString("ts_target_host", "").trim(),
             tsHostname = o.optString("ts_hostname", AgyChatApp.DEFAULT_HOSTNAME).trim()

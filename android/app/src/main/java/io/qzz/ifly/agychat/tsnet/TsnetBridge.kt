@@ -39,6 +39,58 @@ data class RelayPairResult(
     val deviceId: String = "",
     val pcName: String = "",
     val deviceFp: String = "",
+    val relayPassport: String = "",
+    val errorCode: String = "",
+    val error: String = ""
+)
+
+data class RelayUnbindResult(
+    val ok: Boolean,
+    val status: Int = 0,
+    val wasBound: Boolean = false,
+    val kickedSessions: Int = 0,
+    val error: String = ""
+)
+
+data class RelayBindingEntry(
+    val nodeId: String,
+    val hostLabel: String,
+    val online: Boolean,
+    val boundAt: Long,
+    val lastSeen: Long
+)
+
+data class RelayBindingsResult(
+    val ok: Boolean,
+    val status: Int = 0,
+    val sub: String = "",
+    val tier: String = "",
+    val maxHosts: Int = 0,
+    val bindings: List<RelayBindingEntry> = emptyList(),
+    val error: String = ""
+)
+
+data class SignedAuthPostResult(
+    val ok: Boolean,
+    val status: Int = 0,
+    val body: String = "",
+    val code: String = "",
+    val error: String = ""
+)
+
+data class PassportMetaResult(
+    val ok: Boolean,
+    val isPassport: Boolean = false,
+    val isOfficial: Boolean = false,
+    val sub: String = "",
+    val tier: String = "",
+    val scope: String = "",
+    val bindNode: String = "",
+    val maxHosts: Int = 0,
+    val iat: Long = 0L,
+    val exp: Long = 0L,
+    val jti: String = "",
+    val expired: Boolean = false,
     val error: String = ""
 )
 
@@ -92,8 +144,15 @@ object TsnetBridge {
         pairCode: String,
         devName: String,
         devModel: String,
-        appVer: String
+        appVer: String,
+        needPassport: Boolean
     ): ByteArray
+
+    external fun nativeUpdateRelayToken(relayToken: String)
+    external fun nativeRelayUnbindBytes(relayUrl: String, relayToken: String, nodeId: String): ByteArray
+    external fun nativeRelayListBindingsBytes(relayUrl: String, relayToken: String): ByteArray
+    external fun nativeSignedAuthPostBytes(authBaseUrl: String, path: String, bodyJson: String, passport: String): ByteArray
+    external fun nativeParsePassportBytes(token: String, stateDir: String, relayUrl: String, nodeId: String): ByteArray
 
     external fun nativeCancelPair()
     external fun nativeResetRelayIdentity(stateDir: String)
@@ -116,14 +175,15 @@ object TsnetBridge {
         pairCode: String,
         devName: String,
         devModel: String,
-        appVer: String
+        appVer: String,
+        needPassport: Boolean = false
     ): RelayPairResult {
         if (!loaded) {
             return RelayPairResult(ok = false, error = "libtsnetbridge.so 未加载: $loadError")
         }
         return try {
             val raw = String(
-                nativePairRelayBytes(stateDir, relayUrl, nodeId, pcFp, relayToken, pairCode, devName, devModel, appVer),
+                nativePairRelayBytes(stateDir, relayUrl, nodeId, pcFp, relayToken, pairCode, devName, devModel, appVer, needPassport),
                 Charsets.UTF_8
             )
             val obj = JSONObject(raw)
@@ -132,11 +192,101 @@ object TsnetBridge {
                 deviceId = obj.optString("device_id", ""),
                 pcName = obj.optString("pc_name", ""),
                 deviceFp = obj.optString("device_fp", ""),
+                relayPassport = obj.optString("relay_passport", ""),
+                errorCode = obj.optString("error_code", ""),
                 error = obj.optString("error", "")
             )
         } catch (t: Throwable) {
             RelayPairResult(ok = false, error = t.message ?: "pair exception")
         }
+    }
+
+    fun updateRelayToken(relayToken: String) {
+        if (loaded && relayToken.isNotBlank()) {
+            runCatching { nativeUpdateRelayToken(relayToken) }
+        }
+    }
+
+    fun unbindRelayHost(relayUrl: String, relayToken: String, nodeId: String): RelayUnbindResult {
+        if (!loaded) return RelayUnbindResult(ok = false, error = "libtsnetbridge.so 未加载")
+        return runCatching {
+            val obj = JSONObject(String(nativeRelayUnbindBytes(relayUrl, relayToken, nodeId), Charsets.UTF_8))
+            RelayUnbindResult(
+                ok = obj.optBoolean("ok", false),
+                status = obj.optInt("status", 0),
+                wasBound = obj.optBoolean("was_bound", false),
+                kickedSessions = obj.optInt("kicked_sessions", 0),
+                error = obj.optString("error", "")
+            )
+        }.getOrElse { RelayUnbindResult(ok = false, error = it.message ?: "unbind exception") }
+    }
+
+    fun listRelayBindings(relayUrl: String, relayToken: String): RelayBindingsResult {
+        if (!loaded) return RelayBindingsResult(ok = false, error = "libtsnetbridge.so 未加载")
+        return runCatching {
+            val obj = JSONObject(String(nativeRelayListBindingsBytes(relayUrl, relayToken), Charsets.UTF_8))
+            val arr = obj.optJSONArray("bindings")
+            val list = mutableListOf<RelayBindingEntry>()
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val b = arr.optJSONObject(i) ?: continue
+                    list.add(
+                        RelayBindingEntry(
+                            nodeId = b.optString("node_id", ""),
+                            hostLabel = b.optString("host_label", ""),
+                            online = b.optBoolean("online", false),
+                            boundAt = b.optLong("bound_at", 0L),
+                            lastSeen = b.optLong("last_seen", 0L)
+                        )
+                    )
+                }
+            }
+            RelayBindingsResult(
+                ok = obj.optBoolean("ok", false),
+                status = obj.optInt("status", 0),
+                sub = obj.optString("sub", ""),
+                tier = obj.optString("tier", ""),
+                maxHosts = obj.optInt("max_hosts", 0),
+                bindings = list,
+                error = obj.optString("error", "")
+            )
+        }.getOrElse { RelayBindingsResult(ok = false, error = it.message ?: "list bindings exception") }
+    }
+
+    fun signedAuthPost(authBaseUrl: String, path: String, bodyJson: String, passport: String): SignedAuthPostResult {
+        if (!loaded) return SignedAuthPostResult(ok = false, error = "libtsnetbridge.so 未加载")
+        return runCatching {
+            val obj = JSONObject(String(nativeSignedAuthPostBytes(authBaseUrl, path, bodyJson, passport), Charsets.UTF_8))
+            SignedAuthPostResult(
+                ok = obj.optBoolean("ok", false),
+                status = obj.optInt("status", 0),
+                body = obj.optString("body", ""),
+                code = obj.optString("code", ""),
+                error = obj.optString("error", "")
+            )
+        }.getOrElse { SignedAuthPostResult(ok = false, error = it.message ?: "signed auth post exception") }
+    }
+
+    fun parsePassport(token: String, stateDir: String, relayUrl: String = "", nodeId: String = ""): PassportMetaResult {
+        if (!loaded) return PassportMetaResult(ok = false, error = "libtsnetbridge.so 未加载")
+        return runCatching {
+            val obj = JSONObject(String(nativeParsePassportBytes(token, stateDir, relayUrl, nodeId), Charsets.UTF_8))
+            PassportMetaResult(
+                ok = obj.optBoolean("ok", false),
+                isPassport = obj.optBoolean("is_passport", false),
+                isOfficial = obj.optBoolean("is_official", false),
+                sub = obj.optString("sub", ""),
+                tier = obj.optString("tier", ""),
+                scope = obj.optString("scope", ""),
+                bindNode = obj.optString("bind_node", ""),
+                maxHosts = obj.optInt("max_hosts", 0),
+                iat = obj.optLong("iat", 0L),
+                exp = obj.optLong("exp", 0L),
+                jti = obj.optString("jti", ""),
+                expired = obj.optBoolean("expired", false),
+                error = obj.optString("error", "")
+            )
+        }.getOrElse { PassportMetaResult(ok = false, error = it.message ?: "parse passport exception") }
     }
 
     fun getLocalProxyToken(): String {

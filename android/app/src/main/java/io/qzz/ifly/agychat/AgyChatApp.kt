@@ -18,6 +18,8 @@ import io.qzz.ifly.agychat.data.DownloadTaskStore
 import io.qzz.ifly.agychat.data.DuplicateHostMatch
 import io.qzz.ifly.agychat.data.HostProfile
 import io.qzz.ifly.agychat.data.HostStore
+import io.qzz.ifly.agychat.data.RelayAccountEntry
+import io.qzz.ifly.agychat.data.RelayAccountStore
 import io.qzz.ifly.agychat.data.ServerHealthInfo
 import io.qzz.ifly.agychat.data.ServerUpgradeManager
 import io.qzz.ifly.agychat.data.SessionNotifier
@@ -75,6 +77,11 @@ class AgyChatApp : Application() {
     // Separate worker for one-time pairing so pairing I/O never blocks host switching or tunnel stop.
     private val pairExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "relay-pair-worker").apply { isDaemon = true }
+    }
+
+    // Dedicated worker for cloud unbind-before-delete so it never blocks or contends with pairing.
+    private val unbindExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "relay-unbind-worker").apply { isDaemon = true }
     }
 
     data class ProxyAuth(
@@ -176,6 +183,7 @@ class AgyChatApp : Application() {
         ThemeHelper.applySavedTheme(prefs)
         migrateLegacyDefaults()
         DiagLogStore.init(this)
+        RelayAccountStore.init(this)
         HostStore.initAndMigrate(this, prefs)
         DownloadTaskStore.init(this)
         SoundEffectManager.init(this)
@@ -198,6 +206,18 @@ class AgyChatApp : Application() {
 
         if (active != null && active.hasServerConfigured()) {
             startTunnelForHost(active, epoch, authKey = "")
+        }
+        triggerRelayAutoRenew()
+    }
+
+    fun triggerRelayAutoRenew() {
+        val stateDir = getRelayStateDir().absolutePath
+        val seed = RelayAccountStore.getOrCreateRenewJitterSeed()
+        RelayAccountStore.triggerBackgroundAutoRenewAsync(stateDir, seed) { updated ->
+            val active = getActiveHost()
+            if (active != null && active.mode == ConnectionMode.RELAY && active.relaySub == updated.sub) {
+                TsnetBridge.updateRelayToken(updated.passport)
+            }
         }
     }
 
@@ -339,6 +359,7 @@ class AgyChatApp : Application() {
                 appHandler.removeCallbacks(bgPauseRunnable)
                 if (prev == 0) {
                     DiagSyncAgent.setBackgroundPaused(false)
+                    triggerRelayAutoRenew()
                 }
             }
             override fun onActivityStopped(activity: Activity) {
@@ -398,7 +419,8 @@ class AgyChatApp : Application() {
         val nodeId: String = "",
         val pcFp: String = "",
         val pairCode: String = "",
-        val relayToken: String = "",
+        val pairTicket: String = "", // pt= short-lived pair_only ticket (memory-only, NEVER persisted)
+        val relayToken: String = "", // rt= legacy/self-hosted static token only
         val pcName: String = ""
     )
 
@@ -425,12 +447,15 @@ class AgyChatApp : Application() {
             val nodeId = uri.getQueryParameter("node")?.trim()?.lowercase(Locale.US).orEmpty()
             val pcFp = uri.getQueryParameter("fp")?.trim()?.lowercase(Locale.US).orEmpty()
             val code = uri.getQueryParameter("code")?.trim()?.lowercase(Locale.US).orEmpty()
+            val pt = uri.getQueryParameter("pt")?.trim().orEmpty()
             val rt = uri.getQueryParameter("rt")?.trim().orEmpty()
             val name = HostStore.sanitizeName(uri.getQueryParameter("name").orEmpty(), 64)
 
             if (!relayUrl.startsWith("wss://", ignoreCase = true)) return null
             if (!isLowerHex(nodeId, 32) || !isLowerHex(pcFp, 64)) return null
             if (code.isNotEmpty() && !isLowerHex(code, 32)) return null
+            // Never accept an ift1 passport via rt= (passports must only travel over E2EE delegate-mobile).
+            if (pt.isEmpty() && rt.startsWith("ift1.", ignoreCase = true)) return null
 
             return ParsedPair(
                 mode = ConnectionMode.RELAY,
@@ -438,7 +463,8 @@ class AgyChatApp : Application() {
                 nodeId = nodeId,
                 pcFp = pcFp,
                 pairCode = code,
-                relayToken = rt,
+                pairTicket = pt,
+                relayToken = if (pt.isNotEmpty()) "" else rt,
                 pcName = name
             )
         }
@@ -526,7 +552,8 @@ class AgyChatApp : Application() {
         tsAuthKey: String = "",
         switchToIt: Boolean = true
     ): HostProfile {
-        val saved = HostStore.upsertHost(profile, relayTokenUpdate)
+        val stateDir = getRelayStateDir().absolutePath
+        val saved = HostStore.upsertHost(profile, relayTokenUpdate, stateDir)
         clearServerHealth(saved.id)
         ServerUpgradeManager.clearHost(saved.id)
         SlashCompletionHelper.clearHostCache(saved.id)
@@ -568,11 +595,85 @@ class AgyChatApp : Application() {
         }
     }
 
+    sealed class UnbindDeleteOutcome {
+        data object Deleted : UnbindDeleteOutcome()
+        data class PassportExpired(val sub: String) : UnbindDeleteOutcome()
+        data class Rejected404(val sub: String) : UnbindDeleteOutcome()
+        data class NetworkError(val message: String) : UnbindDeleteOutcome()
+    }
+
+    /**
+     * Unbinds a Relay host on the server before deleting locally:
+     * - Official ift1 host (relaySub non-blank): checks local passport expiry first; ONLY HTTP 200 deletes local.
+     *   HTTP 404 is NEVER treated as success (official Relay returns silent 404 on auth/rate/revocation failure).
+     * - Self-hosted/static host (relaySub blank): HTTP 200 or 404 (older relay) deletes local cleanly.
+     */
+    fun unbindAndDeleteRelayHostAsync(
+        host: HostProfile,
+        onResult: (UnbindDeleteOutcome) -> Unit
+    ) {
+        if (host.mode != ConnectionMode.RELAY || !host.hasRelayConfigured()) {
+            appHandler.post {
+                deleteHostAsync(host.id)
+                onResult(UnbindDeleteOutcome.Deleted)
+            }
+            return
+        }
+        val stateDir = getRelayStateDir().absolutePath
+        val isOfficialSub = host.relaySub.isNotBlank()
+        val deleteIfUnchangedOnMain = {
+            appHandler.post {
+                val cur = HostStore.getHost(host.id)
+                if (cur != null && cur.mode == ConnectionMode.RELAY &&
+                    cur.relayNodeId == host.relayNodeId && cur.relayUrl == host.relayUrl
+                ) {
+                    deleteHostAsync(host.id)
+                }
+                onResult(UnbindDeleteOutcome.Deleted)
+            }
+        }
+        if (isOfficialSub) {
+            if (!RelayAccountStore.isOfficialRelayUrl(stateDir, host.relayUrl)) {
+                appHandler.post { onResult(UnbindDeleteOutcome.NetworkError("中转地址不在官方目录中，已阻止发送官方通行证")) }
+                return
+            }
+            val acc = RelayAccountStore.getAccount(host.relaySub)
+            if (acc == null || acc.isExpired()) {
+                appHandler.post { onResult(UnbindDeleteOutcome.PassportExpired(host.relaySub)) }
+                return
+            }
+            unbindExecutor.execute {
+                val res = TsnetBridge.unbindRelayHost(host.relayUrl, acc.passport, host.relayNodeId)
+                when {
+                    res.ok && res.status == 200 -> deleteIfUnchangedOnMain()
+                    res.status == 404 -> {
+                        appHandler.post { onResult(UnbindDeleteOutcome.Rejected404(host.relaySub)) }
+                    }
+                    else -> {
+                        appHandler.post { onResult(UnbindDeleteOutcome.NetworkError(res.error.ifBlank { "网络异常" })) }
+                    }
+                }
+            }
+        } else {
+            val tok = HostStore.getRelayToken(host.id)
+            unbindExecutor.execute {
+                val res = TsnetBridge.unbindRelayHost(host.relayUrl, tok, host.relayNodeId)
+                if ((res.ok && res.status == 200) || res.status == 404) {
+                    deleteIfUnchangedOnMain()
+                } else {
+                    appHandler.post { onResult(UnbindDeleteOutcome.NetworkError(res.error.ifBlank { "网络异常" })) }
+                }
+            }
+        }
+    }
+
     /**
      * Decoupled one-time E2EE public-key pairing via ALPN tailterm-pair/1.
      * - NEVER calls DiagSyncAgent.reset() or interrupts the currently active host.
-     * - Reuses an existing relay_token ONLY when an existing host matches exact (nodeId, pcFp, normRelayUrl).
-     * - On success, upserts the host into HostStore and auto-switches ONLY if activeHostEpoch hasn't moved.
+     * - Official pt= flow: verifies official relayUrl + pair_only ticket + bind_node + exp, requests
+     *   delegate-mobile only if passports.json[pt.sub] is missing or has <= 14 days left, saves under
+     *   multi-account passports.json[sub] and wipes legacy hosts/<hostId>/secret.json.
+     * - Self-hosted rt= flow: keeps per-host secret.json without touching passports.json.
      */
     fun pairAndStartRelayAsync(
         parsed: ParsedPair,
@@ -594,9 +695,30 @@ class AgyChatApp : Application() {
             val devModel = Build.MODEL.orEmpty()
             val appVer = DiagLogStore.getVersionLabel(this)
 
-            val effectiveToken = when {
-                parsed.relayToken.isNotBlank() -> parsed.relayToken
-                else -> HostStore.findReusableRelayToken(parsed.relayUrl, parsed.nodeId, parsed.pcFp)
+            var officialSub = ""
+            var needPassport = false
+            val effectivePairToken: String
+
+            if (parsed.pairTicket.isNotBlank()) {
+                val ptMeta = TsnetBridge.parsePassport(parsed.pairTicket, stateDir, parsed.relayUrl, parsed.nodeId)
+                if (!ptMeta.ok || !ptMeta.isOfficial || ptMeta.scope != "pair_only" || ptMeta.expired || !ptMeta.bindNode.equals(parsed.nodeId, ignoreCase = true)) {
+                    if (pairSeq.get() == myPairSeq) {
+                        isPairingInProgress = false
+                        lastPairError = "官方配对票据无效、已过期或中转地址不在官方目录中"
+                    }
+                    onResult(RelayPairResult(ok = false, error = lastPairError), null, false)
+                    return@execute
+                }
+                officialSub = ptMeta.sub
+                val existingAcc = RelayAccountStore.getAccount(officialSub)
+                val nowSec = System.currentTimeMillis() / 1000L
+                needPassport = existingAcc == null || (existingAcc.exp - nowSec) <= 14L * 86400L
+                effectivePairToken = parsed.pairTicket
+            } else {
+                effectivePairToken = when {
+                    parsed.relayToken.isNotBlank() -> parsed.relayToken
+                    else -> HostStore.findReusableRelayToken(parsed.relayUrl, parsed.nodeId, parsed.pcFp)
+                }
             }
 
             val res = TsnetBridge.pairRelay(
@@ -604,11 +726,12 @@ class AgyChatApp : Application() {
                 relayUrl = parsed.relayUrl,
                 nodeId = parsed.nodeId,
                 pcFp = parsed.pcFp,
-                relayToken = effectiveToken,
+                relayToken = effectivePairToken,
                 pairCode = parsed.pairCode,
                 devName = devName,
                 devModel = devModel,
-                appVer = appVer
+                appVer = appVer,
+                needPassport = needPassport
             )
 
             if (pairSeq.get() == myPairSeq) {
@@ -621,6 +744,33 @@ class AgyChatApp : Application() {
                 DiagLogStore.log("Relay", "pairing failed: ${res.error}")
                 onResult(res, null, false)
                 return@execute
+            }
+
+            if (officialSub.isNotBlank()) {
+                if (res.relayPassport.isNotBlank()) {
+                    val rpMeta = TsnetBridge.parsePassport(res.relayPassport, stateDir, parsed.relayUrl, "")
+                    if (!rpMeta.ok || !rpMeta.isOfficial || rpMeta.scope != "full" || rpMeta.expired || rpMeta.sub != officialSub) {
+                        val errMsg = "电脑端下发的中转通行证校验失败（账号或签名不匹配）"
+                        if (pairSeq.get() == myPairSeq) lastPairError = errMsg
+                        onResult(RelayPairResult(ok = false, error = errMsg), null, false)
+                        return@execute
+                    }
+                    RelayAccountStore.upsertAccount(
+                        RelayAccountEntry(
+                            sub = rpMeta.sub,
+                            passport = res.relayPassport,
+                            tier = rpMeta.tier,
+                            maxHosts = rpMeta.maxHosts,
+                            iat = rpMeta.iat,
+                            exp = rpMeta.exp
+                        )
+                    )
+                } else if (RelayAccountStore.getAccount(officialSub).let { it == null || it.isExpired() }) {
+                    val errMsg = "配对成功但未收到有效的官方中转通行证，请重试"
+                    if (pairSeq.get() == myPairSeq) lastPairError = errMsg
+                    onResult(RelayPairResult(ok = false, error = errMsg), null, false)
+                    return@execute
+                }
             }
 
             if (pairSeq.get() == myPairSeq) {
@@ -653,12 +803,19 @@ class AgyChatApp : Application() {
                 relayNodeId = parsed.nodeId,
                 relayPcFp = parsed.pcFp,
                 relayDeviceId = res.deviceId,
+                relaySub = officialSub,
                 lastUsedAt = System.currentTimeMillis()
             )
-            val saved = HostStore.upsertHost(profile, relayTokenUpdate = effectiveToken)
+            val saved = if (officialSub.isNotBlank()) {
+                val s = HostStore.upsertHost(profile, relayTokenUpdate = null, stateDir = stateDir)
+                HostStore.clearHostSecretFile(s.id)
+                s
+            } else {
+                HostStore.upsertHost(profile, relayTokenUpdate = effectivePairToken, stateDir = stateDir)
+            }
             clearServerHealth(saved.id)
             ServerUpgradeManager.clearHost(saved.id)
-            DiagLogStore.log("Relay", "pairing succeeded: host=${saved.id} deviceId=${res.deviceId} pc=${saved.name}")
+            DiagLogStore.log("Relay", "pairing succeeded: host=${saved.id} sub=${officialSub.ifBlank { "static" }} deviceId=${res.deviceId} pc=${saved.name}")
 
             val shouldAutoSwitch = activeHostEpoch.get() == pairStartEpoch || getActiveHostId().isBlank()
             if (shouldAutoSwitch) {
@@ -686,7 +843,7 @@ class AgyChatApp : Application() {
             when (host.mode) {
                 ConnectionMode.RELAY -> {
                     val stateDir = getRelayStateDir().absolutePath
-                    val tok = HostStore.getRelayToken(host.id)
+                    val tok = HostStore.resolveEffectiveRelayToken(host, stateDir)
                     val port = TsnetBridge.nativeStartRelay(
                         stateDir,
                         host.relayUrl,
