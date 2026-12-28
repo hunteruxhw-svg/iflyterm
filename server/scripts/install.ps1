@@ -1,17 +1,15 @@
 ﻿<#
 .SYNOPSIS
-    iFlyTerm Windows 一键安装与初始化脚本（支持免 Tailscale 公网加密中转、可选 Tailscale、Windows Terminal 透明包壳与计划任务常驻）。
+    iFlyTerm Windows 一键安装与初始化脚本（支持公网加密中转、局域网/反代直连、Windows Terminal 透明包壳与计划任务常驻）。
 .DESCRIPTION
-    1. 探测可选传输方式（公网 E2EE 中转免 Tailscale，若已安装 Tailscale 亦自动支持）
-    2. 安装 iflyterm.exe 到 %LOCALAPPDATA%\iFlyTerm 并加入用户 PATH
-    3. 自动备份并安全配置 Windows Terminal 默认 Profile 透明包壳（可由 uninstall.ps1 无痕还原）
-    4. 注册用户级计划任务 iFlyTerm-Web（开机自启 + 立即拉起）
-    5. 若检测到 Antigravity CLI，自动安装会话状态上报 Hook
-    6. 输出手机端配对指引（支持公网加密中转 `iflyterm pair --relay`、局域网直连或可选 Tailscale Serve）
+    1. 安装 iflyterm.exe 到 %LOCALAPPDATA%\iFlyTerm 并加入用户 PATH
+    2. 自动备份并安全配置 Windows Terminal 默认 Profile 透明包壳（可由 uninstall.ps1 无痕还原）
+    3. 注册用户级计划任务 iFlyTerm-Web（开机自启 + 立即拉起）
+    4. 若检测到 Antigravity CLI，自动安装会话状态上报 Hook
+    5. 输出手机端配对与直连指引（无需依赖 Tailscale，支持公网加密中转或局域网/反代直连）
 .EXAMPLE
     .\scripts\install.ps1
     .\scripts\install.ps1 -NoAuth -Port 7681
-    .\scripts\install.ps1 -UseHttps
     .\scripts\install.ps1 -DryRun
 #>
 [CmdletBinding()]
@@ -42,51 +40,9 @@ Write-Host "iFlyTerm Windows 一键安装程序" -ForegroundColor White
 if ($DryRun) { Write-Warn "当前处于 -DryRun 演练模式，不会修改系统文件或计划任务。" }
 
 # ----------------------------------------------------------------------------
-# 1. 探测可选 Tailscale 环境（非必需：支持免 Tailscale 公网加密中转与直连）
+# 1. 解析并安装 iflyterm.exe
 # ----------------------------------------------------------------------------
-Write-Step "1/6 检查可选网络环境（Tailscale 非必需）"
-$tsReady = $false
-$tsIp = ''
-$tsDns = ''
-$tsCmd = Get-Command tailscale -ErrorAction SilentlyContinue
-if ($SkipTailscale) {
-    Write-Ok "已指定 -SkipTailscale，跳过 Tailscale 检查，将使用公网加密中转或直连模式。"
-} elseif (-not $tsCmd) {
-    Write-Ok "未安装 Tailscale（完全不影响使用！推荐使用零信任公网加密中转：iflyterm pair --relay）。"
-} else {
-    $rawSt = $null
-    $tsStatusRc = 1
-    $prevEAP = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        $rawSt = & tailscale status --json 2>$null
-        $tsStatusRc = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $prevEAP
-    }
-    if ($tsStatusRc -eq 0 -and $rawSt) {
-        try {
-            $st = ($rawSt -join "`n") | ConvertFrom-Json -ErrorAction Stop
-            if ($st.BackendState -eq 'Running') {
-                $tsReady = $true
-                $tsDns = ($st.Self.DNSName -replace '\.$', '')
-                $tsIp = @($st.Self.TailscaleIPs | Where-Object { $_ -match '^\d+\.\d+\.\d+\.\d+$' })[0]
-                Write-Ok "检测到 Tailscale 运行正常：IP=$tsIp  MagicDNS=$tsDns（同时兼容公网加密中转模式）"
-            } else {
-                Write-Warn "检测到 Tailscale 但尚未登录（状态: $($st.BackendState)），将跳过 Tailscale 配置，直接使用公网加密中转/本地模式。"
-            }
-        } catch {
-            Write-Warn "解析 tailscale status 失败，将跳过 Tailscale 配置，继续安装。"
-        }
-    } else {
-        Write-Warn "读取 tailscale status 失败（服务未就绪），将跳过 Tailscale 配置，继续安装。"
-    }
-}
-
-# ----------------------------------------------------------------------------
-# 2. 解析并安装 iflyterm.exe
-# ----------------------------------------------------------------------------
-Write-Step "2/6 安装 iflyterm.exe 到 $InstallDir"
+Write-Step "1/5 安装 iflyterm.exe 到 $InstallDir"
 if (-not $BinaryPath) {
     $candidates = @(
         (Join-Path $repoRoot 'iflyterm.exe'),
@@ -203,9 +159,9 @@ $manifest = [ordered]@{
 }
 
 # ----------------------------------------------------------------------------
-# 3. 配置 Windows Terminal 默认 Profile 透明包壳
+# 2. 配置 Windows Terminal 默认 Profile 透明包壳
 # ----------------------------------------------------------------------------
-Write-Step "3/6 配置 Windows Terminal 透明镜像"
+Write-Step "2/5 配置 Windows Terminal 透明镜像"
 if ($SkipTerminalConfig) {
     Write-Warn "已指定 -SkipTerminalConfig，跳过 Windows Terminal 配置。"
 } else {
@@ -281,9 +237,9 @@ if ($SkipTerminalConfig) {
 }
 
 # ----------------------------------------------------------------------------
-# 4. 注册并启动用户级计划任务 iFlyTerm-Web
+# 3. 注册并启动用户级计划任务 iFlyTerm-Web
 # ----------------------------------------------------------------------------
-Write-Step "4/6 注册计划任务 $taskName"
+Write-Step "3/5 注册计划任务 $taskName"
 $webArgs = "web --bind 127.0.0.1 --port $Port"
 if ($NoAuth) { $webArgs += ' --no-auth' }
 
@@ -316,9 +272,9 @@ if (-not $DryRun) {
 }
 
 # ----------------------------------------------------------------------------
-# 5. 可选安装 Antigravity Hook（实时上报会话绑定与状态）
+# 4. 可选安装 Antigravity Hook（实时上报会话绑定与状态）
 # ----------------------------------------------------------------------------
-Write-Step "5/6 配置 Antigravity 会话状态 Hook"
+Write-Step "4/5 配置 Antigravity 会话状态 Hook"
 $agyDir = Join-Path $env:USERPROFILE '.gemini\antigravity-cli'
 if ($SkipHook -or -not (Test-Path $agyDir)) {
     Write-Warn "未检测到 Antigravity CLI 目录或已跳过 Hook 安装。"
@@ -388,46 +344,20 @@ if (-not $DryRun) {
 }
 
 # ----------------------------------------------------------------------------
-# 6. 传输方式配置与手机端配对指引
+# 5. 手机端配对与直连指引（不依赖任何第三方组网工具）
 # ----------------------------------------------------------------------------
-Write-Step "6/6 输出手机端配对指引"
-$serveFlag = if ($UseHttps) { "--https=$Port" } else { "--http=$Port" }
-$pairSchemeFlag = if ($UseHttps) { "--https" } else { "--http" }
-if ($tsReady -and -not $SkipTailscale) {
-    if (-not $DryRun) {
-        $prevEAP = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        try {
-            & tailscale serve --bg $serveFlag "http://127.0.0.1:$Port" 2>$null
-            $tsServeRc = $LASTEXITCODE
-        } finally {
-            $ErrorActionPreference = $prevEAP
-        }
-        if ($tsServeRc -eq 0) {
-            $protoLabel = if ($UseHttps) { "https://${tsDns}:${Port}" } else { "http://${tsIp}:${Port}" }
-            Write-Ok "已配置可选 Tailscale Serve：$protoLabel -> http://127.0.0.1:$Port"
-        } else {
-            Write-Warn "tailscale serve 执行返回非零，可跳过或手动运行：tailscale serve --bg $serveFlag http://127.0.0.1:$Port"
-        }
-        $prevEAP = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        try {
-            & $installedExe pair --port $Port $pairSchemeFlag
-        } finally {
-            $ErrorActionPreference = $prevEAP
-        }
-    } else {
-        Write-Ok "[DryRun] 将执行：tailscale serve --bg $serveFlag http://127.0.0.1:$Port"
-    }
-} else {
-    Write-Ok "本地服务已就绪：http://127.0.0.1:$Port/（无需安装 Tailscale）"
-}
-Write-Host "`n推荐配对方式（零信任端到端加密公网中转，手机与电脑均无需安装 Tailscale）：" -ForegroundColor Cyan
-Write-Host "  iflyterm pair --relay --relay-url wss://<你的中转域名或端口>/v1 --relay-token <令牌> --wait" -ForegroundColor Yellow
-Write-Host "查看已授权手机 / 吊销丢失设备：iflyterm devices list / iflyterm devices revoke <设备ID>" -ForegroundColor Gray
-Write-Host "检查/升级服务端：iflyterm upgrade --check / iflyterm upgrade" -ForegroundColor Gray
+Write-Step "5/5 输出手机端配对与直连指引"
+Write-Ok "本地服务已就绪：http://127.0.0.1:$Port/"
+Write-Host "`n连接方式（按需选择，均不强制依赖 Tailscale）：" -ForegroundColor Cyan
+Write-Host "  1) 公网端到端加密中转（推荐，跨网即用）：" -ForegroundColor White
+Write-Host "     iflyterm pair --relay --relay-url wss://<你的中转域名>/v1 --relay-token <令牌> --wait" -ForegroundColor Yellow
+Write-Host "  2) 局域网 / 自建反向代理直连：" -ForegroundColor White
+Write-Host "     将反向代理指向 http://127.0.0.1:$Port/，或按需以 --bind 监听指定地址" -ForegroundColor Gray
+Write-Host "`n常用管理命令：" -ForegroundColor Cyan
+Write-Host "  查看/吊销已授权手机：iflyterm devices list / iflyterm devices revoke <设备ID>" -ForegroundColor Gray
+Write-Host "  检查/升级服务端：    iflyterm upgrade --check / iflyterm upgrade" -ForegroundColor Gray
 if (-not $NoAuth) {
     Write-Host "`n提示：当前默认启用了 Bearer Token 鉴权（位于 $env:LOCALAPPDATA\wt-mirror\web-token）。" -ForegroundColor Gray
-    Write-Host "如仅在受信任私有网络使用且希望免 Token 访问，可重跑：.\scripts\install.ps1 -NoAuth" -ForegroundColor Gray
+    Write-Host "如仅在本机或受信任私有网络使用且希望免 Token 访问，可重跑：.\scripts\install.ps1 -NoAuth" -ForegroundColor Gray
 }
 Write-Host "`n安装完成！请重开一个 Windows Terminal 窗口使透明包壳生效。" -ForegroundColor Green

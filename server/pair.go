@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 )
@@ -136,16 +135,17 @@ func runPairInfo(args []string) int {
 	fmt.Println("==========================================")
 	fmt.Println("  iFlyTerm 手机端配对信息")
 	fmt.Println("==========================================")
-	if !info.TailscaleInstalled {
-		switch runtime.GOOS {
-		case "darwin":
-			fmt.Println("Tailscale 状态 : 未安装（请先安装：brew install --cask tailscale 或从 App Store 安装）")
-		case "linux":
-			fmt.Println("Tailscale 状态 : 未安装（请先安装：curl -fsSL https://tailscale.com/install.sh | sh）")
-		default:
-			fmt.Println("Tailscale 状态 : 未安装（请先安装：winget install Tailscale.Tailscale）")
-		}
-		return 1
+	if !info.TailscaleInstalled || info.TailscaleIP == "" {
+		fmt.Println("当前未检测到活跃的 Tailscale 网络（iFlyTerm 不依赖 Tailscale，推荐以下方式直接配对）：")
+		fmt.Println()
+		fmt.Println("  1) 公网端到端加密中转（推荐，跨网即用）：")
+		fmt.Println("     iflyterm pair --relay --relay-url wss://<你的中转域名>/v1 --wait")
+		fmt.Println("  2) 局域网 / 自建反向代理直连：")
+		fmt.Printf("     将反向代理指向 http://127.0.0.1:%d/，在手机端填写地址与 Token 即可连接\n", info.Port)
+		fmt.Println()
+		fmt.Println("  注：如你自行配置了 Tailscale 组网，待其运行后重新执行 iflyterm pair 即可输出组网配对链接。")
+		fmt.Println("==========================================")
+		return 0
 	}
 	fmt.Printf("Tailscale 状态 : %s\n", info.TailscaleState)
 	fmt.Printf("Tailscale IP   : %s\n", info.TailscaleIP)

@@ -4,10 +4,9 @@
 .DESCRIPTION
     干净回滚 install.ps1 所做的全部改动，不破坏用户的终端主题/快捷键或其它 CLI Hook：
     1. 停止并删除计划任务 iFlyTerm-Web（含旧名 TailTerm-Web / wt-mirror-web）
-    2. 撤回 tailscale serve 端口映射
-    3. 精准还原 Windows Terminal settings.json 默认 Profile 的原始 commandline
-    4. 移除 hooks.json 中本工具注入的 agy-wt-bridge.ps1 Hook 条目
-    5. 从用户 PATH 移除安装目录并清理程序文件（可选 -PurgeState 一并清理 ~/.wt-mirror）
+    2. 精准还原 Windows Terminal settings.json 默认 Profile 的原始 commandline
+    3. 移除 hooks.json 中本工具注入的 agy-wt-bridge.ps1 Hook 条目
+    4. 从用户 PATH 移除安装目录并清理程序文件（可选 -PurgeState 一并清理 ~/.wt-mirror）
 .EXAMPLE
     .\scripts\uninstall.ps1
     .\scripts\uninstall.ps1 -PurgeState
@@ -44,7 +43,7 @@ Write-Host "iFlyTerm Windows 一键卸载程序" -ForegroundColor White
 if ($DryRun) { Write-Warn "当前处于 -DryRun 演练模式，不会执行实际删除。" }
 
 # 1. Stop & unregister Scheduled Task
-Write-Step "1/5 停止并移除计划任务"
+Write-Step "1/4 停止并移除计划任务"
 foreach ($tn in $taskNames) {
     $existingTask = Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue
     if ($existingTask) {
@@ -64,34 +63,8 @@ if (-not $DryRun) {
     }
 }
 
-# 2. Remove tailscale serve entry (both --http and --https)
-Write-Step "2/5 撤回 Tailscale Serve 端口 :$Port"
-if (Get-Command tailscale -ErrorAction SilentlyContinue) {
-    if (-not $DryRun) {
-        $prevEAP = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        try {
-            & tailscale serve --http=$Port off 2>$null | Out-Null
-            $rcHttp = $LASTEXITCODE
-            & tailscale serve --https=$Port off 2>$null | Out-Null
-            $rcHttps = $LASTEXITCODE
-        } finally {
-            $ErrorActionPreference = $prevEAP
-        }
-        if ($rcHttp -eq 0 -or $rcHttps -eq 0) {
-            Write-Ok "已撤回 tailscale serve :$Port (http/https)"
-        } else {
-            Write-Ok "未检测到 :$Port 的 tailscale serve 映射，跳过"
-        }
-    } else {
-        Write-Ok "[DryRun] 将尝试撤回 tailscale serve :$Port (http/https)"
-    }
-} else {
-    Write-Ok "未检测到 Tailscale，跳过"
-}
-
-# 3. Restore Windows Terminal settings.json
-Write-Step "3/5 还原 Windows Terminal 配置"
+# 2. Restore Windows Terminal settings.json
+Write-Step "2/4 还原 Windows Terminal 配置"
 $localAppRoot = [System.IO.Path]::GetFullPath($env:LOCALAPPDATA).TrimEnd('\') + '\'
 $manifestWtPath = if ($manifest -and $manifest.wt_settings) {
     try { [System.IO.Path]::GetFullPath([string]$manifest.wt_settings) } catch { '' }
@@ -142,8 +115,8 @@ if ($wtSettings) {
     }
 }
 
-# 4. Remove injected Antigravity hook entries
-Write-Step "4/5 清理 Antigravity Hook 条目"
+# 3. Remove injected Antigravity hook entries
+Write-Step "3/4 清理 Antigravity Hook 条目"
 $geminiRoot = [System.IO.Path]::GetFullPath((Join-Path $env:USERPROFILE '.gemini')).TrimEnd('\') + '\'
 $manifestHooksPath = if ($manifest -and $manifest.hooks_json) {
     try { [System.IO.Path]::GetFullPath([string]$manifest.hooks_json) } catch { '' }
@@ -181,8 +154,8 @@ if (Test-Path $hooksJson) {
     }
 }
 
-# 5. Clean PATH & install directory
-Write-Step "5/5 清理 PATH 与安装目录"
+# 4. Clean PATH & install directory
+Write-Step "4/4 清理 PATH 与安装目录"
 if (-not $DryRun) {
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     $keptPath = @($userPath -split ';' | Where-Object {

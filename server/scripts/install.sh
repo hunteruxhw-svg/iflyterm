@@ -278,11 +278,11 @@ fi
 
 echo "[4/4] 安装完成！"
 echo
-echo "下一步（手机配对）："
-echo "  1) 公网端到端加密中转（无需 Tailscale，推荐）："
+echo "下一步（手机配对，不依赖 Tailscale）："
+echo "  1) 公网端到端加密中转（推荐，跨网即用）："
 echo "     ${TARGET_BIN} pair --relay --relay-url wss://<your-relay>/v1 --wait"
-echo "  2) Tailscale 组网直连："
-echo "     ${TARGET_BIN} pair"
+echo "  2) 局域网 / 自建反向代理直连："
+echo "     本地服务已监听 http://127.0.0.1:${PORT}/（如需直连可配合反向代理或 --bind 参数）"
 echo
 echo "日常在终端中启动可镜像的会话："
 echo "  ${TARGET_BIN} run                  # 启动并镜像当前终端"

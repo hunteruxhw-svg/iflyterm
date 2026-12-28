@@ -980,7 +980,7 @@ func runWebServer(args []string) (exitCode int) {
 		}
 	}()
 
-	fmt.Printf("iFlyTerm %s Web 终端服务已启动（仅限本机与 Tailscale 网段访问）：\n", currentVersion())
+	fmt.Printf("iFlyTerm %s Web 服务已启动：\n", currentVersion())
 	// Confirm upgrade trial healthy once web server stays alive past trialConfirmDelay.
 	go func() {
 		select {
