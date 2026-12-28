@@ -113,6 +113,28 @@ data class ConversationsPayload(
     val lastRollback: ServerRollbackInfo? = null
 )
 
+data class AgySearchHit(
+    val conversationId: String,
+    val boundPid: Long = 0L,
+    val provider: String = "",
+    val title: String = "",
+    val updatedAt: String = "",
+    val lastActiveAt: Long = 0L,
+    val matchCount: Int = 0,
+    val bestSeq: Int = 0,
+    val bestRole: String = "",
+    val matchField: String = "",
+    val snippet: String = ""
+)
+
+data class AgySearchPayload(
+    val query: String,
+    val truncated: Boolean = false,
+    val scanned: Int = 0,
+    val hits: List<AgySearchHit> = emptyList(),
+    val supported: Boolean = true
+)
+
 data class AgyChatTool(
     val name: String,
     val summary: String,
@@ -415,6 +437,39 @@ object AgyJsonParser {
             lkgVersion = root.optString("lkg_version", ""),
             frozenVersions = frozenList,
             lastRollback = lastRollback
+        )
+    }
+
+    fun parseSearchPayload(raw: String): AgySearchPayload {
+        val root = JSONObject(raw)
+        val arr = root.optJSONArray("hits") ?: JSONArray()
+        val hits = ArrayList<AgySearchHit>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val cid = o.optString("conversation_id", "").trim()
+            if (cid.isEmpty()) continue
+            hits.add(
+                AgySearchHit(
+                    conversationId = cid,
+                    boundPid = o.optLong("bound_pid", 0L),
+                    provider = o.optString("provider", ""),
+                    title = o.optString("title", ""),
+                    updatedAt = o.optString("updated_at", ""),
+                    lastActiveAt = o.optLong("last_active_at", 0L),
+                    matchCount = o.optInt("match_count", 0),
+                    bestSeq = o.optInt("best_seq", 0),
+                    bestRole = o.optString("best_role", ""),
+                    matchField = o.optString("match_field", ""),
+                    snippet = o.optString("snippet", "")
+                )
+            )
+        }
+        return AgySearchPayload(
+            query = root.optString("query", ""),
+            truncated = root.optBoolean("truncated", false),
+            scanned = root.optInt("scanned", 0),
+            hits = hits,
+            supported = true
         )
     }
 

@@ -94,6 +94,8 @@ class ChatActivity : AppCompatActivity() {
         const val EXTRA_WT_PID = "wt_pid"
         const val EXTRA_TITLE = "title"
         const val EXTRA_CWD = "cwd"
+        const val EXTRA_INITIAL_SEARCH_QUERY = "initial_search_query"
+        const val EXTRA_JUMP_SEQ = "jump_seq"
         private val RECEIVE_IMAGE_MIME_TYPES = arrayOf(
             "image/*",
             "image/png",
@@ -138,6 +140,9 @@ class ChatActivity : AppCompatActivity() {
     private var chatSearchMatches: List<Int> = emptyList()
     private var chatSearchIndex: Int = -1
     private var chatSearchJob: Job? = null
+    private var pendingJumpSeq: Int = -1
+    private var pendingInitialSearchQuery: String = ""
+    private var jumpBackfillJob: Job? = null
     private var slashCatalog: List<AgySlashCommand> = emptyList()
     private var slashCatalogKey: String = ""
     private var slashCatalogJob: Job? = null
@@ -282,6 +287,8 @@ class ChatActivity : AppCompatActivity() {
         rootBoundPid = boundPid
         cwd = intent.getStringExtra(EXTRA_CWD).orEmpty().ifBlank { app.getLaunchCwd() }
         val initTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "终端对话" }
+        pendingInitialSearchQuery = intent.getStringExtra(EXTRA_INITIAL_SEARCH_QUERY).orEmpty().trim()
+        pendingJumpSeq = intent.getIntExtra(EXTRA_JUMP_SEQ, -1)
         rootTitle = initTitle
         binding.tvChatTitle.text = initTitle
         warmSession = ChatSessionStore.getOrCreate(conversationId, boundPid, initTitle, hostId = boundHostId)
@@ -337,8 +344,13 @@ class ChatActivity : AppCompatActivity() {
 
         binding.rvMessages.addOnScrollListener(object : RecyclerView.OnScrollListener() {
             override fun onScrollStateChanged(rv: RecyclerView, newState: Int) {
-                if (newState == RecyclerView.SCROLL_STATE_DRAGGING && lastAppliedBottom > lastNavBottom + 40) {
-                    hideKeyboard()
+                if (newState == RecyclerView.SCROLL_STATE_DRAGGING) {
+                    if (pendingJumpSeq > 0 || jumpBackfillJob != null) {
+                        cancelPendingJump()
+                    }
+                    if (lastAppliedBottom > lastNavBottom + 40) {
+                        hideKeyboard()
+                    }
                 }
                 val canScrollDown = rv.canScrollVertically(1)
                 if (canScrollDown) {
@@ -511,11 +523,20 @@ class ChatActivity : AppCompatActivity() {
         setupInputImagePaste()
 
         // 0ms instant restore from warm in-memory cache if this conversation was opened before.
+        if (pendingInitialSearchQuery.isNotBlank()) {
+            binding.barChatSearch.visibility = View.VISIBLE
+            binding.etChatSearch.setText(pendingInitialSearchQuery)
+            binding.btnChatSearchClear.visibility = View.VISIBLE
+            chatSearchJob?.cancel()
+        }
         if (warmSession.initialized) {
             syncFromWarmSession(isIncremental = false, restoringFromCache = true)
         } else {
             updateModeBars()
             renderQueuePanel()
+            if (pendingJumpSeq > 0 && conversationId.isNotBlank()) {
+                startJumpBackfillIfNeeded()
+            }
         }
     }
 
@@ -658,6 +679,7 @@ class ChatActivity : AppCompatActivity() {
 
     private fun closeChatSearch() {
         chatSearchJob?.cancel()
+        cancelPendingJump()
         binding.barChatSearch.visibility = View.GONE
         binding.etChatSearch.setText("")
         binding.btnChatSearchClear.visibility = View.GONE
@@ -665,6 +687,156 @@ class ChatActivity : AppCompatActivity() {
         chatSearchIndex = -1
         binding.tvChatSearchCount.text = "0/0"
         hideKeyboard()
+    }
+
+    private fun cancelPendingJump() {
+        pendingJumpSeq = -1
+        val job = jumpBackfillJob
+        jumpBackfillJob = null
+        if (job != null) {
+            isLoadingMore = false
+            job.cancel()
+        }
+    }
+
+    private fun tryExecutePendingJump(): Boolean {
+        val targetSeq = pendingJumpSeq
+        if (targetSeq <= 0) return false
+        val loc = adapter.findRowBySeq(targetSeq)
+        if (loc != null) {
+            cancelPendingJump()
+
+            val targetPos = loc.adapterPos
+            if (loc.collapsedToolGroupKey != null) {
+                warmSession.expandedToolIds.add(loc.collapsedToolGroupKey)
+                adapter.notifyItemChanged(targetPos)
+            }
+            val q = binding.etChatSearch.text?.toString().orEmpty().trim()
+            if (q.isNotEmpty() && binding.barChatSearch.visibility == View.VISIBLE) {
+                chatSearchMatches = adapter.findMatchingAdapterPositions(q)
+                val matchIdx = chatSearchMatches.indexOf(targetPos)
+                chatSearchIndex = when {
+                    matchIdx >= 0 -> matchIdx
+                    chatSearchMatches.isNotEmpty() -> chatSearchMatches.lastIndex
+                    else -> -1
+                }
+                binding.tvChatSearchCount.text = if (chatSearchIndex >= 0) {
+                    "${chatSearchIndex + 1}/${chatSearchMatches.size}"
+                } else {
+                    "0/0"
+                }
+            }
+            userScrolledUp = true
+            showScrollBottomFab(armFade = true)
+            // Post scroll after ToolGroup expansion layout pass to prevent offset drift.
+            binding.rvMessages.post {
+                if (isFinishing || isDestroyed) return@post
+                val lm = binding.rvMessages.layoutManager as? LinearLayoutManager ?: return@post
+                val topOffset = (binding.rvMessages.height / 3)
+                    .coerceAtLeast((48 * resources.displayMetrics.density).toInt())
+                lm.scrollToPositionWithOffset(targetPos, topOffset)
+                binding.rvMessages.post {
+                    if (isFinishing || isDestroyed) return@post
+                    val vh = binding.rvMessages.findViewHolderForAdapterPosition(targetPos)
+                    val v = vh?.itemView ?: return@post
+                    v.animate().cancel()
+                    v.alpha = 0.4f
+                    v.animate().alpha(1f).setDuration(420L).start()
+                }
+            }
+            return true
+        }
+        startJumpBackfillIfNeeded()
+        return false
+    }
+
+    private fun startJumpBackfillIfNeeded() {
+        val targetSeq = pendingJumpSeq
+        if (targetSeq <= 0 || conversationId.isBlank() || jumpBackfillJob != null || isLoadingMore) return
+        val targetSession = warmSession
+        val targetConv = conversationId
+        val targetPid = boundPid
+        val reqTag = HostTag(boundHostId, boundEpoch)
+
+        isLoadingMore = true
+        var myJob: Job? = null
+        myJob = scope.launch {
+            try {
+                // Step 1: Try single-roundtrip contiguous suffix via include_seq (works within 300 items).
+                val snap = withContext(Dispatchers.IO) {
+                    AgyChatApp.instance.api.fetchChat(
+                        conversationId = targetConv,
+                        wtPid = targetPid,
+                        limit = pageSize,
+                        beforeSeq = 0,
+                        includeSeq = targetSeq,
+                        hostTag = reqTag
+                    )
+                }
+                if (isFinishing || isDestroyed || warmSession !== targetSession ||
+                    AgyChatApp.instance.currentHostEpoch() != boundEpoch || pendingJumpSeq != targetSeq
+                ) return@launch
+
+                if (!targetSession.initialized) {
+                    // Hydrate full session metadata (title, runState, draft, pendingQuestion/Auth, context)
+                    // on cold entry; applySnapshot triggers syncFromWarmSession -> tryExecutePendingJump().
+                    ChatSessionStore.applySnapshot(targetSession, snap)
+                    if (pendingJumpSeq != targetSeq) return@launch
+                } else {
+                    ChatSessionStore.mergeHistoricalItems(targetSession, snap.items, snap.hasMore)
+                    hasMoreHistory = targetSession.hasMore
+                    val showTyping = (boundPid > 0L || activeSessionKind != "main") &&
+                        runState == "running" && targetSession.pendingQuestion == null
+                    adapter.replaceAll(targetSession.items, targetSession.optimisticPrompts, hasMoreHistory, showTyping)
+                    firstLoadDone = true
+                    if (tryExecutePendingJump()) return@launch
+                }
+
+                // Step 2: Target is >300 items back; fetch up to 6 older contiguous pages (100/page).
+                var pagesFetched = 0
+                while (pagesFetched < 6 && hasMoreHistory && pendingJumpSeq == targetSeq) {
+                    val oldestSeq = adapter.oldestSeq() ?: break
+                    if (oldestSeq <= targetSeq) break
+                    val page = withContext(Dispatchers.IO) {
+                        AgyChatApp.instance.api.fetchChat(
+                            conversationId = targetConv,
+                            wtPid = targetPid,
+                            limit = 100,
+                            beforeSeq = oldestSeq,
+                            hostTag = reqTag
+                        )
+                    }
+                    if (isFinishing || isDestroyed || warmSession !== targetSession ||
+                        AgyChatApp.instance.currentHostEpoch() != boundEpoch || pendingJumpSeq != targetSeq
+                    ) return@launch
+
+                    pagesFetched++
+                    hasMoreHistory = page.hasMore
+                    val addedStore = ChatSessionStore.prependOlder(targetSession, page.items, page.hasMore)
+                    adapter.prependOlder(page.items, hasMoreHistory)
+                    if (tryExecutePendingJump()) return@launch
+                    if (addedStore == 0 || page.items.isEmpty()) break
+                }
+
+                if (pendingJumpSeq == targetSeq && !isFinishing && !isDestroyed && warmSession === targetSession) {
+                    pendingJumpSeq = -1
+                    refreshActiveSearchIfOpen()
+                    Toast.makeText(this@ChatActivity, "目标消息较早，可继续上滑加载", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                if (pendingJumpSeq == targetSeq) {
+                    pendingJumpSeq = -1
+                }
+            } finally {
+                if (jumpBackfillJob === myJob) {
+                    jumpBackfillJob = null
+                    isLoadingMore = false
+                }
+            }
+        }
+        jumpBackfillJob = myJob
     }
 
     private fun refreshActiveSearchIfOpen() {
@@ -1690,7 +1862,7 @@ class ChatActivity : AppCompatActivity() {
             }
         }
         ChatSessionStore.attach(warmSession, pageSize, sessionListener)
-        if (!warmSession.initialized) {
+        if (!warmSession.initialized && jumpBackfillJob == null) {
             val targetSession = warmSession
             val targetConv = conversationId
             val targetPid = boundPid
@@ -1857,6 +2029,7 @@ class ChatActivity : AppCompatActivity() {
         firstLoadDone = false
         userScrolledUp = false
         isLoadingMore = false
+        cancelPendingJump()
         runState = nextSession.runState
         hasMoreHistory = nextSession.hasMore
         hideScrollBottomFab()
@@ -2213,7 +2386,7 @@ class ChatActivity : AppCompatActivity() {
 
     private fun loadOlderMessages() {
         val oldestSeq = adapter.oldestSeq() ?: return
-        if (conversationId.isBlank() || isLoadingMore || !hasMoreHistory) return
+        if (conversationId.isBlank() || isLoadingMore || jumpBackfillJob != null || !hasMoreHistory) return
         val targetSession = warmSession
         val targetConv = conversationId
         val targetPid = boundPid
@@ -2298,13 +2471,15 @@ class ChatActivity : AppCompatActivity() {
         runState = warmSession.runState
         hasMoreHistory = warmSession.hasMore
 
-        val shouldAutoScroll = !firstLoadDone || !userScrolledUp
+        val shouldAutoScroll = pendingJumpSeq <= 0 && (!firstLoadDone || !userScrolledUp)
         val showTyping = (boundPid > 0L || activeSessionKind != "main") &&
             runState == "running" && warmSession.pendingQuestion == null
         if (!firstLoadDone || !isIncremental) {
             adapter.replaceAll(warmSession.items, warmSession.optimisticPrompts, hasMoreHistory, showTyping)
             firstLoadDone = true
-            if (restoringFromCache && !warmSession.savedAtBottom && warmSession.savedFirstPos >= 0) {
+            if (pendingJumpSeq > 0) {
+                tryExecutePendingJump()
+            } else if (restoringFromCache && !warmSession.savedAtBottom && warmSession.savedFirstPos >= 0) {
                 val lm = binding.rvMessages.layoutManager as LinearLayoutManager
                 lm.scrollToPositionWithOffset(warmSession.savedFirstPos, warmSession.savedTopOffset)
                 userScrolledUp = true
@@ -2314,7 +2489,9 @@ class ChatActivity : AppCompatActivity() {
             }
         } else {
             adapter.mergeTail(warmSession.items, warmSession.optimisticPrompts, hasMoreHistory, showTyping)
-            if (shouldAutoScroll) {
+            if (pendingJumpSeq > 0) {
+                tryExecutePendingJump()
+            } else if (shouldAutoScroll) {
                 scrollToBottom()
             }
         }
@@ -3001,6 +3178,7 @@ class ChatActivity : AppCompatActivity() {
         firstLoadDone = false
         userScrolledUp = false
         isLoadingMore = false
+        cancelPendingJump()
         runState = nextSession.runState
         hasMoreHistory = nextSession.hasMore
         hideScrollBottomFab()
@@ -3969,20 +4147,53 @@ class ChatMessageAdapter(
 
     fun oldestSeq(): Int? = items.firstOrNull()?.seq
 
+    data class SeqLocateResult(val adapterPos: Int, val collapsedToolGroupKey: String?)
+
+    fun findRowBySeq(targetSeq: Int): SeqLocateResult? {
+        if (targetSeq <= 0) return null
+        val headerOffset = if (showHeader) 1 else 0
+        displayRows.forEachIndexed { idx, row ->
+            when (row) {
+                is DisplayRow.TimeDivider -> Unit
+                is DisplayRow.Single -> if (row.item.seq == targetSeq) {
+                    return SeqLocateResult(headerOffset + idx, null)
+                }
+                is DisplayRow.ToolGroup -> if (row.items.any { it.seq == targetSeq }) {
+                    val key = if (expandedToolIds.contains(row.groupKey)) null else row.groupKey
+                    return SeqLocateResult(headerOffset + idx, key)
+                }
+            }
+        }
+        return null
+    }
+
     fun findMatchingAdapterPositions(rawQuery: String): List<Int> {
-        val q = rawQuery.trim()
-        if (q.isEmpty()) return emptyList()
+        val tokens = rawQuery.trim()
+            .split(Regex("\\s+"))
+            .filter { it.isNotEmpty() }
+            .distinctBy { it.lowercase(Locale.ROOT) }
+            .take(5)
+        if (tokens.isEmpty()) return emptyList()
         val headerOffset = if (showHeader) 1 else 0
         val matches = mutableListOf<Int>()
+        fun containsAll(text: String): Boolean {
+            if (text.isEmpty()) return false
+            for (tok in tokens) {
+                if (!text.contains(tok, ignoreCase = true)) return false
+            }
+            return true
+        }
         fun itemMatches(it: AgyChatItem): Boolean {
-            if (it.content.contains(q, ignoreCase = true)) return true
-            if (it.thinking.contains(q, ignoreCase = true)) return true
+            if (containsAll(it.content)) return true
+            if (containsAll(it.thinking)) return true
             for (t in it.tools) {
-                if (t.name.contains(q, ignoreCase = true) ||
-                    t.summary.contains(q, ignoreCase = true) ||
-                    t.argsPreview.contains(q, ignoreCase = true) ||
-                    t.outputPreview.contains(q, ignoreCase = true)
-                ) return true
+                val combined = buildString {
+                    if (t.name.isNotEmpty()) append(t.name).append(' ')
+                    if (t.summary.isNotEmpty()) append(t.summary).append(' ')
+                    if (t.argsPreview.isNotEmpty()) append(t.argsPreview).append(' ')
+                    if (t.outputPreview.isNotEmpty()) append(t.outputPreview)
+                }
+                if (containsAll(combined)) return true
             }
             return false
         }

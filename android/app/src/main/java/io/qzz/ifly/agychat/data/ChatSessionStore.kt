@@ -1639,6 +1639,40 @@ object ChatSessionStore {
         return toInsert.size
     }
 
+    /**
+     * Merges a contiguous historical suffix (e.g. from /api/agy/chat?include_seq=...) into
+     * [session.items] in strict seq order without ever creating a mid-history gap, overwriting
+     * fresher live WS items, or flipping hasMore backward on a narrower window.
+     */
+    fun mergeHistoricalItems(session: WarmSession, incoming: List<AgyChatItem>, hasMore: Boolean): Int {
+        if (incoming.isEmpty()) {
+            if (session.items.isEmpty()) session.hasMore = hasMore
+            return 0
+        }
+        val prevOldestSeq = session.items.firstOrNull()?.seq
+        val incomingOldestSeq = incoming.minOf { it.seq }
+        val incomingMaxSeq = incoming.maxOf { it.seq }
+        // Continuity guard: reject disconnected historical islands that leave a gap before prevOldestSeq.
+        if (prevOldestSeq != null && incomingMaxSeq < prevOldestSeq - 1) {
+            return 0
+        }
+        val existingIds = session.items.mapTo(HashSet(session.items.size)) { it.id }
+        val toAdd = incoming.filter { existingIds.add(it.id) }
+        if (toAdd.isNotEmpty()) {
+            session.items.addAll(toAdd)
+            session.items.sortBy { it.seq }
+        }
+        when {
+            prevOldestSeq == null -> session.hasMore = hasMore
+            incomingOldestSeq < prevOldestSeq -> session.hasMore = hasMore
+            !hasMore -> session.hasMore = false
+        }
+        if (!session.initialized && session.items.isNotEmpty()) {
+            session.initialized = true
+        }
+        return toAdd.size
+    }
+
     private fun resolveActiveSession(session: WarmSession): WarmSession {
         var cur = session
         var hops = 0

@@ -1,13 +1,16 @@
 package io.qzz.ifly.agychat.data
 
 import io.qzz.ifly.agychat.HostTag
+import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONArray
@@ -17,6 +20,8 @@ import java.io.OutputStream
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 data class DownloadedFileInfo(
     val fileName: String,
@@ -60,6 +65,13 @@ class AgyApiClient(
         .readTimeout(5, TimeUnit.SECONDS)
         .callTimeout(6, TimeUnit.SECONDS)
         .build()
+
+    // Shares client's dispatcher/pool so onHostSwitched() cancels in-flight searches automatically.
+    private val searchClient: OkHttpClient by lazy {
+        client.newBuilder()
+            .callTimeout(8, TimeUnit.SECONDS)
+            .build()
+    }
 
     private data class CachedSizeEntry(val bytes: Long, val expiresAtMs: Long)
     private val fileSizeCache = java.util.concurrent.ConcurrentHashMap<String, CachedSizeEntry>()
@@ -237,6 +249,52 @@ class AgyApiClient(
         }
     }
 
+    /**
+     * Full-text search across conversations on the active PC daemon.
+     * Uses suspendCancellableCoroutine + call.cancel() so rapid typing or host switching aborts
+     * the underlying HTTP stream immediately and lets the server stop disk scanning via ctx.Done().
+     */
+    suspend fun searchConversations(
+        query: String,
+        limit: Int = 30,
+        hostTag: HostTag
+    ): AgySearchPayload {
+        val base = requireBaseUrl()
+        val encodedQ = URLEncoder.encode(query, "UTF-8")
+        val clampedLimit = limit.coerceIn(1, 50)
+        val req = newReq("$base/api/agy/search?q=$encodedQ&limit=$clampedLimit", hostTag).get().build()
+        val call = searchClient.newCall(req)
+        return suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation { runCatching { call.cancel() } }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { resp ->
+                        val body = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
+                        if (!cont.isActive) return
+                        if (resp.code == 404 || resp.code == 405) {
+                            cont.resume(AgySearchPayload(query = query, supported = false))
+                            return
+                        }
+                        if (!resp.isSuccessful) {
+                            cont.resumeWithException(IOException("HTTP ${resp.code}: ${body.take(160)}"))
+                            return
+                        }
+                        val parsed = runCatching { AgyJsonParser.parseSearchPayload(body) }
+                        if (parsed.isSuccess) {
+                            cont.resume(parsed.getOrThrow())
+                        } else {
+                            cont.resumeWithException(parsed.exceptionOrNull() ?: IOException("解析搜索结果失败"))
+                        }
+                    }
+                }
+            })
+        }
+    }
+
     fun fetchMonitor(
         conversationId: String = "",
         rootConversationId: String = "",
@@ -274,10 +332,11 @@ class AgyApiClient(
         wtPid: Long,
         limit: Int = 25,
         beforeSeq: Int = 0,
+        includeSeq: Int = 0,
         hostTag: HostTag
     ): ChatSnapshot {
         val base = requireBaseUrl()
-        val qs = buildQuery(conversationId, wtPid, limit, beforeSeq)
+        val qs = buildQuery(conversationId, wtPid, limit, beforeSeq, includeSeq)
         val req = newReq("$base/api/agy/chat?$qs", hostTag).get().build()
         client.newCall(req).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
@@ -926,7 +985,8 @@ class AgyApiClient(
         conversationId: String,
         wtPid: Long,
         limit: Int = 0,
-        beforeSeq: Int = 0
+        beforeSeq: Int = 0,
+        includeSeq: Int = 0
     ): String {
         val parts = mutableListOf<String>()
         if (conversationId.isNotBlank()) {
@@ -940,6 +1000,9 @@ class AgyApiClient(
         }
         if (beforeSeq > 0) {
             parts.add("before_seq=$beforeSeq")
+        }
+        if (includeSeq > 0 && beforeSeq <= 0) {
+            parts.add("include_seq=$includeSeq")
         }
         return parts.joinToString("&")
     }

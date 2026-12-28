@@ -39,6 +39,7 @@ import com.google.android.material.snackbar.Snackbar
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import io.qzz.ifly.agychat.data.AgyConversationSummary
+import io.qzz.ifly.agychat.data.AgySearchHit
 import io.qzz.ifly.agychat.data.AgyTabSummary
 import io.qzz.ifly.agychat.data.AppUpdateManager
 import io.qzz.ifly.agychat.data.ChatSessionStore
@@ -92,6 +93,13 @@ class MainActivity : AppCompatActivity() {
     private var appVersionFull: String = ""
     private var latestPayload: ConversationsPayload? = null
     private var searchQuery: String = ""
+    private var searchJob: Job? = null
+    private var isServerSearching: Boolean = false
+    private var serverSearchQuery: String = ""
+    private var serverSearchSupported: Boolean = true
+    private var serverSearchHitsByConvId: Map<String, AgySearchHit> = emptyMap()
+    private var serverSearchHitsByPid: Map<Long, AgySearchHit> = emptyMap()
+    private var serverSearchHitsOrdered: List<AgySearchHit> = emptyList()
     private var isFetchingConversations = false
     private var fetchSeq = 0L
     private var extraHistoryShown: Int = 0
@@ -126,6 +134,7 @@ class MainActivity : AppCompatActivity() {
             latestPinOpSeqByKey.clear()
             pendingPinOverrides.clear()
             orderStabilizer.reset()
+            clearServerSearchState(resetSupported = true)
             adapter.closeOpenSwipe(animate = false)
             binding.swipeRefresh.isEnabled = true
             binding.swipeRefresh.isRefreshing = false
@@ -192,6 +201,11 @@ class MainActivity : AppCompatActivity() {
                             putExtra(ChatActivity.EXTRA_WT_PID, row.tab.wtPid)
                             putExtra(ChatActivity.EXTRA_TITLE, row.tab.title)
                             putExtra(ChatActivity.EXTRA_CWD, row.tab.cwd)
+                            val hit = row.searchHit
+                            if (hit != null && hit.bestSeq > 0 && row.searchHighlightQuery.isNotBlank()) {
+                                putExtra(ChatActivity.EXTRA_INITIAL_SEARCH_QUERY, row.searchHighlightQuery)
+                                putExtra(ChatActivity.EXTRA_JUMP_SEQ, hit.bestSeq)
+                            }
                         }
                         startActivity(intent)
                     } else {
@@ -204,7 +218,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 is ListRow.HistoryRow -> {
-                    openHistoryConversation(row.conv)
+                    openHistoryConversation(row.conv, row.searchHit, row.searchHighlightQuery)
                 }
                 is ListRow.LoadMoreHistory -> {
                     if (row.remaining > 0) {
@@ -354,6 +368,7 @@ class MainActivity : AppCompatActivity() {
                 val raw = s?.toString().orEmpty()
                 binding.btnSearchClear.visibility = if (raw.isEmpty()) View.GONE else View.VISIBLE
                 searchQuery = raw.trim()
+                triggerDebouncedServerSearch(searchQuery)
                 latestPayload?.let { renderPayload(it) }
             }
         })
@@ -1784,7 +1799,103 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun openHistoryConversation(conv: AgyConversationSummary) {
+    private fun clearServerSearchState(resetSupported: Boolean = false) {
+        searchJob?.cancel()
+        searchJob = null
+        isServerSearching = false
+        serverSearchQuery = ""
+        serverSearchHitsByConvId = emptyMap()
+        serverSearchHitsByPid = emptyMap()
+        serverSearchHitsOrdered = emptyList()
+        if (resetSupported) {
+            serverSearchSupported = true
+        }
+    }
+
+    private fun shouldTriggerServerSearch(q: String): Boolean {
+        if (q.isEmpty()) return false
+        return q.length >= 2 || q.any { it.code >= 0x80 }
+    }
+
+    private fun triggerDebouncedServerSearch(q: String) {
+        searchJob?.cancel()
+        searchJob = null
+        if (!shouldTriggerServerSearch(q) || !serverSearchSupported) {
+            isServerSearching = false
+            serverSearchQuery = ""
+            serverSearchHitsByConvId = emptyMap()
+            serverSearchHitsByPid = emptyMap()
+            serverSearchHitsOrdered = emptyList()
+            return
+        }
+        val app = AgyChatApp.instance
+        val reqHostId = app.getActiveHostId()
+        val reqEpoch = app.currentHostEpoch()
+        if (reqHostId.isBlank()) {
+            isServerSearching = false
+            return
+        }
+        isServerSearching = true
+        searchJob = scope.launch {
+            delay(300L)
+            if (isFinishing || isDestroyed || searchQuery != q ||
+                app.getActiveHostId() != reqHostId || app.currentHostEpoch() != reqEpoch
+            ) {
+                return@launch
+            }
+            try {
+                val res = app.api.searchConversations(
+                    query = q,
+                    limit = 30,
+                    hostTag = HostTag(reqHostId, reqEpoch)
+                )
+                if (isFinishing || isDestroyed || searchQuery != q ||
+                    app.getActiveHostId() != reqHostId || app.currentHostEpoch() != reqEpoch
+                ) {
+                    return@launch
+                }
+                isServerSearching = false
+                if (!res.supported) {
+                    serverSearchSupported = false
+                    serverSearchQuery = ""
+                    serverSearchHitsByConvId = emptyMap()
+                    serverSearchHitsByPid = emptyMap()
+                    serverSearchHitsOrdered = emptyList()
+                } else {
+                    serverSearchQuery = q
+                    serverSearchHitsOrdered = res.hits
+                    val byConv = LinkedHashMap<String, AgySearchHit>(res.hits.size)
+                    val byPid = HashMap<Long, AgySearchHit>()
+                    for (h in res.hits) {
+                        if (h.conversationId.isNotBlank() && !byConv.containsKey(h.conversationId)) {
+                            byConv[h.conversationId] = h
+                        }
+                        if (h.boundPid > 0L && !byPid.containsKey(h.boundPid)) {
+                            byPid[h.boundPid] = h
+                        }
+                    }
+                    serverSearchHitsByConvId = byConv
+                    serverSearchHitsByPid = byPid
+                }
+                latestPayload?.let { renderPayload(it) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                if (!isFinishing && !isDestroyed && searchQuery == q &&
+                    app.getActiveHostId() == reqHostId && app.currentHostEpoch() == reqEpoch
+                ) {
+                    isServerSearching = false
+                    latestPayload?.let { renderPayload(it) }
+                }
+            }
+        }
+    }
+
+    private fun openHistoryConversation(
+        conv: AgyConversationSummary,
+        searchHit: AgySearchHit? = null,
+        highlightQuery: String = ""
+    ) {
         val curHostId = AgyChatApp.instance.getActiveHostId()
         startActivity(
             Intent(this, ChatActivity::class.java).apply {
@@ -1793,6 +1904,10 @@ class MainActivity : AppCompatActivity() {
                 putExtra(ChatActivity.EXTRA_WT_PID, conv.boundPid)
                 putExtra(ChatActivity.EXTRA_TITLE, conv.title)
                 putExtra(ChatActivity.EXTRA_CWD, AgyChatApp.instance.getLaunchCwd())
+                if (searchHit != null && searchHit.bestSeq > 0 && highlightQuery.isNotBlank()) {
+                    putExtra(ChatActivity.EXTRA_INITIAL_SEARCH_QUERY, highlightQuery)
+                    putExtra(ChatActivity.EXTRA_JUMP_SEQ, searchHit.bestSeq)
+                }
             }
         )
     }
@@ -1996,11 +2111,17 @@ class MainActivity : AppCompatActivity() {
         )
         val q = searchQuery.lowercase(Locale.ROOT)
         val qBare = q.removePrefix("#")
+        val hasServerHits = q.isNotEmpty() && serverSearchQuery == searchQuery
         val rows = mutableListOf<ListRow>()
         val tabComparator = orderStabilizer.tabComparator(dynamicSort, ::effectiveActivityMs)
         val chatTabs = payload.tabs.filter { t ->
             val code = UiFormatHelper.shortSessionCode(t.conversationId)
+            val contentHit = hasServerHits && (
+                (t.conversationId.isNotBlank() && serverSearchHitsByConvId.containsKey(t.conversationId)) ||
+                    serverSearchHitsByPid.containsKey(t.wtPid)
+                )
             t.hasAgy && (q.isEmpty() ||
+                contentHit ||
                 t.title.lowercase(Locale.ROOT).contains(q) ||
                 t.preview.lowercase(Locale.ROOT).contains(q) ||
                 t.provider.lowercase(Locale.ROOT).contains(q) ||
@@ -2008,11 +2129,21 @@ class MainActivity : AppCompatActivity() {
                 (t.team != null && (q == "协同" || q == "协作" || q == "team" || t.team.peers.any { it.lowercase(Locale.ROOT).contains(q) })) ||
                 (code.isNotEmpty() && (code.contains(q) || (qBare.isNotEmpty() && code.removePrefix("#").contains(qBare)))))
         }.sortedWith(tabComparator)
+        val activeTabConvIds = payload.tabs.asSequence()
+            .filter { it.hasAgy }
+            .mapNotNullTo(HashSet()) { it.conversationId.takeIf { id -> id.isNotBlank() } }
+        val activeTabPids = payload.tabs.asSequence()
+            .filter { it.hasAgy }
+            .mapTo(HashSet()) { it.wtPid }
         if (chatTabs.isNotEmpty()) {
-            rows.add(ListRow.Header("chat_tabs", "活跃对话终端（右滑置顶 · 长按更多）"))
+            val header = if (q.isNotEmpty()) "活跃对话终端（匹配 ${chatTabs.size} 条）" else "活跃对话终端（右滑置顶 · 长按更多）"
+            rows.add(ListRow.Header("chat_tabs", header))
             chatTabs.forEach { t ->
                 val draft = ChatSessionStore.resolveDraftPreviewForHome(t.conversationId, t.wtPid, t.draftText, t.draftUpdatedAt, hostId)
-                rows.add(ListRow.TabRow(t, draft))
+                val hit = if (hasServerHits) {
+                    serverSearchHitsByConvId[t.conversationId] ?: serverSearchHitsByPid[t.wtPid]
+                } else null
+                rows.add(ListRow.TabRow(t, draft, hit, if (hit != null) searchQuery else ""))
             }
         }
         val otherTabs = payload.tabs.filter { t ->
@@ -2024,13 +2155,56 @@ class MainActivity : AppCompatActivity() {
             rows.add(ListRow.Header("other_tabs", "其他活跃终端（右滑置顶 · 长按更多）"))
             otherTabs.forEach { t -> rows.add(ListRow.TabRow(t, "")) }
         }
-        val history = sortedUnboundHistory(payload).filter { c ->
-            val code = UiFormatHelper.shortSessionCode(c.conversationId)
-            q.isEmpty() ||
-                c.title.lowercase(Locale.ROOT).contains(q) ||
-                c.provider.lowercase(Locale.ROOT).contains(q) ||
-                c.preview.lowercase(Locale.ROOT).contains(q) ||
-                (code.isNotEmpty() && (code.contains(q) || (qBare.isNotEmpty() && code.removePrefix("#").contains(qBare))))
+        val allUnboundHistory = sortedUnboundHistory(payload)
+        val unboundById = allUnboundHistory.associateBy { it.conversationId }
+        val history: List<AgyConversationSummary> = if (q.isEmpty()) {
+            allUnboundHistory
+        } else {
+            val localMatches = allUnboundHistory.filter { c ->
+                val code = UiFormatHelper.shortSessionCode(c.conversationId)
+                val contentHit = hasServerHits && serverSearchHitsByConvId.containsKey(c.conversationId)
+                contentHit ||
+                    c.title.lowercase(Locale.ROOT).contains(q) ||
+                    c.provider.lowercase(Locale.ROOT).contains(q) ||
+                    c.preview.lowercase(Locale.ROOT).contains(q) ||
+                    (code.isNotEmpty() && (code.contains(q) || (qBare.isNotEmpty() && code.removePrefix("#").contains(qBare))))
+            }
+            if (!hasServerHits || serverSearchHitsOrdered.isEmpty()) {
+                localMatches
+            } else {
+                val merged = ArrayList<AgyConversationSummary>(localMatches.size + serverSearchHitsOrdered.size)
+                val seenIds = HashSet<String>(localMatches.size + serverSearchHitsOrdered.size)
+                for (c in localMatches) {
+                    if (seenIds.add(c.conversationId)) merged.add(c)
+                }
+                for (hit in serverSearchHitsOrdered) {
+                    if (hit.conversationId in activeTabConvIds || (hit.boundPid > 0L && hit.boundPid in activeTabPids)) {
+                        continue
+                    }
+                    if (!seenIds.add(hit.conversationId)) continue
+                    val existing = unboundById[hit.conversationId]
+                    if (existing != null) {
+                        merged.add(existing)
+                    } else {
+                        merged.add(
+                            AgyConversationSummary(
+                                conversationId = hit.conversationId,
+                                provider = hit.provider,
+                                title = hit.title,
+                                preview = hit.snippet,
+                                updatedAt = hit.updatedAt,
+                                lastActiveAt = hit.lastActiveAt,
+                                pinned = false,
+                                pinnedAt = 0L,
+                                messageCount = hit.matchCount.coerceAtLeast(1),
+                                boundPid = 0L,
+                                runState = "idle"
+                            )
+                        )
+                    }
+                }
+                merged
+            }
         }
         val hiddenIds = ChatSessionStore.getHiddenHistoryIds(hostId)
         val visibleHistory = history.filter { it.conversationId !in hiddenIds }
@@ -2041,15 +2215,20 @@ class MainActivity : AppCompatActivity() {
                 rows.add(ListRow.Header("history_search", "历史对话（匹配 ${visibleHistory.size} 条）"))
                 visibleHistory.forEach { c ->
                     val draft = ChatSessionStore.resolveDraftPreviewForHome(c.conversationId, c.boundPid, c.draftText, c.draftUpdatedAt, hostId)
-                    rows.add(ListRow.HistoryRow(c, isHidden = false, draftPreview = draft))
+                    val hit = if (hasServerHits) serverSearchHitsByConvId[c.conversationId] else null
+                    rows.add(ListRow.HistoryRow(c, isHidden = false, draftPreview = draft, searchHit = hit, searchHighlightQuery = if (hit != null) searchQuery else ""))
                 }
             }
             if (hiddenHistory.isNotEmpty()) {
                 rows.add(ListRow.Header("hidden_search", "已完成历史对话（匹配 ${hiddenHistory.size} 条）"))
                 hiddenHistory.forEach { c ->
                     val draft = ChatSessionStore.resolveDraftPreviewForHome(c.conversationId, c.boundPid, c.draftText, c.draftUpdatedAt, hostId)
-                    rows.add(ListRow.HistoryRow(c, isHidden = true, draftPreview = draft))
+                    val hit = if (hasServerHits) serverSearchHitsByConvId[c.conversationId] else null
+                    rows.add(ListRow.HistoryRow(c, isHidden = true, draftPreview = draft, searchHit = hit, searchHighlightQuery = if (hit != null) searchQuery else ""))
                 }
+            }
+            if (isServerSearching && serverSearchSupported && shouldTriggerServerSearch(searchQuery)) {
+                rows.add(ListRow.Header("searching_content", "正在检索全部会话正文..."))
             }
         } else if (visibleHistory.isNotEmpty() || hiddenHistory.isNotEmpty()) {
             // Slice the default recent window BEFORE applying user-completed filters so
@@ -3227,10 +3406,21 @@ sealed class ListRow {
     data class Header(val id: String, val title: String) : ListRow() {
         override val stableKey: String get() = "hdr:$id"
     }
-    data class TabRow(val tab: AgyTabSummary, val draftPreview: String) : ListRow() {
+    data class TabRow(
+        val tab: AgyTabSummary,
+        val draftPreview: String,
+        val searchHit: AgySearchHit? = null,
+        val searchHighlightQuery: String = ""
+    ) : ListRow() {
         override val stableKey: String get() = "tab:${tab.wtPid}"
     }
-    data class HistoryRow(val conv: AgyConversationSummary, val isHidden: Boolean, val draftPreview: String) : ListRow() {
+    data class HistoryRow(
+        val conv: AgyConversationSummary,
+        val isHidden: Boolean,
+        val draftPreview: String,
+        val searchHit: AgySearchHit? = null,
+        val searchHighlightQuery: String = ""
+    ) : ListRow() {
         override val stableKey: String get() = "hist:${conv.conversationId}"
     }
     data class LoadMoreHistory(
@@ -3466,6 +3656,37 @@ class ConversationListAdapter(
             return sb
         }
 
+        private fun buildHighlightedSnippet(hit: AgySearchHit, query: String): CharSequence {
+            val ctx = b.root.context
+            val accent = ContextCompat.getColor(ctx, R.color.accent_blue)
+            val roleTag = when (hit.matchField) {
+                "tool" -> "工具"
+                "thinking" -> "思考"
+                else -> "正文"
+            }
+            val badge = "[命中 ${hit.matchCount.coerceAtLeast(1)} 处 · $roleTag] "
+            val sb = SpannableStringBuilder(badge)
+            sb.setSpan(ForegroundColorSpan(accent), 0, badge.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            sb.setSpan(android.text.style.StyleSpan(Typeface.BOLD), 0, badge.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            val snippetStart = sb.length
+            val body = hit.snippet.replace('\n', ' ')
+            sb.append(body)
+            val tokens = query.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }.take(5)
+            val lowerBody = body.lowercase(Locale.ROOT)
+            for (tok in tokens) {
+                val lowTok = tok.lowercase(Locale.ROOT)
+                var pos = lowerBody.indexOf(lowTok)
+                while (pos >= 0 && pos + lowTok.length <= body.length) {
+                    val s = snippetStart + pos
+                    val e = s + lowTok.length
+                    sb.setSpan(ForegroundColorSpan(accent), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    sb.setSpan(android.text.style.StyleSpan(Typeface.BOLD), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    pos = lowerBody.indexOf(lowTok, pos + lowTok.length)
+                }
+            }
+            return sb
+        }
+
         fun bindTab(
             row: ListRow.TabRow,
             initiallyOpen: Boolean,
@@ -3502,7 +3723,9 @@ class ConversationListAdapter(
             } else {
                 if (tab.pinned) "📌 $baseTitle" else baseTitle
             }
-            if (row.draftPreview.isNotEmpty()) {
+            if (row.searchHit != null && row.searchHit.snippet.isNotBlank()) {
+                b.tvPreview.text = buildHighlightedSnippet(row.searchHit, row.searchHighlightQuery)
+            } else if (row.draftPreview.isNotEmpty()) {
                 val sb = SpannableStringBuilder("[草稿] ")
                 sb.setSpan(ForegroundColorSpan(Color.parseColor("#F87171")), 0, 4, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                 sb.append(row.draftPreview.replace('\n', ' '))
@@ -3579,7 +3802,9 @@ class ConversationListAdapter(
             val baseTitle = conv.title.ifBlank { conv.conversationId.substringAfter(':').take(8) }
             b.tvTitle.text = formatTitleWithProvider(conv.provider, baseTitle, pinned = conv.pinned)
             b.tvTeamBadge.visibility = View.GONE
-            if (row.draftPreview.isNotEmpty()) {
+            if (row.searchHit != null && row.searchHit.snippet.isNotBlank()) {
+                b.tvPreview.text = buildHighlightedSnippet(row.searchHit, row.searchHighlightQuery)
+            } else if (row.draftPreview.isNotEmpty()) {
                 val sb = SpannableStringBuilder("[草稿] ")
                 sb.setSpan(ForegroundColorSpan(Color.parseColor("#F87171")), 0, 4, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                 sb.append(row.draftPreview.replace('\n', ' '))
