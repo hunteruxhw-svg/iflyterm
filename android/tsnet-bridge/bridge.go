@@ -17,7 +17,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -65,8 +64,6 @@ type statusSnapshot struct {
 const maxDiagLogs = 250
 
 var (
-	secretRedactRe = regexp.MustCompile(`(?i)(tskey-auth-[A-Za-z0-9_-]+|Bearer\s+[A-Za-z0-9._-]+|([?&](?:code|rt|local_token|token)=)[^&\s"]+|(X-TailTerm-Local-Token:\s*[^\s]+)|(X-TT-Sig:\s*[^\s]+)|((?:relay_token|tt_local_token|admin_token|wt_mirror_token|pair_code|pairCode|auth_key|authKey|password|secret)\s*[:=]\s*"?[^\s&",}]+))`)
-
 	envInitOnce sync.Once
 
 	ifaceMu    sync.RWMutex
@@ -94,27 +91,6 @@ var (
 	pairGen    uint64
 	pairCancel context.CancelFunc
 )
-
-func redactTsnetText(s string) string {
-	return secretRedactRe.ReplaceAllStringFunc(s, func(m string) string {
-		low := strings.ToLower(m)
-		switch {
-		case strings.HasPrefix(low, "tskey-auth-"):
-			return "tskey-auth-***"
-		case strings.HasPrefix(low, "bearer "):
-			return "Bearer ***"
-		case strings.HasPrefix(low, "x-tailterm-local-token:"):
-			return "X-TailTerm-Local-Token: ***"
-		case strings.HasPrefix(low, "x-tt-sig:"):
-			return "X-TT-Sig: ***"
-		default:
-			if eq := strings.IndexByte(m, '='); eq > 0 {
-				return m[:eq+1] + "***"
-			}
-			return "***"
-		}
-	})
-}
 
 func truncateUTF8Runes(s string, maxRunes int) string {
 	r := []rune(s)
@@ -525,7 +501,7 @@ func relay_reset_identity(cStateDir *C.char) {
 }
 
 //export relay_pair
-func relay_pair(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cPairCode, cDevName, cDevModel, cAppVer *C.char) *C.char {
+func relay_pair(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cPairCode, cDevName, cDevModel, cAppVer *C.char, cNeedPassport C.int) *C.char {
 	stateDir := strings.TrimSpace(C.GoString(cStateDir))
 	relayURL := strings.TrimSpace(C.GoString(cRelayURL))
 	nodeID := strings.ToLower(strings.TrimSpace(C.GoString(cNodeID)))
@@ -535,10 +511,11 @@ func relay_pair(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cPairCode, cD
 	devName := strings.TrimSpace(C.GoString(cDevName))
 	devModel := strings.TrimSpace(C.GoString(cDevModel))
 	appVer := strings.TrimSpace(C.GoString(cAppVer))
+	needPassport := cNeedPassport != 0
 
 	// Cancel any prior in-flight pairing without holding bridgeMu.
 	cancelActivePair()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 28*time.Second)
 	pairMu.Lock()
 	pairGen++
 	myPairGen := pairGen
@@ -553,20 +530,70 @@ func relay_pair(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cPairCode, cD
 		pairMu.Unlock()
 	}()
 
-	appendDiagLog("relay", fmt.Sprintf("pair start node=%s pcFP=%s...", nodeID, pcFP[:minInt(12, len(pcFP))]))
-	resp, err := performRelayPair(ctx, stateDir, relayURL, relayToken, nodeID, pcFP, pairCode, devName, devModel, appVer, nil)
+	appendDiagLog("relay", fmt.Sprintf("pair start node=%s pcFP=%s... needPassport=%v", nodeID, pcFP[:minInt(12, len(pcFP))], needPassport))
+	resp, err := performRelayPair(ctx, stateDir, relayURL, relayToken, nodeID, pcFP, pairCode, devName, devModel, appVer, needPassport, nil)
 	out := map[string]any{
-		"ok":        err == nil && resp.OK,
-		"device_id": resp.DeviceID,
-		"pc_name":   resp.PCName,
-		"device_fp": resp.DeviceFP,
+		"ok":             err == nil && resp.OK,
+		"device_id":      resp.DeviceID,
+		"pc_name":        resp.PCName,
+		"device_fp":      resp.DeviceFP,
+		"relay_passport": resp.RelayPassport,
+		"error_code":     resp.ErrorCode,
 	}
 	if err != nil {
 		out["error"] = err.Error()
 		appendDiagLog("relay", "pair failed: "+err.Error())
 	} else {
-		appendDiagLog("relay", fmt.Sprintf("pair OK device_id=%s pc=%s", resp.DeviceID, resp.PCName))
+		appendDiagLog("relay", fmt.Sprintf("pair OK device_id=%s pc=%s gotPassport=%v", resp.DeviceID, resp.PCName, resp.RelayPassport != ""))
 	}
+	b, _ := json.Marshal(out)
+	return C.CString(string(b))
+}
+
+//export relay_update_token
+func relay_update_token(cRelayToken *C.char) {
+	tok := strings.TrimSpace(C.GoString(cRelayToken))
+	if tok == "" {
+		return
+	}
+	bridgeMu.Lock()
+	r := bridgeRelay
+	bridgeMu.Unlock()
+	if r != nil {
+		r.UpdateRelayToken(tok)
+	}
+}
+
+//export relay_unbind
+func relay_unbind(cRelayURL, cRelayToken, cNodeID *C.char) *C.char {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	out := performRelayUnbind(ctx, C.GoString(cRelayURL), C.GoString(cRelayToken), C.GoString(cNodeID), nil)
+	b, _ := json.Marshal(out)
+	return C.CString(string(b))
+}
+
+//export relay_list_bindings
+func relay_list_bindings(cRelayURL, cRelayToken *C.char) *C.char {
+	ctx, cancel := context.WithTimeout(context.Background(), 9*time.Second)
+	defer cancel()
+	out := performRelayListBindings(ctx, C.GoString(cRelayURL), C.GoString(cRelayToken), nil)
+	b, _ := json.Marshal(out)
+	return C.CString(string(b))
+}
+
+//export relay_signed_auth_post
+func relay_signed_auth_post(cAuthBaseURL, cPath, cBodyJSON, cPassport *C.char) *C.char {
+	ctx, cancel := context.WithTimeout(context.Background(), 11*time.Second)
+	defer cancel()
+	out := performSignedAuthPost(ctx, C.GoString(cAuthBaseURL), C.GoString(cPath), C.GoString(cBodyJSON), C.GoString(cPassport), nil)
+	b, _ := json.Marshal(out)
+	return C.CString(string(b))
+}
+
+//export relay_parse_passport
+func relay_parse_passport(cToken, cStateDir, cRelayURL, cNodeID *C.char) *C.char {
+	out := inspectPassportForAndroid(C.GoString(cToken), C.GoString(cStateDir), C.GoString(cRelayURL), C.GoString(cNodeID))
 	b, _ := json.Marshal(out)
 	return C.CString(string(b))
 }
@@ -679,7 +706,9 @@ func relay_start(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cDeviceID *C
 			appendDiagLog("proxy", fmt.Sprintf("RELAY ERROR %s %s: %v", r.Method, r.URL.Path, e))
 			if isCurrentGen(gen) {
 				updateStatusForGen(gen, func(s *statusSnapshot) {
-					if s.State != "revoked" && s.State != "pc_offline" {
+					switch s.State {
+					case "revoked", "pc_offline", "token_expired", "not_bound", "unbound":
+					default:
 						s.LastError = e.Error()
 					}
 				})

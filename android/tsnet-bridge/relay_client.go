@@ -82,6 +82,31 @@ func (m *relayTunnelManager) Start() {
 	go m.maintainLoop()
 }
 
+// UpdateRelayToken hot-updates the in-memory Relay token (e.g. after background auto-renew)
+// and wakes maintainLoop immediately whenever the tunnel is not currently running.
+func (m *relayTunnelManager) UpdateRelayToken(newToken string) {
+	tok := strings.TrimSpace(newToken)
+	if tok == "" {
+		return
+	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	m.cfg.RelayToken = tok
+	if m.lastState != "running" {
+		if m.lastState == "token_expired" {
+			m.lastState = "starting"
+			m.terminalErr = ""
+			m.lastErr = ""
+		}
+		m.signalPokeLocked(true)
+		m.broadcastStateLocked()
+	}
+	m.mu.Unlock()
+}
+
 func (m *relayTunnelManager) Close() {
 	m.cancel()
 	m.mu.Lock()
@@ -303,10 +328,17 @@ func (m *relayTunnelManager) OpenStream(ctx context.Context) (net.Conn, error) {
 			pokedOnce = true
 			continue
 		}
-		if m.lastState == "revoked" {
+		if m.lastState == "revoked" || m.lastState == "token_expired" || m.lastState == "not_bound" || m.lastState == "unbound" {
 			errMsg := m.terminalErr
 			if errMsg == "" {
-				errMsg = "此设备已被电脑吊销，请重新配对"
+				switch m.lastState {
+				case "token_expired":
+					errMsg = "官方中转通行证已过期，请刷新或重新登录"
+				case "not_bound", "unbound":
+					errMsg = "该主机当前未绑定到您的中转账号，请在电脑端重新配对"
+				default:
+					errMsg = "此设备已被电脑吊销，请重新配对"
+				}
 			}
 			m.mu.Unlock()
 			return nil, errors.New(errMsg)
@@ -364,6 +396,7 @@ func (m *relayTunnelManager) maintainLoop() {
 		m.mu.Lock()
 		m.connecting = true
 		dial := m.dialFn
+		usedTok := m.cfg.RelayToken
 		m.mu.Unlock()
 
 		if dial == nil {
@@ -388,13 +421,25 @@ func (m *relayTunnelManager) maintainLoop() {
 
 		if err != nil {
 			m.mu.Lock()
+			// If a newer RelayToken arrived mid-dial while old token failed with token_expired,
+			// retry immediately with 0-sleep instead of parking 60s.
+			if errCode == "token_expired" && m.cfg.RelayToken != usedTok {
+				m.connecting = false
+				m.lastState = "starting"
+				m.terminalErr = ""
+				m.lastErr = ""
+				m.broadcastStateLocked()
+				m.mu.Unlock()
+				backoff = 1 * time.Second
+				continue
+			}
 			m.connecting = false
 			m.attemptSeq++
 			m.lastAttemptAt = time.Now()
 			m.lastErr = err.Error()
 			switch errCode {
-			case "revoked":
-				m.lastState = "revoked"
+			case "revoked", "token_expired", "not_bound", "unbound":
+				m.lastState = errCode
 				m.terminalErr = err.Error()
 			case "pc_offline":
 				m.lastState = "pc_offline"
@@ -413,9 +458,9 @@ func (m *relayTunnelManager) maintainLoop() {
 			})
 			appendDiagLog("relay", fmt.Sprintf("connect failed (%s): %v", errCode, err))
 
-			// Stop aggressive retries when revoked; wait for poke or user re-pair.
+			// Stop aggressive retries on terminal auth/binding errors; wait for poke/token refresh.
 			waitDur := backoff
-			if errCode == "revoked" {
+			if errCode == "revoked" || errCode == "token_expired" || errCode == "not_bound" || errCode == "unbound" {
 				waitDur = 60 * time.Second
 			} else if errCode == "pc_offline" {
 				if waitDur < 3*time.Second {
@@ -511,7 +556,10 @@ func (m *relayTunnelManager) maintainLoop() {
 }
 
 func (m *relayTunnelManager) dialMuxSession() (*yamux.Session, *tls.Conn, *websocket.Conn, context.CancelFunc, string, error) {
-	ws, rawConn, connCancel, errCode, err := dialRelayDataSocket(m.ctx, m.cfg.RelayURL, m.cfg.RelayToken, m.cfg.NodeID, "mux", m.cfg.OuterTLS)
+	m.mu.Lock()
+	cfg := m.cfg
+	m.mu.Unlock()
+	ws, rawConn, connCancel, errCode, err := dialRelayDataSocket(m.ctx, cfg.RelayURL, cfg.RelayToken, cfg.NodeID, "mux", cfg.OuterTLS)
 	if err != nil {
 		return nil, nil, nil, nil, errCode, err
 	}
@@ -631,12 +679,26 @@ func isTLSRevokeError(err error) bool {
 }
 
 func dialRelayDataSocket(parentCtx context.Context, relayURL, relayToken, nodeID, purpose string, outerTLS *tls.Config) (*websocket.Conn, net.Conn, context.CancelFunc, string, error) {
+	// Fast-fail locally when an ift1 passport is already expired (avoid silent 404 retry loops).
+	if relayIsPassportToken(relayToken) {
+		fp, perr := relayParseFullPassport(relayToken)
+		if perr != nil {
+			return nil, nil, nil, "token_expired", errors.New("中转通行证无效，请重新登录")
+		}
+		if time.Now().Unix() >= fp.Payload.EXP {
+			return nil, nil, nil, "token_expired", errors.New("官方中转通行证已过期，请刷新或重新登录")
+		}
+	}
 	wsURL, urlPath, err := relayBuildConnectURL(relayURL, purpose)
 	if err != nil {
 		return nil, nil, nil, "bad_url", err
 	}
+	canonHost, err := relayCanonicalHostFromURL(wsURL)
+	if err != nil {
+		return nil, nil, nil, "bad_url", err
+	}
 	hdr := make(http.Header)
-	if err := relaySignEdgeHeaders(hdr, relayToken, http.MethodGet, urlPath, nodeID, "", time.Now()); err != nil {
+	if err := relaySignEdgeHeaders(hdr, relayToken, canonHost, http.MethodGet, urlPath, nodeID, "purpose="+purpose, time.Now()); err != nil {
 		return nil, nil, nil, "sign_err", err
 	}
 	opts := &websocket.DialOptions{
@@ -654,7 +716,7 @@ func dialRelayDataSocket(parentCtx context.Context, relayURL, relayToken, nodeID
 	dialCancel()
 	if err != nil {
 		if resp != nil && resp.StatusCode == http.StatusNotFound {
-			return nil, nil, nil, "edge_auth", errors.New("中转服务器拒绝连接（请检查中转地址或访问令牌）")
+			return nil, nil, nil, "edge_auth", errors.New("中转服务器拒绝连接（请检查中转地址或通行证状态）")
 		}
 		return nil, nil, nil, "dial_error", err
 	}
@@ -665,8 +727,15 @@ func dialRelayDataSocket(parentCtx context.Context, relayURL, relayToken, nodeID
 	rcancel()
 	if rerr != nil {
 		_ = ws.CloseNow()
-		if websocket.CloseStatus(rerr) == 4004 {
+		switch websocket.CloseStatus(rerr) {
+		case 4004:
 			return nil, nil, nil, "pc_offline", errors.New("目标电脑当前离线")
+		case 4010:
+			return nil, nil, nil, "unbound", errors.New("该主机已被解绑，请在电脑重新执行配对")
+		case 4011:
+			return nil, nil, nil, "token_expired", errors.New("官方中转通行证已过期，请刷新或重新登录")
+		case 4012:
+			return nil, nil, nil, "not_bound", errors.New("该主机未绑定到当前账号，请在电脑重新配对")
 		}
 		return nil, nil, nil, "wait_ready", rerr
 	}
@@ -677,13 +746,20 @@ func dialRelayDataSocket(parentCtx context.Context, relayURL, relayToken, nodeID
 	}
 	if msg.Type == "error" {
 		_ = ws.CloseNow()
-		if msg.Code == "pc_offline" || msg.Code == "pc_timeout" {
-			return nil, nil, nil, "pc_offline", errors.New("目标电脑当前离线，请确认电脑已启动 wt-mirror")
-		}
-		if msg.Code == "busy" {
+		switch msg.Code {
+		case "pc_offline", "pc_timeout":
+			return nil, nil, nil, "pc_offline", errors.New("目标电脑当前离线，请确认电脑已启动 iFlyTerm")
+		case "busy":
 			return nil, nil, nil, "busy", errors.New("中转服务器当前会话数已满，请稍后重试")
+		case "not_bound":
+			return nil, nil, nil, "not_bound", errors.New("该主机未绑定到当前账号，请在电脑重新配对")
+		case "unbound":
+			return nil, nil, nil, "unbound", errors.New("该主机已被解绑，请在电脑重新配对")
+		case "token_expired":
+			return nil, nil, nil, "token_expired", errors.New("官方中转通行证已过期，请刷新或重新登录")
+		default:
+			return nil, nil, nil, msg.Code, fmt.Errorf("中转返回错误: %s", msg.Code)
 		}
-		return nil, nil, nil, msg.Code, fmt.Errorf("中转返回错误: %s", msg.Code)
 	}
 	if msg.Type != "ready" {
 		_ = ws.CloseNow()
@@ -698,7 +774,7 @@ func dialRelayDataSocket(parentCtx context.Context, relayURL, relayToken, nodeID
 }
 
 // performRelayPair executes one-time E2EE public-key pairing over ALPN tailterm-pair/1 without holding bridgeMu.
-func performRelayPair(ctx context.Context, stateDir, relayURL, relayToken, nodeID, expectedPCFP, pairCode, devName, devModel, appVer string, outerTLS *tls.Config) (relayPairResp, error) {
+func performRelayPair(ctx context.Context, stateDir, relayURL, relayToken, nodeID, expectedPCFP, pairCode, devName, devModel, appVer string, needPassport bool, outerTLS *tls.Config) (relayPairResp, error) {
 	id, err := loadOrCreateDeviceIdentity(stateDir)
 	if err != nil {
 		return relayPairResp{}, fmt.Errorf("加载设备身份失败: %w", err)
@@ -729,6 +805,8 @@ func performRelayPair(ctx context.Context, stateDir, relayURL, relayToken, nodeI
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		return relayPairResp{}, fmt.Errorf("安全握手失败: %w", err)
 	}
+	_ = tlsConn.SetDeadline(time.Time{})
+
 	cs := tlsConn.ConnectionState()
 	cb, err := cs.ExportKeyingMaterial(relayPairCBLabel, nil, 32)
 	if err != nil {
@@ -740,15 +818,19 @@ func performRelayPair(ctx context.Context, stateDir, relayURL, relayToken, nodeI
 	}
 
 	req := relayPairReq{
-		Version:     1,
-		Proof:       proof,
-		DeviceName:  relaySanitizeMeta(devName, 64),
-		DeviceModel: relaySanitizeMeta(devModel, 64),
-		AppVersion:  relaySanitizeMeta(appVer, 32),
+		Version:      1,
+		Proof:        proof,
+		DeviceName:   relaySanitizeMeta(devName, 64),
+		DeviceModel:  relaySanitizeMeta(devModel, 64),
+		AppVersion:   relaySanitizeMeta(appVer, 32),
+		NeedPassport: needPassport,
 	}
+	_ = tlsConn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	if err := relayWriteLenJSON(tlsConn, req, relayMaxPairFrame); err != nil {
 		return relayPairResp{}, fmt.Errorf("发送配对请求失败: %w", err)
 	}
+	// Separate 15s read deadline for PairResp to cover PC-side delegate-mobile RTT.
+	_ = tlsConn.SetReadDeadline(time.Now().Add(15 * time.Second))
 	var resp relayPairResp
 	if err := relayReadLenJSON(tlsConn, &resp, relayMaxPairFrame); err != nil {
 		return relayPairResp{}, fmt.Errorf("读取配对响应失败: %w", err)

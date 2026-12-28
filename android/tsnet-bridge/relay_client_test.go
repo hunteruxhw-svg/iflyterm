@@ -23,8 +23,7 @@ type statusSnapshot struct {
 	RTTMs     int
 }
 
-func redactTsnetText(s string) string { return s }
-func appendDiagLog(cat, msg string)   {}
+func appendDiagLog(cat, msg string) {}
 
 func newTestYamuxPair(t *testing.T) (*yamux.Session, *yamux.Session) {
 	t.Helper()

@@ -4,7 +4,12 @@
 
 extern int tsnet_start(const char* stateDir, const char* hostname, const char* targetAddr, const char* targetHost, const char* authKey, long long epoch);
 extern int relay_start(const char* stateDir, const char* relayUrl, const char* nodeId, const char* pcFp, const char* relayToken, const char* deviceId, long long epoch);
-extern char* relay_pair(const char* stateDir, const char* relayUrl, const char* nodeId, const char* pcFp, const char* relayToken, const char* pairCode, const char* devName, const char* devModel, const char* appVer);
+extern char* relay_pair(const char* stateDir, const char* relayUrl, const char* nodeId, const char* pcFp, const char* relayToken, const char* pairCode, const char* devName, const char* devModel, const char* appVer, int needPassport);
+extern void relay_update_token(const char* relayToken);
+extern char* relay_unbind(const char* relayUrl, const char* relayToken, const char* nodeId);
+extern char* relay_list_bindings(const char* relayUrl, const char* relayToken);
+extern char* relay_signed_auth_post(const char* authBaseUrl, const char* path, const char* bodyJson, const char* passport);
+extern char* relay_parse_passport(const char* token, const char* stateDir, const char* relayUrl, const char* nodeId);
 extern void relay_cancel_pair(void);
 extern void relay_reset_identity(const char* stateDir);
 extern void tsnet_stop(void);
@@ -97,7 +102,7 @@ JNIEXPORT jbyteArray JNICALL
 Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativePairRelayBytes(
     JNIEnv* env, jobject thiz,
     jstring jStateDir, jstring jRelayUrl, jstring jNodeId, jstring jPcFp, jstring jRelayToken,
-    jstring jPairCode, jstring jDevName, jstring jDevModel, jstring jAppVer) {
+    jstring jPairCode, jstring jDevName, jstring jDevModel, jstring jAppVer, jboolean jNeedPassport) {
     const char* stateDir = getStr(env, jStateDir);
     const char* relayUrl = getStr(env, jRelayUrl);
     const char* nodeId = getStr(env, jNodeId);
@@ -108,7 +113,7 @@ Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativePairRelayBytes(
     const char* devModel = getStr(env, jDevModel);
     const char* appVer = getStr(env, jAppVer);
 
-    char* raw = relay_pair(stateDir, relayUrl, nodeId, pcFp, relayToken, pairCode, devName, devModel, appVer);
+    char* raw = relay_pair(stateDir, relayUrl, nodeId, pcFp, relayToken, pairCode, devName, devModel, appVer, jNeedPassport ? 1 : 0);
 
     relStr(env, jStateDir, stateDir);
     relStr(env, jRelayUrl, relayUrl);
@@ -119,6 +124,67 @@ Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativePairRelayBytes(
     relStr(env, jDevName, devName);
     relStr(env, jDevModel, devModel);
     relStr(env, jAppVer, appVer);
+    return toUtf8BytesAndFree(env, raw, "{\"ok\":false,\"error\":\"null response\"}");
+}
+
+JNIEXPORT void JNICALL
+Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeUpdateRelayToken(JNIEnv* env, jobject thiz, jstring jRelayToken) {
+    const char* tok = getStr(env, jRelayToken);
+    relay_update_token(tok);
+    relStr(env, jRelayToken, tok);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeRelayUnbindBytes(
+    JNIEnv* env, jobject thiz, jstring jRelayUrl, jstring jRelayToken, jstring jNodeId) {
+    const char* relayUrl = getStr(env, jRelayUrl);
+    const char* relayToken = getStr(env, jRelayToken);
+    const char* nodeId = getStr(env, jNodeId);
+    char* raw = relay_unbind(relayUrl, relayToken, nodeId);
+    relStr(env, jRelayUrl, relayUrl);
+    relStr(env, jRelayToken, relayToken);
+    relStr(env, jNodeId, nodeId);
+    return toUtf8BytesAndFree(env, raw, "{\"ok\":false,\"status\":0,\"error\":\"null response\"}");
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeRelayListBindingsBytes(
+    JNIEnv* env, jobject thiz, jstring jRelayUrl, jstring jRelayToken) {
+    const char* relayUrl = getStr(env, jRelayUrl);
+    const char* relayToken = getStr(env, jRelayToken);
+    char* raw = relay_list_bindings(relayUrl, relayToken);
+    relStr(env, jRelayUrl, relayUrl);
+    relStr(env, jRelayToken, relayToken);
+    return toUtf8BytesAndFree(env, raw, "{\"ok\":false,\"status\":0,\"error\":\"null response\"}");
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeSignedAuthPostBytes(
+    JNIEnv* env, jobject thiz, jstring jAuthBaseUrl, jstring jPath, jstring jBodyJson, jstring jPassport) {
+    const char* authBaseUrl = getStr(env, jAuthBaseUrl);
+    const char* path = getStr(env, jPath);
+    const char* bodyJson = getStr(env, jBodyJson);
+    const char* passport = getStr(env, jPassport);
+    char* raw = relay_signed_auth_post(authBaseUrl, path, bodyJson, passport);
+    relStr(env, jAuthBaseUrl, authBaseUrl);
+    relStr(env, jPath, path);
+    relStr(env, jBodyJson, bodyJson);
+    relStr(env, jPassport, passport);
+    return toUtf8BytesAndFree(env, raw, "{\"ok\":false,\"status\":0,\"error\":\"null response\"}");
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeParsePassportBytes(
+    JNIEnv* env, jobject thiz, jstring jToken, jstring jStateDir, jstring jRelayUrl, jstring jNodeId) {
+    const char* token = getStr(env, jToken);
+    const char* stateDir = getStr(env, jStateDir);
+    const char* relayUrl = getStr(env, jRelayUrl);
+    const char* nodeId = getStr(env, jNodeId);
+    char* raw = relay_parse_passport(token, stateDir, relayUrl, nodeId);
+    relStr(env, jToken, token);
+    relStr(env, jStateDir, stateDir);
+    relStr(env, jRelayUrl, relayUrl);
+    relStr(env, jNodeId, nodeId);
     return toUtf8BytesAndFree(env, raw, "{\"ok\":false,\"error\":\"null response\"}");
 }
 

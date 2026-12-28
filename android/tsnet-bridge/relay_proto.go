@@ -35,12 +35,16 @@ const (
 	relayALPNMux  = "tailterm-mux/1"
 	relayALPNPair = "tailterm-pair/1"
 
-	relayPathConnect = "/v1/connect"
+	relayPathConnect  = "/v1/connect"
+	relayPathUnbind   = "/v1/unbind"
+	relayPathBindings = "/v1/bindings"
+	relayZeroNodeID   = "00000000000000000000000000000000"
 
 	relayHeaderTs    = "X-TT-Ts"
 	relayHeaderNonce = "X-TT-Nonce"
 	relayHeaderNode  = "X-TT-Node"
 	relayHeaderSig   = "X-TT-Sig"
+	relayHeaderCert  = "X-TT-Cert"
 
 	relayPairCBLabel  = "tailterm-pair-cb-v1"
 	relayPairProofPfx = "tailterm-pair-proof-v1\x00"
@@ -63,20 +67,22 @@ type relayControlMsg struct {
 }
 
 type relayPairReq struct {
-	Version     int    `json:"version"`
-	Proof       string `json:"proof"`
-	DeviceName  string `json:"device_name"`
-	DeviceModel string `json:"device_model"`
-	AppVersion  string `json:"app_version"`
+	Version      int    `json:"version"`
+	Proof        string `json:"proof"`
+	DeviceName   string `json:"device_name"`
+	DeviceModel  string `json:"device_model"`
+	AppVersion   string `json:"app_version"`
+	NeedPassport bool   `json:"need_passport,omitempty"`
 }
 
 type relayPairResp struct {
-	OK        bool   `json:"ok"`
-	DeviceID  string `json:"device_id,omitempty"`
-	PCName    string `json:"pc_name,omitempty"`
-	DeviceFP  string `json:"device_fp,omitempty"`
-	ErrorCode string `json:"error_code,omitempty"`
-	Message   string `json:"message,omitempty"`
+	OK            bool   `json:"ok"`
+	DeviceID      string `json:"device_id,omitempty"`
+	PCName        string `json:"pc_name,omitempty"`
+	DeviceFP      string `json:"device_fp,omitempty"`
+	RelayPassport string `json:"relay_passport,omitempty"`
+	ErrorCode     string `json:"error_code,omitempty"`
+	Message       string `json:"message,omitempty"`
 }
 
 type relayIdentity struct {
@@ -201,7 +207,7 @@ func relayComputeEdgeSig(token, method, path, nodeID, sessionID string, ts int64
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-func relaySignEdgeHeaders(hdr http.Header, token, method, path, nodeID, sessionID string, now time.Time) error {
+func relaySignEdgeHeaders(hdr http.Header, token, canonicalHost, method, path, nodeID, actionParam string, now time.Time) error {
 	nonce, err := relayRandomHex(16)
 	if err != nil {
 		return err
@@ -210,9 +216,25 @@ func relaySignEdgeHeaders(hdr http.Header, token, method, path, nodeID, sessionI
 	hdr.Set(relayHeaderNode, nodeID)
 	hdr.Set(relayHeaderTs, strconv.FormatInt(ts, 10))
 	hdr.Set(relayHeaderNonce, nonce)
-	if token != "" {
-		hdr.Set(relayHeaderSig, relayComputeEdgeSig(token, method, path, nodeID, sessionID, ts, nonce))
+	tok := strings.TrimSpace(token)
+	if tok == "" {
+		return nil
 	}
+	if relayIsPassportToken(tok) {
+		fp, err := relayParseFullPassport(tok)
+		if err != nil {
+			return err
+		}
+		hdr.Set(relayHeaderCert, fp.CertHeader)
+		hdr.Set(relayHeaderSig, relayComputeEdgeV2Sig(fp.PrivateKey, canonicalHost, method, path, nodeID, actionParam, ts, nonce))
+		return nil
+	}
+	// Legacy Mode 1 HMAC (sessionID passed as actionParam when path=/v1/data, empty otherwise).
+	sessionID := ""
+	if strings.HasPrefix(actionParam, "session=") {
+		sessionID = strings.TrimPrefix(actionParam, "session=")
+	}
+	hdr.Set(relayHeaderSig, relayComputeEdgeSig(tok, method, path, nodeID, sessionID, ts, nonce))
 	return nil
 }
 
