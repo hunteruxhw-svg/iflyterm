@@ -79,6 +79,8 @@ type AgyTabSummary struct {
 	RunState       string `json:"run_state"`             // "idle" | "running"
 	Preview        string `json:"preview,omitempty"`
 	UpdatedAt      string `json:"updated_at,omitempty"`
+	DraftText      string `json:"draft_text,omitempty"`
+	DraftUpdatedAt int64  `json:"draft_updated_at,omitempty"`
 }
 
 // AgyConversationSummary describes a conversation found across Agy / Claude / Codex / pi.
@@ -91,6 +93,8 @@ type AgyConversationSummary struct {
 	MessageCount   int    `json:"message_count"`
 	BoundPID       uint32 `json:"bound_pid,omitempty"`
 	RunState       string `json:"run_state"` // "idle" | "running"
+	DraftText      string `json:"draft_text,omitempty"`
+	DraftUpdatedAt int64  `json:"draft_updated_at,omitempty"`
 }
 
 type agyBinding struct {
@@ -145,6 +149,7 @@ type agyManager struct {
 	metaCache       map[string]cachedMeta
 	transcriptCache map[string]cachedTranscript
 	subscribers     map[chan struct{}]struct{}
+	onTabCleared    func(uint32)
 }
 
 func newAgyManager() *agyManager {
@@ -897,7 +902,11 @@ func (m *agyManager) markTabFresh(wtPID uint32, sessionStartedAt time.Time, prov
 	}
 	delete(m.lastFreshScanAt, wtPID)
 	delete(m.lastInputAt, wtPID)
+	onClear := m.onTabCleared
 	m.mu.Unlock()
+	if onClear != nil {
+		onClear(wtPID)
+	}
 	m.persistBindings()
 	invalidateDiscoverCache()
 	m.notify()
@@ -967,7 +976,11 @@ func (m *agyManager) resetTabForNewAgent(
 	m.bindingsByWT[wtPID] = nb
 	delete(m.lastFreshScanAt, wtPID)
 	delete(m.lastInputAt, wtPID)
+	onClear := m.onTabCleared
 	m.mu.Unlock()
+	if onClear != nil {
+		onClear(wtPID)
+	}
 	m.persistBindings()
 	invalidateDiscoverCache()
 	m.notify()
@@ -1028,7 +1041,11 @@ func (m *agyManager) deleteBindingIfStale(
 	delete(m.bindingsByWT, wtPID)
 	delete(m.lastFreshScanAt, wtPID)
 	delete(m.lastInputAt, wtPID)
+	onClear := m.onTabCleared
 	m.mu.Unlock()
+	if onClear != nil {
+		onClear(wtPID)
+	}
 	m.persistBindings()
 	m.notify()
 	return true
@@ -1167,6 +1184,12 @@ func (s *termResetSniffer) Feed(data []byte) bool {
 
 // markTabCleared detaches the active terminal tab from its previous conversation so chat views
 // immediately reset to a fresh empty conversation until a new session transcript or hook arrives.
+func (m *agyManager) setOnTabCleared(fn func(uint32)) {
+	m.mu.Lock()
+	m.onTabCleared = fn
+	m.mu.Unlock()
+}
+
 func (m *agyManager) markTabCleared(wtPID uint32) {
 	if wtPID == 0 {
 		return
@@ -1207,7 +1230,11 @@ func (m *agyManager) markTabCleared(wtPID uint32) {
 	}
 	delete(m.lastFreshScanAt, wtPID)
 	delete(m.lastInputAt, wtPID)
+	onClear := m.onTabCleared
 	m.mu.Unlock()
+	if onClear != nil {
+		onClear(wtPID)
+	}
 	m.persistBindings()
 	invalidateDiscoverCache()
 	m.notify()
@@ -4000,10 +4027,15 @@ func registerAgyChatRoutes(
 	soundPacks := newSoundPackStore()
 	diag := newDiagHub()
 	queues := newAgyQueueStore("")
+	drafts := newAgyDraftStore("")
+	mgr.setOnTabCleared(func(wtPID uint32) {
+		drafts.ClearByPID(wtPID)
+	})
 	hookToken := loadOrCreateHookToken()
 	diag.registerRoutes(mux, checkAuth)
 	diag.startSessionEventWatcher(rootCtx, mgr, getCachedTitle)
 	registerAgyQueueRoutes(mux, mgr, queues, checkAuth, getCachedTitle)
+	registerAgyDraftRoutes(mux, mgr, drafts, checkAuth, getCachedTitle)
 	registerFSCompleteRoutes(mux, checkAuth)
 	queues.StartDrainLoop(rootCtx, mgr, getCachedTitle)
 
@@ -4291,6 +4323,24 @@ func registerAgyChatRoutes(
 			return
 		}
 		tabs, convs := mgr.listConversationsAndTabs(getCachedTitle)
+		for i := range tabs {
+			d := drafts.Get(tabs[i].ConversationID, tabs[i].WTPID)
+			if d.Text != "" {
+				tabs[i].DraftText = truncateDraftPreview(d.Text, maxDraftPreviewRunes)
+			}
+			if d.UpdatedAt > 0 {
+				tabs[i].DraftUpdatedAt = d.UpdatedAt
+			}
+		}
+		for i := range convs {
+			d := drafts.Get(convs[i].ConversationID, convs[i].BoundPID)
+			if d.Text != "" {
+				convs[i].DraftText = truncateDraftPreview(d.Text, maxDraftPreviewRunes)
+			}
+			if d.UpdatedAt > 0 {
+				convs[i].DraftUpdatedAt = d.UpdatedAt
+			}
+		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		resp := map[string]any{
@@ -4333,19 +4383,22 @@ func registerAgyChatRoutes(
 
 		convID, boundPID, hookRunState := mgr.resolveBindingFast(convID, pidNum, getCachedTitle)
 		if !isValidConvID(convID) {
+			curDraft := drafts.Get("", boundPID)
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"type":            "snapshot",
-				"conversation_id": "",
-				"title":           "新对话",
-				"bound_pid":       boundPID,
-				"run_state":       "idle",
-				"items":           []AgyChatItem{},
-				"queued_prompts":  queues.List("", boundPID),
-				"last_seq":        0,
-				"total_count":     0,
-				"has_more":        false,
+				"type":             "snapshot",
+				"conversation_id":  "",
+				"title":            "新对话",
+				"bound_pid":        boundPID,
+				"run_state":        "idle",
+				"items":            []AgyChatItem{},
+				"queued_prompts":   queues.List("", boundPID),
+				"draft_text":       curDraft.Text,
+				"draft_updated_at": curDraft.UpdatedAt,
+				"last_seq":         0,
+				"total_count":      0,
+				"has_more":         false,
 			})
 			return
 		}
@@ -4355,6 +4408,7 @@ func registerAgyChatRoutes(
 			// A freshly created or /clear'd live session may not have written transcript.jsonl yet.
 			if boundPID != 0 && errors.Is(err, os.ErrNotExist) {
 				prov, _ := splitConvID(convID)
+				curDraft := drafts.Get(convID, boundPID)
 				w.Header().Set("Content-Type", "application/json; charset=utf-8")
 				w.Header().Set("Cache-Control", "no-store")
 				_ = json.NewEncoder(w).Encode(map[string]any{
@@ -4366,6 +4420,8 @@ func registerAgyChatRoutes(
 					"run_state":           "idle",
 					"items":               []AgyChatItem{},
 					"queued_prompts":      queues.List(convID, boundPID),
+					"draft_text":          curDraft.Text,
+					"draft_updated_at":    curDraft.UpdatedAt,
 					"last_seq":            0,
 					"total_count":         0,
 					"has_more":            false,
@@ -4386,6 +4442,7 @@ func registerAgyChatRoutes(
 		}
 		pendingQ := findPendingQuestion(parsed.items)
 		prov, _ := splitConvID(convID)
+		curDraft := drafts.Get(convID, boundPID)
 
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
@@ -4402,6 +4459,8 @@ func registerAgyChatRoutes(
 			"run_state":               runState,
 			"items":                   pageItems,
 			"queued_prompts":          queues.List(convID, boundPID),
+			"draft_text":              curDraft.Text,
+			"draft_updated_at":        curDraft.UpdatedAt,
 			"last_seq":                parsed.lastSeq,
 			"total_count":             len(parsed.items),
 			"has_more":                hasMore,
@@ -4848,10 +4907,12 @@ func registerAgyChatRoutes(
 		var lastSentRun string
 		var lastTailHash string
 		var lastQueueRev uint64
+		var lastDraftAt int64
+		var lastDraftLen int
 		var sentInitial bool
 		var lastTotalCount int
 
-		sendEmptySnapshot := func(cid, prov string, bpid uint32) bool {
+		sendEmptySnapshot := func(cid, prov string, bpid uint32, curDraft ServerSessionDraft) bool {
 			qRev := queues.Revision()
 			lastSig = ""
 			lastSentConvID = cid
@@ -4860,6 +4921,8 @@ func registerAgyChatRoutes(
 			lastSentRun = "idle"
 			lastTailHash = ""
 			lastQueueRev = qRev
+			lastDraftAt = curDraft.UpdatedAt
+			lastDraftLen = len(curDraft.Text)
 			lastTotalCount = 0
 			sentInitial = true
 			payload, _ := json.Marshal(map[string]any{
@@ -4871,6 +4934,8 @@ func registerAgyChatRoutes(
 				"run_state":           "idle",
 				"items":               []AgyChatItem{},
 				"queued_prompts":      queues.List(cid, bpid),
+				"draft_text":          curDraft.Text,
+				"draft_updated_at":    curDraft.UpdatedAt,
 				"has_more":            false,
 				"total_count":         0,
 				"running_tasks_count": 0,
@@ -4881,23 +4946,25 @@ func registerAgyChatRoutes(
 		pushUpdate := func(force bool) bool {
 			cid, bpid, hookRun := resolveTarget()
 			qRev := queues.Revision()
+			curDraft := drafts.Get(cid, bpid)
+			draftChanged := curDraft.UpdatedAt != lastDraftAt || len(curDraft.Text) != lastDraftLen
 			if !isValidConvID(cid) {
-				if force || !sentInitial || !lastSentEmpty || lastSentConvID != "" || bpid != lastSentBound || qRev != lastQueueRev {
-					return sendEmptySnapshot("", "", bpid)
+				if force || !sentInitial || !lastSentEmpty || lastSentConvID != "" || bpid != lastSentBound || qRev != lastQueueRev || draftChanged {
+					return sendEmptySnapshot("", "", bpid, curDraft)
 				}
 				return true
 			}
 			prov, tp := resolveSessionPath(cid)
 			if tp == "" {
-				if bpid != 0 && (force || !sentInitial || !lastSentEmpty || lastSentConvID != cid || bpid != lastSentBound || qRev != lastQueueRev) {
-					return sendEmptySnapshot(cid, prov, bpid)
+				if bpid != 0 && (force || !sentInitial || !lastSentEmpty || lastSentConvID != cid || bpid != lastSentBound || qRev != lastQueueRev || draftChanged) {
+					return sendEmptySnapshot(cid, prov, bpid, curDraft)
 				}
 				return true
 			}
 			fi, err := os.Stat(tp)
 			if err != nil {
-				if bpid != 0 && os.IsNotExist(err) && (force || !sentInitial || !lastSentEmpty || lastSentConvID != cid || bpid != lastSentBound || qRev != lastQueueRev) {
-					return sendEmptySnapshot(cid, prov, bpid)
+				if bpid != 0 && os.IsNotExist(err) && (force || !sentInitial || !lastSentEmpty || lastSentConvID != cid || bpid != lastSentBound || qRev != lastQueueRev || draftChanged) {
+					return sendEmptySnapshot(cid, prov, bpid, curDraft)
 				}
 				return true
 			}
@@ -4918,7 +4985,7 @@ func registerAgyChatRoutes(
 				}
 			}
 			ctxStats, _, runningTasks, runningSubagents := telemetry.getActivitySummary(cid)
-			sig := fmt.Sprintf("%s:%d:%d:%d:%s:%s:%d:%d:%d", cid, fi.Size(), fi.ModTime().UnixNano(), fullSigSize, titleHint, customTitle, qRev, runningTasks, runningSubagents)
+			sig := fmt.Sprintf("%s:%d:%d:%d:%s:%s:%d:%d:%d:%d:%d", cid, fi.Size(), fi.ModTime().UnixNano(), fullSigSize, titleHint, customTitle, qRev, curDraft.UpdatedAt, len(curDraft.Text), runningTasks, runningSubagents)
 			mayHaveTimedOut := lastSentRun == "running" && time.Since(fi.ModTime()) > runningThinkingIdleCutoff
 			if !force && !convSwitched && !mayHaveTimedOut && sig == lastSig && bpid == lastSentBound && (hookRun == "" || hookRun == lastSentRun) {
 				return true
@@ -4955,11 +5022,18 @@ func registerAgyChatRoutes(
 			curQueue := queues.List(cid, bpid)
 			rawItems, _ := json.Marshal(outItems)
 			rawQueue, _ := json.Marshal(curQueue)
-			sum := sha256.Sum256(append(rawItems, rawQueue...))
+			rawDraft, _ := json.Marshal(curDraft)
+			h := sha256.New()
+			_, _ = h.Write(rawItems)
+			_, _ = h.Write(rawQueue)
+			_, _ = h.Write(rawDraft)
+			sum := h.Sum(nil)
 			curHash := fmt.Sprintf("%s|%d|%s|%d|%s|%d|%d|%x", cid, bpid, runState, len(parsed.items), chatTitle, runningTasks, runningSubagents, sum)
 			if !force && !convSwitched && sentInitial && curHash == lastTailHash && runState == lastSentRun && bpid == lastSentBound {
 				lastSig = sig
 				lastQueueRev = qRev
+				lastDraftAt = curDraft.UpdatedAt
+				lastDraftLen = len(curDraft.Text)
 				return true
 			}
 			lastSig = sig
@@ -4969,6 +5043,8 @@ func registerAgyChatRoutes(
 			lastSentRun = runState
 			lastTailHash = curHash
 			lastQueueRev = qRev
+			lastDraftAt = curDraft.UpdatedAt
+			lastDraftLen = len(curDraft.Text)
 			lastTotalCount = len(parsed.items)
 			sentInitial = true
 
@@ -4984,6 +5060,8 @@ func registerAgyChatRoutes(
 				"has_more":                hasMore,
 				"items":                   outItems,
 				"queued_prompts":          curQueue,
+				"draft_text":              curDraft.Text,
+				"draft_updated_at":        curDraft.UpdatedAt,
 				"pending_question":        findPendingQuestion(parsed.items),
 				"context":                 ctxStats,
 				"running_tasks_count":     runningTasks,

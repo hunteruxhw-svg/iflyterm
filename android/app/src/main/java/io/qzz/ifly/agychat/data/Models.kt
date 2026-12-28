@@ -14,7 +14,9 @@ data class AgyTabSummary(
     val bindSource: String,
     val runState: String,
     val preview: String,
-    val updatedAt: String
+    val updatedAt: String,
+    val draftText: String = "",
+    val draftUpdatedAt: Long = 0L
 )
 
 data class AgyConversationSummary(
@@ -25,7 +27,9 @@ data class AgyConversationSummary(
     val updatedAt: String,
     val messageCount: Int,
     val boundPid: Long,
-    val runState: String
+    val runState: String,
+    val draftText: String = "",
+    val draftUpdatedAt: Long = 0L
 )
 
 data class ServerRollbackInfo(
@@ -238,7 +242,10 @@ data class ChatSnapshot(
     val context: AgyContextStats? = null,
     val runningTasksCount: Int = 0,
     val runningSubagentsCount: Int = 0,
-    val queuedPrompts: List<QueuedPrompt>? = null
+    val queuedPrompts: List<QueuedPrompt>? = null,
+    val hasServerDraft: Boolean = false,
+    val draftText: String = "",
+    val draftUpdatedAt: Long = 0L
 )
 
 object AgyJsonParser {
@@ -260,7 +267,9 @@ object AgyJsonParser {
                     bindSource = o.optString("bind_source", ""),
                     runState = o.optString("run_state", "idle"),
                     preview = o.optString("preview", ""),
-                    updatedAt = o.optString("updated_at", "")
+                    updatedAt = o.optString("updated_at", ""),
+                    draftText = o.optString("draft_text", ""),
+                    draftUpdatedAt = o.optLong("draft_updated_at", 0L)
                 )
             )
         }
@@ -277,7 +286,9 @@ object AgyJsonParser {
                     updatedAt = o.optString("updated_at", ""),
                     messageCount = o.optInt("message_count", 0),
                     boundPid = o.optLong("bound_pid", 0),
-                    runState = o.optString("run_state", "idle")
+                    runState = o.optString("run_state", "idle"),
+                    draftText = o.optString("draft_text", ""),
+                    draftUpdatedAt = o.optLong("draft_updated_at", 0L)
                 )
             )
         }
@@ -441,6 +452,10 @@ object AgyJsonParser {
             null
         }
 
+        val hasServerDraft = root.has("draft_text") && !root.isNull("draft_text")
+        val serverDraftText = if (hasServerDraft) root.optString("draft_text", "") else ""
+        val serverDraftUpdatedAt = if (hasServerDraft) root.optLong("draft_updated_at", 0L) else 0L
+
         return ChatSnapshot(
             type = root.optString("type", "snapshot"),
             conversationId = root.optString("conversation_id", ""),
@@ -456,7 +471,10 @@ object AgyJsonParser {
             context = contextStats,
             runningTasksCount = root.optInt("running_tasks_count", 0),
             runningSubagentsCount = root.optInt("running_subagents_count", 0),
-            queuedPrompts = queuedPrompts
+            queuedPrompts = queuedPrompts,
+            hasServerDraft = hasServerDraft,
+            draftText = serverDraftText,
+            draftUpdatedAt = serverDraftUpdatedAt
         )
     }
 

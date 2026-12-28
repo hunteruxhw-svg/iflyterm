@@ -42,6 +42,7 @@ object ChatSessionStore {
     private const val WARM_WS_TTL_MS = 60_000L
     private const val MAX_QUEUE_ITEMS = 30
     private const val MAX_QUEUE_TEXT_CHARS = 65536
+    private const val MAX_DRAFT_TEXT_BYTES = 65536
     private const val OPTIMISTIC_RECONCILE_DELAY_MS = 12_000L
     private const val OPTIMISTIC_RUNNING_GRACE_MS = 22_000L
     private const val MAX_OPTIMISTIC_RECONCILE_RETRIES = 2
@@ -50,10 +51,14 @@ object ChatSessionStore {
     private val sendExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "agy-send-queue").apply { isDaemon = true }
     }
+    private val draftSyncExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "agy-draft-sync").apply { isDaemon = true }
+    }
     private val reconcileExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "agy-opt-reconcile").apply { isDaemon = true }
     }
 
+    private val draftUnsupportedHostEpochs = ConcurrentHashMap<String, Long>()
     private val cachedConversationsByHost = ConcurrentHashMap<String, ConversationsPayload>()
     private val hiddenHistoryLock = Any()
     private val hiddenHistoryByHost = HashMap<String, LinkedHashSet<String>>()
@@ -148,7 +153,10 @@ object ChatSessionStore {
                 }
             }
         }
-        toClose.forEach { closeWsInternal(it) }
+        toClose.forEach {
+            cancelPendingDraftSync(it)
+            closeWsInternal(it)
+        }
         synchronized(hiddenHistoryLock) {
             hiddenHistoryByHost.remove(hostId)
             draftPrefs.edit().remove("hidden_history::$hostId").apply()
@@ -157,8 +165,11 @@ object ChatSessionStore {
         val p1 = "$hostId::"
         val p2 = "queue::$hostId::"
         val p3 = "qdel::$hostId::"
+        val p4 = "draft_dirty::$hostId::"
+        val p5 = "draft_ts::$hostId::"
+        draftUnsupportedHostEpochs.remove(hostId)
         for (k in draftPrefs.all.keys) {
-            if (k.startsWith(p1) || k.startsWith(p2) || k.startsWith(p3)) {
+            if (k.startsWith(p1) || k.startsWith(p2) || k.startsWith(p3) || k.startsWith(p4) || k.startsWith(p5)) {
                 ed.remove(k)
             }
         }
@@ -191,6 +202,14 @@ object ChatSessionStore {
         val expandedThinkingIds = mutableSetOf<String>()
 
         var draftText: String = ""
+        var draftSeq: Long = 0L
+        var draftDirty: Boolean = false
+        var serverDraftSupported: Boolean = false
+        var serverDraftUpdatedAt: Long = 0L
+        var pendingRemoteDraftSync: Boolean = false
+        var pendingDraftSyncRunnable: Runnable? = null
+        @Volatile
+        var flushingDraft: Boolean = false
         val queuedPrompts = mutableListOf<QueuedPrompt>()
         var queueExpanded: Boolean = true
         var serverQueueSupported: Boolean = false
@@ -291,24 +310,236 @@ object ChatSessionStore {
         return ""
     }
 
-    fun saveDraft(session: WarmSession, text: String) {
-        session.draftText = text
+    private fun draftDirtyKey(primaryKey: String): String = "draft_dirty::$primaryKey"
+    private fun draftSyncedAtKey(primaryKey: String): String = "draft_ts::$primaryKey"
+
+    private fun loadDraftMetaFor(
+        conversationId: String,
+        wtPid: Long,
+        hostId: String
+    ): Pair<Boolean, Long> {
+        if (hostId.isBlank()) return false to 0L
+        val convKey = if (conversationId.isNotBlank()) "$hostId::conv:$conversationId" else ""
+        val pidKey = if (wtPid > 0L) "$hostId::pid:$wtPid" else ""
+        if (convKey.isNotEmpty() && (draftPrefs.contains(draftDirtyKey(convKey)) || draftPrefs.contains(draftSyncedAtKey(convKey)))) {
+            return draftPrefs.getBoolean(draftDirtyKey(convKey), false) to
+                draftPrefs.getLong(draftSyncedAtKey(convKey), 0L)
+        }
+        if (pidKey.isNotEmpty() && (draftPrefs.contains(draftDirtyKey(pidKey)) || draftPrefs.contains(draftSyncedAtKey(pidKey)))) {
+            return draftPrefs.getBoolean(draftDirtyKey(pidKey), false) to
+                draftPrefs.getLong(draftSyncedAtKey(pidKey), 0L)
+        }
+        return false to 0L
+    }
+
+    private fun persistDraftLocalOnly(
+        session: WarmSession,
+        text: String,
+        dirty: Boolean = session.draftDirty,
+        syncedAt: Long = session.serverDraftUpdatedAt
+    ) {
         val hostId = session.hostId
         val convBase = if (session.conversationId.isNotBlank()) "conv:${session.conversationId}" else ""
         val pidBase = if (session.boundPid > 0) "pid:${session.boundPid}" else ""
         val primaryKey = sessionKey(hostId, session.conversationId, session.boundPid)
+        val pidPrimaryKey = if (pidBase.isNotEmpty()) "$hostId::$pidBase" else ""
         val ed = draftPrefs.edit()
         if (text.isEmpty()) {
             ed.remove(primaryKey)
-            if (pidBase.isNotEmpty()) ed.remove("$hostId::$pidBase")
+            if (pidPrimaryKey.isNotEmpty()) {
+                ed.remove(pidPrimaryKey)
+                ed.remove(draftDirtyKey(pidPrimaryKey))
+                ed.remove(draftSyncedAtKey(pidPrimaryKey))
+            }
             if (hostId == HostStore.migratedLegacyHostId) {
                 if (convBase.isNotEmpty()) ed.remove(convBase)
                 if (pidBase.isNotEmpty()) ed.remove(pidBase)
             }
         } else {
             ed.putString(primaryKey, text)
+            if (session.conversationId.isNotBlank() && pidPrimaryKey.isNotEmpty()) {
+                ed.remove(pidPrimaryKey)
+                ed.remove(draftDirtyKey(pidPrimaryKey))
+                ed.remove(draftSyncedAtKey(pidPrimaryKey))
+            }
+        }
+        if (dirty) {
+            ed.putBoolean(draftDirtyKey(primaryKey), true)
+        } else {
+            ed.remove(draftDirtyKey(primaryKey))
+        }
+        if (syncedAt > 0L) {
+            ed.putLong(draftSyncedAtKey(primaryKey), syncedAt)
+        } else {
+            ed.remove(draftSyncedAtKey(primaryKey))
         }
         ed.apply()
+    }
+
+    /**
+     * Resolves the draft preview text for the Home list without mutating SharedPreferences
+     * or resurrecting a draft the user just cleared locally, while reflecting newer cross-device
+     * server edits/clears when serverDraftUpdatedAt > local synced timestamp.
+     */
+    fun resolveDraftPreviewForHome(
+        conversationId: String,
+        wtPid: Long,
+        serverDraftPreview: String,
+        serverDraftUpdatedAt: Long = 0L,
+        hostId: String = AgyChatApp.instance.getActiveHostId()
+    ): String {
+        if (hostId.isBlank()) return serverDraftPreview.trim()
+        val cached = synchronized(sessionsLock) {
+            val byConv = if (conversationId.isNotBlank()) sessions["$hostId::conv:$conversationId"] else null
+            val byPid = if (wtPid > 0L) sessions["$hostId::pid:$wtPid"] else null
+            byConv ?: byPid
+        }
+        if (cached != null) {
+            if (cached.draftDirty) return cached.draftText.trim()
+            if (serverDraftUpdatedAt > cached.serverDraftUpdatedAt) {
+                return serverDraftPreview.trim()
+            }
+            if (cached.serverDraftUpdatedAt > 0L) return cached.draftText.trim()
+        }
+        val (persistedDirty, persistedSyncedAt) = loadDraftMetaFor(conversationId, wtPid, hostId)
+        val local = getDraftFor(conversationId, wtPid, hostId).trim()
+        if (persistedDirty) return local
+        if (serverDraftUpdatedAt > persistedSyncedAt) {
+            return serverDraftPreview.trim()
+        }
+        if (persistedSyncedAt > 0L) return local
+        return local.ifEmpty { serverDraftPreview.trim() }
+    }
+
+    private fun cancelPendingDraftSync(session: WarmSession) {
+        session.pendingDraftSyncRunnable?.let { mainHandler.removeCallbacks(it) }
+        session.pendingDraftSyncRunnable = null
+    }
+
+    private fun isDraftEndpointUnsupported(hostId: String, epoch: Long): Boolean {
+        return draftUnsupportedHostEpochs[hostId] == epoch
+    }
+
+    private fun scheduleDraftServerSync(session: WarmSession, immediate: Boolean) {
+        if (session.conversationId.isBlank() && session.boundPid <= 0L) return
+        val app = AgyChatApp.instance
+        if (app.getActiveHostId() == session.hostId && isDraftEndpointUnsupported(session.hostId, app.currentHostEpoch())) {
+            return
+        }
+        cancelPendingDraftSync(session)
+        if (immediate) {
+            // Capture pid/convId/text synchronously on the main thread before any subsequent releaseTabBinding().
+            flushDraftToServer(session)
+            return
+        }
+        val r = Runnable {
+            session.pendingDraftSyncRunnable = null
+            flushDraftToServer(session)
+        }
+        session.pendingDraftSyncRunnable = r
+        mainHandler.postDelayed(r, 450L)
+    }
+
+    private fun flushDraftToServer(session: WarmSession) {
+        val active = resolveActiveSession(session)
+        if (!active.draftDirty) return
+        if (active.flushingDraft) return
+        val app = AgyChatApp.instance
+        if (app.getActiveHostId() != active.hostId) return
+        val expectedHostId = active.hostId
+        val expectedEpoch = app.currentHostEpoch()
+        if (isDraftEndpointUnsupported(expectedHostId, expectedEpoch)) return
+        val tag = HostTag(expectedHostId, expectedEpoch)
+        val pid = active.boundPid
+        val convId = active.conversationId
+        if (convId.isBlank() && pid <= 0L) return
+        val textToSync = active.draftText
+        if (textToSync.toByteArray(Charsets.UTF_8).size > MAX_DRAFT_TEXT_BYTES) {
+            // Exceeds server 64 KiB cap: keep locally in SharedPreferences without spin-looping HTTP 400.
+            active.draftDirty = false
+            persistDraftLocalOnly(active, active.draftText, dirty = false)
+            return
+        }
+        val expectedSeq = active.draftSeq
+        active.flushingDraft = true
+
+        draftSyncExecutor.execute {
+            var unsupportedServer = false
+            var rejectedBadRequest = false
+            var syncedUpdatedAt = -1L
+            try {
+                if (app.getActiveHostId() == expectedHostId && app.currentHostEpoch() == expectedEpoch) {
+                    val (_, updatedAt) = app.api.saveServerDraft(
+                        wtPid = pid,
+                        conversationId = convId,
+                        text = textToSync,
+                        hostTag = tag
+                    )
+                    syncedUpdatedAt = updatedAt
+                }
+            } catch (t: Throwable) {
+                val m = t.message.orEmpty()
+                if (m.contains("HTTP 404") || m.contains("HTTP 405")) {
+                    unsupportedServer = true
+                } else if (m.contains("HTTP 400")) {
+                    rejectedBadRequest = true
+                }
+            } finally {
+                mainHandler.post {
+                    active.flushingDraft = false
+                    val target = resolveActiveSession(active)
+                    if (unsupportedServer) {
+                        draftUnsupportedHostEpochs[expectedHostId] = expectedEpoch
+                        target.serverDraftSupported = false
+                        if (target === active && target.draftSeq == expectedSeq) {
+                            target.draftDirty = false
+                            persistDraftLocalOnly(target, target.draftText, dirty = false)
+                        }
+                        return@post
+                    }
+                    if (rejectedBadRequest) {
+                        if (target === active && target.draftSeq == expectedSeq) {
+                            target.draftDirty = false
+                            persistDraftLocalOnly(target, target.draftText, dirty = false)
+                        }
+                        return@post
+                    }
+                    if (syncedUpdatedAt >= 0L && app.getActiveHostId() == expectedHostId && app.currentHostEpoch() == expectedEpoch) {
+                        target.serverDraftSupported = true
+                        if (target === active) {
+                            if (syncedUpdatedAt > target.serverDraftUpdatedAt) {
+                                target.serverDraftUpdatedAt = syncedUpdatedAt
+                            }
+                            if (target.draftSeq == expectedSeq) {
+                                target.draftDirty = false
+                                persistDraftLocalOnly(target, target.draftText, dirty = false, syncedAt = target.serverDraftUpdatedAt)
+                            } else if (target.draftDirty && target.pendingDraftSyncRunnable == null) {
+                                scheduleDraftServerSync(target, immediate = false)
+                            }
+                        } else if (target.draftDirty && target.pendingDraftSyncRunnable == null) {
+                            // Session handed off to a canonical WarmSession mid-flight: flush target with its own seq.
+                            scheduleDraftServerSync(target, immediate = true)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun saveDraft(session: WarmSession, text: String, immediateSync: Boolean = false) {
+        val target = resolveActiveSession(session)
+        val changed = target.draftText != text
+        target.draftText = text
+        if (changed) {
+            target.draftSeq++
+            target.draftDirty = true
+            target.pendingRemoteDraftSync = false
+            persistDraftLocalOnly(target, text, dirty = true)
+            scheduleDraftServerSync(target, immediate = immediateSync)
+        } else if (immediateSync && target.draftDirty) {
+            persistDraftLocalOnly(target, text, dirty = true)
+            scheduleDraftServerSync(target, immediate = true)
+        }
     }
 
     private fun queueKey(hostId: String, conversationId: String, wtPid: Long): String {
@@ -455,11 +686,14 @@ object ChatSessionStore {
                 }
             }
             if (s == null) {
+                val (savedDirty, savedSyncedAt) = loadDraftMetaFor(conversationId, wtPid, hostId)
                 s = WarmSession(hostId, key).apply {
                     this.conversationId = conversationId
                     this.boundPid = wtPid
                     this.title = fallbackTitle
                     this.draftText = getDraftFor(conversationId, wtPid, hostId)
+                    this.draftDirty = savedDirty
+                    this.serverDraftUpdatedAt = savedSyncedAt
                     this.pendingDeleteQueueIds.addAll(loadPendingDeletesFor(conversationId, wtPid, hostId))
                     this.queuedPrompts.addAll(
                         loadQueuedFor(conversationId, wtPid, hostId)
@@ -477,9 +711,14 @@ object ChatSessionStore {
                     wsToClose = s
                 }
                 if (s.title.isBlank() && fallbackTitle.isNotBlank()) s.title = fallbackTitle
-                if (s.draftText.isEmpty()) {
+                if (s.draftText.isEmpty() && !s.draftDirty && s.serverDraftUpdatedAt == 0L) {
                     val persisted = getDraftFor(s.conversationId, s.boundPid, hostId)
-                    if (persisted.isNotEmpty()) s.draftText = persisted
+                    if (persisted.isNotEmpty()) {
+                        val (savedDirty, savedSyncedAt) = loadDraftMetaFor(s.conversationId, s.boundPid, hostId)
+                        s.draftText = persisted
+                        s.draftDirty = savedDirty
+                        s.serverDraftUpdatedAt = savedSyncedAt
+                    }
                 }
                 val persistedDels = loadPendingDeletesFor(s.conversationId, s.boundPid, hostId)
                 if (persistedDels.isNotEmpty()) s.pendingDeleteQueueIds.addAll(persistedDels)
@@ -536,6 +775,7 @@ object ChatSessionStore {
         // Unconditionally close ALL warm WebSockets even on same-host forceRestart (e.g. URL/mode edit).
         val list = synchronized(sessionsLock) { sessions.values.toList() }
         for (s in list) {
+            cancelPendingDraftSync(s)
             closeWsInternal(s)
             s.dispatchingQueue = false
         }
@@ -1341,9 +1581,13 @@ object ChatSessionStore {
                     session.queuedPrompts.clear()
                     persistQueue(session)
                 }
+                cancelPendingDraftSync(session)
                 if (target.draftText.isEmpty() && session.draftText.isNotEmpty()) {
-                    saveDraft(target, session.draftText)
-                    saveDraft(session, "")
+                    val carried = session.draftText
+                    session.draftText = ""
+                    session.draftDirty = false
+                    persistDraftLocalOnly(session, "", dirty = false, syncedAt = 0L)
+                    saveDraft(target, carried, immediateSync = true)
                 }
                 if (session.optimisticPrompts.isNotEmpty()) {
                     val existingOptIds = target.optimisticPrompts.map { it.id }.toHashSet()
@@ -1364,6 +1608,12 @@ object ChatSessionStore {
             }
 
             session.conversationId = snap.conversationId
+            if (session.draftText.isNotEmpty()) {
+                session.draftSeq++
+                session.draftDirty = true
+                persistDraftLocalOnly(session, session.draftText, dirty = true)
+                scheduleDraftServerSync(session, immediate = true)
+            }
             if (session.queuedPrompts.isEmpty()) {
                 val persisted = loadQueuedFor(snap.conversationId, session.boundPid, session.hostId)
                 if (persisted.isNotEmpty()) session.queuedPrompts.addAll(persisted)
@@ -1478,6 +1728,37 @@ object ChatSessionStore {
                 session.hasMore = false
             }
             incremental = true
+        }
+
+        if (snap.hasServerDraft) {
+            session.serverDraftSupported = true
+            if (session.draftDirty) {
+                if (session.pendingDraftSyncRunnable == null && !session.flushingDraft) {
+                    scheduleDraftServerSync(session, immediate = true)
+                }
+            } else {
+                val remoteText = snap.draftText
+                val remoteAt = snap.draftUpdatedAt
+                when {
+                    // Strictly monotonic server timestamp: prevents in-flight stale WS/HTTP frames
+                    // from resurrecting a draft the user just cleared or sent, while supporting
+                    // cross-device clear tombstones (remoteText == "" with remoteAt > serverDraftUpdatedAt).
+                    remoteAt > session.serverDraftUpdatedAt -> {
+                        session.serverDraftUpdatedAt = remoteAt
+                        if (session.draftText != remoteText) {
+                            session.draftText = remoteText
+                            session.pendingRemoteDraftSync = true
+                        }
+                        persistDraftLocalOnly(session, session.draftText, dirty = false, syncedAt = remoteAt)
+                    }
+                    remoteAt == 0L && remoteText.isEmpty() && session.draftText.isNotEmpty() && session.serverDraftUpdatedAt == 0L -> {
+                        // Legacy local draft from before PC server persisted drafts: push up once.
+                        session.draftDirty = true
+                        persistDraftLocalOnly(session, session.draftText, dirty = true, syncedAt = 0L)
+                        scheduleDraftServerSync(session, immediate = true)
+                    }
+                }
+            }
         }
 
         // Re-lock WebSocket onto the newly assigned conversation_id AFTER boundPid & initialized

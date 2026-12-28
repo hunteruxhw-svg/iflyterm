@@ -1494,7 +1494,7 @@ class MainActivity : AppCompatActivity() {
         if (chatTabs.isNotEmpty()) {
             rows.add(ListRow.Header("chat_tabs", "活跃对话终端（长按可复制编号或关闭）"))
             chatTabs.forEach { t ->
-                val draft = ChatSessionStore.getDraftFor(t.conversationId, t.wtPid).trim()
+                val draft = ChatSessionStore.resolveDraftPreviewForHome(t.conversationId, t.wtPid, t.draftText, t.draftUpdatedAt, hostId)
                 rows.add(ListRow.TabRow(t, draft))
             }
         }
@@ -1523,14 +1523,14 @@ class MainActivity : AppCompatActivity() {
             if (visibleHistory.isNotEmpty()) {
                 rows.add(ListRow.Header("history_search", "历史对话（匹配 ${visibleHistory.size} 条）"))
                 visibleHistory.forEach { c ->
-                    val draft = ChatSessionStore.getDraftFor(c.conversationId, c.boundPid).trim()
+                    val draft = ChatSessionStore.resolveDraftPreviewForHome(c.conversationId, c.boundPid, c.draftText, c.draftUpdatedAt, hostId)
                     rows.add(ListRow.HistoryRow(c, isHidden = false, draftPreview = draft))
                 }
             }
             if (hiddenHistory.isNotEmpty()) {
                 rows.add(ListRow.Header("hidden_search", "已完成历史对话（匹配 ${hiddenHistory.size} 条）"))
                 hiddenHistory.forEach { c ->
-                    val draft = ChatSessionStore.getDraftFor(c.conversationId, c.boundPid).trim()
+                    val draft = ChatSessionStore.resolveDraftPreviewForHome(c.conversationId, c.boundPid, c.draftText, c.draftUpdatedAt, hostId)
                     rows.add(ListRow.HistoryRow(c, isHidden = true, draftPreview = draft))
                 }
             }
@@ -1551,12 +1551,12 @@ class MainActivity : AppCompatActivity() {
             }
             rows.add(ListRow.Header("history", headerTitle))
             primaryHistory.forEach { c ->
-                val draft = ChatSessionStore.getDraftFor(c.conversationId, c.boundPid).trim()
+                val draft = ChatSessionStore.resolveDraftPreviewForHome(c.conversationId, c.boundPid, c.draftText, c.draftUpdatedAt, hostId)
                 rows.add(ListRow.HistoryRow(c, isHidden = false, draftPreview = draft))
             }
             if (extraHistoryShown > 0 && morePool.isNotEmpty()) {
                 morePool.take(extraHistoryShown).forEach { (c, isHidden) ->
-                    val draft = ChatSessionStore.getDraftFor(c.conversationId, c.boundPid).trim()
+                    val draft = ChatSessionStore.resolveDraftPreviewForHome(c.conversationId, c.boundPid, c.draftText, c.draftUpdatedAt, hostId)
                     rows.add(ListRow.HistoryRow(c, isHidden = isHidden, draftPreview = draft))
                 }
             }

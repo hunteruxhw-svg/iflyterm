@@ -936,7 +936,7 @@ class ChatActivity : AppCompatActivity() {
                 suppressDraftSave = true
                 binding.etMessage.setText("")
                 suppressDraftSave = false
-                ChatSessionStore.saveDraft(warmSession, "")
+                ChatSessionStore.saveDraft(warmSession, "", immediateSync = true)
                 hideSlashSuggestions()
                 showEditTitleSheet()
                 return@renderInlineSuggestions
@@ -1534,7 +1534,7 @@ class ChatActivity : AppCompatActivity() {
             closeChatSearch()
         }
         if (warmSession.handedOffTo == null) {
-            ChatSessionStore.saveDraft(warmSession, binding.etMessage.text.toString())
+            ChatSessionStore.saveDraft(warmSession, binding.etMessage.text.toString(), immediateSync = true)
         }
         ChatSessionStore.releaseTabBinding(warmSession, sessionListener)
 
@@ -1625,7 +1625,7 @@ class ChatActivity : AppCompatActivity() {
         if (::warmSession.isInitialized && ::binding.isInitialized) {
             // Persist draft unconditionally on exit (main session only).
             if (activeSessionKind == "main") {
-                ChatSessionStore.saveDraft(warmSession, binding.etMessage.text.toString())
+                ChatSessionStore.saveDraft(warmSession, binding.etMessage.text.toString(), immediateSync = true)
             }
             val lm = binding.rvMessages.layoutManager as? LinearLayoutManager
             if (lm != null && firstLoadDone) {
@@ -1975,6 +1975,17 @@ class ChatActivity : AppCompatActivity() {
             if (warmSession.title.isNotBlank()) {
                 rootTitle = warmSession.title
                 binding.tvChatTitle.text = warmSession.title
+            }
+            if (warmSession.pendingRemoteDraftSync && !warmSession.draftDirty) {
+                warmSession.pendingRemoteDraftSync = false
+                val curInput = binding.etMessage.text?.toString().orEmpty()
+                if (curInput != warmSession.draftText) {
+                    suppressDraftSave = true
+                    binding.etMessage.setText(warmSession.draftText)
+                    binding.etMessage.setSelection(warmSession.draftText.length)
+                    suppressDraftSave = false
+                    updateActionButton()
+                }
             }
         } else {
             if (activeSideTitle.isNotBlank()) {
@@ -2467,7 +2478,7 @@ class ChatActivity : AppCompatActivity() {
 
         // Persist current session's scroll position and (for main session) unsent draft without breaking its tab binding.
         if (activeSessionKind == "main") {
-            ChatSessionStore.saveDraft(warmSession, binding.etMessage.text.toString())
+            ChatSessionStore.saveDraft(warmSession, binding.etMessage.text.toString(), immediateSync = true)
             if (warmSession.title.isNotBlank()) {
                 rootTitle = warmSession.title
             }
@@ -2841,7 +2852,7 @@ class ChatActivity : AppCompatActivity() {
                     }
                 } else {
                     // User switched to a side session during upload: route safely to the original main session.
-                    ChatSessionStore.saveDraft(targetSession, "")
+                    ChatSessionStore.saveDraft(targetSession, "", immediateSync = true)
                     if (enqueue) {
                         ChatSessionStore.enqueuePrompt(targetSession, finalPrompt)
                     } else {
@@ -2874,7 +2885,7 @@ class ChatActivity : AppCompatActivity() {
         suppressDraftSave = true
         binding.etMessage.setText("")
         suppressDraftSave = false
-        ChatSessionStore.saveDraft(warmSession, "")
+        ChatSessionStore.saveDraft(warmSession, "", immediateSync = true)
         updateActionButton()
     }
 

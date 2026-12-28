@@ -324,6 +324,23 @@ class AgyApiClient(
         }
     }
 
+    fun saveServerDraft(
+        wtPid: Long,
+        conversationId: String,
+        text: String,
+        hostTag: HostTag
+    ): Pair<String, Long> {
+        val base = requireBaseUrl()
+        val payload = JSONObject().apply {
+            put("pid", wtPid)
+            put("conversation_id", conversationId)
+            put("text", text)
+        }
+        val raw = postJson("$base/api/agy/draft", payload, hostTag)
+        val obj = JSONObject(raw)
+        return obj.optString("draft_text", text) to obj.optLong("draft_updated_at", 0L)
+    }
+
     fun enqueueServerPrompt(
         wtPid: Long,
         conversationId: String,
