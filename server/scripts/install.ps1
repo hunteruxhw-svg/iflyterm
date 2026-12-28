@@ -475,7 +475,7 @@ function Register-AndStartService([string]$exePath, [string]$webArgs, [string]$l
         $ErrorActionPreference = $prevEAP
     }
     if ($ready) {
-        Write-Ok "后台服务 $taskName 已启动并就绪（$listenDesc）"
+        Write-Ok "后台服务 $taskName 已无窗口静默启动并就绪（$listenDesc）"
     } else {
         Write-Warn "后台服务 $taskName 已启动，等待管理面就绪超时（6s），如配对失败可稍后重试"
     }
@@ -598,7 +598,7 @@ function Test-RelayAlreadyLoggedIn([string]$exePath) {
 
 function Invoke-RelaySetupFlow([string]$exePath, [string]$inviteCode, [bool]$interactive) {
     Write-Step "配置方式：官方公网加密中转（无需改防火墙）"
-    $webArgs = "web --bind 127.0.0.1 --port $Port"
+    $webArgs = "web-daemon start --bind 127.0.0.1 --port $Port"
     if ($NoAuth) { $webArgs += ' --no-auth' }
     [void](Register-AndStartService -exePath $exePath -webArgs $webArgs -listenDesc "仅本机 127.0.0.1:$Port + E2EE 中转")
     if ($DryRun) { return 'done' }
@@ -700,7 +700,7 @@ function Invoke-TailscaleSetupFlow([string]$exePath, [bool]$interactive) {
 
     # Omit --bind so iflyterm web binds both 127.0.0.1:<Port> and <TailscaleIP>:<Port>.
     # Security: web.go strictly limits --no-auth to loopback + verified Tailscale 100.64.0.0/10 peers.
-    $webArgs = "web --port $Port --no-auth"
+    $webArgs = "web-daemon start --port $Port --no-auth"
     [void](Register-AndStartService -exePath $exePath -webArgs $webArgs -listenDesc "本机 + Tailscale ($($ts.IP):$Port)")
     [void](Ensure-IFlyTermFirewallRule -targetPort $Port)
     if (-not $DryRun) {
@@ -754,7 +754,7 @@ function Invoke-LanSetupFlow([string]$exePath, [bool]$interactive) {
     }
 
     # Bind 0.0.0.0 so local hooks (127.0.0.1) and LAN DHCP IP both work; --allow-lan still blocks public IPs.
-    $webArgs = "web --bind 0.0.0.0 --port $Port --no-auth --allow-lan"
+    $webArgs = "web-daemon start --bind 0.0.0.0 --port $Port --no-auth --allow-lan"
     [void](Register-AndStartService -exePath $exePath -webArgs $webArgs -listenDesc "局域网 0.0.0.0:$Port（仅放行私有局域网）")
     [void](Ensure-IFlyTermFirewallRule -targetPort $Port)
 
@@ -1113,7 +1113,7 @@ try {
                 '2' { $res = Invoke-TailscaleSetupFlow -exePath $installedExe -interactive $true }
                 '3' { $res = Invoke-LanSetupFlow -exePath $installedExe -interactive $true }
                 '0' {
-                    $webArgs = "web --bind 127.0.0.1 --port $Port"
+                    $webArgs = "web-daemon start --bind 127.0.0.1 --port $Port"
                     if ($NoAuth) { $webArgs += ' --no-auth' }
                     [void](Register-AndStartService -exePath $installedExe -webArgs $webArgs -listenDesc "仅本机 127.0.0.1:$Port")
                     $res = 'done'
@@ -1133,7 +1133,7 @@ try {
         [void](Invoke-LanSetupFlow -exePath $installedExe -interactive $canInteract)
     } else {
         $bindAddr = if ($Bind) { $Bind } else { '127.0.0.1' }
-        $webArgs = if ($bindAddr -eq 'auto') { "web --port $Port" } else { "web --bind $bindAddr --port $Port" }
+        $webArgs = if ($bindAddr -eq 'auto') { "web-daemon start --port $Port" } else { "web-daemon start --bind $bindAddr --port $Port" }
         if ($NoAuth) { $webArgs += ' --no-auth' }
         if ($AllowLan) { $webArgs += ' --allow-lan' }
         [void](Register-AndStartService -exePath $installedExe -webArgs $webArgs -listenDesc "${bindAddr}:${Port}")
@@ -1156,11 +1156,18 @@ try {
     }
     Write-Host "  2. 请重新打开一个终端窗口（新开的终端才会自动同步到手机）" -ForegroundColor White
     Write-Host ""
-    Write-Host "  常用命令（以后想换方式或重新扫码）：" -ForegroundColor Cyan
+    Write-Host "  后台服务管理（已无窗口静默运行，关掉当前终端也不会停服务）：" -ForegroundColor Cyan
+    Write-Host "    查看状态：      iflyterm web-daemon status" -ForegroundColor Gray
+    Write-Host "    停止/关闭服务： iflyterm web-daemon stop" -ForegroundColor Gray
+    Write-Host "    重新启动服务：  Start-ScheduledTask -TaskName '$taskName'" -ForegroundColor Gray
+    Write-Host "    禁用开机自启：  Disable-ScheduledTask -TaskName '$taskName'" -ForegroundColor Gray
+    Write-Host "    一键无痕卸载：  & `"$InstallDir\scripts\uninstall.ps1`"" -ForegroundColor Gray
+    Write-Host "    彻底清除数据：  & `"$InstallDir\scripts\uninstall.ps1`" -PurgeState" -ForegroundColor Gray
+    Write-Host ""
+    Write-Host "  重新扫码 / 切换方式：" -ForegroundColor Cyan
     Write-Host "    iflyterm pair --relay --wait   # 官方公网加密中转扫码" -ForegroundColor Gray
     Write-Host "    iflyterm pair                  # Tailscale 组网扫码" -ForegroundColor Gray
     Write-Host "    iflyterm pair --direct         # 局域网直连扫码" -ForegroundColor Gray
-    Write-Host "    & `"$InstallDir\scripts\uninstall.ps1`"  # 一键无痕卸载" -ForegroundColor Gray
     Write-Host "==========================================================" -ForegroundColor Green
 } finally {
     if ($tempDownloadRoot -and (Test-Path $tempDownloadRoot)) {

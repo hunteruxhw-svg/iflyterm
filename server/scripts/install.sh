@@ -502,6 +502,7 @@ EOF
     if [[ "${svc_allow_lan}" == "1" ]]; then
       daemon_args+=("--allow-lan")
     fi
+    LAST_DAEMON_RESTART_CMD="iflyterm ${daemon_args[*]}"
     "${TARGET_BIN}" "${daemon_args[@]}"
   fi
 
@@ -731,6 +732,7 @@ main() {
   NON_INTERACTIVE="0"
   DOWNLOADED_APK_NAME=""
   DOWNLOADED_BUNDLE_DIR=""
+  LAST_DAEMON_RESTART_CMD=""
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -1032,13 +1034,35 @@ EOF
   fi
   echo "  2. 日常在终端中使用：运行 iflyterm run 启动可同步到手机的终端"
   echo
-  echo "  常用命令（以后想换方式或重新扫码）："
+  if [[ "${INSTALL_SERVICE}" == "1" ]]; then
+    echo "  后台服务管理（已静默在后台运行，关掉当前终端也不会停服务）："
+    echo "    查看状态：      iflyterm web-daemon status"
+    if [[ "${OS}" == "Darwin" ]]; then
+      echo "    停止/关闭服务： launchctl bootout gui/\$(id -u)/io.qzz.ifly.term"
+      echo "    重新启动服务：  launchctl bootstrap gui/\$(id -u) \"\$HOME/Library/LaunchAgents/io.qzz.ifly.term.plist\""
+    elif [[ "${OS}" == "Linux" ]] && command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+      echo "    停止/关闭服务： systemctl --user stop iflyterm.service"
+      echo "    重新启动服务：  systemctl --user start iflyterm.service"
+      echo "    禁用开机自启：  systemctl --user disable iflyterm.service"
+    else
+      local restart_cmd="${LAST_DAEMON_RESTART_CMD:-iflyterm web-daemon start --port ${PORT}}"
+      echo "    停止/关闭服务： iflyterm web-daemon stop"
+      echo "    重新启动服务：  ${restart_cmd}"
+    fi
+  else
+    echo "  后台服务管理（本次已通过 --no-service 跳过自动注册）："
+    echo "    手动启动服务：  iflyterm web-daemon start --port ${PORT}"
+    echo "    停止/关闭服务： iflyterm web-daemon stop"
+  fi
+  if [[ -f "${uninstall_saved}" ]]; then
+    echo "    一键无痕卸载：  \"${uninstall_saved}\""
+    echo "    彻底清除数据：  \"${uninstall_saved}\" --purge"
+  fi
+  echo
+  echo "  重新扫码 / 切换方式："
   echo "    iflyterm pair --relay --wait   # 官方公网加密中转扫码"
   echo "    iflyterm pair                  # Tailscale 组网扫码"
   echo "    iflyterm pair --direct         # 局域网直连扫码"
-  if [[ -f "${uninstall_saved}" ]]; then
-    echo "    ${uninstall_saved}             # 一键无痕卸载"
-  fi
   echo "=========================================================="
 }
 
