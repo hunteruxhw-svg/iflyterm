@@ -208,7 +208,7 @@ object GlobalMoreSheetHelper {
             setPadding(0, (6 * dp).toInt(), 0, (14 * dp).toInt())
         }
         val icon = ImageView(context).apply {
-            setImageResource(R.drawable.ic_launcher_foreground)
+            setImageResource(R.drawable.ic_launcher_legacy)
             scaleType = ImageView.ScaleType.FIT_CENTER
         }
         hero.addView(icon, LinearLayout.LayoutParams((56 * dp).toInt(), (56 * dp).toInt()))
