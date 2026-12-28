@@ -304,7 +304,11 @@ object HostStore {
             lastUsedAt = if (profile.lastUsedAt > 0L) profile.lastUsedAt else System.currentTimeMillis()
         )
         if (relayTokenUpdate != null) {
-            appContext?.let { ctx -> writeHostSecretAtomic(ctx, safeId, relayTokenUpdate) }
+            if (relayTokenUpdate.trim().startsWith("ift1.", ignoreCase = true)) {
+                DiagLogStore.log("HostStore", "blocked writing official ift1 passport into per-host secret.json")
+            } else {
+                appContext?.let { ctx -> writeHostSecretAtomic(ctx, safeId, relayTokenUpdate) }
+            }
         }
         val idx = hosts.indexOfFirst { it.id == safeId }
         if (idx >= 0) {
@@ -389,6 +393,10 @@ object HostStore {
     fun saveRelayToken(hostId: String, token: String): Boolean {
         val ctx = appContext ?: return false
         if (!isValidHostId(hostId)) return false
+        if (token.trim().startsWith("ift1.", ignoreCase = true)) {
+            DiagLogStore.log("HostStore", "blocked saveRelayToken for official ift1 passport")
+            return false
+        }
         return writeHostSecretAtomic(ctx, hostId, token)
     }
 

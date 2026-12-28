@@ -581,11 +581,23 @@ var (
 	relayDirCacheVal   *relayVerifiedDirectory
 )
 
-func relaySetCachedDirectory(cachePath string, vd *relayVerifiedDirectory) {
-	fi, err := os.Stat(cachePath)
+func relaySetCachedDirectory(cachePath string, fi os.FileInfo, vd *relayVerifiedDirectory) {
+	if vd == nil {
+		return
+	}
+	if fi == nil {
+		if s, err := os.Stat(cachePath); err == nil {
+			fi = s
+		}
+	}
 	relayDirCacheMu.Lock()
+	defer relayDirCacheMu.Unlock()
+	// Prevent TOCTOU downgrade race: never overwrite a newer cached serial with an older read.
+	if relayDirCacheVal != nil && relayDirCachePath == cachePath && relayDirCacheVal.Payload.Serial > vd.Payload.Serial {
+		return
+	}
 	relayDirCachePath = cachePath
-	if err == nil {
+	if fi != nil {
 		relayDirCacheMtime = fi.ModTime()
 		relayDirCacheSize = fi.Size()
 	} else {
@@ -593,7 +605,6 @@ func relaySetCachedDirectory(cachePath string, vd *relayVerifiedDirectory) {
 		relayDirCacheSize = 0
 	}
 	relayDirCacheVal = vd
-	relayDirCacheMu.Unlock()
 }
 
 func relayLoadVerifiedDirectory(stateDir string) *relayVerifiedDirectory {
@@ -626,7 +637,7 @@ func relayLoadVerifiedDirectory(stateDir string) *relayVerifiedDirectory {
 	if err != nil {
 		return nil
 	}
-	relaySetCachedDirectory(cachePath, vd)
+	relaySetCachedDirectory(cachePath, fi, vd)
 	return vd
 }
 
@@ -697,7 +708,8 @@ func performRelaySyncDirectory(ctx context.Context, stateDir, dirURL string, roo
 	if werr := atomicWriteFile0600(cachePath, raw); werr != nil {
 		return map[string]any{"ok": false, "status": resp.StatusCode, "error": redactTsnetText(werr.Error())}
 	}
-	relaySetCachedDirectory(cachePath, vd)
+	fi, _ := os.Stat(cachePath)
+	relaySetCachedDirectory(cachePath, fi, vd)
 	return map[string]any{
 		"ok":           true,
 		"status":       resp.StatusCode,
@@ -740,14 +752,31 @@ func relayIsOfficialURL(relayURL, stateDir string) bool {
 	if norm == relayNormalizeBaseURL(relayDefaultOfficialURL) {
 		return true
 	}
-	if vd := relayLoadVerifiedDirectory(stateDir); vd != nil {
+	vd := relayLoadVerifiedDirectory(stateDir)
+	if vd == nil {
+		nowSec := time.Now().Unix()
+		relayDirCacheMu.RLock()
+		if relayDirCacheVal != nil && nowSec < relayDirCacheVal.Payload.ExpiresAt {
+			vd = relayDirCacheVal
+		}
+		relayDirCacheMu.RUnlock()
+	}
+	if vd != nil {
 		for _, n := range vd.Payload.Nodes {
-			if n.Official && relayNormalizeBaseURL(n.URL) == norm {
+			if n.Official && n.Status != "disabled" && relayNormalizeBaseURL(n.URL) == norm {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+func relayAllowPassportTarget(relayURL, stateDir string) bool {
+	if relayIsOfficialURL(relayURL, stateDir) {
+		return true
+	}
+	u, err := url.Parse(strings.TrimSpace(relayURL))
+	return err == nil && u.Host != "" && relayIsLoopbackHost(u.Hostname())
 }
 
 // ============================================================================
@@ -798,6 +827,15 @@ func performRelayUnbind(ctx context.Context, relayURL, relayToken, nodeID string
 	if !relayIsLowerHex(nodeID, 32) {
 		return map[string]any{"ok": false, "status": 0, "error": "invalid node_id"}
 	}
+	if relayIsPassportToken(relayToken) {
+		if !relayAllowPassportTarget(relayURL, "") {
+			return map[string]any{"ok": false, "status": 0, "error": "refused: official passport cannot be sent to non-official relay"}
+		}
+		fp, perr := relayParseFullPassport(relayToken)
+		if perr != nil || fp.Payload.Scope != "full" {
+			return map[string]any{"ok": false, "status": 0, "error": "invalid passport scope"}
+		}
+	}
 	httpURL, urlPath, canonHost, err := relayBuildHTTPURL(relayURL, relayPathUnbind)
 	if err != nil {
 		return map[string]any{"ok": false, "status": 0, "error": redactTsnetText(err.Error())}
@@ -834,6 +872,15 @@ func performRelayUnbind(ctx context.Context, relayURL, relayToken, nodeID string
 }
 
 func performRelayListBindings(ctx context.Context, relayURL, relayToken string, outerTLS *tls.Config) map[string]any {
+	if relayIsPassportToken(relayToken) {
+		if !relayAllowPassportTarget(relayURL, "") {
+			return map[string]any{"ok": false, "status": 0, "error": "refused: official passport cannot be sent to non-official relay"}
+		}
+		fp, perr := relayParseFullPassport(relayToken)
+		if perr != nil || fp.Payload.Scope != "full" {
+			return map[string]any{"ok": false, "status": 0, "error": "invalid passport scope"}
+		}
+	}
 	httpURL, urlPath, canonHost, err := relayBuildHTTPURL(relayURL, relayPathBindings)
 	if err != nil {
 		return map[string]any{"ok": false, "status": 0, "error": redactTsnetText(err.Error())}
@@ -884,9 +931,21 @@ func performSignedAuthPost(ctx context.Context, authBaseURL, endpointPath, bodyJ
 	if baseU.User != nil || baseU.Fragment != "" || baseU.RawQuery != "" || baseU.ForceQuery {
 		return map[string]any{"ok": false, "status": 0, "error": "auth url must not contain userinfo, query, or fragment"}
 	}
+	if baseU.Path != "" && baseU.Path != "/" {
+		return map[string]any{"ok": false, "status": 0, "error": "auth url must not contain custom path"}
+	}
 	scheme := strings.ToLower(baseU.Scheme)
 	if scheme != "https" && !(scheme == "http" && relayIsLoopbackHost(baseU.Hostname())) {
 		return map[string]any{"ok": false, "status": 0, "error": "auth url must use https://"}
+	}
+	if !relayIsLoopbackHost(baseU.Hostname()) {
+		defU, derr := url.Parse(relayDefaultAuthBaseURL)
+		if derr != nil || relayCanonicalHost(baseU.Host) != relayCanonicalHost(defU.Host) {
+			return map[string]any{"ok": false, "status": 0, "error": "refused: non-official auth host"}
+		}
+	}
+	if fp, perr := relayParseFullPassport(passport); perr != nil || fp.Payload.Scope != "full" {
+		return map[string]any{"ok": false, "status": 0, "error": "invalid or non-full passport"}
 	}
 	u, err := url.Parse(strings.TrimRight(baseU.String(), "/") + endpointPath)
 	if err != nil || u.Host == "" {

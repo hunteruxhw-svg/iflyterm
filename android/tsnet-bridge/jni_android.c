@@ -28,7 +28,11 @@ static const char kEmptyStr[] = "";
 static const char* getStr(JNIEnv* env, jstring js) {
     if (js == NULL || (*env)->ExceptionCheck(env)) return kEmptyStr;
     const char* s = (*env)->GetStringUTFChars(env, js, NULL);
-    if (s == NULL || (*env)->ExceptionCheck(env)) {
+    if (s == NULL) {
+        return kEmptyStr;
+    }
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ReleaseStringUTFChars(env, js, s);
         return kEmptyStr;
     }
     return s;

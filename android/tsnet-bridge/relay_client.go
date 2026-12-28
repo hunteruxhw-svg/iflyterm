@@ -568,7 +568,7 @@ func (m *relayTunnelManager) dialMuxSession() (*yamux.Session, *tls.Conn, *webso
 	m.mu.Lock()
 	cfg := m.cfg
 	m.mu.Unlock()
-	ws, rawConn, connCancel, errCode, err := dialRelayDataSocket(m.ctx, cfg.RelayURL, cfg.RelayToken, cfg.NodeID, "mux", cfg.OuterTLS)
+	ws, rawConn, connCancel, errCode, err := dialRelayDataSocket(m.ctx, cfg.StateDir, cfg.RelayURL, cfg.RelayToken, cfg.NodeID, "mux", cfg.OuterTLS)
 	if err != nil {
 		return nil, nil, nil, nil, errCode, err
 	}
@@ -687,12 +687,18 @@ func isTLSRevokeError(err error) bool {
 		strings.Contains(low, "handshake failure")
 }
 
-func dialRelayDataSocket(parentCtx context.Context, relayURL, relayToken, nodeID, purpose string, outerTLS *tls.Config) (*websocket.Conn, net.Conn, context.CancelFunc, string, error) {
-	// Fast-fail locally when an ift1 passport is already expired (avoid silent 404 retry loops).
+func dialRelayDataSocket(parentCtx context.Context, stateDir, relayURL, relayToken, nodeID, purpose string, outerTLS *tls.Config) (*websocket.Conn, net.Conn, context.CancelFunc, string, error) {
+	// Fast-fail locally when an ift1 passport is invalid, non-official, wrong scope, or expired.
 	if relayIsPassportToken(relayToken) {
+		if !relayAllowPassportTarget(relayURL, stateDir) {
+			return nil, nil, nil, "invalid_relay_url", errors.New("官方通行证仅允许用于官方中转节点，已阻止向非官方地址发送凭证")
+		}
 		fp, perr := relayParseFullPassport(relayToken)
 		if perr != nil {
 			return nil, nil, nil, "token_expired", errors.New("中转通行证无效，请重新登录")
+		}
+		if purpose == "mux" && fp.Payload.Scope != "full" {
+			return nil, nil, nil, "token_expired", errors.New("中转通行证权限不足，请重新登录")
 		}
 		nowSec := time.Now().Unix()
 		if fp.Payload.IAT <= 0 || fp.Payload.IAT > nowSec+relayClockSkewSec {
@@ -714,14 +720,19 @@ func dialRelayDataSocket(parentCtx context.Context, relayURL, relayToken, nodeID
 	if err := relaySignEdgeHeaders(hdr, relayToken, canonHost, http.MethodGet, urlPath, nodeID, "purpose="+purpose, time.Now()); err != nil {
 		return nil, nil, nil, "sign_err", err
 	}
-	opts := &websocket.DialOptions{
-		HTTPHeader:      hdr,
-		CompressionMode: websocket.CompressionDisabled,
-	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
 	if outerTLS != nil {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
 		tr.TLSClientConfig = outerTLS.Clone()
-		opts.HTTPClient = &http.Client{Transport: tr}
+	}
+	opts := &websocket.DialOptions{
+		HTTPHeader: hdr,
+		HTTPClient: &http.Client{
+			Transport: tr,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		CompressionMode: websocket.CompressionDisabled,
 	}
 
 	dialCtx, dialCancel := context.WithTimeout(parentCtx, 10*time.Second)
@@ -792,7 +803,7 @@ func performRelayPair(ctx context.Context, stateDir, relayURL, relayToken, nodeI
 	if err != nil {
 		return relayPairResp{}, fmt.Errorf("加载设备身份失败: %w", err)
 	}
-	ws, rawConn, connCancel, _, err := dialRelayDataSocket(ctx, relayURL, relayToken, nodeID, "pair", outerTLS)
+	ws, rawConn, connCancel, _, err := dialRelayDataSocket(ctx, stateDir, relayURL, relayToken, nodeID, "pair", outerTLS)
 	if err != nil {
 		return relayPairResp{}, err
 	}

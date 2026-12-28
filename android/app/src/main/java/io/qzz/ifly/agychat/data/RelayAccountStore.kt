@@ -25,7 +25,8 @@ data class RelayAccountEntry(
     val tier: String,
     val maxHosts: Int,
     val iat: Long,
-    val exp: Long
+    val exp: Long,
+    val jti: String = ""
 ) {
     fun isExpired(nowSec: Long = System.currentTimeMillis() / 1000L): Boolean = exp <= nowSec
     fun remainingSec(nowSec: Long = System.currentTimeMillis() / 1000L): Long = (exp - nowSec).coerceAtLeast(0L)
@@ -124,7 +125,8 @@ object RelayAccountStore {
                         tier = item.optString("tier", "free"),
                         maxHosts = item.optInt("max_hosts", 3),
                         iat = item.optLong("iat", 0L),
-                        exp = item.optLong("exp", 0L)
+                        exp = item.optLong("exp", 0L),
+                        jti = item.optString("jti", "")
                     )
                 }
             }
@@ -150,6 +152,7 @@ object RelayAccountStore {
                     put("max_hosts", entry.maxHosts)
                     put("iat", entry.iat)
                     put("exp", entry.exp)
+                    if (entry.jti.isNotEmpty()) put("jti", entry.jti)
                 })
             }
             val root = JSONObject().apply {
@@ -207,8 +210,7 @@ object RelayAccountStore {
         val path = u.path.orEmpty().trimEnd('/')
         if (path.isNotEmpty() && path != "/v1") return false
         val host = u.host.orEmpty()
-        if ("relay-term.ifly.qzz.io".equals(host, ignoreCase = true) && u.port == 18445) return true
-        return "relay.ifly.qzz.io".equals(host, ignoreCase = true) && (u.port == -1 || u.port == 443)
+        return "relay-term.ifly.qzz.io".equals(host, ignoreCase = true) && u.port == 18445
     }
 
     fun getAccount(sub: String): RelayAccountEntry? = synchronized(lock) {
@@ -234,6 +236,7 @@ object RelayAccountStore {
 
     fun upsertAccount(entry: RelayAccountEntry, makePrimaryIfEmpty: Boolean = true): RelayAccountEntry = synchronized(lock) {
         accounts[entry.sub] = entry
+        backoffUntilSec.remove(entry.sub)
         if (primarySub.isBlank() && makePrimaryIfEmpty) {
             primarySub = entry.sub
         }
@@ -243,6 +246,7 @@ object RelayAccountStore {
 
     fun removeAccount(sub: String) = synchronized(lock) {
         accounts.remove(sub)
+        backoffUntilSec.remove(sub)
         if (primarySub == sub) {
             primarySub = accounts.keys.firstOrNull().orEmpty()
         }
@@ -261,7 +265,9 @@ object RelayAccountStore {
         if (u.port != -1 && u.port != 443) return null
         if (u.path != "/authorize") return null
         if (u.queryParameterNames != setOf("code")) return null
-        val code = u.getQueryParameter("code")?.trim()?.uppercase(Locale.US).orEmpty()
+        val codeValues = u.getQueryParameters("code")
+        if (codeValues.size != 1) return null
+        val code = codeValues[0].trim().uppercase(Locale.US)
         return if (USER_CODE_RE.matches(code)) code else null
     }
 
@@ -319,7 +325,8 @@ object RelayAccountStore {
             tier = meta.tier,
             maxHosts = meta.maxHosts,
             iat = meta.iat,
-            exp = meta.exp
+            exp = meta.exp,
+            jti = meta.jti
         )
     }
 
@@ -448,37 +455,59 @@ object RelayAccountStore {
         return age >= AUTO_RENEW_BASE_SEC + deterministicJitterSec(seed)
     }
 
+    private val autoRenewInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+
     fun triggerBackgroundAutoRenewAsync(
         stateDir: String,
         deviceSeed: String,
         onAccountUpdated: (RelayAccountEntry) -> Unit
     ) {
         if (!TsnetBridge.loaded) return
+        if (!autoRenewInFlight.compareAndSet(false, true)) return
         renewExecutor.execute {
-            val nowSec = System.currentTimeMillis() / 1000L
-            for (acc in listAccounts()) {
-                val waitUntil = backoffUntilSec[acc.sub] ?: 0L
-                if (nowSec < waitUntil) continue
-                if (!shouldAutoRenew(acc, "$deviceSeed:${acc.sub}", nowSec)) continue
+            try {
+                val nowSec = System.currentTimeMillis() / 1000L
+                for (acc in listAccounts()) {
+                    val waitUntil = backoffUntilSec[acc.sub] ?: 0L
+                    if (nowSec < waitUntil) continue
+                    if (!shouldAutoRenew(acc, "$deviceSeed:${acc.sub}", nowSec)) continue
 
-                val res = TsnetBridge.signedAuthPost(AUTH_BASE_URL, "/v1/auth/auto-renew", "{}", acc.passport)
-                if (res.ok) {
-                    val updated = parseIssuedAccountFromJson(res.body, stateDir)
-                    if (updated != null && updated.sub == acc.sub) {
-                        upsertAccount(updated)
-                        backoffUntilSec.remove(acc.sub)
-                        DiagLogStore.log("RelayAuth", "auto-renew succeeded for sub=${updated.sub} exp=${updated.exp}")
-                        onAccountUpdated(updated)
+                    val res = TsnetBridge.signedAuthPost(AUTH_BASE_URL, "/v1/auth/auto-renew", "{}", acc.passport)
+                    if (res.ok) {
+                        val updated = parseIssuedAccountFromJson(res.body, stateDir)
+                        if (updated == null || updated.sub != acc.sub || updated.exp <= nowSec || updated.exp <= acc.exp || updated.jti.isBlank() || (acc.jti.isNotEmpty() && updated.jti == acc.jti)) {
+                            backoffUntilSec[acc.sub] = nowSec + 6L * 3600L
+                            DiagLogStore.log("RelayAuth", "auto-renew ignored non-advancing response for sub=${acc.sub}")
+                            continue
+                        }
+                        val applied = synchronized(lock) {
+                            val cur = accounts[acc.sub]
+                            // Do not resurrect removed accounts or downgrade concurrently refreshed credentials.
+                            if (cur == null || updated.exp < cur.exp || (updated.exp == cur.exp && cur.jti.isNotEmpty() && updated.jti == cur.jti)) {
+                                false
+                            } else {
+                                accounts[updated.sub] = updated
+                                backoffUntilSec.remove(updated.sub)
+                                persistLocked()
+                                true
+                            }
+                        }
+                        if (applied) {
+                            DiagLogStore.log("RelayAuth", "auto-renew succeeded for sub=${updated.sub} exp=${updated.exp}")
+                            onAccountUpdated(updated)
+                        }
+                    } else {
+                        val backoffSec = when (res.code) {
+                            "star_required", "fixed_term" -> 7L * 86400L
+                            "renew_cooldown", "already_renewed" -> 86400L
+                            else -> 6L * 3600L
+                        }
+                        backoffUntilSec[acc.sub] = nowSec + backoffSec
+                        DiagLogStore.log("RelayAuth", "auto-renew deferred for sub=${acc.sub}: ${res.code.ifBlank { res.error }}")
                     }
-                } else {
-                    val backoffSec = when (res.code) {
-                        "star_required", "fixed_term" -> 7L * 86400L
-                        "renew_cooldown", "already_renewed" -> 86400L
-                        else -> 6L * 3600L
-                    }
-                    backoffUntilSec[acc.sub] = nowSec + backoffSec
-                    DiagLogStore.log("RelayAuth", "auto-renew deferred for sub=${acc.sub}: ${res.code.ifBlank { res.error }}")
                 }
+            } finally {
+                autoRenewInFlight.set(false)
             }
         }
     }

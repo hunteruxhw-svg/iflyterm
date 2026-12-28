@@ -66,7 +66,7 @@ object RelayAccountHelper {
      */
     fun handleAuthDeepLink(activity: Activity, uri: Uri, onCompleted: (() -> Unit)? = null) {
         val exchange = uri.getQueryParameter("exchange")?.trim().orEmpty()
-        val nonce = uri.getQueryParameter("nonce")?.trim().orEmpty()
+        val nonce = uri.getQueryParameter("nonce")?.trim()?.lowercase(Locale.US).orEmpty()
         if (exchange.isEmpty() || nonce.isEmpty()) return
         val verifier = RelayAccountStore.consumePendingPkceForNonce(nonce)
         if (verifier == null) {
@@ -79,10 +79,13 @@ object RelayAccountHelper {
         val stateDir = app.getRelayStateDir().absolutePath
         ioExec.execute {
             val res = RelayAccountStore.exchangeMobilePkce(stateDir, exchange, verifier, nonce)
+            if (res.ok && res.account != null) {
+                // Hot-update active relay tunnel unconditionally regardless of Activity lifecycle.
+                hotUpdateActiveRelayToken(res.account)
+            }
             activity.runOnUiThread {
                 if (!isAlive(activity)) return@runOnUiThread
                 if (res.ok && res.account != null) {
-                    hotUpdateActiveRelayToken(res.account)
                     Toast.makeText(activity, "官方中转账号已更新（${res.account.sub}）", Toast.LENGTH_LONG).show()
                     onCompleted?.invoke()
                 } else {
@@ -192,20 +195,24 @@ object RelayAccountHelper {
             return
         }
         val stateDir = AgyChatApp.instance.getRelayStateDir().absolutePath
-        val meta = TsnetBridge.parsePassport(parsed.pairTicket, stateDir, parsed.relayUrl, parsed.nodeId)
-        if (!meta.ok || meta.sub.isBlank() || existingSubs.contains(meta.sub)) {
-            onProceed()
-            return
+        ioExec.execute {
+            val meta = TsnetBridge.parsePassport(parsed.pairTicket, stateDir, parsed.relayUrl, parsed.nodeId)
+            activity.runOnUiThread {
+                if (!isAlive(activity)) return@runOnUiThread
+                if (!meta.ok || meta.sub.isBlank() || existingSubs.contains(meta.sub)) {
+                    onProceed()
+                    return@runOnUiThread
+                }
+                ThemeHelper.showConfirmSheet(
+                    context = activity,
+                    title = "检测到其他官方账号的电脑",
+                    message = "该电脑绑定在账号 ${meta.sub} 下，与手机现有账号不同。\n\n继续配对将把 ${meta.sub} 独立保存到多账号列表，不会覆盖您现有的其他账号和主机。",
+                    positiveText = "继续配对",
+                    negativeText = "取消",
+                    onPositive = onProceed
+                )
+            }
         }
-        if (!isAlive(activity)) return
-        ThemeHelper.showConfirmSheet(
-            context = activity,
-            title = "检测到其他官方账号的电脑",
-            message = "该电脑绑定在账号 ${meta.sub} 下，与手机现有账号不同。\n\n继续配对将把 ${meta.sub} 独立保存到多账号列表，不会覆盖您现有的其他账号和主机。",
-            positiveText = "继续配对",
-            negativeText = "取消",
-            onPositive = onProceed
-        )
     }
 
     /**
@@ -255,14 +262,19 @@ object RelayAccountHelper {
                 sheet.setCanceledOnTouchOutside(false)
 
                 AgyChatApp.instance.unbindAndDeleteRelayHostAsync(host) { outcome ->
-                    if (!isAlive(activity)) return@unbindAndDeleteRelayHostAsync
+                    // Always dismiss the non-cancelable progress sheet even if Activity went to background.
                     runCatching { sheet.dismiss() }
                     when (outcome) {
                         AgyChatApp.UnbindDeleteOutcome.Deleted -> {
-                            Toast.makeText(activity, "已删除主机「${host.name}」", Toast.LENGTH_SHORT).show()
-                            onDeleted()
+                            if (!activity.isFinishing && !activity.isDestroyed) {
+                                if (isAlive(activity)) {
+                                    Toast.makeText(activity, "已删除主机「${host.name}」", Toast.LENGTH_SHORT).show()
+                                }
+                                onDeleted()
+                            }
                         }
                         is AgyChatApp.UnbindDeleteOutcome.PassportExpired -> {
+                            if (!isAlive(activity)) return@unbindAndDeleteRelayHostAsync
                             ThemeHelper.showConfirmSheet(
                                 context = activity,
                                 title = "通行证已过期，云端名额未释放",
@@ -278,6 +290,7 @@ object RelayAccountHelper {
                             )
                         }
                         is AgyChatApp.UnbindDeleteOutcome.Rejected404 -> {
+                            if (!isAlive(activity)) return@unbindAndDeleteRelayHostAsync
                             ThemeHelper.showConfirmSheet(
                                 context = activity,
                                 title = "云端解绑被拒绝，名额未释放",
@@ -293,6 +306,7 @@ object RelayAccountHelper {
                             )
                         }
                         is AgyChatApp.UnbindDeleteOutcome.NetworkError -> {
+                            if (!isAlive(activity)) return@unbindAndDeleteRelayHostAsync
                             ThemeHelper.showConfirmSheet(
                                 context = activity,
                                 title = "云端解绑失败",
@@ -340,10 +354,12 @@ object RelayAccountHelper {
         Toast.makeText(activity, "正在刷新通行证...", Toast.LENGTH_SHORT).show()
         ioExec.execute {
             val res = RelayAccountStore.refreshAccount(stateDir, sub)
+            if (res.ok && res.account != null) {
+                hotUpdateActiveRelayToken(res.account)
+            }
             activity.runOnUiThread {
                 if (!isAlive(activity)) return@runOnUiThread
                 if (res.ok) {
-                    res.account?.let { hotUpdateActiveRelayToken(it) }
                     confirmDeleteHostWithUnbind(activity, host, onDeleted)
                 } else {
                     ThemeHelper.showConfirmSheet(
@@ -516,10 +532,12 @@ object RelayAccountHelper {
                                     } finally {
                                         quotaOpInFlight.set(false)
                                     }
+                                    if (r.ok && r.account != null) {
+                                        hotUpdateActiveRelayToken(r.account)
+                                    }
                                     activity.runOnUiThread {
                                         if (!isAlive(activity)) return@runOnUiThread
                                         if (r.ok && r.account != null) {
-                                            hotUpdateActiveRelayToken(r.account)
                                             Toast.makeText(activity, "通行证已刷新！", Toast.LENGTH_SHORT).show()
                                             loadAndShowAccountQuota(activity, r.account, RelayAccountStore.listAccounts())
                                         } else {
@@ -531,8 +549,14 @@ object RelayAccountHelper {
                             ThemeHelper.SheetAction("使用邀请码续期 / 兑换", "输入 IFT-xxxx 邀请码领取或延长有效期") {
                                 showRedeemInviteDialog(activity, if (latestAccount.sub.startsWith("inv:")) latestAccount.sub else null)
                             },
+                            ThemeHelper.SheetAction("输入电脑授权码批准登录", "手动输入新电脑终端显示的 XXXX-YYYY 授权码") {
+                                showManualApproveCodeDialog(activity, latestAccount)
+                            },
                             ThemeHelper.SheetAction("GitHub 重新登录", "在浏览器重新授权并签发新通行证") {
                                 launchGitHubPkceLogin(activity)
+                            },
+                            ThemeHelper.SheetAction("移除当前官方账号", "从本机退出 ${latestAccount.sub}（不影响其他账号）", isDangerous = true) {
+                                confirmRemoveOfficialAccount(activity, latestAccount.sub)
                             }
                         )
                         if (latestAllAccounts.size > 1) {
@@ -594,10 +618,12 @@ object RelayAccountHelper {
                 } else {
                     RelayAccountStore.redeemInviteCode(stateDir, code)
                 }
+                if (res.ok && res.account != null) {
+                    hotUpdateActiveRelayToken(res.account)
+                }
                 activity.runOnUiThread {
                     if (!isAlive(activity)) return@runOnUiThread
                     if (res.ok && res.account != null) {
-                        hotUpdateActiveRelayToken(res.account)
                         Toast.makeText(activity, "成功！账号 ${res.account.sub} (${res.account.tier})", Toast.LENGTH_LONG).show()
                     } else {
                         ThemeHelper.showConfirmSheet(
@@ -612,5 +638,48 @@ object RelayAccountHelper {
                 }
             }
         }
+    }
+
+    private fun showManualApproveCodeDialog(activity: Activity, account: RelayAccountEntry) {
+        if (!isAlive(activity)) return
+        ThemeHelper.showInputSheet(
+            context = activity,
+            title = "批准新电脑接入中转",
+            subtitle = "账号：${account.sub}",
+            fields = listOf(
+                ThemeHelper.SheetInputField(
+                    label = "电脑授权码",
+                    hint = "XXXX-YYYY",
+                    singleLine = true
+                )
+            ),
+            positiveText = "下一步",
+            negativeText = "取消"
+        ) { values ->
+            val raw = values.firstOrNull()?.trim()?.uppercase(Locale.US).orEmpty()
+            val normalized = raw.replace(" ", "")
+            if (!Regex("^[A-Z2-9]{4}-[A-Z2-9]{4}$").matches(normalized)) {
+                Toast.makeText(activity, "授权码格式应为 XXXX-YYYY", Toast.LENGTH_LONG).show()
+                return@showInputSheet
+            }
+            confirmApproveDeviceForAccount(activity, account, normalized)
+        }
+    }
+
+    private fun confirmRemoveOfficialAccount(activity: Activity, sub: String) {
+        if (!isAlive(activity)) return
+        ThemeHelper.showConfirmSheet(
+            context = activity,
+            title = "移除官方中转账号",
+            message = "确定从本机移除账号 $sub 的通行证吗？\n\n若当前活跃主机依赖该账号，将立即断开其中转连接；之后可随时重新登录恢复。",
+            positiveText = "确认移除",
+            negativeText = "取消",
+            isDangerous = true,
+            onPositive = {
+                RelayAccountStore.removeAccount(sub)
+                AgyChatApp.instance.disconnectActiveRelayIfSubMatches(sub)
+                Toast.makeText(activity, "已移除官方账号 $sub", Toast.LENGTH_SHORT).show()
+            }
+        )
     }
 }

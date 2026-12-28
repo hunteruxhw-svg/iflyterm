@@ -352,9 +352,9 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        handlePairIntent(intent)
         val fromHistory = (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
         if (savedInstanceState == null && !fromHistory) {
+            handlePairIntent(intent)
             handleNotificationRoute(intent)
         }
         AppUpdateManager.checkAndPromptIfNeeded(this, scope, manual = false)
@@ -3151,6 +3151,14 @@ class MainActivity : AppCompatActivity() {
                 val relayNode = etRelayNode.text.toString().trim().lowercase(Locale.US)
                 val relayFp = etRelayPcFp.text.toString().trim().lowercase(Locale.US)
                 val relayTokInput = etRelayToken.text.toString().trim()
+                if (selectedMode == ConnectionMode.RELAY && relayTokInput.startsWith("ift1.", ignoreCase = true)) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "官方通行证（ift1）仅支持通过登录或扫码配对自动下发，请勿手动填入自建令牌栏",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@setOnClickListener
+                }
                 val defaultCmd = etDefaultCmd.text.toString().trim().ifBlank { AgyChatApp.DEFAULT_LAUNCH_CMD }
                 val rawName = etHostName.text.toString().trim()
                 val resolvedName = rawName.ifBlank {

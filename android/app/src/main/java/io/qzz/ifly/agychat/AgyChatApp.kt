@@ -259,6 +259,21 @@ class AgyChatApp : Application() {
         }
     }
 
+    /**
+     * Immediately stops the active Relay tunnel when the user removes/logs out of the official
+     * account backing the current host, and arms missingPassportEpoch for instant revival on re-login.
+     */
+    fun disconnectActiveRelayIfSubMatches(sub: String) {
+        if (sub.isBlank() || !TsnetBridge.loaded) return
+        tunnelExecutor.execute {
+            val curEpoch = activeHostEpoch.get()
+            val active = getActiveHost() ?: return@execute
+            if (active.mode != ConnectionMode.RELAY || active.relaySub != sub) return@execute
+            missingPassportEpoch = curEpoch
+            stopTunnelForEpoch(curEpoch)
+        }
+    }
+
     fun triggerRelayAutoRenew() {
         val stateDir = getRelayStateDir().absolutePath
         val seed = RelayAccountStore.getOrCreateRenewJitterSeed()
@@ -836,7 +851,8 @@ class AgyChatApp : Application() {
                             tier = rpMeta.tier,
                             maxHosts = rpMeta.maxHosts,
                             iat = rpMeta.iat,
-                            exp = rpMeta.exp
+                            exp = rpMeta.exp,
+                            jti = rpMeta.jti
                         )
                     )
                 } else if (RelayAccountStore.getAccount(officialSub).let { it == null || it.isExpired() }) {
