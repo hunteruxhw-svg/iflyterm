@@ -150,6 +150,10 @@ func detectTailscaleIPv4Cached() string {
 }
 
 func isTrustedRemoteForLocal(remoteAddr, localAddr, tsIP string) bool {
+	return isTrustedRemoteForLocalWithLAN(remoteAddr, localAddr, tsIP, false)
+}
+
+func isTrustedRemoteForLocalWithLAN(remoteAddr, localAddr, tsIP string, allowLAN bool) bool {
 	host, _, err := net.SplitHostPort(remoteAddr)
 	if err != nil {
 		host = remoteAddr
@@ -161,8 +165,11 @@ func isTrustedRemoteForLocal(remoteAddr, localAddr, tsIP string) bool {
 	if ip.IsLoopback() {
 		return true
 	}
-	_, cgnat, _ := net.ParseCIDR("100.64.0.0/10")
 	v4 := ip.To4()
+	if allowLAN && v4 != nil && v4.IsPrivate() {
+		return true
+	}
+	_, cgnat, _ := net.ParseCIDR("100.64.0.0/10")
 	if v4 == nil || !cgnat.Contains(v4) {
 		return false
 	}
@@ -186,7 +193,12 @@ func isTrustedRemoteForLocal(remoteAddr, localAddr, tsIP string) bool {
 }
 
 func isTrustedRequest(r *http.Request) bool {
-	// Short-circuit loopback before enumerating interfaces or invoking Tailscale CLI.
+	return isTrustedRequestWithLAN(r, false)
+}
+
+func isTrustedRequestWithLAN(r *http.Request, allowLAN bool) bool {
+	// Short-circuit loopback (and private LAN when explicitly opted in) before enumerating
+	// interfaces or invoking Tailscale CLI.
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
@@ -198,8 +210,11 @@ func isTrustedRequest(r *http.Request) bool {
 	if ip.IsLoopback() {
 		return true
 	}
-	_, cgnat, _ := net.ParseCIDR("100.64.0.0/10")
 	v4 := ip.To4()
+	if allowLAN && v4 != nil && v4.IsPrivate() {
+		return true
+	}
+	_, cgnat, _ := net.ParseCIDR("100.64.0.0/10")
 	if v4 == nil || !cgnat.Contains(v4) {
 		return false
 	}
@@ -207,7 +222,7 @@ func isTrustedRequest(r *http.Request) bool {
 	if la, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && la != nil {
 		localAddr = la.String()
 	}
-	return isTrustedRemoteForLocal(r.RemoteAddr, localAddr, detectTailscaleIPv4Cached())
+	return isTrustedRemoteForLocalWithLAN(r.RemoteAddr, localAddr, detectTailscaleIPv4Cached(), allowLAN)
 }
 
 // withSecurityHeaders adds clickjacking and MIME-sniffing defenses to all HTTP responses.
@@ -389,6 +404,7 @@ func runWebServer(args []string) (exitCode int) {
 	port := 7681
 	explicitBind := ""
 	noAuth := false
+	allowLAN := false
 	cliRelayURL := ""
 	cliRelayTokenFile := ""
 	allowedHosts := make(map[string]bool)
@@ -410,6 +426,8 @@ func runWebServer(args []string) (exitCode int) {
 		switch args[i] {
 		case "--no-auth":
 			noAuth = true
+		case "--allow-lan":
+			allowLAN = true
 		case "--allowed-hosts":
 			if i+1 < len(args) {
 				addAllowedHosts(args[i+1])
@@ -508,8 +526,12 @@ func runWebServer(args []string) (exitCode int) {
 			}
 			return true
 		}
-		if !isTrustedRequest(r) {
-			http.Error(w, "Forbidden: Tailscale/loopback only", http.StatusForbidden)
+		if !isTrustedRequestWithLAN(r, allowLAN) {
+			if allowLAN {
+				http.Error(w, "Forbidden: LAN/Tailscale/loopback only", http.StatusForbidden)
+			} else {
+				http.Error(w, "Forbidden: Tailscale/loopback only (start with --allow-lan for private LAN direct mode)", http.StatusForbidden)
+			}
 			return false
 		}
 		if !isSameOrigin(r) {
@@ -927,6 +949,10 @@ func runWebServer(args []string) (exitCode int) {
 	var addrs []string
 	if explicitBind != "" {
 		addrs = append(addrs, net.JoinHostPort(strings.Trim(explicitBind, "[]"), strconv.Itoa(port)))
+	} else if allowLAN {
+		// Explicit --allow-lan without --bind listens on all IPv4 interfaces (loopback + LAN + Tailscale);
+		// remote access remains strictly gated by isTrustedRequestWithLAN (loopback / RFC1918 / verified Tailscale).
+		addrs = append(addrs, fmt.Sprintf("0.0.0.0:%d", port))
 	} else {
 		addrs = append(addrs, fmt.Sprintf("127.0.0.1:%d", port))
 		if tsIP := detectTailscaleIPv4(); tsIP != "" {
@@ -957,13 +983,14 @@ func runWebServer(args []string) (exitCode int) {
 	// Write PID/URL info for status and seamless upgrade restart.
 	myPID := os.Getpid()
 	webInfo := map[string]any{
-		"pid":     myPID,
-		"port":    port,
-		"addrs":   addrs,
-		"token":   token,
-		"no_auth": noAuth,
-		"args":    args,
-		"version": currentVersion(),
+		"pid":       myPID,
+		"port":      port,
+		"addrs":     addrs,
+		"token":     token,
+		"no_auth":   noAuth,
+		"allow_lan": allowLAN,
+		"args":      args,
+		"version":   currentVersion(),
 	}
 	webJSONPath := filepath.Join(stateRootDir(), "web.json")
 	if b, err := json.MarshalIndent(webInfo, "", "  "); err == nil {

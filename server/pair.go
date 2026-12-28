@@ -3,10 +3,13 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -23,25 +26,308 @@ type pairInfo struct {
 	PairURI            string `json:"pair_uri"`
 }
 
-func detectPairInfo(port int, scheme string) pairInfo {
-	if port <= 0 {
-		port = 7681
-		if raw, err := os.ReadFile(filepath.Join(stateRootDir(), "web.json")); err == nil {
-			var wi struct {
-				Port int `json:"port"`
-			}
-			if json.Unmarshal(raw, &wi) == nil && wi.Port > 0 {
-				port = wi.Port
+type lanCandidate struct {
+	IP        string `json:"ip"`
+	Interface string `json:"interface"`
+}
+
+type directPairInfo struct {
+	Port          int            `json:"port"`
+	Scheme        string         `json:"scheme"` // "http" | "https"
+	SelectedIP    string         `json:"selected_ip"`
+	Candidates    []lanCandidate `json:"candidates"`
+	DirectURL     string         `json:"direct_url"`
+	PairURI       string         `json:"pair_uri"`
+	ServerRunning bool           `json:"server_running"`
+	AllowLAN      bool           `json:"allow_lan"`
+	NoAuth        bool           `json:"no_auth"`
+}
+
+type runningWebStatus struct {
+	Running  bool
+	Port     int
+	Addrs    []string
+	NoAuth   bool
+	AllowLAN bool
+}
+
+func readRunningWebStatus() runningWebStatus {
+	raw, err := os.ReadFile(filepath.Join(stateRootDir(), "web.json"))
+	if err != nil {
+		return runningWebStatus{}
+	}
+	var wi struct {
+		PID      uint32   `json:"pid"`
+		Port     int      `json:"port"`
+		Addrs    []string `json:"addrs"`
+		NoAuth   bool     `json:"no_auth"`
+		AllowLAN bool     `json:"allow_lan"`
+	}
+	if json.Unmarshal(raw, &wi) != nil || wi.PID == 0 {
+		return runningWebStatus{}
+	}
+	if !isProcessAlive(wi.PID) {
+		return runningWebStatus{}
+	}
+	return runningWebStatus{
+		Running:  true,
+		Port:     wi.Port,
+		Addrs:    wi.Addrs,
+		NoAuth:   wi.NoAuth,
+		AllowLAN: wi.AllowLAN,
+	}
+}
+
+func resolveEffectivePort(port int) int {
+	if port > 0 && port < 65536 {
+		return port
+	}
+	port = 7681
+	if raw, err := os.ReadFile(filepath.Join(stateRootDir(), "web.json")); err == nil {
+		var wi struct {
+			Port int `json:"port"`
+		}
+		if json.Unmarshal(raw, &wi) == nil && wi.Port > 0 && wi.Port < 65536 {
+			port = wi.Port
+		}
+	}
+	return port
+}
+
+func findTailscaleCLI() string {
+	if p, err := exec.LookPath("tailscale"); err == nil && p != "" {
+		return p
+	}
+	var fallbacks []string
+	switch runtime.GOOS {
+	case "darwin":
+		fallbacks = []string{
+			"/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+			"/usr/local/bin/tailscale",
+			"/opt/homebrew/bin/tailscale",
+		}
+	case "windows":
+		for _, envKey := range []string{"ProgramFiles", "ProgramFiles(x86)"} {
+			if base := strings.TrimSpace(os.Getenv(envKey)); base != "" {
+				fallbacks = append(fallbacks, filepath.Join(base, "Tailscale", "tailscale.exe"))
 			}
 		}
 	}
+	for _, cand := range fallbacks {
+		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+			return cand
+		}
+	}
+	return ""
+}
+
+func isVirtualOrNonLANInterfaceName(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	if low == "" {
+		return false
+	}
+	for _, kw := range []string{
+		"tailscale", "vethernet", "wsl", "docker", "podman", "br-", "veth",
+		"vmware", "vmnet", "virtualbox", "vbox", "hyper-v", "virbr",
+		"zerotier", "wireguard", "wg", "tun", "tap", "utun", "awdl", "llw",
+		"bridge", "loopback", "bluetooth", "npcap", "clash", "mihomo", "sing-box",
+		"singbox", "flclash", "v2ray", "surge", "meta", "warp", "cloudflare",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPreferredPhysicalInterfaceName(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	if low == "" {
+		return false
+	}
+	// Prefix matching for Linux systemd/classic & macOS en0..en9 (avoids false match like "xen0").
+	for _, pfx := range []string{"enp", "eno", "ens", "wlp", "wlo", "wlan", "eth"} {
+		if strings.HasPrefix(low, pfx) {
+			return true
+		}
+	}
+	if len(low) >= 3 && strings.HasPrefix(low, "en") && low[2] >= '0' && low[2] <= '9' {
+		return true
+	}
+	for _, kw := range []string{"wi-fi", "wifi", "ethernet", "以太网"} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func lanIPPriority(ipStr, ifaceName string) int {
+	ip := net.ParseIP(strings.TrimSpace(ipStr))
+	if ip == nil {
+		return 100
+	}
+	v4 := ip.To4()
+	if v4 == nil {
+		return 100
+	}
+	score := 50
+	switch {
+	case v4[0] == 192 && v4[1] == 168:
+		score = 10
+	case v4[0] == 10:
+		score = 20
+	case v4[0] == 172 && v4[1] >= 16 && v4[1] <= 31:
+		score = 30
+	}
+	low := strings.ToLower(ifaceName)
+	// Deprioritize Windows Mobile Hotspot / ICS virtual adapters ("本地连接* N" / "Local Area Connection* N" / 192.168.137.1)
+	// so real Wi-Fi / Ethernet LAN IPs always come first, while still keeping hotspot selectable if needed.
+	if (v4[0] == 192 && v4[1] == 168 && v4[2] == 137 && v4[3] == 1) ||
+		strings.Contains(low, "本地连接*") || strings.Contains(low, "local area connection*") {
+		score += 40
+	} else if isPreferredPhysicalInterfaceName(ifaceName) {
+		score -= 5
+	}
+	return score
+}
+
+func filterAndSortLANCandidates(raw []lanCandidate) []lanCandidate {
+	_, cgnat, _ := net.ParseCIDR("100.64.0.0/10")
+	seen := make(map[string]bool)
+	out := []lanCandidate{}
+	for _, c := range raw {
+		ipStr := strings.TrimSpace(c.IP)
+		if ipStr == "" {
+			continue
+		}
+		if isVirtualOrNonLANInterfaceName(c.Interface) {
+			continue
+		}
+		ip := net.ParseIP(ipStr)
+		if ip == nil {
+			continue
+		}
+		v4 := ip.To4()
+		if v4 == nil || v4.IsLoopback() || v4.IsLinkLocalUnicast() || v4.IsLinkLocalMulticast() || v4.IsMulticast() {
+			continue
+		}
+		if cgnat.Contains(v4) || !v4.IsPrivate() {
+			continue
+		}
+		norm := v4.String()
+		if seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		out = append(out, lanCandidate{IP: norm, Interface: strings.TrimSpace(c.Interface)})
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		pi := lanIPPriority(out[i].IP, out[i].Interface)
+		pj := lanIPPriority(out[j].IP, out[j].Interface)
+		if pi != pj {
+			return pi < pj
+		}
+		return out[i].IP < out[j].IP
+	})
+	return out
+}
+
+func detectLANIPv4Candidates() []lanCandidate {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return []lanCandidate{}
+	}
+	var raw []lanCandidate
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 || iface.Flags&net.FlagPointToPoint != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipNet, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			if v4 := ipNet.IP.To4(); v4 != nil {
+				raw = append(raw, lanCandidate{IP: v4.String(), Interface: iface.Name})
+			}
+		}
+	}
+	return filterAndSortLANCandidates(raw)
+}
+
+// validateAndNormalizeDirectIP validates --ip for `iflyterm pair --direct`.
+// For cleartext http, strictly requires RFC1918 private IPv4 (matching Android cleartext guard).
+// For https, rejects loopback, unspecified, link-local, and multicast addresses.
+func validateAndNormalizeDirectIP(rawIP, scheme string) (string, error) {
+	s := strings.TrimSpace(rawIP)
+	if s == "" {
+		return "", nil
+	}
+	ip := net.ParseIP(s)
+	if ip == nil {
+		return "", fmt.Errorf("--ip 不是有效的 IP 地址: %q", rawIP)
+	}
+	if ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+		return "", fmt.Errorf("--ip 不允许使用回环/未指定/链路本地或组播地址: %q", rawIP)
+	}
+	scheme = strings.ToLower(strings.TrimSpace(scheme))
+	if scheme != "https" {
+		v4 := ip.To4()
+		if v4 == nil || !v4.IsPrivate() {
+			return "", fmt.Errorf("HTTP 局域网直连仅支持 RFC1918 私有 IPv4 地址（192.168.x.x / 10.x.x.x / 172.16-31.x.x），收到: %q", rawIP)
+		}
+		return v4.String(), nil
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4.String(), nil
+	}
+	return ip.String(), nil
+}
+
+func buildDirectPairInfo(selectedIP string, candidates []lanCandidate, port int, scheme string) directPairInfo {
+	port = resolveEffectivePort(port)
+	scheme = strings.ToLower(strings.TrimSpace(scheme))
+	if scheme != "https" {
+		scheme = "http"
+	}
+	if candidates == nil {
+		candidates = []lanCandidate{}
+	}
+	selectedIP = strings.TrimSpace(selectedIP)
+	if selectedIP == "" && len(candidates) > 0 {
+		selectedIP = candidates[0].IP
+	}
+	info := directPairInfo{
+		Port:       port,
+		Scheme:     scheme,
+		SelectedIP: selectedIP,
+		Candidates: candidates,
+	}
+	if selectedIP != "" {
+		hostPort := net.JoinHostPort(selectedIP, strconv.Itoa(port))
+		info.DirectURL = fmt.Sprintf("%s://%s", scheme, hostPort)
+		// Omit addr= so Android parsePairUri selects ConnectionMode.DIRECT (LAN direct).
+		q := url.Values{}
+		q.Set("direct", info.DirectURL)
+		info.PairURI = "iflyterm://pair?" + q.Encode()
+	}
+	return info
+}
+
+func detectPairInfo(port int, scheme string) pairInfo {
+	port = resolveEffectivePort(port)
 	scheme = strings.ToLower(strings.TrimSpace(scheme))
 	if scheme != "https" {
 		scheme = "http"
 	}
 	info := pairInfo{Port: port, Scheme: scheme}
-	tsExe, err := exec.LookPath("tailscale")
-	if err != nil {
+	tsExe := findTailscaleCLI()
+	if tsExe == "" {
 		info.TailscaleState = "not_installed"
 		return info
 	}
@@ -100,6 +386,23 @@ func detectPairInfo(port int, scheme string) pairInfo {
 	return info
 }
 
+func isListeningLoopbackOnly(addrs []string) bool {
+	if len(addrs) == 0 {
+		return false
+	}
+	for _, a := range addrs {
+		host, _, err := net.SplitHostPort(a)
+		if err != nil {
+			host = a
+		}
+		ip := net.ParseIP(strings.Trim(host, "[]"))
+		if ip == nil || !ip.IsLoopback() {
+			return false
+		}
+	}
+	return true
+}
+
 func runPairInfo(args []string) int {
 	for _, a := range args {
 		if a == "--relay" {
@@ -108,24 +411,128 @@ func runPairInfo(args []string) int {
 	}
 	port := 0
 	asJSON := false
+	directMode := false
+	noQR := false
+	explicitIP := ""
 	scheme := "http"
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--json":
 			asJSON = true
+		case "--direct", "--lan":
+			directMode = true
+		case "--no-qr":
+			noQR = true
 		case "--https":
 			scheme = "https"
 		case "--http":
 			scheme = "http"
-		case "--port", "-p":
-			if i+1 < len(args) {
-				if v, err := strconv.Atoi(args[i+1]); err == nil && v > 0 && v < 65536 {
-					port = v
-				}
-				i++
+		case "--ip":
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+				fmt.Fprintln(os.Stderr, "错误：--ip 缺少 IP 地址参数")
+				return 1
 			}
+			explicitIP = strings.TrimSpace(args[i+1])
+			i++
+		case "--port", "-p":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "错误：--port 缺少端口参数")
+				return 1
+			}
+			v, err := strconv.Atoi(strings.TrimSpace(args[i+1]))
+			if err != nil || v <= 0 || v >= 65536 {
+				fmt.Fprintf(os.Stderr, "错误：--port 必须为 1..65535 之间的整数（收到: %q）\n", args[i+1])
+				return 1
+			}
+			port = v
+			i++
 		}
 	}
+
+	if directMode {
+		normIP, err := validateAndNormalizeDirectIP(explicitIP, scheme)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "错误：%v\n", err)
+			return 1
+		}
+		cands := detectLANIPv4Candidates()
+		info := buildDirectPairInfo(normIP, cands, port, scheme)
+		ws := readRunningWebStatus()
+		info.ServerRunning = ws.Running
+		info.AllowLAN = ws.AllowLAN
+		info.NoAuth = ws.NoAuth
+
+		if asJSON {
+			b, _ := json.MarshalIndent(info, "", "  ")
+			fmt.Println(string(b))
+			return 0
+		}
+		fmt.Println("==========================================")
+		fmt.Println("  iFlyTerm 局域网直连配对信息")
+		fmt.Println("==========================================")
+		if info.SelectedIP == "" {
+			fmt.Println("未自动检测到局域网私有 IPv4 地址（192.168.x.x / 10.x.x.x / 172.16-31.x.x）。")
+			fmt.Println("请确认电脑已连上 Wi-Fi 或有线局域网，或手动指定：")
+			fmt.Printf("  iflyterm pair --direct --ip <你的局域网IP> --port %d\n", info.Port)
+			fmt.Println("==========================================")
+			return 1
+		}
+		if normIP != "" && len(cands) > 0 {
+			matched := false
+			for _, c := range cands {
+				if c.IP == normIP {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				fmt.Fprintf(os.Stderr, "[警告] 指定的 IP %s 不在本机当前活跃局域网网卡列表中，请确认手机可路由到该地址。\n", normIP)
+			}
+		}
+		if !ws.Running {
+			fmt.Fprintf(os.Stderr, "[警告] 未检测到运行中的 iFlyTerm Web 服务，请先启动：\n  iflyterm web-daemon start --bind 0.0.0.0 --port %d --no-auth --allow-lan\n", info.Port)
+		} else {
+			if !ws.AllowLAN || isListeningLoopbackOnly(ws.Addrs) {
+				fmt.Fprintf(os.Stderr, "[警告] 当前服务未开启局域网监听或 --allow-lan（扫码后可能返回 403/无法连接），请先重启服务：\n  iflyterm web-daemon stop && iflyterm web-daemon start --bind 0.0.0.0 --port %d --no-auth --allow-lan\n", info.Port)
+			} else if !ws.NoAuth {
+				fmt.Fprintf(os.Stderr, "[警告] 当前服务开启了 Token 鉴权，手机 App 直连模式需免 Token（否则会 401），请重启服务并加 --no-auth：\n  iflyterm web-daemon stop && iflyterm web-daemon start --bind 0.0.0.0 --port %d --no-auth --allow-lan\n", info.Port)
+			}
+		}
+		fmt.Printf("局域网 IP      : %s\n", info.SelectedIP)
+		fmt.Printf("监听端口       : %d\n", info.Port)
+		fmt.Printf("手机直连地址   : %s\n", info.DirectURL)
+		if len(info.Candidates) > 1 {
+			fmt.Println("其他可选网卡 IP:")
+			for _, c := range info.Candidates {
+				if c.IP == info.SelectedIP {
+					continue
+				}
+				if c.Interface != "" {
+					fmt.Printf("  - %s (%s)  -> 切换命令: iflyterm pair --direct --ip %s --port %d\n", c.IP, c.Interface, c.IP, info.Port)
+				} else {
+					fmt.Printf("  - %s  -> 切换命令: iflyterm pair --direct --ip %s --port %d\n", c.IP, c.IP, info.Port)
+				}
+			}
+		}
+		if info.PairURI != "" {
+			if !noQR {
+				if qr, qerr := renderTerminalQR(info.PairURI); qerr == nil {
+					fmt.Println()
+					fmt.Println("打开手机 iFlyTerm App → 右上角「+」→「扫码添加主机」扫描下方二维码：")
+					fmt.Print(qr)
+				} else {
+					fmt.Fprintf(os.Stderr, "[提示] 终端二维码渲染失败（%v），请直接复制下方链接或添加 --no-qr。\n", qerr)
+				}
+			}
+			fmt.Println()
+			fmt.Println("或复制下方配对链接，在 App「主机管理与切换 → 粘贴配对链接」一键配置：")
+			fmt.Printf("  %s\n", info.PairURI)
+		}
+		fmt.Println("提示：手机和电脑需连接同一 Wi-Fi / 局域网（仅建议在家庭或可信私网使用）。")
+		fmt.Println("==========================================")
+		return 0
+	}
+
 	info := detectPairInfo(port, scheme)
 	if asJSON {
 		b, _ := json.MarshalIndent(info, "", "  ")
@@ -136,15 +543,14 @@ func runPairInfo(args []string) int {
 	fmt.Println("  iFlyTerm 手机端配对信息")
 	fmt.Println("==========================================")
 	if !info.TailscaleInstalled || info.TailscaleIP == "" {
-		fmt.Println("当前未检测到活跃的 Tailscale 网络（iFlyTerm 不依赖 Tailscale，推荐以下方式直接配对）：")
+		fmt.Println("当前未检测到活跃的 Tailscale 网络（iFlyTerm 支持多种连接方式，任选其一）：")
 		fmt.Println()
-		fmt.Println("  1) 官方公网端到端加密中转（推荐，跨网即用，首次按提示点 Star 或输入邀请码）：")
+		fmt.Println("  1) 官方公网端到端加密中转（推荐，跨网即用）：")
 		fmt.Println("     iflyterm pair --relay --wait")
-		fmt.Println("  2) 局域网 / 自建中转或反向代理直连：")
-		fmt.Println("     iflyterm pair --relay --relay-url wss://<你的中转域名>/v1 --relay-token-file <令牌路径> --wait")
-		fmt.Printf("     或将反向代理指向 http://127.0.0.1:%d/，在手机端填写地址与 Token 即可连接\n", info.Port)
-		fmt.Println()
-		fmt.Println("  注：如你自行配置了 Tailscale 组网，待其运行后重新执行 iflyterm pair 即可输出组网配对链接。")
+		fmt.Println("  2) 局域网直连（同 Wi-Fi，生成扫码二维码）：")
+		fmt.Printf("     iflyterm pair --direct --port %d\n", info.Port)
+		fmt.Println("  3) Tailscale 组网：")
+		fmt.Println("     在电脑安装并登录 Tailscale (https://tailscale.com/download) 后重新运行 iflyterm pair")
 		fmt.Println("==========================================")
 		return 0
 	}
@@ -157,10 +563,20 @@ func runPairInfo(args []string) int {
 	fmt.Printf("目标地址       : %s\n", info.TargetAddr)
 	fmt.Printf("网页直连地址   : %s\n", info.DirectURL)
 	if info.PairURI != "" {
+		if !noQR {
+			if qr, qerr := renderTerminalQR(info.PairURI); qerr == nil {
+				fmt.Println()
+				fmt.Println("打开手机 iFlyTerm App → 右上角「+」→「扫码添加主机」扫描下方二维码：")
+				fmt.Print(qr)
+			} else {
+				fmt.Fprintf(os.Stderr, "[提示] 终端二维码渲染失败（%v），请直接复制下方链接或添加 --no-qr。\n", qerr)
+			}
+		}
 		fmt.Println()
-		fmt.Println("复制下方配对链接，在 iFlyTerm 手机 App「连接设置 → 粘贴配对链接」一键配置：")
+		fmt.Println("或复制下方配对链接，在 App「主机管理与切换 → 粘贴配对链接」一键配置：")
 		fmt.Printf("  %s\n", info.PairURI)
 	}
+	fmt.Println("提示：手机端已内置 Tailscale，扫码后按 App 提示登录同一 Tailscale 账号即可，无需手机另装 Tailscale。")
 	fmt.Println("==========================================")
 	return 0
 }

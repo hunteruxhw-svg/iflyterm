@@ -74,9 +74,9 @@ func printUsage() {
   iflyterm run [--headless] [--title <名>] [--cwd <目录>] [--] [命令...]  启动镜像 Shell（默认 %s）
   iflyterm list                                                           列出当前活跃终端会话
   iflyterm attach [编号|PID|关键字] [-r] [-s]                             附着到指定会话实时交互（Ctrl+] 后按 d 断开）
-  iflyterm web [--port 7681] [--bind <ip>] [--no-auth]                    前台启动 Web 与移动端服务
-  iflyterm web-daemon start|stop|status [--no-auth]                       后台启停 Web 与移动端守护服务
-  iflyterm pair [--port 7681] [--json]                                    输出 Tailscale / 直连配对链接
+  iflyterm web [--port 7681] [--bind <ip>] [--no-auth] [--allow-lan]      前台启动 Web 与移动端服务
+  iflyterm web-daemon start|stop|status [--bind <ip>] [--no-auth] [--allow-lan] 后台启停 Web 与移动端守护服务
+  iflyterm pair [--direct [--ip <lan_ip>]] [--port 7681] [--no-qr] [--json] 输出 Tailscale 或局域网直连配对二维码与链接
   iflyterm pair --relay [--invite <码>] [--relay-url wss://...] [--wait]  生成零信任 E2EE 公网中转配对链接（默认官方中转）
   iflyterm devices list|revoke <id>                                       查看或吊销已配对手机设备
   iflyterm relay status|login|hosts|unbind|transfer|refresh|config        管理官方中转通行证、主机名额或自建中转配置
@@ -331,41 +331,46 @@ func runWebDaemon(args []string) int {
 		return 1
 	}
 	webJSONPath := filepath.Join(stateRootDir(), "web.json")
-	readWebInfo := func() (pid uint32, addrs []string, token string, noAuth bool, ver string, alive bool) {
+	readWebInfo := func() (pid uint32, addrs []string, token string, noAuth bool, allowLAN bool, ver string, alive bool) {
 		raw, err := os.ReadFile(webJSONPath)
 		if err != nil {
-			return 0, nil, "", false, "", false
+			return 0, nil, "", false, false, "", false
 		}
 		var info struct {
-			PID     uint32   `json:"pid"`
-			Addrs   []string `json:"addrs"`
-			Token   string   `json:"token"`
-			NoAuth  bool     `json:"no_auth"`
-			Version string   `json:"version"`
+			PID      uint32   `json:"pid"`
+			Addrs    []string `json:"addrs"`
+			Token    string   `json:"token"`
+			NoAuth   bool     `json:"no_auth"`
+			AllowLAN bool     `json:"allow_lan"`
+			Version  string   `json:"version"`
 		}
 		if json.Unmarshal(raw, &info) != nil {
-			return 0, nil, "", false, "", false
+			return 0, nil, "", false, false, "", false
 		}
 		if !isProcessAlive(info.PID) {
 			_ = os.Remove(webJSONPath)
-			return 0, nil, "", false, "", false
+			return 0, nil, "", false, false, "", false
 		}
-		return info.PID, info.Addrs, info.Token, info.NoAuth, info.Version, true
+		return info.PID, info.Addrs, info.Token, info.NoAuth, info.AllowLAN, info.Version, true
 	}
 
-	printAddrs := func(addrs []string, token string, noAuth bool) {
+	printAddrs := func(addrs []string, token string, noAuth bool, allowLAN bool) {
+		scopeHint := "仅限 Tailscale/本机"
+		if allowLAN {
+			scopeHint = "允许局域网/Tailscale/本机"
+		}
 		for _, a := range addrs {
 			if noAuth || token == "" {
-				fmt.Printf("  访问地址: http://%s/ (免 Token，仅限 Tailscale/本机)\n", a)
+				fmt.Printf("  访问地址: http://%s/ (免 Token，%s)\n", a, scopeHint)
 			} else {
-				fmt.Printf("  访问地址: http://%s/?token=%s\n", a, token)
+				fmt.Printf("  访问地址: http://%s/?token=%s (%s)\n", a, token, scopeHint)
 			}
 		}
 	}
 
 	switch args[0] {
 	case "status":
-		pid, addrs, token, noAuth, ver, alive := readWebInfo()
+		pid, addrs, token, noAuth, allowLAN, ver, alive := readWebInfo()
 		if !alive {
 			fmt.Println("iFlyTerm web 守护进程未运行。")
 			return 1
@@ -374,11 +379,11 @@ func runWebDaemon(args []string) int {
 			ver = currentVersion()
 		}
 		fmt.Printf("iFlyTerm %s web 守护进程运行中 (PID=%d)\n", ver, pid)
-		printAddrs(addrs, token, noAuth)
+		printAddrs(addrs, token, noAuth, allowLAN)
 		return 0
 
 	case "stop":
-		pid, _, _, _, _, alive := readWebInfo()
+		pid, _, _, _, _, _, alive := readWebInfo()
 		if !alive {
 			fmt.Println("iFlyTerm web 守护进程未运行。")
 			return 0
@@ -405,12 +410,22 @@ func runWebDaemon(args []string) int {
 		return 0
 
 	case "start":
-		if pid, addrs, token, noAuth, ver, alive := readWebInfo(); alive {
+		if pid, addrs, token, noAuth, allowLAN, ver, alive := readWebInfo(); alive {
 			if ver == "" {
 				ver = currentVersion()
 			}
 			fmt.Printf("iFlyTerm %s web 守护进程已在运行 (PID=%d)\n", ver, pid)
-			printAddrs(addrs, token, noAuth)
+			printAddrs(addrs, token, noAuth, allowLAN)
+			wantAllowLAN := false
+			for _, a := range args[1:] {
+				if a == "--allow-lan" {
+					wantAllowLAN = true
+					break
+				}
+			}
+			if wantAllowLAN != allowLAN {
+				fmt.Println("提示：当前运行中的守护进程 --allow-lan 状态与本次请求不一致，请先执行 iflyterm web-daemon stop 再重新 start。")
+			}
 			return 0
 		}
 		exe, err := os.Executable()
@@ -436,12 +451,12 @@ func runWebDaemon(args []string) int {
 		// Wait briefly for web.json to appear.
 		for i := 0; i < 30; i++ {
 			time.Sleep(100 * time.Millisecond)
-			if pid, addrs, token, noAuth, ver, alive := readWebInfo(); alive {
+			if pid, addrs, token, noAuth, allowLAN, ver, alive := readWebInfo(); alive {
 				if ver == "" {
 					ver = currentVersion()
 				}
 				fmt.Printf("已后台启动 iFlyTerm %s web 守护进程 (PID=%d)\n", ver, pid)
-				printAddrs(addrs, token, noAuth)
+				printAddrs(addrs, token, noAuth, allowLAN)
 				return 0
 			}
 		}

@@ -1,0 +1,124 @@
+package main
+
+import (
+	"encoding/json"
+	"net/url"
+	"strings"
+	"testing"
+)
+
+func TestFilterAndSortLANCandidates(t *testing.T) {
+	raw := []lanCandidate{
+		{IP: "127.0.0.1", Interface: "Loopback"},
+		{IP: "100.64.12.34", Interface: "Tailscale"},
+		{IP: "169.254.10.20", Interface: "WLAN"},
+		{IP: "8.8.8.8", Interface: "Ethernet"},
+		{IP: "172.24.0.1", Interface: "vEthernet (WSL)"},
+		{IP: "172.17.0.1", Interface: "docker0"},
+		{IP: "192.168.56.1", Interface: "VirtualBox Host-Only"},
+		{IP: "192.168.137.1", Interface: "本地连接* 2"},
+		{IP: "10.0.0.8", Interface: "以太网"},
+		{IP: "192.168.1.105", Interface: "WLAN"},
+		{IP: "::ffff:192.168.1.105", Interface: "WLAN"}, // canonical duplicate
+	}
+	got := filterAndSortLANCandidates(raw)
+	if len(got) != 3 {
+		t.Fatalf("expected 3 real LAN candidates, got %d: %+v", len(got), got)
+	}
+	if got[0].IP != "192.168.1.105" {
+		t.Fatalf("expected 192.168.1.105 first (preferred home/office LAN), got %+v", got[0])
+	}
+	if got[1].IP != "10.0.0.8" {
+		t.Fatalf("expected 10.0.0.8 second, got %+v", got[1])
+	}
+	if got[2].IP != "192.168.137.1" {
+		t.Fatalf("expected Windows hotspot 192.168.137.1 last, got %+v", got[2])
+	}
+
+	// Hotspot-only host still retains 192.168.137.1 as fallback.
+	hotspotOnly := filterAndSortLANCandidates([]lanCandidate{{IP: "192.168.137.1", Interface: "Local Area Connection* 1"}})
+	if len(hotspotOnly) != 1 || hotspotOnly[0].IP != "192.168.137.1" {
+		t.Fatalf("expected hotspot-only fallback to remain selectable, got %+v", hotspotOnly)
+	}
+
+	// Linux systemd / macOS physical prefix priority (and xen0 must NOT get en0 bonus).
+	if !isPreferredPhysicalInterfaceName("enp3s0") || !isPreferredPhysicalInterfaceName("wlp2s0") || !isPreferredPhysicalInterfaceName("en0") || !isPreferredPhysicalInterfaceName("en1") {
+		t.Fatal("expected enp3s0/wlp2s0/en0/en1 to be preferred physical interfaces")
+	}
+	if isPreferredPhysicalInterfaceName("xen0") {
+		t.Fatal("xen0 must NOT match en0 physical interface prefix")
+	}
+
+	// Empty candidate slice serializes as JSON [] rather than null.
+	empty := filterAndSortLANCandidates(nil)
+	b, _ := json.Marshal(buildDirectPairInfo("", empty, 7681, "http"))
+	if !strings.Contains(string(b), `"candidates":[]`) {
+		t.Fatalf("expected empty candidates to marshal as [], got %s", string(b))
+	}
+}
+
+func TestValidateAndNormalizeDirectIP(t *testing.T) {
+	if got, err := validateAndNormalizeDirectIP("192.168.1.50", "http"); err != nil || got != "192.168.1.50" {
+		t.Fatalf("expected valid RFC1918 http IP, got %q err=%v", got, err)
+	}
+	if got, err := validateAndNormalizeDirectIP("::ffff:10.0.0.8", "http"); err != nil || got != "10.0.0.8" {
+		t.Fatalf("expected IPv4-mapped RFC1918 to normalize to 10.0.0.8, got %q err=%v", got, err)
+	}
+	for _, bad := range []string{"8.8.8.8", "127.0.0.1", "0.0.0.0", "169.254.1.1", "fd7a:115c:a1e0::1", "not-an-ip"} {
+		if _, err := validateAndNormalizeDirectIP(bad, "http"); err == nil {
+			t.Fatalf("expected %q to be rejected for http direct mode", bad)
+		}
+	}
+	if got, err := validateAndNormalizeDirectIP("8.8.8.8", "https"); err != nil || got != "8.8.8.8" {
+		t.Fatalf("expected public IP allowed under https, got %q err=%v", got, err)
+	}
+	if _, err := validateAndNormalizeDirectIP("127.0.0.1", "https"); err == nil {
+		t.Fatal("expected loopback rejected even under https")
+	}
+}
+
+func TestBuildDirectPairInfoMatchesAndroidParser(t *testing.T) {
+	cands := []lanCandidate{{IP: "192.168.1.88", Interface: "WLAN"}}
+	info := buildDirectPairInfo("", cands, 7681, "http")
+	if info.SelectedIP != "192.168.1.88" {
+		t.Fatalf("unexpected selected IP: %q", info.SelectedIP)
+	}
+	if info.DirectURL != "http://192.168.1.88:7681" {
+		t.Fatalf("unexpected direct URL: %q", info.DirectURL)
+	}
+	u, err := url.Parse(info.PairURI)
+	if err != nil {
+		t.Fatalf("invalid PairURI %q: %v", info.PairURI, err)
+	}
+	if u.Scheme != "iflyterm" || u.Host != "pair" {
+		t.Fatalf("unexpected PairURI scheme/host: %q", info.PairURI)
+	}
+	q := u.Query()
+	// Android AgyChatApp.parsePairUri uses addr.isNotBlank() ? TSNET : DIRECT.
+	if q.Get("addr") != "" {
+		t.Fatalf("direct LAN PairURI must NOT set addr= (would trigger TSNET mode): %q", info.PairURI)
+	}
+	if q.Get("direct") != "http://192.168.1.88:7681" {
+		t.Fatalf("unexpected direct param: %q", q.Get("direct"))
+	}
+	if qr, err := renderTerminalQR(info.PairURI); err != nil || len(qr) < 100 {
+		t.Fatalf("expected renderTerminalQR to succeed for direct URI, err=%v len=%d", err, len(qr))
+	}
+
+	httpsInfo := buildDirectPairInfo("192.168.1.88", cands, 8443, "https")
+	if httpsInfo.DirectURL != "https://192.168.1.88:8443" {
+		t.Fatalf("unexpected https direct URL: %q", httpsInfo.DirectURL)
+	}
+}
+
+func TestBuildWebRestartArgsPreservesAllowLAN(t *testing.T) {
+	got := buildWebRestartArgs(savedWebDaemonInfo{
+		Port:     7681,
+		NoAuth:   true,
+		AllowLAN: true,
+	})
+	joined := strings.Join(got, " ")
+	if joined != "--port 7681 --no-auth --allow-lan" {
+		t.Fatalf("expected fallback restart args to preserve --allow-lan, got %q", joined)
+	}
+}

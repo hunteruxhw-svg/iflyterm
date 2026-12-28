@@ -216,6 +216,60 @@ func TestSecurityTailscaleAndTrustedRemote(t *testing.T) {
 		t.Fatal("Tailscale 100.64.0.0/10 peer arriving on verified Tailscale IP should be trusted")
 	}
 	if isTrustedRemoteForLocal("192.168.1.50:54321", "192.168.1.10:7681", "100.64.10.1") {
-		t.Fatal("LAN IP must not bypass trusted remote check")
+		t.Fatal("LAN IP must not bypass trusted remote check by default")
+	}
+	if !isTrustedRemoteForLocalWithLAN("192.168.1.50:54321", "192.168.1.10:7681", "", true) {
+		t.Fatal("RFC1918 192.168.x.x peer should be trusted when --allow-lan is enabled")
+	}
+	if !isTrustedRemoteForLocalWithLAN("10.0.0.15:54321", "10.0.0.2:7681", "", true) {
+		t.Fatal("RFC1918 10.x.x.x peer should be trusted when --allow-lan is enabled")
+	}
+	if !isTrustedRemoteForLocalWithLAN("172.16.8.9:54321", "172.16.8.1:7681", "", true) {
+		t.Fatal("RFC1918 172.16-31.x.x peer should be trusted when --allow-lan is enabled")
+	}
+	if isTrustedRemoteForLocalWithLAN("8.8.8.8:54321", "0.0.0.0:7681", "", true) {
+		t.Fatal("public internet IP must NEVER be trusted even when --allow-lan is enabled")
+	}
+	if isTrustedRemoteForLocalWithLAN("100.64.10.20:54321", "100.64.10.1:7681", "", true) {
+		t.Fatal("ISP CGNAT 100.64.0.0/10 must still require verified Tailscale interface even with --allow-lan")
+	}
+	// RFC1918 boundary checks & IPv6 ULA rejection
+	if isTrustedRemoteForLocalWithLAN("172.15.255.255:54321", "0.0.0.0:7681", "", true) {
+		t.Fatal("172.15.255.255 is public, must be rejected")
+	}
+	if isTrustedRemoteForLocalWithLAN("172.32.0.1:54321", "0.0.0.0:7681", "", true) {
+		t.Fatal("172.32.0.1 is public, must be rejected")
+	}
+	if isTrustedRemoteForLocalWithLAN("169.254.1.1:54321", "0.0.0.0:7681", "", true) {
+		t.Fatal("169.254.1.1 link-local must be rejected")
+	}
+	if isTrustedRemoteForLocalWithLAN("[fd7a:115c:a1e0::1]:54321", "[::]:7681", "", true) {
+		t.Fatal("IPv6 ULA must NOT be trusted under IPv4 RFC1918 --allow-lan")
+	}
+	if !isTrustedRemoteForLocalWithLAN("[::ffff:192.168.1.50]:54321", "[::]:7681", "", true) {
+		t.Fatal("IPv4-mapped RFC1918 peer should be trusted when --allow-lan is enabled")
+	}
+	if isTrustedRemoteForLocalWithLAN("[::ffff:8.8.8.8]:54321", "[::]:7681", "", true) {
+		t.Fatal("IPv4-mapped public peer must NEVER be trusted")
+	}
+
+	// HTTP request level: X-Forwarded-For spoofing must not bypass RemoteAddr check
+	rSpoof := httptest.NewRequest(http.MethodGet, "http://192.168.1.10:7681/api/sessions", nil)
+	rSpoof.RemoteAddr = "8.8.8.8:54321"
+	rSpoof.Header.Set("X-Forwarded-For", "192.168.1.50")
+	if isTrustedRequestWithLAN(rSpoof, true) {
+		t.Fatal("X-Forwarded-For must NOT bypass RemoteAddr trust check")
+	}
+	rLAN := httptest.NewRequest(http.MethodGet, "http://192.168.1.10:7681/api/sessions", nil)
+	rLAN.RemoteAddr = "192.168.1.50:54321"
+	rLAN.Header.Set("Origin", "http://192.168.1.10:7681")
+	if !isTrustedRequestWithLAN(rLAN, true) || !isSameOrigin(rLAN) || !isAllowedHost(rLAN.Host, nil) {
+		t.Fatal("same-origin RFC1918 LAN request should be allowed when --allow-lan is enabled")
+	}
+	rCrossLAN := httptest.NewRequest(http.MethodPost, "http://192.168.1.10:7681/api/agy/send", nil)
+	rCrossLAN.RemoteAddr = "192.168.1.50:54321"
+	rCrossLAN.Header.Set("Origin", "https://evil.example.com")
+	if isSameOrigin(rCrossLAN) {
+		t.Fatal("cross-origin request from LAN peer must still be blocked by isSameOrigin")
 	}
 }

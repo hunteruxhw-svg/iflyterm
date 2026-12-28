@@ -2020,10 +2020,11 @@ func runUpgradeCLI(args []string) int {
 }
 
 type savedWebDaemonInfo struct {
-	PID    uint32   `json:"pid"`
-	Port   int      `json:"port"`
-	NoAuth bool     `json:"no_auth"`
-	Args   []string `json:"args"`
+	PID      uint32   `json:"pid"`
+	Port     int      `json:"port"`
+	NoAuth   bool     `json:"no_auth"`
+	AllowLAN bool     `json:"allow_lan"`
+	Args     []string `json:"args"`
 }
 
 func readRunningWebDaemonInfo() (savedWebDaemonInfo, bool) {
@@ -2074,6 +2075,9 @@ func buildWebRestartArgs(info savedWebDaemonInfo) []string {
 	}
 	if info.NoAuth {
 		out = append(out, "--no-auth")
+	}
+	if info.AllowLAN {
+		out = append(out, "--allow-lan")
 	}
 	return out
 }
