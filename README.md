@@ -218,8 +218,8 @@ Add these 5 repository secrets under **Settings → Secrets and variables → Ac
 Then trigger a release by tagging a version:
 
 ```bash
-git tag v0.7.0
-git push origin v0.7.0
+git tag v0.7.1
+git push origin v0.7.1
 ```
 
 ---
