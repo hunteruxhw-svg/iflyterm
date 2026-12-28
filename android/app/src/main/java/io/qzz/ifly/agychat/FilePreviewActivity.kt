@@ -138,6 +138,8 @@ class FilePreviewActivity : AppCompatActivity() {
         binding.tvPreviewTitle.text = fileName
         binding.btnPreviewBack.setOnClickListener { finish() }
         binding.btnPreviewCopy.setOnClickListener { copyFullText() }
+        binding.btnPreviewDownload.visibility = if (remotePath.isNotBlank()) View.VISIBLE else View.GONE
+        binding.btnPreviewDownload.setOnClickListener { saveRemoteFileToDownloads() }
         binding.btnPreviewShare.setOnClickListener { shareCurrentFile() }
         binding.btnPreviewMore.setOnClickListener { showPreviewMoreMenu() }
         binding.btnToggleMode.setOnClickListener {
@@ -687,7 +689,11 @@ class FilePreviewActivity : AppCompatActivity() {
 
     private fun saveRemoteFileToDownloads() {
         if (remotePath.isBlank()) return
-        val task = DownloadTaskStore.enqueue(this, remotePath, fileName)
+        val knownBytes = when {
+            !loadedTruncated && loadedBytes != null -> loadedBytes!!.size.toLong()
+            else -> AgyChatApp.instance.api.getCachedFileSize(boundHostId, remotePath)?.takeIf { it > 0L } ?: -1L
+        }
+        val task = DownloadTaskStore.enqueue(this, remotePath, fileName, knownBytes)
         val tip = if (task.downloadedBytes > 0L) {
             "继续断点续传：${task.fileName}（已下 ${DownloadTaskStore.formatBytes(task.downloadedBytes)}）"
         } else {

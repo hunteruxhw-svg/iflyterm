@@ -1708,28 +1708,17 @@ class ChatActivity : AppCompatActivity() {
         val displayPath = formatDisplayPath(remotePath)
         val fileName = displayPath.substringAfterLast('\\').substringAfterLast('/').ifBlank { displayPath }
         val canPreview = CodeHighlighter.isPreviewableText(fileName) || CodeHighlighter.isImage(fileName)
+        if (canPreview) {
+            // Open previewable images and text/code/Markdown files directly in one tap;
+            // download, share, copy path, and quote actions live right inside FilePreviewActivity.
+            openInAppPreviewRemote(remotePath, fileName)
+            return
+        }
+
         val app = AgyChatApp.instance
         val effectiveHostId = boundHostId.ifBlank { app.getActiveHostId() }
         val cachedSize = app.api.getCachedFileSize(effectiveHostId, remotePath)?.takeIf { it > 0L } ?: -1L
         val sizeLine = if (cachedSize > 0L) "文件大小：${DownloadTaskStore.formatBytes(cachedSize)}\n" else ""
-
-        if (canPreview) {
-            ThemeHelper.showConfirmSheet(
-                context = this,
-                title = fileName,
-                subtitle = if (cachedSize > 0L) "${DownloadTaskStore.formatBytes(cachedSize)} · 支持应用内预览或下载" else "支持应用内直接预览或下载保存",
-                message = "${sizeLine}电脑路径：$displayPath\n\n支持应用内直接预览（Markdown 渲染 / 语法高亮 / 表格横滑），也可下载保存到 Download/iFlyTerm/。",
-                positiveText = "应用内预览",
-                neutralText = "下载保存",
-                onPositive = {
-                    openInAppPreviewRemote(remotePath, fileName)
-                },
-                onNeutral = {
-                    startDownloadFile(remotePath, fileName, cachedSize)
-                }
-            )
-            return
-        }
 
         ThemeHelper.showConfirmSheet(
             context = this,

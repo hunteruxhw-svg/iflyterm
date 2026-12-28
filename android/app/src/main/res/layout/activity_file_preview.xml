@@ -83,6 +83,17 @@
             android:src="@drawable/ic_copy" />
 
         <ImageButton
+            android:id="@+id/btnPreviewDownload"
+            android:layout_width="38dp"
+            android:layout_height="38dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="下载保存"
+            android:padding="8dp"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_downloads_toolbar"
+            android:visibility="gone" />
+
+        <ImageButton
             android:id="@+id/btnPreviewShare"
             android:layout_width="38dp"
             android:layout_height="38dp"
