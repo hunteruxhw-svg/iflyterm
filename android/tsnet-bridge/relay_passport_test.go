@@ -182,3 +182,15 @@ func TestAndroidRedactSecretsJSONAndHeaders(t *testing.T) {
 func redactSampleForTest(s string) string {
 	return redactTsnetText(s)
 }
+
+func TestAndroidBuiltinDualRootsValid(t *testing.T) {
+	for _, signer := range []string{"primary", "backup"} {
+		pub := relayBuiltinRootKeys[signer]
+		if len(pub) != ed25519.PublicKeySize {
+			t.Fatalf("android builtin root %q invalid len=%d", signer, len(pub))
+		}
+	}
+	if bytes.Equal(relayBuiltinRootKeys["primary"], relayBuiltinRootKeys["backup"]) {
+		t.Fatal("primary and backup builtin roots must be distinct")
+	}
+}

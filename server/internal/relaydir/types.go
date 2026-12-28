@@ -39,11 +39,13 @@ type Roots struct {
 	Keys map[string]ed25519.PublicKey
 }
 
-// BuiltinRoots returns the compiled-in offline root public keys.
-// Empty keys disable directory verification until configured at release build time
-// or via explicit Roots injection in tests/deployments.
+// BuiltinRoots returns the compiled-in offline dual-root public keys (public keys only;
+// private keys are stored strictly offline for signing directory.json).
 var builtinRoots = Roots{
-	Keys: map[string]ed25519.PublicKey{},
+	Keys: map[string]ed25519.PublicKey{
+		SignerPrimary: decodeRootPubB64U("QPWP5FtbqzaiJAlUKdVs9tAQV4LwTtx5P1NQt2mwUqU"),
+		SignerBackup:  decodeRootPubB64U("KrphJOGpeqRTfKbWY1rlhiztOiYH3S9kGBBbkyfo6-s"),
+	},
 }
 
 func BuiltinRoots() Roots {

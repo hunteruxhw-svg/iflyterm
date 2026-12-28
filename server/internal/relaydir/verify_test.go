@@ -189,3 +189,16 @@ func TestRevocationsSignVerifyAndRollback(t *testing.T) {
 		t.Fatalf("expected allowExpired to succeed and report IsExpired=true, err=%v", err)
 	}
 }
+
+func TestBuiltinDualRootsValid(t *testing.T) {
+	roots := BuiltinRoots()
+	for _, signer := range []string{SignerPrimary, SignerBackup} {
+		pub := roots.Keys[signer]
+		if len(pub) != ed25519.PublicKeySize {
+			t.Fatalf("builtin root %q invalid len=%d", signer, len(pub))
+		}
+	}
+	if bytes.Equal(roots.Keys[SignerPrimary], roots.Keys[SignerBackup]) {
+		t.Fatal("primary and backup builtin roots must be distinct")
+	}
+}

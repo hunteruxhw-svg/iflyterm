@@ -46,9 +46,20 @@ var (
 	reRelayB64U    = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 	secretRedactRe = regexp.MustCompile(`(?i)(ift1(?:\.|%2e)[A-Za-z0-9_-]+(?:\.|%2e)[A-Za-z0-9_-]+(?:(?:\.|%2e)[A-Za-z0-9_-]+)?|tskey-auth-[A-Za-z0-9_-]+|Bearer\s+[A-Za-z0-9._-]+|([?&](?:code|rt|pt|exchange|nonce|mobile_nonce|local_token|token)=)[^&\s"]+|(X-TailTerm-Local-Token:\s*[^\s]+)|(X-TT-Cert:\s*[^\s]+)|(X-TT-Sig:\s*[^\s]+)|\b(?:IFT|TR)-[0-9A-Za-z-]{8,}\b|((?:relay_token|relay_passport|device_code|access_token|code_verifier|mobile_nonce|tt_local_token|admin_token|wt_mirror_token|pair_code|pairCode|auth_key|authKey|password|secret)"?\s*[:=]\s*"?[^\s&",}]+))`)
 
-	// Offline dual-root public keys (configured at release build time or injected in tests).
-	relayBuiltinRootKeys = map[string]ed25519.PublicKey{}
+	// Offline dual-root public keys (public keys only; private keys are stored strictly offline).
+	relayBuiltinRootKeys = map[string]ed25519.PublicKey{
+		"primary": decodeRelayRootPubB64U("QPWP5FtbqzaiJAlUKdVs9tAQV4LwTtx5P1NQt2mwUqU"),
+		"backup":  decodeRelayRootPubB64U("KrphJOGpeqRTfKbWY1rlhiztOiYH3S9kGBBbkyfo6-s"),
+	}
 )
+
+func decodeRelayRootPubB64U(s string) ed25519.PublicKey {
+	b, err := base64.RawURLEncoding.Strict().DecodeString(s)
+	if err != nil || len(b) != ed25519.PublicKeySize {
+		return nil
+	}
+	return ed25519.PublicKey(b)
+}
 
 func redactTsnetText(s string) string {
 	return secretRedactRe.ReplaceAllStringFunc(s, func(m string) string {
