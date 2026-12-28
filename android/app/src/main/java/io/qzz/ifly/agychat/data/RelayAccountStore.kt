@@ -51,7 +51,7 @@ data class AuthOpResult(
  */
 object RelayAccountStore {
     const val AUTH_BASE_URL = "https://auth.ifly.qzz.io"
-    const val DEFAULT_OFFICIAL_RELAY_URL = "wss://relay.ifly.qzz.io/v1"
+    const val DEFAULT_OFFICIAL_RELAY_URL = "wss://relay-term.ifly.qzz.io:18445/v1"
 
     private const val AUTO_RENEW_BASE_SEC = 7L * 86400L
     private const val AUTO_RENEW_JITTER_MAX_SEC = 48L * 3600L
@@ -204,10 +204,11 @@ object RelayAccountStore {
         val u = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return false
         if (!"wss".equals(u.scheme, ignoreCase = true)) return false
         if (!u.userInfo.isNullOrEmpty() || !u.query.isNullOrEmpty() || !u.fragment.isNullOrEmpty()) return false
-        if (u.port != -1 && u.port != 443) return false
         val path = u.path.orEmpty().trimEnd('/')
         if (path.isNotEmpty() && path != "/v1") return false
-        return "relay.ifly.qzz.io".equals(u.host, ignoreCase = true)
+        val host = u.host.orEmpty()
+        if ("relay-term.ifly.qzz.io".equals(host, ignoreCase = true) && u.port == 18445) return true
+        return "relay.ifly.qzz.io".equals(host, ignoreCase = true) && (u.port == -1 || u.port == 443)
     }
 
     fun getAccount(sub: String): RelayAccountEntry? = synchronized(lock) {

@@ -392,7 +392,7 @@ func TestAllowPassportForRelayURLAndBindingsContract(t *testing.T) {
 	}
 
 	// Official URL allowed; third-party URL blocked; static token allowed on third-party URL.
-	if err := allowPassportForRelayURL("wss://relay.ifly.qzz.io/v1", tok); err != nil {
+	if err := allowPassportForRelayURL("wss://relay-term.ifly.qzz.io:18445/v1", tok); err != nil {
 		t.Fatalf("official URL should allow ift1 passport: %v", err)
 	}
 	if err := allowPassportForRelayURL("wss://evil.example.com/v1", tok); err == nil {

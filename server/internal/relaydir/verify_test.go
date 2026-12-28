@@ -47,7 +47,7 @@ func TestDirectorySignVerifyAndRollback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VerifyDirectory v1: %v", err)
 	}
-	if !IsOfficialRelayURL("wss://relay.ifly.qzz.io/v1", v1) {
+	if !IsOfficialRelayURL(DefaultOfficialRelayURL, v1) {
 		t.Fatal("expected official relay url match")
 	}
 	if IsOfficialRelayURL("wss://evil.example.com/v1", v1) {

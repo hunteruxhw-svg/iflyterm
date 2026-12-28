@@ -102,7 +102,7 @@ func TestAndroidUnbindListBindingsAndSignedAuthPost(t *testing.T) {
 		t.Fatalf("performSignedAuthPost unexpected: %+v", ar)
 	}
 
-	if !relayIsOfficialURL("wss://relay.ifly.qzz.io/v1", "") {
+	if !relayIsOfficialURL(relayDefaultOfficialURL, "") {
 		t.Fatal("default official relay URL must be recognized as official")
 	}
 	if relayIsOfficialURL("wss://selfhosted.example.com/v1", "") {

@@ -26,7 +26,7 @@ import (
 )
 
 const (
-	relayDefaultOfficialURL = "wss://relay.ifly.qzz.io/v1"
+	relayDefaultOfficialURL = "wss://relay-term.ifly.qzz.io:18445/v1"
 	relayDefaultAuthBaseURL = "https://auth.ifly.qzz.io"
 
 	relayPassportPrefix    = "ift1."

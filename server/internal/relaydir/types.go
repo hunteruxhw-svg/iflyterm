@@ -7,7 +7,7 @@ import (
 )
 
 const (
-	DefaultOfficialRelayURL = "wss://relay.ifly.qzz.io/v1"
+	DefaultOfficialRelayURL = "wss://relay-term.ifly.qzz.io:18445/v1"
 	DefaultAuthBaseURL      = "https://auth.ifly.qzz.io"
 	DefaultDirectoryURL     = "https://auth.ifly.qzz.io/v1/directory.json"
 	DefaultRevocationsURL   = "https://auth.ifly.qzz.io/v1/revocations.json"
