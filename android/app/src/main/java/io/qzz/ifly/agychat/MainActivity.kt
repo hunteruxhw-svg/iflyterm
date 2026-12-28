@@ -82,6 +82,8 @@ class MainActivity : AppCompatActivity() {
     private var fetchJob: Job? = null
     private var currentAuthUrl: String = ""
     private var lastLoadedOk = false
+    private var hasLiveLoaded = false
+    private var inFlightResetOrder = false
     private var lastFetchError: String = ""
     private var lastFetchRttMs: Int = 0
     private var addMenuPopup: PopupWindow? = null
@@ -105,6 +107,7 @@ class MainActivity : AppCompatActivity() {
     private var pinOpSeq: Long = 0L
     private val latestPinOpSeqByKey = mutableMapOf<String, Long>()
     private val pendingPinOverrides = mutableMapOf<String, PendingPinOp>()
+    private val orderStabilizer = ConversationOrderStabilizer()
 
     private val hostSwitchListener = object : HostSwitchListener {
         override fun onHostSwitched(newHostId: String, newEpoch: Long) {
@@ -113,6 +116,8 @@ class MainActivity : AppCompatActivity() {
             fetchJob = null
             isFetchingConversations = false
             lastLoadedOk = false
+            hasLiveLoaded = false
+            inFlightResetOrder = false
             lastFetchError = ""
             lastFetchRttMs = 0
             latestPayload = null
@@ -120,6 +125,7 @@ class MainActivity : AppCompatActivity() {
             extraHistoryShown = 0
             latestPinOpSeqByKey.clear()
             pendingPinOverrides.clear()
+            orderStabilizer.reset()
             adapter.closeOpenSwipe(animate = false)
             binding.swipeRefresh.isEnabled = true
             binding.swipeRefresh.isRefreshing = false
@@ -311,7 +317,7 @@ class MainActivity : AppCompatActivity() {
         binding.swipeRefresh.setOnRefreshListener {
             adapter.closeOpenSwipe(animate = true)
             app.pokeNetworkAsync()
-            loadConversations(showErrors = true)
+            loadConversations(showErrors = true, resetOrder = true)
         }
         binding.btnHostSwitcher.setOnClickListener { showHostManagerSheet() }
         binding.btnNetworkSignal.setOnClickListener { showNetworkStatusSheet() }
@@ -393,6 +399,7 @@ class MainActivity : AppCompatActivity() {
             ) { launchQrScanner() }
         )
 
+        val dynamicSortEnabled = app.isDynamicConversationSortEnabled()
         val toolItems = listOf(
             GlobalMoreSheetHelper.MenuItem.Action(
                 title = "新建终端对话",
@@ -403,6 +410,28 @@ class MainActivity : AppCompatActivity() {
                 subtitle = "直达实时 ConPTY Web 终端"
             ) {
                 openRawTerminal()
+            },
+            GlobalMoreSheetHelper.MenuItem.Action(
+                title = "动态更新会话顺序",
+                value = if (dynamicSortEnabled) "已开启" else "已关闭",
+                subtitle = if (dynamicSortEnabled) {
+                    "有新动态时自动按最新活跃重排（点击关闭）"
+                } else {
+                    "保持顺序稳定防误触，下拉刷新可重排（点击开启）"
+                },
+                showChevron = false
+            ) {
+                val next = !app.isDynamicConversationSortEnabled()
+                app.setDynamicConversationSortEnabled(next)
+                orderStabilizer.reset()
+                latestPayload?.let {
+                    renderPayload(it, fromLiveFetch = hasLiveLoaded, resetOrder = true)
+                }
+                Toast.makeText(
+                    this,
+                    if (next) "已开启：会话列表将按最新活跃动态重排" else "已关闭：会话顺序保持稳定（下拉刷新可重排）",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
         )
 
@@ -722,7 +751,7 @@ class MainActivity : AppCompatActivity() {
             add(
                 ThemeHelper.SheetAction(
                     title = if (tab.pinned) "取消置顶" else "📌 置顶会话",
-                    subtitle = if (tab.pinned) "恢复按最近活动时间自动排序" else "固定在活跃列表最顶部，跨重启持久化"
+                    subtitle = if (tab.pinned) "恢复至常规排序位置" else "固定在活跃列表最顶部，跨重启持久化"
                 ) {
                     toggleSessionPin(tab.conversationId, tab.wtPid, !tab.pinned, displayTitle)
                 }
@@ -1649,7 +1678,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun loadConversations(showErrors: Boolean, force: Boolean = false) {
+    private fun loadConversations(
+        showErrors: Boolean,
+        force: Boolean = false,
+        resetOrder: Boolean = false
+    ) {
         if (isFetchingConversations && !showErrors && !force) return
         val app = AgyChatApp.instance
         val reqHostId = app.getActiveHostId()
@@ -1659,11 +1692,13 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        val effectiveResetOrder = resetOrder || (isFetchingConversations && inFlightResetOrder)
         if (showErrors || force) {
             fetchJob?.cancel()
         }
         val myFetchSeq = ++fetchSeq
         isFetchingConversations = true
+        inFlightResetOrder = effectiveResetOrder
         fetchJob = scope.launch {
             val t0 = android.os.SystemClock.elapsedRealtime()
             try {
@@ -1719,12 +1754,13 @@ class MainActivity : AppCompatActivity() {
                 )
                 updateHostHeaderUi()
                 lastLoadedOk = true
+                hasLiveLoaded = true
                 lastFetchError = ""
                 lastFetchRttMs = ms.toInt().coerceAtLeast(1)
                 refreshStatusUi()
                 ChatSessionStore.putCachedConversations(reqHostId, payload)
                 binding.cardConnecting.visibility = View.GONE
-                renderPayload(payload)
+                renderPayload(payload, fromLiveFetch = true, resetOrder = effectiveResetOrder)
                 SessionNotifier.onTabsPolled(this@MainActivity, reqHostId, reqEpoch, payload.tabs)
                 DiagSyncAgent.ensureConnected(app, "conv_loaded")
             } catch (t: Throwable) {
@@ -1741,6 +1777,7 @@ class MainActivity : AppCompatActivity() {
             } finally {
                 if (app.currentHostEpoch() == reqEpoch && fetchSeq == myFetchSeq) {
                     isFetchingConversations = false
+                    inFlightResetOrder = false
                     binding.swipeRefresh.isRefreshing = false
                 }
             }
@@ -1769,7 +1806,7 @@ class MainActivity : AppCompatActivity() {
                 ThemeHelper.SheetAction(
                     title = if (conv.pinned) "取消置顶" else "📌 置顶对话",
                     subtitle = when {
-                        conv.pinned -> "恢复按最近活动时间自动排序"
+                        conv.pinned -> "恢复至常规排序位置"
                         isHidden -> "置顶并恢复显示在历史对话顶部，跨重启持久化"
                         else -> "固定在历史对话顶部，跨重启持久化"
                     }
@@ -1840,14 +1877,10 @@ class MainActivity : AppCompatActivity() {
     private fun sortedUnboundHistory(payload: ConversationsPayload?): List<AgyConversationSummary> {
         if (payload == null) return emptyList()
         val effective = applyPinOverrides(payload)
+        val dynamicSort = AgyChatApp.instance.isDynamicConversationSortEnabled()
         return effective.conversations
             .filter { it.boundPid == 0L }
-            .sortedWith(
-                compareByDescending<AgyConversationSummary> { it.pinned }
-                    .thenByDescending { effectiveActivityMs(it.lastActiveAt, it.updatedAt) }
-                    .thenByDescending { it.pinnedAt }
-                    .thenBy { it.conversationId }
-            )
+            .sortedWith(orderStabilizer.historyComparator(dynamicSort, ::effectiveActivityMs))
     }
 
     private fun isInRecentHistoryWindow(conversationId: String): Boolean {
@@ -1944,17 +1977,27 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun renderPayload(rawPayload: ConversationsPayload) {
+    private fun renderPayload(
+        rawPayload: ConversationsPayload,
+        fromLiveFetch: Boolean = false,
+        resetOrder: Boolean = false
+    ) {
         val payload = applyPinOverrides(rawPayload)
         latestPayload = payload
         val hostId = AgyChatApp.instance.getActiveHostId()
+        val dynamicSort = AgyChatApp.instance.isDynamicConversationSortEnabled()
+        orderStabilizer.syncAnchors(
+            hostId = hostId,
+            payload = payload,
+            dynamicSort = dynamicSort,
+            fromLiveFetch = fromLiveFetch,
+            resetAnchor = resetOrder,
+            activityMs = ::effectiveActivityMs
+        )
         val q = searchQuery.lowercase(Locale.ROOT)
         val qBare = q.removePrefix("#")
         val rows = mutableListOf<ListRow>()
-        val tabComparator = compareByDescending<AgyTabSummary> { it.pinned }
-            .thenByDescending { effectiveActivityMs(it.lastActiveAt, it.updatedAt) }
-            .thenByDescending { it.pinnedAt }
-            .thenBy { it.wtPid }
+        val tabComparator = orderStabilizer.tabComparator(dynamicSort, ::effectiveActivityMs)
         val chatTabs = payload.tabs.filter { t ->
             val code = UiFormatHelper.shortSessionCode(t.conversationId)
             t.hasAgy && (q.isEmpty() ||
@@ -3589,4 +3632,125 @@ fun formatRelativeTime(isoUtc: String): String {
     if (isoUtc.isBlank()) return ""
     val ts = UiFormatHelper.parseIsoUtcMillis(isoUtc) ?: return ""
     return formatRelativeTimeMs(ts)
+}
+
+/**
+ * Anchors tab & unbound history order per host so background auto-polls never jump cards
+ * under the user's finger when "动态更新会话顺序" is turned off (default).
+ * Re-anchors on first live fetch, host switch, explicit pull-to-refresh, or mode toggle.
+ */
+internal class ConversationOrderStabilizer {
+    private var anchoredHostId: String = ""
+    private var hasAnchored: Boolean = false
+    private var anchoredFromLive: Boolean = false
+    private val tabRanks = HashMap<Long, Int>()
+    private val historyRanks = HashMap<String, Int>()
+    private var nextNewTabRank: Int = -1
+    private var nextNewHistoryRank: Int = -1
+
+    fun reset() {
+        hasAnchored = false
+        anchoredFromLive = false
+        tabRanks.clear()
+        historyRanks.clear()
+        nextNewTabRank = -1
+        nextNewHistoryRank = -1
+    }
+
+    private fun activityTabComparator(activityMs: (Long, String) -> Long): Comparator<AgyTabSummary> =
+        compareByDescending<AgyTabSummary> { activityMs(it.lastActiveAt, it.updatedAt) }
+            .thenByDescending { it.pinnedAt }
+            .thenBy { it.wtPid }
+
+    private fun activityHistoryComparator(activityMs: (Long, String) -> Long): Comparator<AgyConversationSummary> =
+        compareByDescending<AgyConversationSummary> { activityMs(it.lastActiveAt, it.updatedAt) }
+            .thenByDescending { it.pinnedAt }
+            .thenBy { it.conversationId }
+
+    private fun liveTabComparator(activityMs: (Long, String) -> Long): Comparator<AgyTabSummary> =
+        compareByDescending<AgyTabSummary> { it.pinned }
+            .then(activityTabComparator(activityMs))
+
+    private fun liveHistoryComparator(activityMs: (Long, String) -> Long): Comparator<AgyConversationSummary> =
+        compareByDescending<AgyConversationSummary> { it.pinned }
+            .then(activityHistoryComparator(activityMs))
+
+    fun syncAnchors(
+        hostId: String,
+        payload: ConversationsPayload,
+        dynamicSort: Boolean,
+        fromLiveFetch: Boolean,
+        resetAnchor: Boolean,
+        activityMs: (Long, String) -> Long
+    ) {
+        if (hostId != anchoredHostId) {
+            anchoredHostId = hostId
+            reset()
+        }
+        if (dynamicSort) {
+            reset()
+            return
+        }
+        val actTabCmp = activityTabComparator(activityMs)
+        val actHistCmp = activityHistoryComparator(activityMs)
+        val unbound = payload.conversations.filter { it.boundPid == 0L }
+        if (resetAnchor || !hasAnchored || (fromLiveFetch && !anchoredFromLive)) {
+            tabRanks.clear()
+            payload.tabs.sortedWith(actTabCmp).forEachIndexed { idx, tab ->
+                tabRanks[tab.wtPid] = idx
+            }
+            nextNewTabRank = -1
+
+            historyRanks.clear()
+            unbound.sortedWith(actHistCmp).forEachIndexed { idx, conv ->
+                historyRanks[conv.conversationId] = idx
+            }
+            nextNewHistoryRank = -1
+
+            hasAnchored = true
+            anchoredFromLive = fromLiveFetch
+            return
+        }
+
+        if (fromLiveFetch) {
+            val liveTabPids = payload.tabs.mapTo(HashSet()) { it.wtPid }
+            tabRanks.keys.retainAll(liveTabPids)
+            val liveHistoryIds = unbound.mapTo(HashSet()) { it.conversationId }
+            historyRanks.keys.retainAll(liveHistoryIds)
+        }
+
+        val newTabs = payload.tabs.filter { it.wtPid !in tabRanks }
+        if (newTabs.isNotEmpty()) {
+            // Assign lower negative ranks to the newest items so newly created tabs land at top.
+            newTabs.sortedWith(actTabCmp).asReversed().forEach { tab ->
+                tabRanks[tab.wtPid] = nextNewTabRank--
+            }
+        }
+        val newHistory = unbound.filter { it.conversationId !in historyRanks }
+        if (newHistory.isNotEmpty()) {
+            newHistory.sortedWith(actHistCmp).asReversed().forEach { conv ->
+                historyRanks[conv.conversationId] = nextNewHistoryRank--
+            }
+        }
+    }
+
+    fun tabComparator(
+        dynamicSort: Boolean,
+        activityMs: (Long, String) -> Long
+    ): Comparator<AgyTabSummary> {
+        if (dynamicSort) return liveTabComparator(activityMs)
+        return compareByDescending<AgyTabSummary> { it.pinned }
+            .thenBy { tabRanks[it.wtPid] ?: Int.MAX_VALUE }
+            .thenBy { it.wtPid }
+    }
+
+    fun historyComparator(
+        dynamicSort: Boolean,
+        activityMs: (Long, String) -> Long
+    ): Comparator<AgyConversationSummary> {
+        if (dynamicSort) return liveHistoryComparator(activityMs)
+        return compareByDescending<AgyConversationSummary> { it.pinned }
+            .thenBy { historyRanks[it.conversationId] ?: Int.MAX_VALUE }
+            .thenBy { it.conversationId }
+    }
 }

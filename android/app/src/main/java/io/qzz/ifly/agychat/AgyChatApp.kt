@@ -1142,6 +1142,13 @@ class AgyChatApp : Application() {
         }
     }
 
+    fun isDynamicConversationSortEnabled(): Boolean =
+        prefs.getBoolean(KEY_DYNAMIC_SORT_CONVERSATIONS, false)
+
+    fun setDynamicConversationSortEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_DYNAMIC_SORT_CONVERSATIONS, enabled).apply()
+    }
+
     companion object {
         lateinit var instance: AgyChatApp
             private set
@@ -1190,6 +1197,7 @@ class AgyChatApp : Application() {
         const val KEY_LAUNCH_CMD = "launch_command"
         const val KEY_LAUNCH_ARGS = "launch_args"
         const val KEY_LAUNCH_CWD = "launch_cwd"
+        const val KEY_DYNAMIC_SORT_CONVERSATIONS = "dynamic_sort_conversations"
 
         const val DEFAULT_TARGET_ADDR = ""
         const val DEFAULT_TARGET_HOST = ""
