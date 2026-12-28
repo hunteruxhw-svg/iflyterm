@@ -26,7 +26,7 @@ It lets you seamlessly continue **Antigravity (`agy`) / Claude Code (`claude`) /
   - Switch any session into a live xterm.js WebView directly inside the Android app with smooth mobile scrolling, IME-aware layout settling, auto-fading scroll-to-bottom FAB (both Chat and Terminal), and quick keys (`Alt+M` / `Ctrl+C` / `Esc` / arrows).
 - **3 Flexible Transport Modes (No Hard Tailscale or VPS Dependency)**:
   1. **Zero-Config Official Public E2EE Relay (Recommended, No VPS/VPN Required)**: Built-in official public relay (`wss://relay-term.ifly.qzz.io:18445/v1`) with signed offline dual-root multi-node directory (`https://auth.ifly.qzz.io`). Unlock a free **3-host quota** via GitHub Star or invite code — weekly silent background renewal, App QR approval for 2nd/3rd PCs, and one-tap active host unbind from mobile or CLI. The relay remains an untrusted dumb pipe: PC and phone authenticate end-to-end via **TLS 1.3 mutual SPKI-pinned Ed25519 mTLS (Session Tickets disabled) + yamux multiplexing**, paired once via a 128-bit channel-bound URI and revocable in milliseconds (`devices revoke`). Full `--relay-url` self-hosting remains supported.
-  2. **Direct Mode**: Connect directly over LAN (`http://192.168.x.x:7681`), Tailscale (`http://100.x.y.z:7681`), or your own HTTPS reverse proxy (`https://term.example.com`). Public internet cleartext HTTP is strictly blocked.
+  2. **Direct Mode**: Connect directly over private LAN (`http://192.168.x.x:7681`, opt-in `--allow-lan` + `iflyterm pair --direct` terminal QR), Tailscale (`http://100.x.y.z:7681`), or your own HTTPS reverse proxy (`https://term.example.com`). Public internet cleartext HTTP is strictly blocked.
   3. **Embedded Tailscale (`tsnet`, Optional)**: Built directly into the Android app via `libtsnetbridge.so` — no need to keep the system Tailscale VPN app running, and completely optional if you use Relay or LAN.
 
 ---
@@ -41,7 +41,7 @@ iflyterm/
 │   ├── internal/relayproto/    # Shared E2EE mTLS, HMAC/Ed25519 passport edge auth, and yamux framing
 │   ├── internal/relaydir/      # Offline dual-root signed multi-node relay directory & revocations verifier
 │   ├── deploy/relay/           # systemd unit & one-click Linux relay installer
-│   └── scripts/                # Windows (install.ps1) & macOS/Linux (install.sh) installers
+│   └── scripts/                # One-line CF-accelerated bootstrapper (get.ps1), Windows/Unix wizards (install.ps1 / install.sh) & uninstallers
 ├── android/                    # Native Android client (Kotlin) + Go JNI bridge (tsnet-bridge)
 │   ├── app/                    # Android application (package: io.qzz.ifly.term)
 │   └── tsnet-bridge/           # Go CGO library compiled to arm64-v8a libtsnetbridge.so
@@ -61,27 +61,32 @@ iflyterm/
 
 ### 1. Desktop Server (`server/`, Windows / macOS / Linux)
 
-**Windows**: Download `iFlyTerm-server-*-windows-amd64.zip` from [GitHub Releases](../../releases), extract it, and run in PowerShell:
+**One-Line Auto Install & Interactive Setup Wizard (Recommended, Cloudflare Accelerated)**:
+
+Automatically downloads the latest release via first-party Cloudflare acceleration (`gh.ifly.qzz.io`, with trusted-source `SHA256SUMS.txt` verification), installs `iflyterm` & PATH / Windows Terminal transparent wrapper / AI CLI hooks, configures background services & private-only firewall rules, and guides you through choosing **Official E2EE Relay / Tailscale / LAN Direct** with a scannable terminal QR code:
 
 ```powershell
-# One-step install & start official public E2EE relay pairing (recommended)
-.\scripts\install.ps1 -Pair
-
-# Or install first, then pair anytime
-.\scripts\install.ps1
-
-# Optional: disable local Bearer token auth on trusted loopback/private LAN only
-.\scripts\install.ps1 -NoAuth
+# Windows (PowerShell)
+irm https://gh.ifly.qzz.io/iflyterm/main/server/scripts/get.ps1 | iex
 ```
 
-**macOS / Linux**: Download `iFlyTerm-server-*-{darwin,linux}-{arm64,amd64}.tar.gz`, extract it, and run:
+```bash
+# macOS / Linux
+curl -fsSL https://gh.ifly.qzz.io/iflyterm/main/server/scripts/install.sh | bash
+```
+
+**Manual / Offline Archive Install**: Download `iFlyTerm-server-*-windows-amd64.zip` or `iFlyTerm-server-*-{darwin,linux}-{arm64,amd64}.tar.gz` from [GitHub Releases](../../releases) (or [Cloudflare Mirror](https://gh.ifly.qzz.io/iflyterm/download/latest)), extract it, and run:
+
+```powershell
+# Windows: interactive wizard (or pass -Mode relay|tailscale|lan / -Pair / -Invite <CODE>)
+.\scripts\install.ps1
+.\scripts\install.ps1 -Pair
+```
 
 ```bash
-# One-step install & start official public E2EE relay pairing (recommended)
-./scripts/install.sh --pair
-
-# Or install first, then pair anytime
+# macOS / Linux: interactive wizard (or pass --mode relay|tailscale|lan / --pair / --invite <CODE>)
 ./scripts/install.sh
+./scripts/install.sh --pair
 ```
 
 Check version or upgrade anytime (background auto-download stages Ed25519-verified updates for next startup):
@@ -92,18 +97,20 @@ iflyterm upgrade --check
 iflyterm upgrade
 ```
 
-Uninstall cleanly at any time (restores Windows Terminal `settings.json` and removes background service):
+Uninstall cleanly at any time (restores Windows Terminal `settings.json`, cleans private firewall rules, and removes background service):
 
 ```powershell
-# Windows
-.\scripts\uninstall.ps1
+# Windows (installed via one-liner or local archive)
+& "$env:LOCALAPPDATA\iFlyTerm\scripts\uninstall.ps1"
 # Add -PurgeState to also delete local keys/tokens under %LOCALAPPDATA%\wt-mirror
-.\scripts\uninstall.ps1 -PurgeState
+& "$env:LOCALAPPDATA\iFlyTerm\scripts\uninstall.ps1" -PurgeState
 ```
 
 ```bash
-# macOS / Linux
-./scripts/uninstall.sh
+# macOS
+"$HOME/Library/Application Support/iFlyTerm/uninstall.sh"
+# Linux
+~/.local/state/iflyterm/uninstall.sh
 ```
 
 #### Build from source
@@ -134,7 +141,7 @@ iflyterm pair --relay --invite <INVITE_CODE> --wait
 4. **Manage bound hosts & devices anytime**:
 
 ```powershell
-# View / unbind bound relay host slots (also available in Android App -> 中转名额管理)
+# View / unbind bound relay host slots (also available in Android App -> + -> 官方中转名额管理)
 iflyterm relay hosts
 iflyterm relay unbind <node_id|self>
 iflyterm relay transfer          # Generate a 5-min transfer code for another PC
@@ -142,6 +149,10 @@ iflyterm relay transfer          # Generate a 5-min transfer code for another PC
 # List / revoke authorized phones in milliseconds
 iflyterm devices list
 iflyterm devices revoke <device_id>
+
+# Tailscale or LAN Direct QR pairing anytime (LAN requires --allow-lan on server)
+iflyterm pair                    # Tailscale pairing URI + terminal QR
+iflyterm pair --direct           # Private LAN direct pairing URI + terminal QR
 ```
 
 #### Option B: Self-Host the Zero-Trust Relay (Optional, Unlimited Hosts)
@@ -172,7 +183,7 @@ iflyterm pair --relay --relay-url wss://relay.example.com/v1 --relay-token-file 
 
 ### 3. Android App (`android/`)
 
-Install `iFlyTerm-*-arm64-release.apk` from [GitHub Releases](../../releases), tap **+ → 扫码添加主机** or **主机管理与切换** (paste the pairing URI), verify the PC SPKI fingerprint (`pc_fp`), and confirm pairing.
+Install `iFlyTerm-*-arm64-release.apk` from [GitHub Releases](../../releases) or [Cloudflare Mirror](https://gh.ifly.qzz.io/iflyterm/download/latest), tap **+ → 扫码添加/批准主机** (or **+ → 主机管理与切换 → ＋ 手动添加** for manual setup), verify the PC SPKI fingerprint (`pc_fp`) in Relay mode, and confirm pairing.
 
 ---
 
@@ -218,7 +229,7 @@ git push origin v0.7.0
 - **Zero-Trust Relay & Offline Dual-Root Directory**: All payloads between PC and Android are end-to-end encrypted with TLS 1.3 mutual Ed25519 certificate pinning (`pc_fp` / `device_fp`) and channel-bound pairing proofs. Official public relay passports (`ift1`) are strictly domain-isolated to offline dual-root signed official nodes and never sent to third-party `--relay-url` endpoints. See [`docs/relay-e2ee-design.md`](docs/relay-e2ee-design.md), [`docs/relay-open-access-design.md`](docs/relay-open-access-design.md), and [`docs/relay-keys-and-ops.md`](docs/relay-keys-and-ops.md) for the complete protocol, threat model, and key governance.
 - **Verified Self-Updates**: The desktop server enforces Fail-Closed **Ed25519 signature verification (`SHA256SUMS.txt.sig`)** plus `SHA256SUMS.txt` checksum validation before staging or installing updates; the Android updater enforces HTTPS anti-downgrade redirects, `SHA256SUMS.txt` verification, and Android official APK signing key continuity.
 - **File Download Hardening**: `/api/agy/file` rejects UNC/SMB paths, Win32 device paths, NTFS Alternate Data Streams, symlinks resolving to credential directories, and sensitive directories/extensions (`%LOCALAPPDATA%\wt-mirror`, `~/.ssh`, `~/.aws`, `~/.kube`, `.env`, `.key`, `.pem`, `.jks`, etc.). You may optionally restrict downloads to specific directories via `IFLYTERM_ALLOWED_FILE_ROOTS`.
-- **DNS Rebinding & CSRF Defense**: `--no-auth` mode strictly enforces a Host allowlist (loopback, RFC1918, Tailscale CGNAT, `*.ts.net`, or explicit `IFLYTERM_ALLOWED_HOSTS`). Local CLI hooks require a generated `X-Hook-Token` and direct loopback origin.
+- **DNS Rebinding, LAN Opt-In & CSRF Defense**: By default `iflyterm web` accepts only loopback and verified Tailscale (`100.64.0.0/10`) peers. Direct LAN access requires explicit opt-in via `--allow-lan`, which strictly limits access to RFC1918 private IPv4 peers (public IPs, IPv6 ULA, and unverified CGNAT remain blocked), and installer firewall rules are scoped solely to private LAN and Tailscale subnets. `--no-auth` mode also enforces a Host allowlist (loopback, RFC1918, Tailscale CGNAT, `*.ts.net`, or explicit `IFLYTERM_ALLOWED_HOSTS`). Local CLI hooks require a generated `X-Hook-Token` and direct loopback origin.
 - **Strict Write Binding & No Unwanted Permission Skipping**: Terminal writes strictly validate bound conversation targets to prevent cross-session hijacking; new sessions default to launching `agy` without `--dangerously-skip-permissions` and reject shell metacharacter injection.
 
 ## License
