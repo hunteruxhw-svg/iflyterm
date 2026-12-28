@@ -4,7 +4,11 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.widget.TextView
 import android.widget.Toast
+import io.qzz.ifly.agychat.data.SessionTeamInfo
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -175,5 +179,75 @@ object UiFormatHelper {
         cm.setPrimaryClip(ClipData.newPlainText("session_code", code))
         Toast.makeText(context, "已复制会话编号 $code", Toast.LENGTH_SHORT).show()
         return true
+    }
+
+    // 8 distinct Light/Dark-readable accent hues for isolated teamwork ("开黑") squads.
+    private val TEAM_COLORS_LIGHT = intArrayOf(
+        Color.parseColor("#047857"), // Emerald
+        Color.parseColor("#4338CA"), // Indigo
+        Color.parseColor("#B45309"), // Amber
+        Color.parseColor("#BE123C"), // Rose
+        Color.parseColor("#0E7490"), // Cyan
+        Color.parseColor("#6D28D9"), // Violet
+        Color.parseColor("#4D7C0F"), // Lime
+        Color.parseColor("#0369A1")  // Sky
+    )
+
+    private val TEAM_COLORS_DARK = intArrayOf(
+        Color.parseColor("#34D399"), // Emerald
+        Color.parseColor("#818CF8"), // Indigo
+        Color.parseColor("#FBBF24"), // Amber
+        Color.parseColor("#FB7185"), // Rose
+        Color.parseColor("#22D3EE"), // Cyan
+        Color.parseColor("#A78BFA"), // Violet
+        Color.parseColor("#A3E635"), // Lime
+        Color.parseColor("#38BDF8")  // Sky
+    )
+
+    fun teamAccentColor(context: Context, colorIndex: Int): Int {
+        val palette = if (ThemeHelper.isNightMode(context)) TEAM_COLORS_DARK else TEAM_COLORS_LIGHT
+        val idx = ((colorIndex % palette.size) + palette.size) % palette.size
+        return palette[idx]
+    }
+
+    fun formatTeamCompactLabel(team: SessionTeamInfo, verbose: Boolean = false): String {
+        val displayPeers = if (team.directPeers.isNotEmpty()) team.directPeers else team.peers
+        if (displayPeers.isEmpty()) {
+            return if (verbose) "⚡ 开黑中 (${team.memberCount}人) ▾" else "⚡ 开黑 ${team.memberCount}人"
+        }
+        val first = displayPeers.first()
+        val extraCount = maxOf(team.memberCount - 2, displayPeers.size - 1).coerceAtLeast(0)
+        return if (verbose) {
+            if (extraCount > 0) {
+                "⚡ 开黑 ${team.memberCount}人 · $first +$extraCount ▾"
+            } else {
+                "⚡ 与 $first 开黑 ▾"
+            }
+        } else {
+            if (extraCount > 0) {
+                "⚡ $first +$extraCount"
+            } else {
+                "⚡ $first"
+            }
+        }
+    }
+
+    fun applyTeamBadge(tv: TextView, team: SessionTeamInfo, verbose: Boolean = false) {
+        val ctx = tv.context
+        val dp = ctx.resources.displayMetrics.density
+        val night = ThemeHelper.isNightMode(ctx)
+        val accent = teamAccentColor(ctx, team.colorIndex)
+        val fillColor = Color.argb(if (night) 46 else 30, Color.red(accent), Color.green(accent), Color.blue(accent))
+        val strokeColor = Color.argb(if (night) 120 else 95, Color.red(accent), Color.green(accent), Color.blue(accent))
+        val bg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 999f * dp
+            setColor(fillColor)
+            setStroke((1f * dp).toInt().coerceAtLeast(1), strokeColor)
+        }
+        tv.background = bg
+        tv.setTextColor(accent)
+        tv.setTypeface(null, Typeface.BOLD)
+        tv.text = formatTeamCompactLabel(team, verbose = verbose)
     }
 }

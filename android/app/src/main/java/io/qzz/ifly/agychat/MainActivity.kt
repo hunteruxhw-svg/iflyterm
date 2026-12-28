@@ -93,6 +93,17 @@ class MainActivity : AppCompatActivity() {
     private var fetchSeq = 0L
     private var extraHistoryShown: Int = 0
     private var lastConsumedPairUri: String = ""
+    private data class PendingPinOp(
+        val seq: Long,
+        val pinned: Boolean,
+        val pinnedAt: Long,
+        val prevPinned: Boolean,
+        val prevPinnedAt: Long,
+        val prevHidden: Boolean = false
+    )
+    private var pinOpSeq: Long = 0L
+    private val latestPinOpSeqByKey = mutableMapOf<String, Long>()
+    private val pendingPinOverrides = mutableMapOf<String, PendingPinOp>()
 
     private val hostSwitchListener = object : HostSwitchListener {
         override fun onHostSwitched(newHostId: String, newEpoch: Long) {
@@ -106,6 +117,8 @@ class MainActivity : AppCompatActivity() {
             latestPayload = null
             currentAuthUrl = ""
             extraHistoryShown = 0
+            latestPinOpSeqByKey.clear()
+            pendingPinOverrides.clear()
             adapter.closeOpenSwipe(animate = false)
             binding.swipeRefresh.isEnabled = true
             binding.swipeRefresh.isRefreshing = false
@@ -204,10 +217,19 @@ class MainActivity : AppCompatActivity() {
             }
         },
         onSwipeAction = { row ->
-            if (row.isHidden) {
-                unhideHistoryConversationWithUndo(row.conv)
-            } else {
-                hideHistoryConversationWithUndo(row.conv)
+            when (row) {
+                is ListRow.TabRow -> {
+                    val title = row.tab.title.ifBlank { "PID ${row.tab.wtPid}" }
+                    toggleSessionPin(row.tab.conversationId, row.tab.wtPid, !row.tab.pinned, title)
+                }
+                is ListRow.HistoryRow -> {
+                    if (row.isHidden) {
+                        unhideHistoryConversationWithUndo(row.conv)
+                    } else {
+                        hideHistoryConversationWithUndo(row.conv)
+                    }
+                }
+                else -> Unit
             }
         },
         onSwipeDraggingChanged = { dragging ->
@@ -246,6 +268,8 @@ class MainActivity : AppCompatActivity() {
 
         binding.rvConversations.layoutManager = LinearLayoutManager(this)
         binding.rvConversations.adapter = adapter
+        (binding.rvConversations.itemAnimator as? androidx.recyclerview.widget.SimpleItemAnimator)
+            ?.supportsChangeAnimations = false
         binding.rvConversations.addOnScrollListener(object : RecyclerView.OnScrollListener() {
             override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
                 if (newState == RecyclerView.SCROLL_STATE_DRAGGING) {
@@ -672,29 +696,52 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showTabActionSheet(tab: AgyTabSummary) {
+        adapter.closeOpenSwipe(animate = true)
         val code = UiFormatHelper.shortSessionCode(tab.conversationId)
-        if (code.isEmpty()) {
-            confirmCloseTab(tab)
-            return
-        }
         val displayTitle = tab.title.ifBlank { "PID ${tab.wtPid}" }
-        val options = listOf(
-            ThemeHelper.SheetAction(
-                title = "复制会话编号 $code",
-                subtitle = "可在其他会话中 @ 提及或指定跨会话协作"
-            ) {
-                UiFormatHelper.copySessionCode(this@MainActivity, tab.conversationId)
-            },
-            ThemeHelper.SheetAction(
-                title = "关闭电脑终端标签",
-                subtitle = "历史对话记录仍会保留，随时可恢复",
-                isDangerous = true
-            ) {
-                confirmCloseTab(tab)
+        val options = buildList {
+            add(
+                ThemeHelper.SheetAction(
+                    title = if (tab.pinned) "取消置顶" else "📌 置顶会话",
+                    subtitle = if (tab.pinned) "恢复按最近活动时间自动排序" else "固定在活跃列表最顶部，跨重启持久化"
+                ) {
+                    toggleSessionPin(tab.conversationId, tab.wtPid, !tab.pinned, displayTitle)
+                }
+            )
+            val team = tab.team
+            if (team != null && team.memberCount >= 2) {
+                add(
+                    ThemeHelper.SheetAction(
+                        title = "⚡ 查看开黑小队（${team.memberCount} 人）",
+                        subtitle = "快速切换到本小队的协作队友会话"
+                    ) {
+                        showHomeTeamSquadSheet(tab)
+                    }
+                )
             }
-        )
+            if (code.isNotEmpty()) {
+                add(
+                    ThemeHelper.SheetAction(
+                        title = "复制会话编号 $code",
+                        subtitle = "可在其他会话中 @ 提及或指定跨会话协作"
+                    ) {
+                        UiFormatHelper.copySessionCode(this@MainActivity, tab.conversationId)
+                    }
+                )
+            }
+            add(
+                ThemeHelper.SheetAction(
+                    title = "关闭电脑终端标签",
+                    subtitle = "历史对话记录仍会保留，随时可恢复",
+                    isDangerous = true
+                ) {
+                    confirmCloseTab(tab)
+                }
+            )
+        }
         val sub = buildString {
-            append("$code · PID ${tab.wtPid}")
+            if (code.isNotEmpty()) append("$code · ")
+            append("PID ${tab.wtPid}")
             if (tab.cwd.isNotBlank()) append(" · ${tab.cwd}")
         }
         ThemeHelper.showActionSheet(
@@ -703,6 +750,216 @@ class MainActivity : AppCompatActivity() {
             subtitle = sub,
             options = options
         )
+    }
+
+    private fun showHomeTeamSquadSheet(originTab: AgyTabSummary) {
+        val team = originTab.team ?: return
+        val tabs = latestPayload?.tabs.orEmpty()
+        val curHostId = AgyChatApp.instance.getActiveHostId()
+        val orderedCodes = LinkedHashSet<String>().apply {
+            addAll(team.directPeers)
+            addAll(team.peers)
+        }.toList()
+        val options = orderedCodes.mapNotNull { peerCode ->
+            val peerTab = tabs.firstOrNull {
+                it.hasAgy &&
+                    it.wtPid != originTab.wtPid &&
+                    it.conversationId != originTab.conversationId &&
+                    it.team?.teamId == team.teamId &&
+                    UiFormatHelper.shortSessionCode(it.conversationId).equals(peerCode, ignoreCase = true)
+            } ?: return@mapNotNull null
+            val peerTitle = peerTab.title.ifBlank { "PID ${peerTab.wtPid}" }
+            val provLabel = SlashCompletionHelper.providerDisplayLabel(SlashCompletionHelper.effectiveProvider(peerTab))
+            val stateLabel = SlashCompletionHelper.sessionStateLabel(peerTab.runState)
+            val relLabel = if (team.directPeers.contains(peerCode)) "直接协作" else "同队成员"
+            ThemeHelper.SheetAction(
+                title = "$peerCode · $peerTitle",
+                subtitle = "$provLabel · $stateLabel · $relLabel · 点击直达对话"
+            ) {
+                startActivity(
+                    Intent(this, ChatActivity::class.java).apply {
+                        putExtra(ChatActivity.EXTRA_HOST_ID, curHostId)
+                        putExtra(ChatActivity.EXTRA_CONV_ID, peerTab.conversationId)
+                        putExtra(ChatActivity.EXTRA_WT_PID, peerTab.wtPid)
+                        putExtra(ChatActivity.EXTRA_TITLE, peerTab.title)
+                        putExtra(ChatActivity.EXTRA_CWD, peerTab.cwd)
+                    }
+                )
+            }
+        }
+        if (options.isEmpty()) {
+            Toast.makeText(this, "当前小队暂无其他在线队友会话", Toast.LENGTH_SHORT).show()
+            return
+        }
+        ThemeHelper.showActionSheet(
+            context = this,
+            title = "⚡ 开黑小队（${team.memberCount} 人）",
+            subtitle = "独立协作分组，互不干扰其他并行队伍",
+            options = options
+        )
+    }
+
+    private fun pinOverrideKey(conversationId: String, wtPid: Long): String {
+        val cid = conversationId.trim()
+        return if (cid.isNotEmpty()) "c:$cid" else "p:$wtPid"
+    }
+
+    private fun applyPinOverrides(payload: ConversationsPayload): ConversationsPayload {
+        if (pendingPinOverrides.isEmpty()) return payload
+        val newTabs = payload.tabs.map { t ->
+            val keyC = if (t.conversationId.isNotBlank()) "c:${t.conversationId.trim()}" else ""
+            val keyP = if (t.wtPid > 0L) "p:${t.wtPid}" else ""
+            val ov = (if (keyC.isNotEmpty()) pendingPinOverrides[keyC] else null)
+                ?: (if (keyP.isNotEmpty()) pendingPinOverrides[keyP] else null)
+            if (ov != null) t.copy(pinned = ov.pinned, pinnedAt = ov.pinnedAt) else t
+        }
+        val newConvs = payload.conversations.map { c ->
+            val keyC = if (c.conversationId.isNotBlank()) "c:${c.conversationId.trim()}" else ""
+            val ov = if (keyC.isNotEmpty()) pendingPinOverrides[keyC] else null
+            if (ov != null) c.copy(pinned = ov.pinned, pinnedAt = ov.pinnedAt) else c
+        }
+        return payload.copy(tabs = newTabs, conversations = newConvs)
+    }
+
+    private fun applyPinStateToPayload(
+        payload: ConversationsPayload,
+        conversationId: String,
+        wtPid: Long,
+        pinned: Boolean,
+        pinnedAt: Long
+    ): ConversationsPayload {
+        val cid = conversationId.trim()
+        return payload.copy(
+            tabs = payload.tabs.map { t ->
+                val match = if (cid.isNotEmpty()) {
+                    t.conversationId == cid
+                } else {
+                    wtPid > 0L && t.wtPid == wtPid
+                }
+                if (match) t.copy(pinned = pinned, pinnedAt = pinnedAt) else t
+            },
+            conversations = payload.conversations.map { c ->
+                if (cid.isNotEmpty() && c.conversationId == cid) {
+                    c.copy(pinned = pinned, pinnedAt = pinnedAt)
+                } else c
+            }
+        )
+    }
+
+    private fun toggleSessionPin(
+        conversationId: String,
+        wtPid: Long,
+        targetPinned: Boolean,
+        displayTitle: String,
+        unhideOnPin: Boolean = false
+    ) {
+        val app = AgyChatApp.instance
+        val reqHostId = app.getActiveHostId()
+        val reqEpoch = app.currentHostEpoch()
+        if (reqHostId.isBlank()) return
+        adapter.closeOpenSwipe(animate = false)
+
+        val cid = conversationId.trim()
+        val opKey = pinOverrideKey(cid, wtPid)
+        val existingOp = pendingPinOverrides[opKey]
+        val prevHidden = existingOp?.prevHidden
+            ?: (cid.isNotEmpty() && cid in ChatSessionStore.getHiddenHistoryIds(reqHostId))
+        val (prevPinned, prevPinnedAt) = when {
+            existingOp != null -> existingOp.prevPinned to existingOp.prevPinnedAt
+            else -> {
+                val cur = latestPayload
+                val matchedTab = cur?.tabs?.firstOrNull {
+                    if (cid.isNotEmpty()) it.conversationId == cid else (wtPid > 0L && it.wtPid == wtPid)
+                }
+                val matchedConv = if (cid.isNotEmpty()) cur?.conversations?.firstOrNull { it.conversationId == cid } else null
+                when {
+                    matchedTab != null -> matchedTab.pinned to matchedTab.pinnedAt
+                    matchedConv != null -> matchedConv.pinned to matchedConv.pinnedAt
+                    else -> (!targetPinned) to 0L
+                }
+            }
+        }
+        val mySeq = ++pinOpSeq
+        val optimisticTs = if (targetPinned) System.currentTimeMillis() else 0L
+        latestPinOpSeqByKey[opKey] = mySeq
+        pendingPinOverrides[opKey] = PendingPinOp(
+            seq = mySeq,
+            pinned = targetPinned,
+            pinnedAt = optimisticTs,
+            prevPinned = prevPinned,
+            prevPinnedAt = prevPinnedAt,
+            prevHidden = prevHidden
+        )
+        if (unhideOnPin && targetPinned && cid.isNotEmpty() && prevHidden) {
+            ChatSessionStore.unhideHistoryConversation(reqHostId, cid)
+        }
+        latestPayload?.let { cur ->
+            val optimistic = applyPinOverrides(cur)
+            ChatSessionStore.putCachedConversations(reqHostId, optimistic)
+            renderPayload(optimistic)
+        }
+
+        val reqTag = HostTag(reqHostId, reqEpoch)
+        scope.launch {
+            try {
+                val (confirmedPinned, confirmedAt) = withContext(Dispatchers.IO) {
+                    app.api.setSessionPinned(
+                        conversationId = cid,
+                        wtPid = wtPid,
+                        pinned = targetPinned,
+                        hostTag = reqTag
+                    )
+                }
+                if (isFinishing || isDestroyed ||
+                    app.currentHostEpoch() != reqEpoch ||
+                    app.getActiveHostId() != reqHostId
+                ) {
+                    return@launch
+                }
+                if (latestPinOpSeqByKey[opKey] != mySeq) {
+                    // A newer pin toggle for this same session superseded this in-flight request.
+                    return@launch
+                }
+                pendingPinOverrides.remove(opKey)
+                latestPayload?.let { cur ->
+                    val synced = applyPinStateToPayload(cur, cid, wtPid, confirmedPinned, confirmedAt)
+                    ChatSessionStore.putCachedConversations(reqHostId, synced)
+                    renderPayload(synced)
+                }
+                val shortName = displayTitle.take(18)
+                val msg = if (confirmedPinned) "已置顶「$shortName」" else "已取消置顶「$shortName」"
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                loadConversations(showErrors = false)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                if (t is HostSwitchingException) return@launch
+                if (app.currentHostEpoch() != reqEpoch || app.getActiveHostId() != reqHostId) return@launch
+                if (latestPinOpSeqByKey[opKey] != mySeq) {
+                    return@launch
+                }
+                pendingPinOverrides.remove(opKey)
+                if (unhideOnPin && targetPinned && cid.isNotEmpty() && prevHidden) {
+                    ChatSessionStore.hideHistoryConversation(reqHostId, cid)
+                }
+                val revertedPayload = latestPayload?.let { cur ->
+                    applyPinStateToPayload(cur, cid, wtPid, prevPinned, prevPinnedAt).also { reverted ->
+                        ChatSessionStore.putCachedConversations(reqHostId, reverted)
+                    }
+                }
+                val errMsg = t.message.orEmpty()
+                val friendly = if (errMsg.contains("HTTP 404") || errMsg.contains("HTTP 405")) {
+                    "当前电脑端版本暂不支持置顶，请先升级服务端"
+                } else {
+                    "置顶操作失败: ${errMsg.ifBlank { "网络异常" }}"
+                }
+                if (!isFinishing && !isDestroyed) {
+                    revertedPayload?.let { renderPayload(it) }
+                    Toast.makeText(this@MainActivity, friendly, Toast.LENGTH_LONG).show()
+                    loadConversations(showErrors = false)
+                }
+            }
+        }
     }
 
     private fun confirmCloseTab(tab: AgyTabSummary) {
@@ -1446,6 +1703,24 @@ class MainActivity : AppCompatActivity() {
         val code = UiFormatHelper.shortSessionCode(conv.conversationId)
         val displayTitle = conv.title.ifBlank { conv.conversationId.substringAfter(':').take(8) }
         val options = buildList {
+            add(
+                ThemeHelper.SheetAction(
+                    title = if (conv.pinned) "取消置顶" else "📌 置顶对话",
+                    subtitle = when {
+                        conv.pinned -> "恢复按最近活动时间自动排序"
+                        isHidden -> "置顶并恢复显示在历史对话顶部，跨重启持久化"
+                        else -> "固定在历史对话顶部，跨重启持久化"
+                    }
+                ) {
+                    toggleSessionPin(
+                        conversationId = conv.conversationId,
+                        wtPid = 0L,
+                        targetPinned = !conv.pinned,
+                        displayTitle = displayTitle,
+                        unhideOnPin = isHidden && !conv.pinned
+                    )
+                }
+            )
             if (code.isNotEmpty()) {
                 add(
                     ThemeHelper.SheetAction(
@@ -1495,12 +1770,29 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private fun effectiveActivityMs(lastActiveAt: Long, updatedAt: String): Long {
+        if (lastActiveAt > 0L) return lastActiveAt
+        return UiFormatHelper.parseIsoUtcMillis(updatedAt) ?: 0L
+    }
+
+    private fun sortedUnboundHistory(payload: ConversationsPayload?): List<AgyConversationSummary> {
+        if (payload == null) return emptyList()
+        val effective = applyPinOverrides(payload)
+        return effective.conversations
+            .filter { it.boundPid == 0L }
+            .sortedWith(
+                compareByDescending<AgyConversationSummary> { it.pinned }
+                    .thenByDescending { effectiveActivityMs(it.lastActiveAt, it.updatedAt) }
+                    .thenByDescending { it.pinnedAt }
+                    .thenBy { it.conversationId }
+            )
+    }
+
     private fun isInRecentHistoryWindow(conversationId: String): Boolean {
-        return latestPayload?.conversations
-            ?.asSequence()
-            ?.filter { it.boundPid == 0L }
-            ?.take(INITIAL_HISTORY_LIMIT)
-            ?.any { it.conversationId == conversationId } == true
+        return sortedUnboundHistory(latestPayload)
+            .asSequence()
+            .take(INITIAL_HISTORY_LIMIT)
+            .any { it.conversationId == conversationId }
     }
 
     private fun hideHistoryConversationWithUndo(conv: AgyConversationSummary) {
@@ -1590,12 +1882,17 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun renderPayload(payload: ConversationsPayload) {
+    private fun renderPayload(rawPayload: ConversationsPayload) {
+        val payload = applyPinOverrides(rawPayload)
         latestPayload = payload
         val hostId = AgyChatApp.instance.getActiveHostId()
         val q = searchQuery.lowercase(Locale.ROOT)
         val qBare = q.removePrefix("#")
         val rows = mutableListOf<ListRow>()
+        val tabComparator = compareByDescending<AgyTabSummary> { it.pinned }
+            .thenByDescending { effectiveActivityMs(it.lastActiveAt, it.updatedAt) }
+            .thenByDescending { it.pinnedAt }
+            .thenBy { it.wtPid }
         val chatTabs = payload.tabs.filter { t ->
             val code = UiFormatHelper.shortSessionCode(t.conversationId)
             t.hasAgy && (q.isEmpty() ||
@@ -1603,10 +1900,11 @@ class MainActivity : AppCompatActivity() {
                 t.preview.lowercase(Locale.ROOT).contains(q) ||
                 t.provider.lowercase(Locale.ROOT).contains(q) ||
                 t.cwd.lowercase(Locale.ROOT).contains(q) ||
+                (t.team != null && (q == "开黑" || t.team.peers.any { it.lowercase(Locale.ROOT).contains(q) })) ||
                 (code.isNotEmpty() && (code.contains(q) || (qBare.isNotEmpty() && code.removePrefix("#").contains(qBare)))))
-        }
+        }.sortedWith(tabComparator)
         if (chatTabs.isNotEmpty()) {
-            rows.add(ListRow.Header("chat_tabs", "活跃对话终端（长按可复制编号或关闭）"))
+            rows.add(ListRow.Header("chat_tabs", "活跃对话终端（右滑置顶 · 长按更多）"))
             chatTabs.forEach { t ->
                 val draft = ChatSessionStore.resolveDraftPreviewForHome(t.conversationId, t.wtPid, t.draftText, t.draftUpdatedAt, hostId)
                 rows.add(ListRow.TabRow(t, draft))
@@ -1616,18 +1914,18 @@ class MainActivity : AppCompatActivity() {
             !t.hasAgy && (q.isEmpty() ||
                 t.title.lowercase(Locale.ROOT).contains(q) ||
                 t.cwd.lowercase(Locale.ROOT).contains(q))
-        }
+        }.sortedWith(tabComparator)
         if (otherTabs.isNotEmpty()) {
-            rows.add(ListRow.Header("other_tabs", "其他活跃终端（点击直达终端 · 长按可关闭）"))
+            rows.add(ListRow.Header("other_tabs", "其他活跃终端（右滑置顶 · 长按更多）"))
             otherTabs.forEach { t -> rows.add(ListRow.TabRow(t, "")) }
         }
-        val history = payload.conversations.filter { c ->
+        val history = sortedUnboundHistory(payload).filter { c ->
             val code = UiFormatHelper.shortSessionCode(c.conversationId)
-            c.boundPid == 0L && (q.isEmpty() ||
+            q.isEmpty() ||
                 c.title.lowercase(Locale.ROOT).contains(q) ||
                 c.provider.lowercase(Locale.ROOT).contains(q) ||
                 c.preview.lowercase(Locale.ROOT).contains(q) ||
-                (code.isNotEmpty() && (code.contains(q) || (qBare.isNotEmpty() && code.removePrefix("#").contains(qBare)))))
+                (code.isNotEmpty() && (code.contains(q) || (qBare.isNotEmpty() && code.removePrefix("#").contains(qBare))))
         }
         val hiddenIds = ChatSessionStore.getHiddenHistoryIds(hostId)
         val visibleHistory = history.filter { it.conversationId !in hiddenIds }
@@ -2822,7 +3120,7 @@ sealed class ListRow {
 class ConversationListAdapter(
     private val onClick: (ListRow) -> Unit,
     private val onLongClick: (ListRow) -> Unit,
-    private val onSwipeAction: (ListRow.HistoryRow) -> Unit,
+    private val onSwipeAction: (ListRow) -> Unit,
     private val onSwipeDraggingChanged: (Boolean) -> Unit
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
@@ -2872,7 +3170,7 @@ class ConversationListAdapter(
                 oldRows[oldItemPosition].stableKey == newRows[newItemPosition].stableKey
             override fun areContentsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean =
                 oldRows[oldItemPosition] == newRows[newItemPosition]
-        }, false)
+        }, true)
         rows = newRows
         diff.dispatchUpdatesTo(this)
     }
@@ -2926,6 +3224,17 @@ class ConversationListAdapter(
             is ListRow.Header -> (holder as HeaderVH).tv.text = row.title
             is ListRow.TabRow -> (holder as ItemVH).bindTab(
                 row = row,
+                initiallyOpen = (openedSwipeKey == row.stableKey),
+                onSwipeStart = { closeOpenSwipe(animate = true, exceptKey = row.stableKey) },
+                onDraggingStateChanged = onSwipeDraggingChanged,
+                onOpenStateChanged = { isOpen ->
+                    if (isOpen) {
+                        openedSwipeKey = row.stableKey
+                    } else if (openedSwipeKey == row.stableKey) {
+                        openedSwipeKey = null
+                    }
+                },
+                onSwipeAction = { onSwipeAction(row) },
                 click = {
                     if (openedSwipeKey != null) {
                         closeOpenSwipe(animate = true)
@@ -3010,32 +3319,64 @@ class ConversationListAdapter(
             b.swipeRow.setRevealedImmediate(open)
         }
 
-        private fun formatTitleWithProvider(provider: String, rawTitle: String): CharSequence {
+        private fun formatTitleWithProvider(provider: String, rawTitle: String, pinned: Boolean = false): CharSequence {
+            val sb = SpannableStringBuilder()
+            if (pinned) {
+                sb.append("📌 ")
+            }
             val (tag, colorHex) = when (provider.lowercase(Locale.US)) {
                 "claude" -> "[Claude] " to "#D97706"
                 "codex" -> "[Codex] " to "#16A34A"
                 "pi" -> "[pi] " to "#7C3AED"
                 "agy" -> "[Agy] " to "#0284C7"
-                else -> return rawTitle
+                else -> {
+                    sb.append(rawTitle)
+                    return sb
+                }
             }
-            val sb = SpannableStringBuilder(tag)
-            sb.setSpan(ForegroundColorSpan(Color.parseColor(colorHex)), 0, tag.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            val tagStart = sb.length
+            sb.append(tag)
+            sb.setSpan(ForegroundColorSpan(Color.parseColor(colorHex)), tagStart, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
             sb.append(rawTitle)
             return sb
         }
 
-        fun bindTab(row: ListRow.TabRow, click: () -> Unit, longClick: () -> Unit) {
+        fun bindTab(
+            row: ListRow.TabRow,
+            initiallyOpen: Boolean,
+            onSwipeStart: () -> Unit,
+            onDraggingStateChanged: (Boolean) -> Unit,
+            onOpenStateChanged: (Boolean) -> Unit,
+            onSwipeAction: () -> Unit,
+            click: () -> Unit,
+            longClick: () -> Unit
+        ) {
             val tab = row.tab
             boundRowKey = row.stableKey
-            b.swipeRow.swipeEnabled = false
-            b.swipeRow.onSwipeStart = null
-            b.swipeRow.onOpenStateChanged = null
-            b.swipeRow.onDraggingStateChanged = null
-            b.btnSwipeAction.setOnClickListener(null)
+            b.swipeRow.swipeEnabled = true
+            b.swipeRow.onSwipeStart = onSwipeStart
+            b.swipeRow.onDraggingStateChanged = onDraggingStateChanged
+            b.swipeRow.onOpenStateChanged = onOpenStateChanged
+            b.swipeRow.setRevealedImmediate(initiallyOpen)
             b.cardContent.alpha = 1f
 
+            if (tab.pinned) {
+                b.btnSwipeAction.setBackgroundResource(R.drawable.bg_swipe_restore)
+                b.tvSwipeActionIcon.text = "✕"
+                b.tvSwipeActionLabel.text = "取消置顶"
+            } else {
+                b.btnSwipeAction.setBackgroundResource(R.drawable.bg_swipe_pin)
+                b.tvSwipeActionIcon.text = "📌"
+                b.tvSwipeActionLabel.text = "置顶"
+            }
+            b.btnSwipeAction.setOnClickListener { onSwipeAction() }
+
             val baseTitle = tab.title.ifBlank { "终端会话 (PID ${tab.wtPid})" }
-            b.tvTitle.text = if (tab.hasAgy) formatTitleWithProvider(tab.provider, baseTitle) else baseTitle
+            b.tvTitle.text = if (tab.hasAgy) {
+                formatTitleWithProvider(tab.provider, baseTitle, pinned = tab.pinned)
+            } else {
+                if (tab.pinned) "📌 $baseTitle" else baseTitle
+            }
             if (row.draftPreview.isNotEmpty()) {
                 val sb = SpannableStringBuilder("[草稿] ")
                 sb.setSpan(ForegroundColorSpan(Color.parseColor("#F87171")), 0, 4, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -3046,8 +3387,15 @@ class ConversationListAdapter(
             } else {
                 b.tvPreview.text = tab.preview.ifBlank { "点击进入实时对话..." }
             }
-            val rel = formatRelativeTime(tab.updatedAt)
+            val rel = if (tab.lastActiveAt > 0L) formatRelativeTimeMs(tab.lastActiveAt) else formatRelativeTime(tab.updatedAt)
             val shortCode = UiFormatHelper.shortSessionCode(tab.conversationId)
+            val team = tab.team
+            if (team != null && team.memberCount >= 2) {
+                b.tvTeamBadge.visibility = View.VISIBLE
+                UiFormatHelper.applyTeamBadge(b.tvTeamBadge, team, verbose = false)
+            } else {
+                b.tvTeamBadge.visibility = View.GONE
+            }
             b.tvMeta.text = buildString {
                 if (shortCode.isNotEmpty()) append("$shortCode · ")
                 if (rel.isNotBlank()) append("$rel · ")
@@ -3104,7 +3452,8 @@ class ConversationListAdapter(
             b.btnSwipeAction.setOnClickListener { onSwipeAction() }
 
             val baseTitle = conv.title.ifBlank { conv.conversationId.substringAfter(':').take(8) }
-            b.tvTitle.text = formatTitleWithProvider(conv.provider, baseTitle)
+            b.tvTitle.text = formatTitleWithProvider(conv.provider, baseTitle, pinned = conv.pinned)
+            b.tvTeamBadge.visibility = View.GONE
             if (row.draftPreview.isNotEmpty()) {
                 val sb = SpannableStringBuilder("[草稿] ")
                 sb.setSpan(ForegroundColorSpan(Color.parseColor("#F87171")), 0, 4, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -3113,7 +3462,7 @@ class ConversationListAdapter(
             } else {
                 b.tvPreview.text = conv.preview.ifBlank { "${conv.messageCount} 条记录" }
             }
-            val rel = formatRelativeTime(conv.updatedAt)
+            val rel = if (conv.lastActiveAt > 0L) formatRelativeTimeMs(conv.lastActiveAt) else formatRelativeTime(conv.updatedAt)
             val shortCode = UiFormatHelper.shortSessionCode(conv.conversationId)
             val codePrefix = if (shortCode.isNotEmpty()) "$shortCode · " else ""
             b.tvMeta.text = "${codePrefix}${conv.messageCount} 条记录 · ${rel.ifBlank { conv.updatedAt.take(16).replace('T', ' ') }}"
@@ -3139,25 +3488,23 @@ class ConversationListAdapter(
     }
 }
 
+fun formatRelativeTimeMs(ts: Long): String {
+    if (ts <= 0L) return ""
+    val diffSec = ((System.currentTimeMillis() - ts) / 1000L).coerceAtLeast(0L)
+    return when {
+        diffSec < 60 -> "刚刚"
+        diffSec < 3600 -> "${diffSec / 60} 分钟前"
+        diffSec < 86400 -> "${diffSec / 3600} 小时前"
+        diffSec < 172800 -> {
+            val hm = java.text.SimpleDateFormat("HH:mm", Locale.US).format(java.util.Date(ts))
+            "昨天 $hm"
+        }
+        else -> java.text.SimpleDateFormat("MM-dd HH:mm", Locale.US).format(java.util.Date(ts))
+    }
+}
+
 fun formatRelativeTime(isoUtc: String): String {
     if (isoUtc.isBlank()) return ""
-    return try {
-        val sdf = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).apply {
-            timeZone = java.util.TimeZone.getTimeZone("UTC")
-        }
-        val ts = sdf.parse(isoUtc.take(19))?.time ?: return ""
-        val diffSec = ((System.currentTimeMillis() - ts) / 1000L).coerceAtLeast(0L)
-        when {
-            diffSec < 60 -> "刚刚"
-            diffSec < 3600 -> "${diffSec / 60} 分钟前"
-            diffSec < 86400 -> "${diffSec / 3600} 小时前"
-            diffSec < 172800 -> {
-                val hm = java.text.SimpleDateFormat("HH:mm", Locale.US).format(java.util.Date(ts))
-                "昨天 $hm"
-            }
-            else -> java.text.SimpleDateFormat("MM-dd HH:mm", Locale.US).format(java.util.Date(ts))
-        }
-    } catch (_: Throwable) {
-        ""
-    }
+    val ts = UiFormatHelper.parseIsoUtcMillis(isoUtc) ?: return ""
+    return formatRelativeTimeMs(ts)
 }

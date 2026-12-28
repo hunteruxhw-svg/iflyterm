@@ -341,6 +341,23 @@ class AgyApiClient(
         return obj.optString("draft_text", text) to obj.optLong("draft_updated_at", 0L)
     }
 
+    fun setSessionPinned(
+        conversationId: String,
+        wtPid: Long,
+        pinned: Boolean,
+        hostTag: HostTag
+    ): Pair<Boolean, Long> {
+        val base = requireBaseUrl()
+        val payload = JSONObject().apply {
+            if (conversationId.isNotBlank()) put("conversation_id", conversationId)
+            if (wtPid > 0L) put("pid", wtPid)
+            put("pinned", pinned)
+        }
+        val raw = postJson("$base/api/agy/pin", payload, hostTag)
+        val obj = JSONObject(raw)
+        return obj.optBoolean("pinned", pinned) to obj.optLong("pinned_at", 0L)
+    }
+
     fun enqueueServerPrompt(
         wtPid: Long,
         conversationId: String,

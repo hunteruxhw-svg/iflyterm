@@ -3,6 +3,15 @@ package io.qzz.ifly.agychat.data
 import org.json.JSONArray
 import org.json.JSONObject
 
+data class SessionTeamInfo(
+    val teamId: String,
+    val colorIndex: Int,
+    val memberCount: Int,
+    val directPeers: List<String> = emptyList(),
+    val peers: List<String> = emptyList(),
+    val lastActiveAt: Long = 0L
+)
+
 data class AgyTabSummary(
     val wtPid: Long,
     val agyPid: Long,
@@ -15,6 +24,10 @@ data class AgyTabSummary(
     val runState: String,
     val preview: String,
     val updatedAt: String,
+    val lastActiveAt: Long = 0L,
+    val pinned: Boolean = false,
+    val pinnedAt: Long = 0L,
+    val team: SessionTeamInfo? = null,
     val draftText: String = "",
     val draftUpdatedAt: Long = 0L
 )
@@ -25,6 +38,9 @@ data class AgyConversationSummary(
     val title: String,
     val preview: String,
     val updatedAt: String,
+    val lastActiveAt: Long = 0L,
+    val pinned: Boolean = false,
+    val pinnedAt: Long = 0L,
     val messageCount: Int,
     val boundPid: Long,
     val runState: String,
@@ -271,6 +287,8 @@ object AgyJsonParser {
         val tArr = root.optJSONArray("tabs") ?: JSONArray()
         for (i in 0 until tArr.length()) {
             val o = tArr.getJSONObject(i)
+            val teamObj = o.optJSONObject("team")
+            val teamInfo = teamObj?.let { parseSessionTeam(it) }
             tabs.add(
                 AgyTabSummary(
                     wtPid = o.optLong("wt_pid", 0),
@@ -284,6 +302,10 @@ object AgyJsonParser {
                     runState = o.optString("run_state", "idle"),
                     preview = o.optString("preview", ""),
                     updatedAt = o.optString("updated_at", ""),
+                    lastActiveAt = o.optLong("last_active_at", 0L),
+                    pinned = o.optBoolean("pinned", false),
+                    pinnedAt = o.optLong("pinned_at", 0L),
+                    team = teamInfo,
                     draftText = o.optString("draft_text", ""),
                     draftUpdatedAt = o.optLong("draft_updated_at", 0L)
                 )
@@ -300,6 +322,9 @@ object AgyJsonParser {
                     title = o.optString("title", ""),
                     preview = o.optString("preview", ""),
                     updatedAt = o.optString("updated_at", ""),
+                    lastActiveAt = o.optLong("last_active_at", 0L),
+                    pinned = o.optBoolean("pinned", false),
+                    pinnedAt = o.optLong("pinned_at", 0L),
                     messageCount = o.optInt("message_count", 0),
                     boundPid = o.optLong("bound_pid", 0),
                     runState = o.optString("run_state", "idle"),
@@ -342,6 +367,29 @@ object AgyJsonParser {
             lkgVersion = root.optString("lkg_version", ""),
             frozenVersions = frozenList,
             lastRollback = lastRollback
+        )
+    }
+
+    private fun parseSessionTeam(o: JSONObject): SessionTeamInfo? {
+        val teamId = o.optString("team_id", "").trim()
+        val memberCount = o.optInt("member_count", 0)
+        if (teamId.isEmpty() || memberCount < 2) return null
+        fun readStrings(arr: JSONArray?): List<String> {
+            if (arr == null) return emptyList()
+            val out = ArrayList<String>(arr.length())
+            for (i in 0 until arr.length()) {
+                val s = arr.optString(i, "").trim()
+                if (s.isNotEmpty()) out.add(s)
+            }
+            return out
+        }
+        return SessionTeamInfo(
+            teamId = teamId,
+            colorIndex = o.optInt("color_index", 0),
+            memberCount = memberCount,
+            directPeers = readStrings(o.optJSONArray("direct_peers")),
+            peers = readStrings(o.optJSONArray("peers")),
+            lastActiveAt = o.optLong("last_active_at", 0L)
         )
     }
 

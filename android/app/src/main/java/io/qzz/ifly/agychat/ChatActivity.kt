@@ -63,6 +63,7 @@ import io.qzz.ifly.agychat.data.ChatSnapshot
 import io.qzz.ifly.agychat.data.DownloadTaskStore
 import io.qzz.ifly.agychat.data.OptimisticPrompt
 import io.qzz.ifly.agychat.data.SessionNotifier
+import io.qzz.ifly.agychat.data.SessionTeamInfo
 import io.qzz.ifly.agychat.databinding.ActivityChatBinding
 import io.qzz.ifly.agychat.databinding.ItemChatAssistantBinding
 import io.qzz.ifly.agychat.databinding.ItemChatToolBinding
@@ -126,12 +127,14 @@ class ChatActivity : AppCompatActivity() {
     private var slashCatalogKey: String = ""
     private var slashCatalogJob: Job? = null
     private var mentionTabsFetchJob: Job? = null
+    private var teamRefreshJob: Job? = null
     private var lastMentionTabsFetchMs: Long = 0L
     private var pendingOpenMentionSheet: Boolean = false
     private var slashDismissedText: String = ""
     private var lastSlashRenderKey: String = ""
     private var monitorPulseAnim: ObjectAnimator? = null
     private var lastMonitorActiveCount: Int = -1
+    private var currentTeamInfo: SessionTeamInfo? = null
 
     private val previewFileLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -372,6 +375,7 @@ class ChatActivity : AppCompatActivity() {
             true
         }
         binding.llChatHeader.setOnClickListener { openMonitorSheet() }
+        binding.tvChatTeamBadge.setOnClickListener { showTeamSquadSheet() }
         binding.btnChatTerminal.setOnClickListener { openEmbeddedTerminal() }
         binding.btnChatMonitor.setOnClickListener { openMonitorSheet() }
         binding.btnSwitchSideSession.setOnClickListener { openMonitorSheet(MonitorSheetHelper.TAB_SESSIONS) }
@@ -867,6 +871,7 @@ class ChatActivity : AppCompatActivity() {
                 lastMentionTabsFetchMs = System.currentTimeMillis()
                 ChatSessionStore.putCachedConversations(boundHostId, payload)
                 latestTabs = payload.tabs
+                updateTeamBadgeUi()
                 lastSlashRenderKey = ""
                 updateSlashSuggestions()
             } catch (e: CancellationException) {
@@ -1463,6 +1468,21 @@ class ChatActivity : AppCompatActivity() {
         SessionNotifier.setActiveChat(boundHostId, conversationId, boundPid)
         app.pokeNetworkAsync()
         ensureSlashCatalogLoaded(forceRefresh = false)
+        updateTeamBadgeUi()
+        if (activeSessionKind == "main" && boundPid > 0L) {
+            ensureMentionTabsFresh(force = false)
+            teamRefreshJob?.cancel()
+            teamRefreshJob = scope.launch {
+                while (isActivityStarted && !isFinishing && !isDestroyed) {
+                    delay(15_000L)
+                    if (isActivityStarted && !isFinishing && !isDestroyed &&
+                        activeSessionKind == "main" && boundPid > 0L && rootConversationId.isNotBlank()
+                    ) {
+                        ensureMentionTabsFresh(force = false)
+                    }
+                }
+            }
+        }
         ChatSessionStore.attach(warmSession, pageSize, sessionListener)
         if (!warmSession.initialized) {
             val targetSession = warmSession
@@ -1516,6 +1536,8 @@ class ChatActivity : AppCompatActivity() {
                 ) {
                     return@launch
                 }
+                ChatSessionStore.putCachedConversations(boundHostId, payload)
+                updateTeamBadgeUi()
                 val tab = payload.tabs.firstOrNull { it.wtPid == pid } ?: return@launch
                 val newConvId = tab.conversationId.trim()
                 val tabCleared = tab.bindSource == "clear" && newConvId.isBlank()
@@ -1628,12 +1650,18 @@ class ChatActivity : AppCompatActivity() {
                 }
             }
         }
+        updateTeamBadgeUi()
+        if (newConvId.isNotBlank() && boundPid > 0L) {
+            ensureMentionTabsFresh(force = true)
+        }
         val toastText = if (newConvId.isBlank()) "已切换为全新对话" else "已同步终端切换的新会话"
         Toast.makeText(this, toastText, Toast.LENGTH_SHORT).show()
     }
 
     override fun onStop() {
         isActivityStarted = false
+        teamRefreshJob?.cancel()
+        teamRefreshJob = null
         stopMonitorPulse()
         SessionNotifier.clearActiveChat()
         if (::warmSession.isInitialized && ::binding.isInitialized) {
@@ -1664,6 +1692,7 @@ class ChatActivity : AppCompatActivity() {
         pendingOpenMentionSheet = false
         slashCatalogJob?.cancel()
         mentionTabsFetchJob?.cancel()
+        teamRefreshJob?.cancel()
         AgyChatApp.instance.removeHostSwitchListener(hostSwitchListener)
         if (::warmSession.isInitialized) {
             ChatSessionStore.detach(warmSession, sessionListener)
@@ -2659,7 +2688,96 @@ class ChatActivity : AppCompatActivity() {
             )
         )
         updateMonitorIndicator(warmSession.runningTasksCount, warmSession.runningSubagentsCount)
+        updateTeamBadgeUi()
         updateActionButton()
+    }
+
+    private fun updateTeamBadgeUi() {
+        if (!::binding.isInitialized) return
+        if (activeSessionKind != "main" || boundPid <= 0L || rootConversationId.isBlank()) {
+            currentTeamInfo = null
+            binding.tvChatTeamBadge.visibility = View.GONE
+            return
+        }
+        val tabs = ChatSessionStore.getCachedConversations(boundHostId)?.tabs.orEmpty()
+        val activeTab = tabs.firstOrNull { tab -> tab.conversationId == rootConversationId }
+        val team = activeTab?.team
+        if (team != null && team.memberCount >= 2) {
+            currentTeamInfo = team
+            binding.tvChatTeamBadge.visibility = View.VISIBLE
+            UiFormatHelper.applyTeamBadge(binding.tvChatTeamBadge, team, verbose = true)
+        } else {
+            currentTeamInfo = null
+            binding.tvChatTeamBadge.visibility = View.GONE
+        }
+    }
+
+    private fun showTeamSquadSheet() {
+        val team = currentTeamInfo
+        if (team == null || team.memberCount < 2) {
+            updateTeamBadgeUi()
+            return
+        }
+        ensureMentionTabsFresh(force = false)
+        val tabs = ChatSessionStore.getCachedConversations(boundHostId)?.tabs.orEmpty()
+        val orderedCodes = LinkedHashSet<String>().apply {
+            addAll(team.directPeers)
+            addAll(team.peers)
+        }.toList()
+        val options = buildList {
+            for (peerCode in orderedCodes) {
+                val peerTab = tabs.firstOrNull {
+                    it.hasAgy &&
+                        it.wtPid != rootBoundPid &&
+                        it.conversationId != rootConversationId &&
+                        it.team?.teamId == team.teamId &&
+                        UiFormatHelper.shortSessionCode(it.conversationId).equals(peerCode, ignoreCase = true)
+                }
+                val relLabel = if (team.directPeers.contains(peerCode)) "直接协作" else "同队成员"
+                if (peerTab != null) {
+                    val peerTitle = peerTab.title.ifBlank { "PID ${peerTab.wtPid}" }
+                    val provLabel = SlashCompletionHelper.providerDisplayLabel(SlashCompletionHelper.effectiveProvider(peerTab))
+                    val stateLabel = SlashCompletionHelper.sessionStateLabel(peerTab.runState)
+                    add(
+                        ThemeHelper.SheetAction(
+                            title = "切换到 $peerCode · $peerTitle",
+                            subtitle = "$provLabel · $stateLabel · $relLabel"
+                        ) {
+                            startActivity(
+                                Intent(this@ChatActivity, ChatActivity::class.java).apply {
+                                    putExtra(EXTRA_HOST_ID, boundHostId)
+                                    putExtra(EXTRA_CONV_ID, peerTab.conversationId)
+                                    putExtra(EXTRA_WT_PID, peerTab.wtPid)
+                                    putExtra(EXTRA_TITLE, peerTab.title)
+                                    putExtra(EXTRA_CWD, peerTab.cwd)
+                                }
+                            )
+                            finish()
+                        }
+                    )
+                }
+                if (isSlashActionAllowed()) {
+                    add(
+                        ThemeHelper.SheetAction(
+                            title = "在输入框插入 @$peerCode",
+                            subtitle = "快速提及该队友（$relLabel）"
+                        ) {
+                            insertMentionAtCursor(peerCode)
+                        }
+                    )
+                }
+            }
+        }
+        if (options.isEmpty()) {
+            Toast.makeText(this, "当前小队暂无其他在线队友会话", Toast.LENGTH_SHORT).show()
+            return
+        }
+        ThemeHelper.showActionSheet(
+            context = this,
+            title = "⚡ 当前开黑小队（${team.memberCount} 人）",
+            subtitle = "仅包含与本会话存在协作关系的活跃会话",
+            options = options
+        )
     }
 
     private fun stopMonitorPulse() {
@@ -2910,6 +3028,14 @@ class ChatActivity : AppCompatActivity() {
         }
         if (steer) {
             Toast.makeText(this, "⚡ 已引导发送 (Alt+M)", Toast.LENGTH_SHORT).show()
+        }
+        if (text.contains("@#") && activeSessionKind == "main" && boundPid > 0L) {
+            scope.launch {
+                delay(900L)
+                if (isActivityStarted && !isFinishing && !isDestroyed) {
+                    ensureMentionTabsFresh(force = true)
+                }
+            }
         }
         scrollToBottom()
     }
