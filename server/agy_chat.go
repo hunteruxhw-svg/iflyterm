@@ -147,6 +147,7 @@ type agyManager struct {
 	telemetry       *telemetryStore
 	teams           *agyTeamTracker
 	authPrompts     *authPromptManager
+	peerState       *peerCollabStore
 	bindingsByWT    map[uint32]agyBinding // wt_pid -> binding
 	liveTitleByWT   map[uint32]string     // wt_pid -> latest live OSC title
 	liveTitleAtByWT map[uint32]time.Time  // wt_pid -> timestamp of liveTitleByWT entry
@@ -180,6 +181,7 @@ func newAgyManager() *agyManager {
 		subscribers:     make(map[chan struct{}]struct{}),
 	}
 	m.authPrompts = newAuthPromptManager(m.notify)
+	m.peerState = newPeerCollabStore("")
 	m.loadBindings()
 	m.loadCustomTitles()
 	return m
@@ -5566,12 +5568,13 @@ func registerAgyChatRoutes(
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 1024*1024)
 		var req struct {
-			PID                  uint32 `json:"pid"`
-			ConversationID       string `json:"conversation_id"`
-			SourceConversationID string `json:"source_conversation_id"`
-			Text                 string `json:"text"`
-			Control              string `json:"control"`
-			Mode                 string `json:"mode"` // "" | "steer"
+			PID                  uint32        `json:"pid"`
+			ConversationID       string        `json:"conversation_id"`
+			SourceConversationID string        `json:"source_conversation_id"`
+			Text                 string        `json:"text"`
+			Control              string        `json:"control"`
+			Mode                 string        `json:"mode"` // "" | "steer"
+			Envelope             *PeerEnvelope `json:"envelope,omitempty"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "invalid json", http.StatusBadRequest)
@@ -5584,6 +5587,15 @@ func registerAgyChatRoutes(
 			}
 			if len(req.Text) > maxDirectPromptBytes {
 				http.Error(w, fmt.Sprintf("prompt too large (%d bytes > %d max)", len(req.Text), maxDirectPromptBytes), http.StatusRequestEntityTooLarge)
+				return
+			}
+		}
+		var normEnv *PeerEnvelope
+		if req.Control == "" {
+			var envErr error
+			normEnv, envErr = normalizeAndValidatePeerEnvelope(req.Envelope, req.Text, time.Now().UnixMilli())
+			if envErr != nil {
+				http.Error(w, envErr.Error(), http.StatusBadRequest)
 				return
 			}
 		}
@@ -5601,6 +5613,35 @@ func registerAgyChatRoutes(
 			http.Error(w, "request canceled while waiting for tab launch", http.StatusRequestTimeout)
 			return
 		}
+
+		var peerResv *peerReservation
+		var peerDec PeerGateDecision
+		peerCommitted := false
+		if req.Control == "" && normEnv != nil && mgr.peerState != nil {
+			peerResv, peerDec = mgr.peerState.EvaluateAndReserve(normEnv, targetCID, targetPID, explicitSrc)
+			if !peerDec.Allow {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-store")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":              true,
+					"delivered":       false,
+					"dropped":         true,
+					"drop_reason":     peerDec.DropReason,
+					"req_id":          peerDec.ReqID,
+					"state":           peerDec.State,
+					"seq":             peerDec.Seq,
+					"pid":             targetPID,
+					"conversation_id": targetCID,
+				})
+				return
+			}
+			defer func() {
+				if !peerCommitted && peerResv != nil {
+					mgr.peerState.Rollback(peerResv)
+				}
+			}()
+		}
+
 		var err error
 		if req.Control != "" {
 			mgr.recordTabInput(targetPID)
@@ -5622,6 +5663,10 @@ func registerAgyChatRoutes(
 				steer := strings.EqualFold(strings.TrimSpace(req.Mode), "steer")
 				serr := sendAgyPrompt(targetPID, req.Text, steer)
 				deliveredOrUncertain = serr == nil || errors.Is(serr, ErrBrokerAckTimeout)
+				if deliveredOrUncertain && peerResv != nil {
+					mgr.peerState.Commit(peerResv)
+					peerCommitted = true
+				}
 				if serr == nil && isResetConversationCommand(req.Text) {
 					mgr.markTabCleared(targetPID)
 				}
@@ -5637,7 +5682,76 @@ func registerAgyChatRoutes(
 		}
 		mgr.notify()
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "pid": targetPID, "conversation_id": targetCID})
+		w.Header().Set("Cache-Control", "no-store")
+		resp := map[string]any{
+			"ok":              true,
+			"delivered":       true,
+			"dropped":         false,
+			"pid":             targetPID,
+			"conversation_id": targetCID,
+		}
+		if peerDec.ReqID != "" {
+			resp["req_id"] = peerDec.ReqID
+			resp["state"] = peerDec.State
+			resp["seq"] = peerDec.Seq
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	})
+
+	// Inspect tracked inter-session collaboration requests (idempotency & state machine status).
+	mux.HandleFunc("/api/agy/peer/reqs", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		if r.Method != http.MethodGet {
+			http.Error(w, "GET only", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		reqID := strings.TrimSpace(r.URL.Query().Get("req_id"))
+		if reqID != "" {
+			rec, ok := mgr.peerState.Get(reqID)
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "req_id not found"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "req": rec})
+			return
+		}
+		activeOnly := r.URL.Query().Get("active") == "1" || strings.EqualFold(r.URL.Query().Get("active"), "true")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":   true,
+			"reqs": mgr.peerState.List(activeOnly),
+		})
+	})
+
+	// Explicitly mark a collaboration request as CLOSED to prevent late/stale delivery wakeups.
+	mux.HandleFunc("/api/agy/peer/req/close", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST only", http.StatusMethodNotAllowed)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 4*1024)
+		var req struct {
+			ReqID string `json:"req_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		rec, err := mgr.peerState.CloseReq(req.ReqID)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "req": rec})
 	})
 
 	// Set, auto-refresh, or reset a conversation's display title.

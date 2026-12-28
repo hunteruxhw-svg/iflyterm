@@ -102,38 +102,38 @@ func TestMatchPeerTargetDisambiguationAndShortCode(t *testing.T) {
 
 func TestParsePeerSendArgsFlagsAndMessageProtection(t *testing.T) {
 	// Message body containing "--help" or "--stdin" must NOT trigger help/flag parsing.
-	sel, msg, useStdin, allowSelf, showHelp, err := parsePeerSendArgs([]string{"aaaa", "check", "--help", "and", "--stdin"})
-	if err != nil || showHelp || useStdin || allowSelf || sel != "aaaa" || msg != "check --help and --stdin" {
-		t.Fatalf("unexpected parse for body containing flags: sel=%q msg=%q stdin=%v self=%v help=%v err=%v",
-			sel, msg, useStdin, allowSelf, showHelp, err)
+	opts, err := parsePeerSendArgs([]string{"aaaa", "check", "--help", "and", "--stdin"})
+	if err != nil || opts.ShowHelp || opts.UseStdin || opts.AllowSelf || opts.Selector != "aaaa" || opts.Msg != "check --help and --stdin" {
+		t.Fatalf("unexpected parse for body containing flags: opts=%+v err=%v", opts, err)
 	}
 
-	// Flags before selector work cleanly.
-	sel, msg, useStdin, allowSelf, showHelp, err = parsePeerSendArgs([]string{"--allow-self", "1001", "hello"})
-	if err != nil || showHelp || useStdin || !allowSelf || sel != "1001" || msg != "hello" {
-		t.Fatalf("unexpected parse for --allow-self: sel=%q msg=%q self=%v err=%v", sel, msg, allowSelf, err)
+	// Flags before selector work cleanly (including --req, --kind, --ttl, --msg-id).
+	opts, err = parsePeerSendArgs([]string{"--allow-self", "--req", "REQ-AAAA-01", "--kind", "done", "--ttl", "300", "--msg-id", "msg_1", "1001", "hello"})
+	if err != nil || opts.ShowHelp || opts.UseStdin || !opts.AllowSelf || opts.Selector != "1001" || opts.Msg != "hello" ||
+		opts.ReqID != "REQ-AAAA-01" || opts.Kind != "done" || opts.TTLSec != 300 || opts.MsgID != "msg_1" {
+		t.Fatalf("unexpected parse for envelope flags: opts=%+v err=%v", opts, err)
 	}
 
 	// --stdin works before or as sole trailing arg after selector.
-	sel, _, useStdin, _, _, err = parsePeerSendArgs([]string{"--stdin", "1001"})
-	if err != nil || !useStdin || sel != "1001" {
-		t.Fatalf("expected --stdin before selector to succeed, got sel=%q stdin=%v err=%v", sel, useStdin, err)
+	opts, err = parsePeerSendArgs([]string{"--stdin", "1001"})
+	if err != nil || !opts.UseStdin || opts.Selector != "1001" {
+		t.Fatalf("expected --stdin before selector to succeed, got opts=%+v err=%v", opts, err)
 	}
-	sel, _, useStdin, _, _, err = parsePeerSendArgs([]string{"1001", "--stdin"})
-	if err != nil || !useStdin || sel != "1001" {
-		t.Fatalf("expected --stdin after selector to succeed, got sel=%q stdin=%v err=%v", sel, useStdin, err)
+	opts, err = parsePeerSendArgs([]string{"1001", "--stdin"})
+	if err != nil || !opts.UseStdin || opts.Selector != "1001" {
+		t.Fatalf("expected --stdin after selector to succeed, got opts=%+v err=%v", opts, err)
 	}
 
 	// "--" allows messages starting with "-".
-	sel, msg, _, _, _, err = parsePeerSendArgs([]string{"1001", "--", "--flag-like-body"})
-	if err != nil || sel != "1001" || msg != "--flag-like-body" {
-		t.Fatalf("expected -- separator to preserve flag-like body, got sel=%q msg=%q err=%v", sel, msg, err)
+	opts, err = parsePeerSendArgs([]string{"1001", "--", "--flag-like-body"})
+	if err != nil || opts.Selector != "1001" || opts.Msg != "--flag-like-body" {
+		t.Fatalf("expected -- separator to preserve flag-like body, got opts=%+v err=%v", opts, err)
 	}
 
 	// Top-level --help before selector shows usage.
-	_, _, _, _, showHelp, err = parsePeerSendArgs([]string{"--help"})
-	if err != nil || !showHelp {
-		t.Fatalf("expected --help to set showHelp=true, got help=%v err=%v", showHelp, err)
+	opts, err = parsePeerSendArgs([]string{"--help"})
+	if err != nil || !opts.ShowHelp {
+		t.Fatalf("expected --help to set ShowHelp=true, got opts=%+v err=%v", opts, err)
 	}
 }
 
@@ -183,11 +183,13 @@ func TestPeerHTTPClientSetsCLIHeaderAndSourceConvID(t *testing.T) {
 		t.Fatalf("unexpected fetch headers/query: auth=%q client=%q query=%q", gotAuth, gotClientHeader, gotQuery)
 	}
 
-	if err := sendPeerMessageHTTP(srv.URL, "secret_tok_123", 20001, peerConv, selfConv, "[REQ-dddd-01] hi", time.Second); err != nil {
-		t.Fatalf("sendPeerMessageHTTP failed: %v", err)
+	env := &PeerEnvelope{MsgID: "msg_test_1", ReqID: "REQ-DDDD-01", Kind: "req", CreatedAtMs: time.Now().UnixMilli(), TTLSec: 900}
+	sresp, err := sendPeerMessageHTTP(srv.URL, "secret_tok_123", 20001, peerConv, selfConv, "[REQ-dddd-01] hi", env, time.Second)
+	if err != nil || !sresp.Delivered || sresp.Dropped {
+		t.Fatalf("sendPeerMessageHTTP failed: resp=%+v err=%v", sresp, err)
 	}
-	if gotBody["source_conversation_id"] != selfConv || gotClientHeader != "cli" {
-		t.Fatalf("expected source_conversation_id and cli header, got body=%+v client=%q", gotBody, gotClientHeader)
+	if gotBody["source_conversation_id"] != selfConv || gotClientHeader != "cli" || gotBody["envelope"] == nil {
+		t.Fatalf("expected source_conversation_id, envelope, and cli header, got body=%+v client=%q", gotBody, gotClientHeader)
 	}
 }
 

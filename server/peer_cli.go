@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -175,7 +176,17 @@ func fetchPeerTabs(baseURL, token string, tabsOnly bool, timeout time.Duration) 
 	return payload.Tabs, nil
 }
 
-func sendPeerMessageHTTP(baseURL, token string, targetPID uint32, targetConvID, sourceConvID, text string, timeout time.Duration) error {
+type peerSendResponse struct {
+	OK         bool   `json:"ok"`
+	Delivered  bool   `json:"delivered"`
+	Dropped    bool   `json:"dropped"`
+	DropReason string `json:"drop_reason"`
+	ReqID      string `json:"req_id"`
+	State      string `json:"state"`
+	Seq        uint64 `json:"seq"`
+}
+
+func sendPeerMessageHTTP(baseURL, token string, targetPID uint32, targetConvID, sourceConvID, text string, env *PeerEnvelope, timeout time.Duration) (peerSendResponse, error) {
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
@@ -187,14 +198,17 @@ func sendPeerMessageHTTP(baseURL, token string, targetPID uint32, targetConvID, 
 	if strings.TrimSpace(sourceConvID) != "" {
 		bodyMap["source_conversation_id"] = strings.TrimSpace(sourceConvID)
 	}
+	if env != nil {
+		bodyMap["envelope"] = env
+	}
 	body, err := json.Marshal(bodyMap)
 	if err != nil {
-		return err
+		return peerSendResponse{}, err
 	}
 	endpoint := strings.TrimRight(baseURL, "/") + "/api/agy/send"
 	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return peerSendResponse{}, err
 	}
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	if token != "" {
@@ -209,18 +223,138 @@ func sendPeerMessageHTTP(baseURL, token string, targetPID uint32, targetConvID, 
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return errors.New("无法连接本机 iFlyTerm 守护服务")
+		return peerSendResponse{}, errors.New("无法连接本机 iFlyTerm 守护服务")
 	}
 	defer resp.Body.Close()
-	respRaw, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+	respRaw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode != http.StatusOK {
 		msg := strings.TrimSpace(string(respRaw))
 		if msg == "" {
 			msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
 		}
-		return fmt.Errorf("投递协同消息失败: %s", msg)
+		return peerSendResponse{}, fmt.Errorf("投递协同消息失败: %s", msg)
 	}
-	return nil
+	var out peerSendResponse
+	if err := json.Unmarshal(respRaw, &out); err != nil {
+		// Backward compatibility with older daemons that omit delivered/dropped fields.
+		return peerSendResponse{OK: true, Delivered: true}, nil
+	}
+	if !out.Dropped && !out.Delivered {
+		out.Delivered = out.OK
+	}
+	return out, nil
+}
+
+func fetchPeerReqStatusHTTP(baseURL, token, reqID string, timeout time.Duration) (*PeerReqRecord, bool, error) {
+	if timeout <= 0 {
+		timeout = peerHTTPTimeout
+	}
+	endpoint := strings.TrimRight(baseURL, "/") + "/api/agy/peer/reqs?req_id=" + url.QueryEscape(reqID)
+	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	req.Header.Set(peerClientHeaderKey, peerClientHeaderVal)
+	client := &http.Client{Timeout: timeout, Transport: &http.Transport{Proxy: nil}}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, false, errors.New("无法连接本机 iFlyTerm 守护服务")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
+		return nil, false, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
+		return nil, false, fmt.Errorf("查询请求状态失败: HTTP %d", resp.StatusCode)
+	}
+	var payload struct {
+		OK  bool           `json:"ok"`
+		Req *PeerReqRecord `json:"req"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&payload); err != nil {
+		return nil, false, err
+	}
+	return payload.Req, payload.Req != nil, nil
+}
+
+func fetchPeerReqsListHTTP(baseURL, token string, activeOnly bool, timeout time.Duration) ([]PeerReqRecord, error) {
+	if timeout <= 0 {
+		timeout = peerHTTPTimeout
+	}
+	endpoint := strings.TrimRight(baseURL, "/") + "/api/agy/peer/reqs"
+	if activeOnly {
+		endpoint += "?active=1"
+	}
+	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	req.Header.Set(peerClientHeaderKey, peerClientHeaderVal)
+	client := &http.Client{Timeout: timeout, Transport: &http.Transport{Proxy: nil}}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, errors.New("无法连接本机 iFlyTerm 守护服务")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
+		return nil, fmt.Errorf("查询请求列表失败: HTTP %d", resp.StatusCode)
+	}
+	var payload struct {
+		Reqs []PeerReqRecord `json:"reqs"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1024*1024)).Decode(&payload); err != nil {
+		return nil, err
+	}
+	return payload.Reqs, nil
+}
+
+func closePeerReqHTTP(baseURL, token, reqID string, timeout time.Duration) (*PeerReqRecord, error) {
+	if timeout <= 0 {
+		timeout = peerHTTPTimeout
+	}
+	body, err := json.Marshal(map[string]string{"req_id": reqID})
+	if err != nil {
+		return nil, err
+	}
+	endpoint := strings.TrimRight(baseURL, "/") + "/api/agy/peer/req/close"
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	req.Header.Set(peerClientHeaderKey, peerClientHeaderVal)
+	client := &http.Client{Timeout: timeout, Transport: &http.Transport{Proxy: nil}}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, errors.New("无法连接本机 iFlyTerm 守护服务")
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("关闭请求失败: %s", strings.TrimSpace(string(raw)))
+	}
+	var payload struct {
+		Req *PeerReqRecord `json:"req"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, err
+	}
+	if payload.Req == nil {
+		return nil, errors.New("服务端返回空请求记录")
+	}
+	return payload.Req, nil
 }
 
 func resolveSelfIdentity(tabs []AgyTabSummary, envWTPID uint32, envConvID string) (uint32, string) {
@@ -351,12 +485,29 @@ func filterSameWorktreePeers(tabs []AgyTabSummary, worktreeRoot string, selfPID 
 
 func printPeerUsage() {
 	fmt.Println(`用法:
-  iflyterm peer list [--same-repo] [--json]                             列出活跃 Agent 会话（--same-repo 仅列同工作树并发会话）
-  iflyterm peer send [--stdin] [--allow-self] <pid|short_id> "<消息>"   向指定会话发送协同消息（默认拒绝向自身发送）
-  iflyterm peer status <pid|short_id> [--json]                          查询指定会话当前运行状态`)
+  iflyterm peer list [--same-repo] [--json]                                                 列出活跃 Agent 会话（--same-repo 仅列同工作树并发会话）
+  iflyterm peer send [--req <id>] [--kind req|ack|ping|done|note] [--ttl <秒>] [--msg-id <id>] [--stdin] [--allow-self] <pid|short_id> "<消息>"
+                                                                                            向指定会话发送结构化协同消息（自动防重/防过期/防终态回弹）
+  iflyterm peer status <pid|short_id> [--json]                                              查询指定会话当前运行状态
+  iflyterm peer req status <req_id> [--json]                                                查询协同请求状态机当前状态
+  iflyterm peer req list [--active] [--json]                                                列出近期协同请求记录
+  iflyterm peer req close <req_id>                                                          将指定协同请求显式标记为 CLOSED`)
 }
 
-func parsePeerSendArgs(args []string) (selector, msg string, useStdin, allowSelf, showHelp bool, err error) {
+type peerSendOptions struct {
+	Selector  string
+	Msg       string
+	UseStdin  bool
+	AllowSelf bool
+	ShowHelp  bool
+	ReqID     string
+	Kind      string
+	TTLSec    int
+	MsgID     string
+}
+
+func parsePeerSendArgs(args []string) (peerSendOptions, error) {
+	var opts peerSendOptions
 	i := 0
 	// Parse flags strictly BEFORE positional <selector> (or until "--").
 	for i < len(args) {
@@ -367,52 +518,98 @@ func parsePeerSendArgs(args []string) (selector, msg string, useStdin, allowSelf
 		}
 		switch a {
 		case "--stdin":
-			useStdin = true
+			opts.UseStdin = true
 			i++
 		case "--allow-self":
-			allowSelf = true
+			opts.AllowSelf = true
 			i++
+		case "--req":
+			if i+1 >= len(args) {
+				return opts, errors.New("--req 缺少参数值")
+			}
+			opts.ReqID = strings.TrimSpace(args[i+1])
+			i += 2
+		case "--kind":
+			if i+1 >= len(args) {
+				return opts, errors.New("--kind 缺少参数值")
+			}
+			opts.Kind = strings.ToLower(strings.TrimSpace(args[i+1]))
+			i += 2
+		case "--ttl":
+			if i+1 >= len(args) {
+				return opts, errors.New("--ttl 缺少参数值")
+			}
+			v, err := strconv.Atoi(strings.TrimSpace(args[i+1]))
+			if err != nil || v < 0 {
+				return opts, fmt.Errorf("无效的 --ttl 参数: %s", args[i+1])
+			}
+			opts.TTLSec = v
+			i += 2
+		case "--msg-id":
+			if i+1 >= len(args) {
+				return opts, errors.New("--msg-id 缺少参数值")
+			}
+			opts.MsgID = strings.TrimSpace(args[i+1])
+			i += 2
 		case "-h", "--help":
-			return "", "", false, false, true, nil
+			opts.ShowHelp = true
+			return opts, nil
 		default:
 			if strings.HasPrefix(a, "-") {
-				return "", "", false, false, false, fmt.Errorf("未知参数: %s", a)
+				return opts, fmt.Errorf("未知参数: %s", a)
 			}
 			goto positional
 		}
 	}
 positional:
 	if i >= len(args) {
-		return "", "", false, false, false, errors.New("用法: iflyterm peer send [--stdin] [--allow-self] <pid|short_id> \"<消息>\"")
+		return opts, errors.New("用法: iflyterm peer send [--req <id>] [--kind req|ack|ping|done|note] [--ttl <秒>] [--stdin] [--allow-self] <pid|short_id> \"<消息>\"")
 	}
-	selector = args[i]
+	opts.Selector = args[i]
 	rest := args[i+1:]
-	// Also allow "--stdin" / "--allow-self" right after <selector> when no message follows,
+	// Also allow "--stdin" / "--allow-self" right after <selector> when unambiguous,
 	// or "--" before a message starting with "-".
-	for len(rest) > 0 && !useStdin {
+	for len(rest) > 0 && !opts.UseStdin {
 		if rest[0] == "--" {
 			rest = rest[1:]
 			break
 		}
 		if rest[0] == "--stdin" && len(rest) == 1 {
-			useStdin = true
+			opts.UseStdin = true
 			rest = nil
 			break
 		}
 		if rest[0] == "--allow-self" && len(rest) >= 2 {
-			allowSelf = true
+			opts.AllowSelf = true
 			rest = rest[1:]
 			continue
 		}
 		break
 	}
-	if !useStdin {
+	if !opts.UseStdin {
 		if len(rest) == 0 {
-			return "", "", false, false, false, errors.New("缺少消息内容（或请使用 --stdin 从标准输入读取）")
+			return opts, errors.New("缺少消息内容（或请使用 --stdin 从标准输入读取）")
 		}
-		msg = strings.Join(rest, " ")
+		opts.Msg = strings.Join(rest, " ")
 	}
-	return selector, msg, useStdin, allowSelf, false, nil
+	return opts, nil
+}
+
+func formatPeerMessageWithEnvelopePrefix(msg string, env *PeerEnvelope, now time.Time) string {
+	if env == nil || env.ReqID == "" || env.Kind == "" || env.Kind == "note" {
+		return msg
+	}
+	if existingReq, _ := extractLeadingPeerTag(msg); existingReq != "" {
+		return msg
+	}
+	ts := now.Format("15:04")
+	var tag string
+	if env.Kind == "req" {
+		tag = fmt.Sprintf("[%s @%s]", env.ReqID, ts)
+	} else {
+		tag = fmt.Sprintf("[%s %s @%s]", strings.ToUpper(env.Kind), env.ReqID, ts)
+	}
+	return tag + " " + msg
 }
 
 func runPeerCLI(args []string) int {
@@ -590,8 +787,8 @@ func runPeerCLI(args []string) int {
 		return 0
 
 	case "send":
-		selector, rawMsg, useStdin, allowSelf, showHelp, perr := parsePeerSendArgs(args[1:])
-		if showHelp {
+		opts, perr := parsePeerSendArgs(args[1:])
+		if opts.ShowHelp {
 			printPeerUsage()
 			return 0
 		}
@@ -599,7 +796,8 @@ func runPeerCLI(args []string) int {
 			fmt.Fprintln(os.Stderr, perr.Error())
 			return 2
 		}
-		if useStdin {
+		rawMsg := opts.Msg
+		if opts.UseStdin {
 			buf, err := io.ReadAll(io.LimitReader(os.Stdin, peerMaxMessageBytes+1))
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "读取标准输入失败: %v\n", err)
@@ -620,31 +818,188 @@ func runPeerCLI(args []string) int {
 			return 1
 		}
 
+		now := time.Now()
+		msgID := opts.MsgID
+		if msgID == "" {
+			msgID = newPeerMsgID()
+		}
+		envInput := &PeerEnvelope{
+			MsgID:       msgID,
+			ReqID:       opts.ReqID,
+			Kind:        opts.Kind,
+			CreatedAtMs: now.UnixMilli(),
+			TTLSec:      opts.TTLSec,
+		}
+		normEnv, envErr := normalizeAndValidatePeerEnvelope(envInput, cleanMsg, now.UnixMilli())
+		if envErr != nil {
+			fmt.Fprintf(os.Stderr, "信封参数校验失败: %v\n", envErr)
+			return 2
+		}
+		if opts.ReqID != "" || opts.Kind != "" {
+			cleanMsg = formatPeerMessageWithEnvelopePrefix(cleanMsg, normEnv, now)
+		}
+
 		tabs, err := fetchPeerTabs(baseURL, webInfo.Token, false, peerHTTPTimeout)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err.Error())
 			return 1
 		}
 		selfPID, selfConv := resolveSelfIdentity(tabs, envWTPID, envConvID)
-		target, cands, merr := matchPeerTarget(tabs, selector)
+		target, cands, merr := matchPeerTarget(tabs, opts.Selector)
 		if merr != nil {
 			fmt.Fprintln(os.Stderr, merr.Error())
 			printPeerCandidates(os.Stderr, cands)
 			return 1
 		}
-		if !allowSelf && isSameSessionTab(*target, selfPID, selfConv) {
+		if !opts.AllowSelf && isSameSessionTab(*target, selfPID, selfConv) {
 			fmt.Fprintln(os.Stderr, "已拒绝向当前自身会话发送协同消息（如需强制发送请加 --allow-self）。")
 			return 1
 		}
-		if err := sendPeerMessageHTTP(baseURL, webInfo.Token, target.WTPID, target.ConversationID, selfConv, cleanMsg, 10*time.Second); err != nil {
+		sendResp, err := sendPeerMessageHTTP(baseURL, webInfo.Token, target.WTPID, target.ConversationID, selfConv, cleanMsg, normEnv, 10*time.Second)
+		if err != nil {
 			fmt.Fprintln(os.Stderr, err.Error())
 			return 1
 		}
-		fmt.Printf("ok wt_pid=%d short=#%s\n", target.WTPID, peerShortCode(target.ConversationID))
+		if sendResp.Dropped {
+			fmt.Printf("ok delivered=false dropped=true reason=%s req_id=%s state=%s seq=%d\n",
+				sendResp.DropReason, sendResp.ReqID, sendResp.State, sendResp.Seq)
+			return 0
+		}
+		if sendResp.ReqID != "" {
+			fmt.Printf("ok delivered=true wt_pid=%d short=#%s req_id=%s state=%s seq=%d\n",
+				target.WTPID, peerShortCode(target.ConversationID), sendResp.ReqID, sendResp.State, sendResp.Seq)
+		} else {
+			fmt.Printf("ok wt_pid=%d short=#%s\n", target.WTPID, peerShortCode(target.ConversationID))
+		}
 		return 0
+
+	case "req":
+		return runPeerReqSubcommand(baseURL, webInfo.Token, args[1:])
 
 	default:
 		fmt.Fprintf(os.Stderr, "未知 peer 子命令: %s\n", sub)
+		printPeerUsage()
+		return 2
+	}
+}
+
+func runPeerReqSubcommand(baseURL, token string, args []string) int {
+	if len(args) == 0 {
+		printPeerUsage()
+		return 2
+	}
+	sub := strings.ToLower(strings.TrimSpace(args[0]))
+	switch sub {
+	case "status":
+		asJSON := false
+		reqID := ""
+		for _, a := range args[1:] {
+			switch a {
+			case "--json":
+				asJSON = true
+			case "-h", "--help":
+				printPeerUsage()
+				return 0
+			default:
+				if strings.HasPrefix(a, "-") {
+					fmt.Fprintf(os.Stderr, "未知参数: %s\n", a)
+					return 2
+				}
+				if reqID == "" {
+					reqID = a
+				}
+			}
+		}
+		if reqID == "" {
+			fmt.Fprintln(os.Stderr, "用法: iflyterm peer req status <req_id> [--json]")
+			return 2
+		}
+		rec, found, err := fetchPeerReqStatusHTTP(baseURL, token, reqID, peerHTTPTimeout)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err.Error())
+			return 1
+		}
+		if !found {
+			fmt.Fprintf(os.Stderr, "未找到协同请求记录: %s\n", strings.ToUpper(strings.TrimSpace(reqID)))
+			return 1
+		}
+		if asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(rec)
+			return 0
+		}
+		fmt.Printf("req_id=%s  state=%s  last_kind=%s  seq=%d  target_pid=%d  updated_at=%s\n",
+			rec.ReqID, rec.State, rec.LastKind, rec.Seq, rec.TargetPID, time.UnixMilli(rec.UpdatedAtMs).Format(time.RFC3339))
+		return 0
+
+	case "list", "ls":
+		activeOnly := false
+		asJSON := false
+		for _, a := range args[1:] {
+			switch a {
+			case "--active":
+				activeOnly = true
+			case "--json":
+				asJSON = true
+			case "-h", "--help":
+				printPeerUsage()
+				return 0
+			default:
+				fmt.Fprintf(os.Stderr, "未知参数: %s\n", a)
+				return 2
+			}
+		}
+		reqs, err := fetchPeerReqsListHTTP(baseURL, token, activeOnly, peerHTTPTimeout)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err.Error())
+			return 1
+		}
+		if asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(reqs)
+			return 0
+		}
+		if len(reqs) == 0 {
+			fmt.Println("暂无协同请求记录。")
+			return 0
+		}
+		for _, r := range reqs {
+			fmt.Printf("req_id=%s  state=%s  last_kind=%s  seq=%d  target_pid=%d  updated_at=%s\n",
+				r.ReqID, r.State, r.LastKind, r.Seq, r.TargetPID, time.UnixMilli(r.UpdatedAtMs).Format(time.RFC3339))
+		}
+		return 0
+
+	case "close":
+		reqID := ""
+		for _, a := range args[1:] {
+			if a == "-h" || a == "--help" {
+				printPeerUsage()
+				return 0
+			}
+			if strings.HasPrefix(a, "-") {
+				fmt.Fprintf(os.Stderr, "未知参数: %s\n", a)
+				return 2
+			}
+			if reqID == "" {
+				reqID = a
+			}
+		}
+		if reqID == "" {
+			fmt.Fprintln(os.Stderr, "用法: iflyterm peer req close <req_id>")
+			return 2
+		}
+		rec, err := closePeerReqHTTP(baseURL, token, reqID, peerHTTPTimeout)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err.Error())
+			return 1
+		}
+		fmt.Printf("ok req_id=%s state=%s seq=%d\n", rec.ReqID, rec.State, rec.Seq)
+		return 0
+
+	default:
+		fmt.Fprintf(os.Stderr, "未知 peer req 子命令: %s\n", sub)
 		printPeerUsage()
 		return 2
 	}

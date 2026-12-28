@@ -351,13 +351,13 @@ func buildCollabSessionStartPrompt(wtPID uint32, shortCode string) string {
 	return fmt.Sprintf(`[iFlyTerm Multi-Session Collaboration]
 当前会话运行于 iFlyTerm 托管终端（%s），支持通过原生 CLI 与同机其他活跃会话协同：
 - 查询同工作树并发会话：iflyterm peer list --same-repo
-- 向指定会话发送消息：iflyterm peer send <pid|short_id> "<内容>"
-- 查询目标会话状态：iflyterm peer status <pid|short_id>
+- 向指定会话发送消息：iflyterm peer send [--req <id> --kind req|ack|ping|done] <pid|short_id> "<内容>"
+- 查询目标会话/请求状态：iflyterm peer status <pid|short_id> / iflyterm peer req status <req_id>
 
 并发工作区隔离规范：
 1. 若检测到当前 Git 工作区存在非本会话产生的未提交改动、文件变更或新提交，应立即暂停对重叠文件的写入，严禁覆盖他人改动或使用 git add -A。
 2. 主动执行 iflyterm peer list --same-repo 定位并发会话，通过 iflyterm peer send 携带请求编号 [REQ-<4位短码>-<序号>] 协商文件所有权与分工；接收方须在回执与结论中原样保留该编号（[ACK REQ-...] / [DONE REQ-...]）。
-3. 协商完成后仅修改各自负责的文件，提交时使用精确路径 git add <files>，并在等待协同响应期间设置合理超时跟进，避免无限期阻塞。`, selfDesc)
+3. 协商完成后仅修改各自负责的文件，提交时使用精确路径 git add <files>；追问前请先通过 iflyterm peer req status <req_id> 检查状态，终态 DONE 通知由服务端自动结单，无需回复自然语言二次确认。`, selfDesc)
 }
 
 func buildWorkspacePeerNotice(peers []AgyTabSummary) string {
