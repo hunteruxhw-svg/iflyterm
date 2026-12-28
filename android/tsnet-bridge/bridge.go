@@ -541,8 +541,9 @@ func relay_pair(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cPairCode, cD
 		"error_code":     resp.ErrorCode,
 	}
 	if err != nil {
-		out["error"] = err.Error()
-		appendDiagLog("relay", "pair failed: "+err.Error())
+		safeErr := redactTsnetText(err.Error())
+		out["error"] = safeErr
+		appendDiagLog("relay", "pair failed: "+safeErr)
 	} else {
 		appendDiagLog("relay", fmt.Sprintf("pair OK device_id=%s pc=%s gotPassport=%v", resp.DeviceID, resp.PCName, resp.RelayPassport != ""))
 	}
@@ -551,17 +552,39 @@ func relay_pair(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cPairCode, cD
 }
 
 //export relay_update_token
-func relay_update_token(cRelayToken *C.char) {
+func relay_update_token(cRelayToken, cNodeID, cStateDir *C.char, cEpoch C.longlong) C.int {
 	tok := strings.TrimSpace(C.GoString(cRelayToken))
+	nodeID := strings.ToLower(strings.TrimSpace(C.GoString(cNodeID)))
+	stateDir := strings.TrimSpace(C.GoString(cStateDir))
+	epoch := int64(cEpoch)
 	if tok == "" {
-		return
+		return 0
 	}
 	bridgeMu.Lock()
 	r := bridgeRelay
+	ok := r != nil && shouldAcceptRelayTokenUpdate(
+		bridgeStatus.Epoch, epoch,
+		bridgeStatus.Mode,
+		bridgeStatus.NodeID, nodeID,
+		bridgeStatus.RelayURL,
+		tok, stateDir,
+	)
 	bridgeMu.Unlock()
-	if r != nil {
-		r.UpdateRelayToken(tok)
+	if !ok {
+		appendDiagLog("relay", fmt.Sprintf("relay_update_token rejected (epoch=%d node=%s)", epoch, nodeID[:minInt(12, len(nodeID))]))
+		return 0
 	}
+	r.UpdateRelayToken(tok)
+	return 1
+}
+
+//export relay_sync_directory
+func relay_sync_directory(cStateDir, cDirURL *C.char) *C.char {
+	ctx, cancel := context.WithTimeout(context.Background(), 11*time.Second)
+	defer cancel()
+	out := performRelaySyncDirectory(ctx, C.GoString(cStateDir), C.GoString(cDirURL), relayBuiltinRootKeys, nil)
+	b, _ := json.Marshal(out)
+	return C.CString(string(b))
 }
 
 //export relay_unbind
@@ -631,7 +654,7 @@ func relay_start(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cDeviceID *C
 			Epoch:     epoch,
 			Mode:      "relay",
 			State:     "error",
-			LastError: "加载手机加密身份失败: " + err.Error(),
+			LastError: "加载手机加密身份失败: " + redactTsnetText(err.Error()),
 		}
 		bridgeMu.Unlock()
 		old.closeAll()
@@ -650,7 +673,7 @@ func relay_start(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cDeviceID *C
 			Epoch:     epoch,
 			Mode:      "relay",
 			State:     "error",
-			LastError: "listen loopback failed: " + err.Error(),
+			LastError: "listen loopback failed: " + redactTsnetText(err.Error()),
 		}
 		bridgeMu.Unlock()
 		old.closeAll()
@@ -703,18 +726,19 @@ func relay_start(cStateDir, cRelayURL, cNodeID, cPCFP, cRelayToken, cDeviceID *C
 			if errors.Is(e, context.Canceled) {
 				return
 			}
-			appendDiagLog("proxy", fmt.Sprintf("RELAY ERROR %s %s: %v", r.Method, r.URL.Path, e))
+			safeErr := redactTsnetText(e.Error())
+			appendDiagLog("proxy", fmt.Sprintf("RELAY ERROR %s %s: %s", r.Method, r.URL.Path, safeErr))
 			if isCurrentGen(gen) {
 				updateStatusForGen(gen, func(s *statusSnapshot) {
 					switch s.State {
 					case "revoked", "pc_offline", "token_expired", "not_bound", "unbound":
 					default:
-						s.LastError = e.Error()
+						s.LastError = safeErr
 					}
 				})
 				go mgr.PokeNetwork("proxy_error")
 			}
-			http.Error(w, "relay proxy error: "+e.Error(), http.StatusBadGateway)
+			http.Error(w, "relay proxy error: "+safeErr, http.StatusBadGateway)
 		},
 	}
 
@@ -844,7 +868,7 @@ func tsnet_start(cStateDir, cHostname, cTargetAddr, cTargetHost, cAuthKey *C.cha
 			Epoch:     epoch,
 			Mode:      "tsnet",
 			State:     "error",
-			LastError: "listen loopback failed: " + err.Error(),
+			LastError: "listen loopback failed: " + redactTsnetText(err.Error()),
 		}
 		bridgeMu.Unlock()
 		old.closeAll()
@@ -962,14 +986,15 @@ func tsnet_start(cStateDir, cHostname, cTargetAddr, cTargetHost, cAuthKey *C.cha
 			if errors.Is(e, context.Canceled) {
 				return
 			}
-			appendDiagLog("proxy", fmt.Sprintf("ERROR %s %s -> %s (%s): %v", r.Method, r.URL.Path, dialAddr, scheme, e))
+			safeErr := redactTsnetText(e.Error())
+			appendDiagLog("proxy", fmt.Sprintf("ERROR %s %s -> %s (%s): %s", r.Method, r.URL.Path, dialAddr, scheme, safeErr))
 			if isCurrentGen(gen) {
 				updateStatusForGen(gen, func(s *statusSnapshot) {
-					s.LastError = e.Error()
+					s.LastError = safeErr
 				})
 				go pokeNetworkInternal(4*time.Second, "proxy_error")
 			}
-			http.Error(w, "tsnet proxy error: "+e.Error(), http.StatusBadGateway)
+			http.Error(w, "tsnet proxy error: "+safeErr, http.StatusBadGateway)
 		},
 	}
 
@@ -1049,7 +1074,7 @@ func tsnet_start(cStateDir, cHostname, cTargetAddr, cTargetHost, cAuthKey *C.cha
 		if err := srv.Start(); err != nil {
 			updateStatusForTsnetServer(srv, func(s *statusSnapshot) {
 				s.State = "error"
-				s.LastError = "tsnet.Start: " + err.Error()
+				s.LastError = "tsnet.Start: " + redactTsnetText(err.Error())
 			})
 			return
 		}
@@ -1057,7 +1082,7 @@ func tsnet_start(cStateDir, cHostname, cTargetAddr, cTargetHost, cAuthKey *C.cha
 		if err != nil {
 			updateStatusForTsnetServer(srv, func(s *statusSnapshot) {
 				s.State = "error"
-				s.LastError = "LocalClient: " + err.Error()
+				s.LastError = "LocalClient: " + redactTsnetText(err.Error())
 			})
 			return
 		}
@@ -1065,7 +1090,7 @@ func tsnet_start(cStateDir, cHostname, cTargetAddr, cTargetHost, cAuthKey *C.cha
 		if err != nil {
 			updateStatusForTsnetServer(srv, func(s *statusSnapshot) {
 				s.State = "error"
-				s.LastError = "WatchIPNBus: " + err.Error()
+				s.LastError = "WatchIPNBus: " + redactTsnetText(err.Error())
 			})
 			return
 		}

@@ -5,7 +5,8 @@
 extern int tsnet_start(const char* stateDir, const char* hostname, const char* targetAddr, const char* targetHost, const char* authKey, long long epoch);
 extern int relay_start(const char* stateDir, const char* relayUrl, const char* nodeId, const char* pcFp, const char* relayToken, const char* deviceId, long long epoch);
 extern char* relay_pair(const char* stateDir, const char* relayUrl, const char* nodeId, const char* pcFp, const char* relayToken, const char* pairCode, const char* devName, const char* devModel, const char* appVer, int needPassport);
-extern void relay_update_token(const char* relayToken);
+extern int relay_update_token(const char* relayToken, const char* nodeId, const char* stateDir, long long epoch);
+extern char* relay_sync_directory(const char* stateDir, const char* dirUrl);
 extern char* relay_unbind(const char* relayUrl, const char* relayToken, const char* nodeId);
 extern char* relay_list_bindings(const char* relayUrl, const char* relayToken);
 extern char* relay_signed_auth_post(const char* authBaseUrl, const char* path, const char* bodyJson, const char* passport);
@@ -65,8 +66,10 @@ Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeStart(
     const char* targetAddr = getStr(env, jTargetAddr);
     const char* targetHost = getStr(env, jTargetHost);
     const char* authKey = getStr(env, jAuthKey);
-
-    int port = tsnet_start(stateDir, hostname, targetAddr, targetHost, authKey, (long long)jEpoch);
+    int port = -1;
+    if (!(*env)->ExceptionCheck(env)) {
+        port = tsnet_start(stateDir, hostname, targetAddr, targetHost, authKey, (long long)jEpoch);
+    }
 
     relStr(env, jStateDir, stateDir);
     relStr(env, jHostname, hostname);
@@ -86,8 +89,10 @@ Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeStartRelay(
     const char* pcFp = getStr(env, jPcFp);
     const char* relayToken = getStr(env, jRelayToken);
     const char* deviceId = getStr(env, jDeviceId);
-
-    int port = relay_start(stateDir, relayUrl, nodeId, pcFp, relayToken, deviceId, (long long)jEpoch);
+    int port = -1;
+    if (!(*env)->ExceptionCheck(env)) {
+        port = relay_start(stateDir, relayUrl, nodeId, pcFp, relayToken, deviceId, (long long)jEpoch);
+    }
 
     relStr(env, jStateDir, stateDir);
     relStr(env, jRelayUrl, relayUrl);
@@ -112,8 +117,10 @@ Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativePairRelayBytes(
     const char* devName = getStr(env, jDevName);
     const char* devModel = getStr(env, jDevModel);
     const char* appVer = getStr(env, jAppVer);
-
-    char* raw = relay_pair(stateDir, relayUrl, nodeId, pcFp, relayToken, pairCode, devName, devModel, appVer, jNeedPassport ? 1 : 0);
+    char* raw = NULL;
+    if (!(*env)->ExceptionCheck(env)) {
+        raw = relay_pair(stateDir, relayUrl, nodeId, pcFp, relayToken, pairCode, devName, devModel, appVer, jNeedPassport ? 1 : 0);
+    }
 
     relStr(env, jStateDir, stateDir);
     relStr(env, jRelayUrl, relayUrl);
@@ -127,11 +134,34 @@ Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativePairRelayBytes(
     return toUtf8BytesAndFree(env, raw, "{\"ok\":false,\"error\":\"null response\"}");
 }
 
-JNIEXPORT void JNICALL
-Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeUpdateRelayToken(JNIEnv* env, jobject thiz, jstring jRelayToken) {
+JNIEXPORT jboolean JNICALL
+Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeUpdateRelayToken(
+    JNIEnv* env, jobject thiz, jstring jRelayToken, jstring jNodeId, jstring jStateDir, jlong jEpoch) {
     const char* tok = getStr(env, jRelayToken);
-    relay_update_token(tok);
+    const char* nodeId = getStr(env, jNodeId);
+    const char* stateDir = getStr(env, jStateDir);
+    int ok = 0;
+    if (!(*env)->ExceptionCheck(env)) {
+        ok = relay_update_token(tok, nodeId, stateDir, (long long)jEpoch);
+    }
     relStr(env, jRelayToken, tok);
+    relStr(env, jNodeId, nodeId);
+    relStr(env, jStateDir, stateDir);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeSyncRelayDirectoryBytes(
+    JNIEnv* env, jobject thiz, jstring jStateDir, jstring jDirUrl) {
+    const char* stateDir = getStr(env, jStateDir);
+    const char* dirUrl = getStr(env, jDirUrl);
+    char* raw = NULL;
+    if (!(*env)->ExceptionCheck(env)) {
+        raw = relay_sync_directory(stateDir, dirUrl);
+    }
+    relStr(env, jStateDir, stateDir);
+    relStr(env, jDirUrl, dirUrl);
+    return toUtf8BytesAndFree(env, raw, "{\"ok\":false,\"status\":0,\"error\":\"null response\"}");
 }
 
 JNIEXPORT jbyteArray JNICALL
@@ -140,7 +170,10 @@ Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeRelayUnbindBytes(
     const char* relayUrl = getStr(env, jRelayUrl);
     const char* relayToken = getStr(env, jRelayToken);
     const char* nodeId = getStr(env, jNodeId);
-    char* raw = relay_unbind(relayUrl, relayToken, nodeId);
+    char* raw = NULL;
+    if (!(*env)->ExceptionCheck(env)) {
+        raw = relay_unbind(relayUrl, relayToken, nodeId);
+    }
     relStr(env, jRelayUrl, relayUrl);
     relStr(env, jRelayToken, relayToken);
     relStr(env, jNodeId, nodeId);
@@ -152,7 +185,10 @@ Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeRelayListBindingsBytes(
     JNIEnv* env, jobject thiz, jstring jRelayUrl, jstring jRelayToken) {
     const char* relayUrl = getStr(env, jRelayUrl);
     const char* relayToken = getStr(env, jRelayToken);
-    char* raw = relay_list_bindings(relayUrl, relayToken);
+    char* raw = NULL;
+    if (!(*env)->ExceptionCheck(env)) {
+        raw = relay_list_bindings(relayUrl, relayToken);
+    }
     relStr(env, jRelayUrl, relayUrl);
     relStr(env, jRelayToken, relayToken);
     return toUtf8BytesAndFree(env, raw, "{\"ok\":false,\"status\":0,\"error\":\"null response\"}");
@@ -165,7 +201,10 @@ Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeSignedAuthPostBytes(
     const char* path = getStr(env, jPath);
     const char* bodyJson = getStr(env, jBodyJson);
     const char* passport = getStr(env, jPassport);
-    char* raw = relay_signed_auth_post(authBaseUrl, path, bodyJson, passport);
+    char* raw = NULL;
+    if (!(*env)->ExceptionCheck(env)) {
+        raw = relay_signed_auth_post(authBaseUrl, path, bodyJson, passport);
+    }
     relStr(env, jAuthBaseUrl, authBaseUrl);
     relStr(env, jPath, path);
     relStr(env, jBodyJson, bodyJson);
@@ -180,7 +219,10 @@ Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeParsePassportBytes(
     const char* stateDir = getStr(env, jStateDir);
     const char* relayUrl = getStr(env, jRelayUrl);
     const char* nodeId = getStr(env, jNodeId);
-    char* raw = relay_parse_passport(token, stateDir, relayUrl, nodeId);
+    char* raw = NULL;
+    if (!(*env)->ExceptionCheck(env)) {
+        raw = relay_parse_passport(token, stateDir, relayUrl, nodeId);
+    }
     relStr(env, jToken, token);
     relStr(env, jStateDir, stateDir);
     relStr(env, jRelayUrl, relayUrl);
@@ -196,7 +238,9 @@ Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeCancelPair(JNIEnv* env, jobject
 JNIEXPORT void JNICALL
 Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeResetRelayIdentity(JNIEnv* env, jobject thiz, jstring jStateDir) {
     const char* stateDir = getStr(env, jStateDir);
-    relay_reset_identity(stateDir);
+    if (!(*env)->ExceptionCheck(env)) {
+        relay_reset_identity(stateDir);
+    }
     relStr(env, jStateDir, stateDir);
 }
 
@@ -223,7 +267,9 @@ Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeLocalProxyTokenBytes(JNIEnv* en
 JNIEXPORT void JNICALL
 Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeUpdateInterfaces(JNIEnv* env, jobject thiz, jstring jJson) {
     const char* s = getStr(env, jJson);
-    tsnet_update_interfaces(s);
+    if (!(*env)->ExceptionCheck(env)) {
+        tsnet_update_interfaces(s);
+    }
     relStr(env, jJson, s);
 }
 
@@ -235,7 +281,9 @@ Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeNotifyNetworkChange(JNIEnv* env
 JNIEXPORT void JNICALL
 Java_io_qzz_ifly_agychat_tsnet_TsnetBridge_nativeNotifyNetworkChangeEx(JNIEnv* env, jobject thiz, jstring jReason) {
     const char* reason = getStr(env, jReason);
-    tsnet_notify_network_change_ex(reason);
+    if (!(*env)->ExceptionCheck(env)) {
+        tsnet_notify_network_change_ex(reason);
+    }
     relStr(env, jReason, reason);
 }
 

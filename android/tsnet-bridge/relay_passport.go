@@ -14,12 +14,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -38,13 +40,15 @@ const (
 	relayMaxPairOnlyTTLSec = 600
 	relayClockSkewSec      = 300
 	relayMaxDirectoryBytes = 64 * 1024
+	relayMaxDirectoryNodes = 32
 )
 
 var (
 	reRelayKid     = regexp.MustCompile(`^[a-z0-9_-]{1,16}$`)
+	reRelayNodeID  = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
 	reRelaySub     = regexp.MustCompile(`^(gh:[0-9]{1,20}|inv:[0-9a-f]{16}|vip:[a-z0-9_-]{1,32})$`)
 	reRelayB64U    = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
-	secretRedactRe = regexp.MustCompile(`(?i)(ift1(?:\.|%2e)[A-Za-z0-9_-]+(?:\.|%2e)[A-Za-z0-9_-]+(?:(?:\.|%2e)[A-Za-z0-9_-]+)?|tskey-auth-[A-Za-z0-9_-]+|Bearer\s+[A-Za-z0-9._-]+|([?&](?:code|rt|pt|exchange|nonce|mobile_nonce|local_token|token)=)[^&\s"]+|(X-TailTerm-Local-Token:\s*[^\s]+)|(X-TT-Cert:\s*[^\s]+)|(X-TT-Sig:\s*[^\s]+)|\b(?:IFT|TR)-[0-9A-Za-z-]{8,}\b|((?:relay_token|relay_passport|device_code|access_token|code_verifier|mobile_nonce|tt_local_token|admin_token|wt_mirror_token|pair_code|pairCode|auth_key|authKey|password|secret)"?\s*[:=]\s*"?[^\s&",}]+))`)
+	secretRedactRe = regexp.MustCompile(`(?i)(ift1(?:\.|%2e)[A-Za-z0-9_-]+(?:\.|%2e)[A-Za-z0-9_-]+(?:(?:\.|%2e)[A-Za-z0-9_-]+)?|tskey-auth-[A-Za-z0-9_-]+|Bearer\s+[A-Za-z0-9._-]+|([?&](?:code|rt|pt|exchange|passport|pair_ticket|transfer_code|nonce|mobile_nonce|local_token|token)=)[^&\s"]+|(X-TailTerm-Local-Token:\s*[^\s]+)|(X-TT-Cert:\s*[^\s]+)|(X-TT-Sig:\s*[^\s]+)|\b(?:IFT|TR)-[0-9A-Za-z-]{8,}\b|((?:relay_token|relay_passport|passport|pair_ticket|transfer_code|exchange|device_code|access_token|code_verifier|mobile_nonce|tt_local_token|admin_token|wt_mirror_token|pair_code|pairCode|auth_key|authKey|password|secret)"?\s*[:=]\s*"?[^\s&",}]+))`)
 
 	// Offline dual-root public keys (public keys only; private keys are stored strictly offline).
 	relayBuiltinRootKeys = map[string]ed25519.PublicKey{
@@ -150,6 +154,7 @@ type relayDirectoryPayload struct {
 }
 
 type relayVerifiedDirectory struct {
+	PayloadRaw    []byte
 	Payload       relayDirectoryPayload
 	IssuerPubKeys map[string]ed25519.PublicKey
 	RevokedKids   map[string]bool
@@ -380,10 +385,69 @@ func relaySignAuthHeaders(hdr http.Header, fullPassport, canonicalHost, method, 
 }
 
 // ============================================================================
-// Offline Dual-Root Directory Verification & Official URL Isolation
+// Offline Dual-Root Directory Verification, Sync Cache & Official URL Isolation
 // ============================================================================
 
-func relayVerifyDirectory(raw []byte, roots map[string]ed25519.PublicKey, now time.Time) (*relayVerifiedDirectory, error) {
+func relayIsCGNAT(ip netip.Addr) bool {
+	if !ip.Is4() {
+		return false
+	}
+	b := ip.As4()
+	return b[0] == 100 && b[1] >= 64 && b[1] <= 127
+}
+
+// relayValidateOfficialURL mirrors server/internal/relaydir.ValidateOfficialRelayURL:
+// enforces wss://, empty or /v1 path, valid port, no userinfo/query/fragment/rawpath,
+// and rejects localhost, loopback, private, link-local, multicast, unspecified, and CGNAT IPs.
+func relayValidateOfficialURL(rawURL string) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("invalid relay url: %q", rawURL)
+	}
+	if !strings.EqualFold(u.Scheme, "wss") {
+		return fmt.Errorf("relay url must use wss://: %q", rawURL)
+	}
+	if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawPath != "" {
+		return fmt.Errorf("relay url must not contain userinfo, query, rawpath, or fragment: %q", rawURL)
+	}
+	if u.Path != "" && u.Path != "/" && u.Path != "/v1" {
+		return fmt.Errorf("relay url path must be empty or /v1: %q", u.Path)
+	}
+	if p := u.Port(); p != "" {
+		pn, perr := strconv.Atoi(p)
+		if perr != nil || pn < 1 || pn > 65535 {
+			return fmt.Errorf("invalid relay port: %q", p)
+		}
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return fmt.Errorf("disallowed relay host: %q", host)
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() || relayIsCGNAT(ip) {
+			return fmt.Errorf("disallowed non-public relay ip: %q", host)
+		}
+	}
+	return nil
+}
+
+func relayParsePubKeyMapStrict(in map[string]string) (map[string]ed25519.PublicKey, error) {
+	out := make(map[string]ed25519.PublicKey, len(in))
+	for k, v := range in {
+		if !reRelayKid.MatchString(k) {
+			return nil, fmt.Errorf("invalid kid %q", k)
+		}
+		b, err := relayDecodeB64UStrict(v)
+		if err != nil || len(b) != ed25519.PublicKeySize {
+			return nil, fmt.Errorf("invalid pubkey for kid %q", k)
+		}
+		out[k] = ed25519.PublicKey(b)
+	}
+	return out, nil
+}
+
+func relayVerifyDirectory(raw []byte, roots map[string]ed25519.PublicKey, prevSerial uint64, prevPayloadRaw []byte, now time.Time, allowExpired bool) (*relayVerifiedDirectory, error) {
 	if len(raw) == 0 || len(raw) > relayMaxDirectoryBytes {
 		return nil, errors.New("directory size out of bounds")
 	}
@@ -406,7 +470,9 @@ func relayVerifyDirectory(raw []byte, roots map[string]ed25519.PublicKey, now ti
 	if err != nil || len(sig) != ed25519.SignatureSize {
 		return nil, errors.New("invalid directory sig")
 	}
-	msg := append([]byte(relayDirectorySignPfx), payloadRaw...)
+	msg := make([]byte, len(relayDirectorySignPfx)+len(payloadRaw))
+	copy(msg, relayDirectorySignPfx)
+	copy(msg[len(relayDirectorySignPfx):], payloadRaw)
 	if !ed25519.Verify(rootPub, msg, sig) {
 		return nil, errors.New("directory signature invalid")
 	}
@@ -415,24 +481,57 @@ func relayVerifyDirectory(raw []byte, roots map[string]ed25519.PublicKey, now ti
 		return nil, err
 	}
 	nowSec := now.Unix()
-	if payload.Version != 1 || payload.Serial == 0 || payload.IssuedAt <= 0 || payload.IssuedAt > nowSec+relayClockSkewSec || payload.ExpiresAt <= payload.IssuedAt || nowSec >= payload.ExpiresAt {
+	if payload.Version != 1 || payload.Serial == 0 || payload.IssuedAt <= 0 || payload.IssuedAt > nowSec+relayClockSkewSec || payload.ExpiresAt <= payload.IssuedAt {
 		return nil, errors.New("directory version or time window invalid")
 	}
 	if payload.ExpiresAt-payload.IssuedAt > 90*86400 {
 		return nil, errors.New("directory lifetime exceeds 90d")
 	}
-	issuerKeys := make(map[string]ed25519.PublicKey, len(payload.IssuerPubKeys))
-	for k, v := range payload.IssuerPubKeys {
-		b, derr := relayDecodeB64UStrict(v)
-		if derr == nil && len(b) == ed25519.PublicKeySize {
-			issuerKeys[k] = ed25519.PublicKey(b)
+	if !allowExpired && nowSec >= payload.ExpiresAt {
+		return nil, errors.New("directory expired")
+	}
+	if prevSerial > 0 {
+		if payload.Serial < prevSerial {
+			return nil, fmt.Errorf("directory rollback rejected: %d < %d", payload.Serial, prevSerial)
 		}
+		if payload.Serial == prevSerial && !bytes.Equal(payloadRaw, prevPayloadRaw) {
+			return nil, errors.New("directory same serial with different or missing prev payload rejected")
+		}
+	}
+	if len(payload.Nodes) > relayMaxDirectoryNodes {
+		return nil, errors.New("too many directory nodes")
+	}
+	seenIDs := make(map[string]bool, len(payload.Nodes))
+	for _, n := range payload.Nodes {
+		if !reRelayNodeID.MatchString(n.ID) || seenIDs[n.ID] {
+			return nil, fmt.Errorf("invalid or duplicate directory node id: %q", n.ID)
+		}
+		seenIDs[n.ID] = true
+		if err := relayValidateOfficialURL(n.URL); err != nil {
+			return nil, err
+		}
+		switch n.Status {
+		case "active", "draining", "disabled":
+		default:
+			return nil, fmt.Errorf("invalid node status: %q", n.Status)
+		}
+	}
+	issuerKeys, err := relayParsePubKeyMapStrict(payload.IssuerPubKeys)
+	if err != nil {
+		return nil, fmt.Errorf("issuer_pubkeys: %w", err)
+	}
+	if _, err := relayParsePubKeyMapStrict(payload.RevocationPubKeys); err != nil {
+		return nil, fmt.Errorf("revocation_pubkeys: %w", err)
 	}
 	revKids := make(map[string]bool, len(payload.RevokedKids))
 	for _, rk := range payload.RevokedKids {
+		if !reRelayKid.MatchString(rk) {
+			return nil, fmt.Errorf("invalid revoked kid: %q", rk)
+		}
 		revKids[rk] = true
 	}
 	return &relayVerifiedDirectory{
+		PayloadRaw:    payloadRaw,
 		Payload:       payload,
 		IssuerPubKeys: issuerKeys,
 		RevokedKids:   revKids,
@@ -473,22 +572,167 @@ func relayNormalizeBaseURL(raw string) string {
 	return scheme + "://" + relayCanonicalHost(u.Host) + p
 }
 
+var (
+	relayDirSyncMu     sync.Mutex
+	relayDirCacheMu    sync.RWMutex
+	relayDirCachePath  string
+	relayDirCacheMtime time.Time
+	relayDirCacheSize  int64
+	relayDirCacheVal   *relayVerifiedDirectory
+)
+
+func relaySetCachedDirectory(cachePath string, vd *relayVerifiedDirectory) {
+	fi, err := os.Stat(cachePath)
+	relayDirCacheMu.Lock()
+	relayDirCachePath = cachePath
+	if err == nil {
+		relayDirCacheMtime = fi.ModTime()
+		relayDirCacheSize = fi.Size()
+	} else {
+		relayDirCacheMtime = time.Time{}
+		relayDirCacheSize = 0
+	}
+	relayDirCacheVal = vd
+	relayDirCacheMu.Unlock()
+}
+
 func relayLoadVerifiedDirectory(stateDir string) *relayVerifiedDirectory {
 	if stateDir == "" || len(relayBuiltinRootKeys) == 0 {
 		return nil
 	}
-	raw, err := os.ReadFile(filepath.Join(stateDir, "directory.cache.json"))
+	cachePath := filepath.Join(stateDir, "directory.cache.json")
+	fi, err := os.Stat(cachePath)
 	if err != nil {
 		return nil
 	}
-	vd, err := relayVerifyDirectory(raw, relayBuiltinRootKeys, time.Now())
+	now := time.Now()
+	relayDirCacheMu.RLock()
+	if relayDirCacheVal != nil &&
+		relayDirCachePath == cachePath &&
+		relayDirCacheMtime.Equal(fi.ModTime()) &&
+		relayDirCacheSize == fi.Size() &&
+		now.Unix() < relayDirCacheVal.Payload.ExpiresAt {
+		vd := relayDirCacheVal
+		relayDirCacheMu.RUnlock()
+		return vd
+	}
+	relayDirCacheMu.RUnlock()
+
+	raw, err := os.ReadFile(cachePath)
 	if err != nil {
 		return nil
 	}
+	vd, err := relayVerifyDirectory(raw, relayBuiltinRootKeys, 0, nil, now, false)
+	if err != nil {
+		return nil
+	}
+	relaySetCachedDirectory(cachePath, vd)
 	return vd
 }
 
+func performRelaySyncDirectory(ctx context.Context, stateDir, dirURL string, roots map[string]ed25519.PublicKey, outerTLS *tls.Config) map[string]any {
+	relayDirSyncMu.Lock()
+	defer relayDirSyncMu.Unlock()
+	stateDir = strings.TrimSpace(stateDir)
+	if stateDir == "" {
+		return map[string]any{"ok": false, "status": 0, "error": "empty state_dir"}
+	}
+	if len(roots) == 0 {
+		roots = relayBuiltinRootKeys
+	}
+	if len(roots) == 0 {
+		return map[string]any{"ok": false, "status": 0, "error": "no embedded root keys"}
+	}
+	targetURL := strings.TrimSpace(dirURL)
+	if targetURL == "" {
+		targetURL = relayDefaultAuthBaseURL + "/v1/directory.json"
+	}
+	u, err := url.Parse(targetURL)
+	if err != nil || u.Host == "" {
+		return map[string]any{"ok": false, "status": 0, "error": "invalid directory url"}
+	}
+	if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return map[string]any{"ok": false, "status": 0, "error": "directory url must not contain userinfo, query, or fragment"}
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && !(scheme == "http" && relayIsLoopbackHost(u.Hostname())) {
+		return map[string]any{"ok": false, "status": 0, "error": "directory url must use https://"}
+	}
+
+	cachePath := filepath.Join(stateDir, "directory.cache.json")
+	var prevSerial uint64
+	var prevPayloadRaw []byte
+	now := time.Now()
+	if oldRaw, rerr := os.ReadFile(cachePath); rerr == nil && len(oldRaw) > 0 {
+		if oldVD, verr := relayVerifyDirectory(oldRaw, roots, 0, nil, now, true); verr == nil {
+			prevSerial = oldVD.Payload.Serial
+			prevPayloadRaw = oldVD.PayloadRaw
+		}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return map[string]any{"ok": false, "status": 0, "error": redactTsnetText(err.Error())}
+	}
+	req.Header.Set("Accept", "application/json")
+	cli := newRelayHTTPClient(10*time.Second, outerTLS)
+	defer cli.CloseIdleConnections()
+	resp, err := cli.Do(req)
+	if err != nil {
+		return map[string]any{"ok": false, "status": 0, "error": redactTsnetText(err.Error())}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return map[string]any{"ok": false, "status": resp.StatusCode, "error": fmt.Sprintf("HTTP %d", resp.StatusCode)}
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, relayMaxDirectoryBytes+1))
+	if err != nil {
+		return map[string]any{"ok": false, "status": resp.StatusCode, "error": redactTsnetText(err.Error())}
+	}
+	vd, err := relayVerifyDirectory(raw, roots, prevSerial, prevPayloadRaw, time.Now(), false)
+	if err != nil {
+		return map[string]any{"ok": false, "status": resp.StatusCode, "error": redactTsnetText(err.Error())}
+	}
+	_ = os.MkdirAll(stateDir, 0o700)
+	if werr := atomicWriteFile0600(cachePath, raw); werr != nil {
+		return map[string]any{"ok": false, "status": resp.StatusCode, "error": redactTsnetText(werr.Error())}
+	}
+	relaySetCachedDirectory(cachePath, vd)
+	return map[string]any{
+		"ok":           true,
+		"status":       resp.StatusCode,
+		"serial":       vd.Payload.Serial,
+		"expires_at":   vd.Payload.ExpiresAt,
+		"issuer_count": len(vd.IssuerPubKeys),
+		"node_count":   len(vd.Payload.Nodes),
+	}
+}
+
+func shouldAcceptRelayTokenUpdate(curEpoch, reqEpoch int64, curMode, curNodeID, reqNodeID, curRelayURL, tok, stateDir string) bool {
+	tok = strings.TrimSpace(tok)
+	if tok == "" {
+		return false
+	}
+	if curMode != "relay" {
+		return false
+	}
+	if reqEpoch <= 0 || curEpoch != reqEpoch {
+		return false
+	}
+	reqNodeID = strings.ToLower(strings.TrimSpace(reqNodeID))
+	if reqNodeID == "" || !strings.EqualFold(curNodeID, reqNodeID) {
+		return false
+	}
+	if relayIsPassportToken(tok) && !relayIsOfficialURL(curRelayURL, stateDir) {
+		return false
+	}
+	return true
+}
+
 func relayIsOfficialURL(relayURL, stateDir string) bool {
+	if err := relayValidateOfficialURL(relayURL); err != nil {
+		return false
+	}
 	norm := relayNormalizeBaseURL(relayURL)
 	if norm == "" {
 		return false
@@ -519,8 +763,8 @@ func relayBuildHTTPURL(baseURL, endpointPath string) (string, string, string, er
 	case "wss", "https":
 		u.Scheme = "https"
 	case "ws", "http":
-		// Allow plain ws/http only for loopback unit tests
-		if !strings.HasPrefix(strings.ToLower(u.Hostname()), "127.") && u.Hostname() != "::1" && u.Hostname() != "localhost" {
+		// Allow plain ws/http only for true loopback hosts (unit tests)
+		if !relayIsLoopbackHost(u.Hostname()) {
 			return "", "", "", errors.New("relay URL must use wss://")
 		}
 		u.Scheme = "http"
@@ -556,20 +800,20 @@ func performRelayUnbind(ctx context.Context, relayURL, relayToken, nodeID string
 	}
 	httpURL, urlPath, canonHost, err := relayBuildHTTPURL(relayURL, relayPathUnbind)
 	if err != nil {
-		return map[string]any{"ok": false, "status": 0, "error": err.Error()}
+		return map[string]any{"ok": false, "status": 0, "error": redactTsnetText(err.Error())}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, httpURL, nil)
 	if err != nil {
-		return map[string]any{"ok": false, "status": 0, "error": err.Error()}
+		return map[string]any{"ok": false, "status": 0, "error": redactTsnetText(err.Error())}
 	}
 	if err := relaySignEdgeHeaders(req.Header, relayToken, canonHost, http.MethodPost, urlPath, nodeID, "", time.Now()); err != nil {
-		return map[string]any{"ok": false, "status": 0, "error": err.Error()}
+		return map[string]any{"ok": false, "status": 0, "error": redactTsnetText(err.Error())}
 	}
 	cli := newRelayHTTPClient(5*time.Second, outerTLS)
 	defer cli.CloseIdleConnections()
 	resp, err := cli.Do(req)
 	if err != nil {
-		return map[string]any{"ok": false, "status": 0, "error": err.Error()}
+		return map[string]any{"ok": false, "status": 0, "error": redactTsnetText(err.Error())}
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
@@ -592,20 +836,20 @@ func performRelayUnbind(ctx context.Context, relayURL, relayToken, nodeID string
 func performRelayListBindings(ctx context.Context, relayURL, relayToken string, outerTLS *tls.Config) map[string]any {
 	httpURL, urlPath, canonHost, err := relayBuildHTTPURL(relayURL, relayPathBindings)
 	if err != nil {
-		return map[string]any{"ok": false, "status": 0, "error": err.Error()}
+		return map[string]any{"ok": false, "status": 0, "error": redactTsnetText(err.Error())}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, httpURL, nil)
 	if err != nil {
-		return map[string]any{"ok": false, "status": 0, "error": err.Error()}
+		return map[string]any{"ok": false, "status": 0, "error": redactTsnetText(err.Error())}
 	}
 	if err := relaySignEdgeHeaders(req.Header, relayToken, canonHost, http.MethodGet, urlPath, relayZeroNodeID, "", time.Now()); err != nil {
-		return map[string]any{"ok": false, "status": 0, "error": err.Error()}
+		return map[string]any{"ok": false, "status": 0, "error": redactTsnetText(err.Error())}
 	}
 	cli := newRelayHTTPClient(8*time.Second, outerTLS)
 	defer cli.CloseIdleConnections()
 	resp, err := cli.Do(req)
 	if err != nil {
-		return map[string]any{"ok": false, "status": 0, "error": err.Error()}
+		return map[string]any{"ok": false, "status": 0, "error": redactTsnetText(err.Error())}
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
@@ -654,18 +898,18 @@ func performSignedAuthPost(ctx context.Context, authBaseURL, endpointPath, bodyJ
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(rawBody))
 	if err != nil {
-		return map[string]any{"ok": false, "status": 0, "error": err.Error()}
+		return map[string]any{"ok": false, "status": 0, "error": redactTsnetText(err.Error())}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	if err := relaySignAuthHeaders(req.Header, passport, relayCanonicalHost(u.Host), http.MethodPost, u.Path, rawBody, time.Now()); err != nil {
-		return map[string]any{"ok": false, "status": 0, "error": err.Error()}
+		return map[string]any{"ok": false, "status": 0, "error": redactTsnetText(err.Error())}
 	}
 	cli := newRelayHTTPClient(10*time.Second, outerTLS)
 	defer cli.CloseIdleConnections()
 	resp, err := cli.Do(req)
 	if err != nil {
-		return map[string]any{"ok": false, "status": 0, "error": err.Error()}
+		return map[string]any{"ok": false, "status": 0, "error": redactTsnetText(err.Error())}
 	}
 	defer resp.Body.Close()
 	respRaw, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
@@ -681,7 +925,7 @@ func performSignedAuthPost(ctx context.Context, authBaseURL, endpointPath, bodyJ
 			out["code"] = c
 		}
 		if e, ok := parsed["error"].(string); ok {
-			out["error"] = e
+			out["error"] = redactTsnetText(e)
 		}
 	}
 	return out
@@ -704,10 +948,18 @@ func inspectPassportForAndroid(token, stateDir, relayURL, expectedNodeID string)
 			"ok":          false,
 			"is_passport": true,
 			"is_official": official,
-			"error":       err.Error(),
+			"error":       redactTsnetText(err.Error()),
 		}
 	}
 	nowSec := time.Now().Unix()
+	if fp.Payload.IAT <= 0 || fp.Payload.IAT > nowSec+relayClockSkewSec {
+		return map[string]any{
+			"ok":          false,
+			"is_passport": true,
+			"is_official": official,
+			"error":       "passport issued_at invalid or in future",
+		}
+	}
 	expired := nowSec >= fp.Payload.EXP
 	sigVerified := false
 	trustEnforced := false
@@ -717,18 +969,22 @@ func inspectPassportForAndroid(token, stateDir, relayURL, expectedNodeID string)
 	}
 	if trustEnforced && !sigVerified {
 		return map[string]any{
-			"ok":          false,
-			"is_passport": true,
-			"is_official": official,
-			"error":       "issuer signature verification failed",
+			"ok":             false,
+			"is_passport":    true,
+			"is_official":    official,
+			"sig_verified":   false,
+			"trust_enforced": true,
+			"error":          "issuer signature verification failed",
 		}
 	}
 	if expectedNodeID != "" && fp.Payload.Scope == "pair_only" && !strings.EqualFold(fp.Payload.BindNode, expectedNodeID) {
 		return map[string]any{
-			"ok":          false,
-			"is_passport": true,
-			"is_official": official,
-			"error":       "pair_only bind_node mismatch",
+			"ok":             false,
+			"is_passport":    true,
+			"is_official":    official,
+			"sig_verified":   sigVerified,
+			"trust_enforced": trustEnforced,
+			"error":          "pair_only bind_node mismatch",
 		}
 	}
 	return map[string]any{

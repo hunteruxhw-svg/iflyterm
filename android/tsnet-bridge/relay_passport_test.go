@@ -141,9 +141,61 @@ func TestAndroidUnbindListBindingsAndSignedAuthPost(t *testing.T) {
 		Payload: base64.RawURLEncoding.EncodeToString(dirPayload),
 		Sig:     base64.RawURLEncoding.EncodeToString(dirSig),
 	})
-	vd, err := relayVerifyDirectory(dirEnv, map[string]ed25519.PublicKey{"primary": rootPub}, time.Now())
+	vd, err := relayVerifyDirectory(dirEnv, map[string]ed25519.PublicKey{"primary": rootPub}, 0, nil, time.Now(), false)
 	if err != nil || vd.Payload.Serial != 1 {
 		t.Fatalf("relayVerifyDirectory failed: %v", err)
+	}
+	// Anti-rollback: lower serial or same serial with different payload MUST fail.
+	if _, err := relayVerifyDirectory(dirEnv, map[string]ed25519.PublicKey{"primary": rootPub}, 2, nil, time.Now(), false); err == nil {
+		t.Fatal("expected rollback serial 1 < 2 to be rejected")
+	}
+	if _, err := relayVerifyDirectory(dirEnv, map[string]ed25519.PublicKey{"primary": rootPub}, 1, []byte("different"), time.Now(), false); err == nil {
+		t.Fatal("expected same serial with different prevPayloadRaw to be rejected")
+	}
+	// Private IP / invalid kid in directory MUST be rejected.
+	badDirPayload, _ := json.Marshal(relayDirectoryPayload{
+		Version:       1,
+		Serial:        2,
+		IssuedAt:      time.Now().Unix() - 60,
+		ExpiresAt:     time.Now().Unix() + 3600,
+		IssuerPubKeys: map[string]string{"BAD!KID": "not-base64"},
+		Nodes:         []relayDirectoryNode{{ID: "priv", URL: "wss://192.168.1.10/v1", Status: "active", Official: true}},
+	})
+	badDirSig := ed25519.Sign(rootPriv, append([]byte(relayDirectorySignPfx), badDirPayload...))
+	badDirEnv, _ := json.Marshal(relayDirectoryEnvelope{
+		Kind: "directory", Signer: "primary",
+		Payload: base64.RawURLEncoding.EncodeToString(badDirPayload),
+		Sig:     base64.RawURLEncoding.EncodeToString(badDirSig),
+	})
+	if _, err := relayVerifyDirectory(badDirEnv, map[string]ed25519.PublicKey{"primary": rootPub}, 0, nil, time.Now(), false); err == nil {
+		t.Fatal("expected private IP / invalid kid directory to be rejected")
+	}
+
+	// Verify performRelaySyncDirectory fetches, verifies, caches 0600, and rejects rollback.
+	dirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(dirEnv)
+	}))
+	defer dirSrv.Close()
+	syncDir := t.TempDir()
+	syncRes := performRelaySyncDirectory(context.Background(), syncDir, dirSrv.URL+"/v1/directory.json", map[string]ed25519.PublicKey{"primary": rootPub}, nil)
+	if syncRes["ok"] != true {
+		t.Fatalf("performRelaySyncDirectory failed: %+v", syncRes)
+	}
+	// Verify relayBuildHTTPURL rejects spoofed 127.evil.com
+	if _, _, _, err := relayBuildHTTPURL("http://127.evil.com/v1", relayPathBindings); err == nil {
+		t.Fatal("relayBuildHTTPURL must reject http://127.evil.com")
+	}
+	// Verify shouldAcceptRelayTokenUpdate enforces epoch/nodeId/officialURL
+	testNodeID := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	if !shouldAcceptRelayTokenUpdate(5, 5, "relay", testNodeID, testNodeID, "wss://relay.ifly.qzz.io/v1", fullTok, syncDir) {
+		t.Fatal("expected valid official token update to be accepted")
+	}
+	if shouldAcceptRelayTokenUpdate(6, 5, "relay", testNodeID, testNodeID, "wss://relay.ifly.qzz.io/v1", fullTok, syncDir) {
+		t.Fatal("expected stale epoch token update to be rejected")
+	}
+	if shouldAcceptRelayTokenUpdate(5, 5, "relay", testNodeID, testNodeID, "wss://custom.example.com/v1", fullTok, syncDir) {
+		t.Fatal("expected ift1 token update for non-official relay to be rejected")
 	}
 
 	// Verify official URL isolation rejects query/userinfo/non-wss
@@ -170,12 +222,12 @@ func TestAndroidUnbindListBindingsAndSignedAuthPost(t *testing.T) {
 
 func TestAndroidRedactSecretsJSONAndHeaders(t *testing.T) {
 	// Test redaction directly using the same regex/logic without pulling cgo bridge.go in non-cgo unit tests
-	sample := `{"relay_token":"super_secret_tok","access_token":"gho_1234567890","code_verifier":"verif_abc=xyz"} X-TT-Cert: ` + androidVecPassportCert + ` ift1.aaa.bbb.ccc`
-	if got := redactSampleForTest(sample); bytes.Contains([]byte(got), []byte("super_secret_tok")) ||
-		bytes.Contains([]byte(got), []byte("gho_1234567890")) ||
-		bytes.Contains([]byte(got), []byte("verif_abc")) ||
-		bytes.Contains([]byte(got), []byte("aaa.bbb")) {
-		t.Fatalf("redaction leaked secret: %s", got)
+	sample := `{"relay_token":"super_secret_tok","access_token":"gho_1234567890","code_verifier":"verif_abc=xyz","passport":"secret_pass_1","pair_ticket":"secret_pt_2","transfer_code":"secret_tc_3","exchange":"secret_ex_4"} X-TT-Cert: ` + androidVecPassportCert + ` ift1.aaa.bbb.ccc`
+	got := redactSampleForTest(sample)
+	for _, needle := range []string{"super_secret_tok", "gho_1234567890", "verif_abc", "aaa.bbb", "secret_pass_1", "secret_pt_2", "secret_tc_3", "secret_ex_4"} {
+		if bytes.Contains([]byte(got), []byte(needle)) {
+			t.Fatalf("redaction leaked %q: %s", needle, got)
+		}
 	}
 }
 

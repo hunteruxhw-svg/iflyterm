@@ -95,16 +95,25 @@ func (m *relayTunnelManager) UpdateRelayToken(newToken string) {
 		return
 	}
 	m.cfg.RelayToken = tok
+	resetFromExpired := false
 	if m.lastState != "running" {
 		if m.lastState == "token_expired" {
 			m.lastState = "starting"
 			m.terminalErr = ""
 			m.lastErr = ""
+			resetFromExpired = true
 		}
 		m.signalPokeLocked(true)
 		m.broadcastStateLocked()
 	}
 	m.mu.Unlock()
+	if resetFromExpired {
+		m.notifyStatus(func(s *statusSnapshot) {
+			s.State = "starting"
+			s.LastError = ""
+			s.LastLog = "已更新中转通行证，正在重连..."
+		})
+	}
 }
 
 func (m *relayTunnelManager) Close() {
@@ -685,7 +694,11 @@ func dialRelayDataSocket(parentCtx context.Context, relayURL, relayToken, nodeID
 		if perr != nil {
 			return nil, nil, nil, "token_expired", errors.New("中转通行证无效，请重新登录")
 		}
-		if time.Now().Unix() >= fp.Payload.EXP {
+		nowSec := time.Now().Unix()
+		if fp.Payload.IAT <= 0 || fp.Payload.IAT > nowSec+relayClockSkewSec {
+			return nil, nil, nil, "token_expired", errors.New("中转通行证签发时间异常，请检查本机时钟或重新登录")
+		}
+		if nowSec >= fp.Payload.EXP {
 			return nil, nil, nil, "token_expired", errors.New("官方中转通行证已过期，请刷新或重新登录")
 		}
 	}
