@@ -144,11 +144,14 @@ func runMirror(args []string, guardDecision startupGuardDecision) (exitCode int)
 	}
 
 	cols, rows := uint16(120), uint16(32)
+	var consoleCtrl *rawConsoleController
 	isConsole := false
 	restoreConsole := func() {}
 	if !headless {
 		cols, rows, _ = getConsoleSize()
-		restoreConsole, isConsole = enterRawConsole()
+		consoleCtrl = enterRawConsole()
+		isConsole = consoleCtrl.IsConsole()
+		restoreConsole = consoleCtrl.Restore
 		defer restoreConsole()
 		if isConsole {
 			fmt.Fprintf(os.Stderr, "\x1b[90m[iFlyTerm %s]\x1b[0m\r\n", currentVersion())
@@ -206,6 +209,9 @@ func runMirror(args []string, guardDecision startupGuardDecision) (exitCode int)
 		return 1
 	}
 	defer func() { _ = pty.Close() }()
+	if consoleCtrl != nil {
+		consoleCtrl.SetProcessRootPID(pty.ChildPID())
+	}
 
 	broker, err := newSessionBroker(pty, title, shellName, cwd, cols, rows)
 	if err != nil {
@@ -245,15 +251,12 @@ func runMirror(args []string, guardDecision startupGuardDecision) (exitCode int)
 			_ = pty.Close()
 		}
 	}()
-	var stdoutMu sync.Mutex
 	if !headless {
 		broker.SetLocalTitleHook(func(t string) {
 			if t == "" {
 				return
 			}
-			stdoutMu.Lock()
-			_, _ = os.Stdout.WriteString("\x1b]0;" + t + "\x07")
-			stdoutMu.Unlock()
+			consoleCtrl.WriteStdout([]byte("\x1b]0;" + t + "\x07"))
 		})
 	}
 
@@ -267,9 +270,7 @@ func runMirror(args []string, guardDecision startupGuardDecision) (exitCode int)
 			if n > 0 {
 				chunk := buf[:n]
 				if !headless {
-					stdoutMu.Lock()
-					_, _ = os.Stdout.Write(chunk)
-					stdoutMu.Unlock()
+					consoleCtrl.WriteWithMouseSync(chunk)
 				}
 				broker.Broadcast(chunk)
 			}
@@ -313,7 +314,7 @@ func runMirror(args []string, guardDecision startupGuardDecision) (exitCode int)
 	// Give output drainer a brief window to flush final bytes cleanly.
 	select {
 	case <-outDone:
-	case <-time.After(300 * time.Millisecond):
+	case <-time.After(1 * time.Second):
 	}
 	// Normal shell exit (PTY + broker worked cleanly): never count as wrapper crash.
 	if exitCode == 0 {

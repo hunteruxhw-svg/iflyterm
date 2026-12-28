@@ -224,7 +224,22 @@ func runAttach(args []string) int {
 	fmt.Printf("\x1b[2J\x1b[H\x1b[90m[wt-mirror] 已连接 PID=%d (%s) | 模式:%s | 快捷键: Ctrl+] 再按 d断开 / r切换只读 / s切换同步尺寸\x1b[0m\r\n",
 		chosen.Info.PID, chosen.Info.Foreground, modeText)
 
-	restoreConsole, _ := enterRawConsole()
+	done := make(chan struct{})
+	readerDone := make(chan struct{})
+	var closeOnce sync.Once
+	finish := func() {
+		closeOnce.Do(func() {
+			close(done)
+			_ = conn.Close()
+		})
+	}
+
+	consoleCtrl := enterRawConsole()
+	if chosen.Info.ChildPID != 0 {
+		consoleCtrl.SetProcessRootPID(chosen.Info.ChildPID)
+	} else {
+		consoleCtrl.SetProcessRootPID(chosen.Info.PID)
+	}
 	var syncSizeAtomic atomic.Bool
 	syncSizeAtomic.Store(syncSize)
 	var restoreOnce sync.Once
@@ -233,7 +248,12 @@ func runAttach(args []string) int {
 			if syncSizeAtomic.Load() {
 				_ = sendFrame(msgRestoreSize, nil)
 			}
-			restoreConsole()
+			finish()
+			select {
+			case <-readerDone:
+			case <-time.After(150 * time.Millisecond):
+			}
+			consoleCtrl.Restore()
 			fmt.Print("\x1b[0m\r\n[iFlyTerm] 已断开连接（远端终端会话保持运行）。\r\n")
 		})
 	}
@@ -252,15 +272,6 @@ func runAttach(args []string) int {
 
 	if syncSizeAtomic.Load() {
 		sendCurrentSize()
-	}
-
-	done := make(chan struct{})
-	var closeOnce sync.Once
-	finish := func() {
-		closeOnce.Do(func() {
-			close(done)
-			_ = conn.Close()
-		})
 	}
 
 	sigCh := make(chan os.Signal, 2)
@@ -288,6 +299,7 @@ func runAttach(args []string) int {
 
 	// Reader: broker -> local stdout.
 	go func() {
+		defer close(readerDone)
 		defer finish()
 		for {
 			ftyp, payload, err := readFrame(conn)
@@ -295,17 +307,17 @@ func runAttach(args []string) int {
 				return
 			}
 			if ftyp == msgOut && len(payload) > 0 {
-				_, _ = os.Stdout.Write(payload)
+				consoleCtrl.WriteWithMouseSync(payload)
 			} else if ftyp == msgRetryState && len(payload) > 0 {
 				var st AutoRetryState
 				if json.Unmarshal(payload, &st) == nil {
 					switch st.Status {
 					case "counting":
-						_, _ = fmt.Fprintf(os.Stdout, "\x1b]0;⏳ %ds后重试(%d/%d) - iFlyTerm\x07", st.RemainingSec, st.Attempt, st.MaxAttempts)
+						consoleCtrl.WriteStdout([]byte(fmt.Sprintf("\x1b]0;⏳ %ds后重试(%d/%d) - iFlyTerm\x07", st.RemainingSec, st.Attempt, st.MaxAttempts)))
 					case "retrying":
-						_, _ = fmt.Fprintf(os.Stdout, "\x1b]0;↻ 重试中(%d/%d) - iFlyTerm\x07", st.Attempt, st.MaxAttempts)
+						consoleCtrl.WriteStdout([]byte(fmt.Sprintf("\x1b]0;↻ 重试中(%d/%d) - iFlyTerm\x07", st.Attempt, st.MaxAttempts)))
 					default:
-						_, _ = fmt.Fprintf(os.Stdout, "\x1b]0;%s - iFlyTerm\x07", chosen.Info.Title)
+						consoleCtrl.WriteStdout([]byte(fmt.Sprintf("\x1b]0;%s - iFlyTerm\x07", chosen.Info.Title)))
 					}
 				}
 			}
@@ -359,9 +371,9 @@ func runAttach(args []string) int {
 							var flag byte
 							if readOnly {
 								flag = 1
-								fmt.Print("\r\n\x1b[93m[iFlyTerm] 已切换为只读模式\x1b[0m\r\n")
+								consoleCtrl.WriteStdout([]byte("\r\n\x1b[93m[iFlyTerm] 已切换为只读模式\x1b[0m\r\n"))
 							} else {
-								fmt.Print("\r\n\x1b[92m[iFlyTerm] 已切换为交互模式\x1b[0m\r\n")
+								consoleCtrl.WriteStdout([]byte("\r\n\x1b[92m[iFlyTerm] 已切换为交互模式\x1b[0m\r\n"))
 							}
 							_ = sendFrame(msgSetMode, []byte{flag})
 						case 's', 'S':
@@ -369,10 +381,10 @@ func runAttach(args []string) int {
 							syncSizeAtomic.Store(nextSync)
 							if nextSync {
 								sendCurrentSize()
-								fmt.Print("\r\n\x1b[96m[iFlyTerm] 已接管终端尺寸（断开自动恢复）\x1b[0m\r\n")
+								consoleCtrl.WriteStdout([]byte("\r\n\x1b[96m[iFlyTerm] 已接管终端尺寸（断开自动恢复）\x1b[0m\r\n"))
 							} else {
 								_ = sendFrame(msgRestoreSize, nil)
-								fmt.Print("\r\n\x1b[96m[iFlyTerm] 已恢复远端终端原尺寸\x1b[0m\r\n")
+								consoleCtrl.WriteStdout([]byte("\r\n\x1b[96m[iFlyTerm] 已恢复远端终端原尺寸\x1b[0m\r\n"))
 							}
 						case 0x1d:
 							toSend = append(toSend, 0x1d)

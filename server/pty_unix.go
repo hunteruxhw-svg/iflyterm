@@ -221,21 +221,67 @@ func (p *unixPTY) Close() error {
 	return closeErr
 }
 
-func enterRawConsole() (restore func(), isConsole bool) {
+type rawConsoleController struct {
+	isConsole bool
+	mu        sync.Mutex
+	fd        int
+	oldState  *term.State
+	restored  bool
+}
+
+func enterRawConsole() *rawConsoleController {
 	fd := int(os.Stdin.Fd())
 	if !term.IsTerminal(fd) {
-		return func() {}, false
+		return &rawConsoleController{}
 	}
 	oldState, err := term.MakeRaw(fd)
 	if err != nil {
-		return func() {}, false
+		return &rawConsoleController{}
 	}
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			_ = term.Restore(fd, oldState)
-		})
-	}, true
+	return &rawConsoleController{
+		isConsole: true,
+		fd:        fd,
+		oldState:  oldState,
+	}
+}
+
+func (c *rawConsoleController) IsConsole() bool {
+	return c != nil && c.isConsole
+}
+
+func (c *rawConsoleController) SetProcessRootPID(uint32) {}
+
+func (c *rawConsoleController) WriteStdout(b []byte) {
+	if len(b) == 0 {
+		return
+	}
+	if c == nil {
+		_, _ = os.Stdout.Write(b)
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.restored {
+		return
+	}
+	_, _ = os.Stdout.Write(b)
+}
+
+func (c *rawConsoleController) WriteWithMouseSync(chunk []byte) {
+	c.WriteStdout(chunk)
+}
+
+func (c *rawConsoleController) Restore() {
+	if c == nil || !c.isConsole {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.restored {
+		return
+	}
+	c.restored = true
+	_ = term.Restore(c.fd, c.oldState)
 }
 
 func getConsoleSize() (cols, rows uint16, ok bool) {
