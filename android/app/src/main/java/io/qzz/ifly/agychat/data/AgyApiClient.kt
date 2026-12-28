@@ -473,6 +473,144 @@ class AgyApiClient(
         postJson("$base/api/agy/answer", payload, hostTag)
     }
 
+    fun fetchPendingAuthPrompt(wtPid: Long, hostTag: HostTag): PendingAuthPrompt? {
+        if (wtPid <= 0L) return null
+        val base = requireBaseUrl()
+        val pollClient = client.newBuilder()
+            .callTimeout(5, TimeUnit.SECONDS)
+            .build()
+        val req = newReq("$base/api/agy/auth/pending?pid=$wtPid", hostTag).get().build()
+        pollClient.newCall(req).execute().use { resp ->
+            val bodyStr = resp.body?.string().orEmpty()
+            if (resp.code == 404 || resp.code == 405) return null
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}")
+            }
+            val obj = runCatching { JSONObject(bodyStr) }.getOrNull() ?: return null
+            return AgyJsonParser.parsePendingAuthPrompt(obj.optJSONObject("pending_auth_prompt"))
+        }
+    }
+
+    fun submitAuthPrompt(
+        promptId: String,
+        wtPid: Long,
+        manualMode: Boolean,
+        confirmEchoOn: Boolean,
+        values: Map<String, String>,
+        hostTag: HostTag
+    ): AuthSubmitResult {
+        val base = requireBaseUrl()
+        val authClient = client.newBuilder()
+            .callTimeout(15, TimeUnit.SECONDS)
+            .build()
+        val valsObj = JSONObject()
+        for ((k, v) in values) {
+            valsObj.put(k, v)
+        }
+        val payload = JSONObject().apply {
+            if (promptId.isNotBlank()) put("prompt_id", promptId)
+            put("wt_pid", wtPid)
+            put("manual_mode", manualMode)
+            put("confirm_echo_on", confirmEchoOn)
+            put("values", valsObj)
+        }
+        val body = payload.toString().toRequestBody(jsonMedia)
+        val req = newReq("$base/api/agy/auth/submit", hostTag).post(body).build()
+        authClient.newCall(req).execute().use { resp ->
+            val respText = resp.body?.string().orEmpty()
+            val obj = runCatching { JSONObject(respText) }.getOrNull()
+            if (resp.isSuccessful) {
+                return AuthSubmitResult(ok = true, httpCode = resp.code)
+            }
+            val parsedCode = obj?.optString("code", "").orEmpty()
+            val mappedCode = when {
+                parsedCode.isNotBlank() -> parsedCode
+                resp.code == 404 || resp.code == 405 -> "unsupported"
+                resp.code == 410 -> "expired"
+                else -> "error"
+            }
+            val mappedErr = when (mappedCode) {
+                "unsupported" -> "当前电脑端版本暂不支持安全凭据直传，请先升级电脑端"
+                "expired" -> "认证提示已过期或已完成"
+                else -> obj?.optString("error", "").orEmpty().ifBlank { "HTTP ${resp.code}" }
+            }
+            return AuthSubmitResult(
+                ok = false,
+                code = mappedCode,
+                error = mappedErr,
+                httpCode = resp.code
+            )
+        }
+    }
+
+    fun cancelAuthPrompt(
+        promptId: String,
+        wtPid: Long,
+        sendCtrlC: Boolean,
+        hostTag: HostTag
+    ) {
+        val base = requireBaseUrl()
+        val authClient = client.newBuilder()
+            .callTimeout(8, TimeUnit.SECONDS)
+            .build()
+        val payload = JSONObject().apply {
+            if (promptId.isNotBlank()) put("prompt_id", promptId)
+            put("wt_pid", wtPid)
+            put("send_ctrl_c", sendCtrlC)
+        }
+        val body = payload.toString().toRequestBody(jsonMedia)
+        val req = newReq("$base/api/agy/auth/cancel", hostTag).post(body).build()
+        authClient.newCall(req).execute().use { _ -> }
+    }
+
+    fun forwardOAuthCallback(
+        promptId: String,
+        wtPid: Long,
+        callbackUrl: String,
+        hostTag: HostTag
+    ): OAuthCallbackResult {
+        val base = requireBaseUrl()
+        val authClient = client.newBuilder()
+            .callTimeout(15, TimeUnit.SECONDS)
+            .build()
+        val payload = JSONObject().apply {
+            put("prompt_id", promptId)
+            put("wt_pid", wtPid)
+            put("callback_url", callbackUrl)
+        }
+        val body = payload.toString().toRequestBody(jsonMedia)
+        val req = newReq("$base/api/agy/auth/oauth-callback", hostTag).post(body).build()
+        authClient.newCall(req).execute().use { resp ->
+            val respText = resp.body?.string().orEmpty()
+            val obj = runCatching { JSONObject(respText) }.getOrNull()
+            if (resp.isSuccessful) {
+                return OAuthCallbackResult(
+                    ok = true,
+                    httpStatus = obj?.optInt("http_status", resp.code) ?: resp.code,
+                    message = obj?.optString("message", "本地 OAuth 回调已送达").orEmpty()
+                )
+            }
+            val parsedCode = obj?.optString("code", "").orEmpty()
+            val mappedCode = when {
+                parsedCode.isNotBlank() -> parsedCode
+                resp.code == 404 || resp.code == 405 -> "unsupported"
+                resp.code == 410 -> "expired"
+                else -> "error"
+            }
+            val mappedErr = when (mappedCode) {
+                "unsupported" -> "当前电脑端版本暂不支持远程 OAuth 回调转发，请先升级电脑端"
+                "expired" -> "授权提示已过期或已完成，请重新发起登录"
+                else -> obj?.optString("error", "").orEmpty().ifBlank { "HTTP ${resp.code}" }
+            }
+            return OAuthCallbackResult(
+                ok = false,
+                code = mappedCode,
+                httpStatus = resp.code,
+                error = mappedErr
+            )
+        }
+    }
+
     fun createNewSession(cwd: String, command: String = "", args: String = "", hostTag: HostTag): Long {
         val base = requireBaseUrl()
         val payload = JSONObject().apply {

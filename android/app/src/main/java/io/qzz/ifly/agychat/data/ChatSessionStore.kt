@@ -193,6 +193,7 @@ object ChatSessionStore {
         var hasMore: Boolean = false
         var initialized: Boolean = false
         var pendingQuestion: AgyPendingQuestion? = null
+        var pendingAuthPrompt: PendingAuthPrompt? = null
         var contextStats: AgyContextStats? = null
         var runningTasksCount: Int = 0
         var runningSubagentsCount: Int = 0
@@ -1495,6 +1496,7 @@ object ChatSessionStore {
             session.boundPid = 0L
             session.runState = "idle"
             session.pendingQuestion = null
+            session.pendingAuthPrompt = null
             session.optimisticRunning = false
             cancelOptimisticReconcile(session)
             for (opt in session.optimisticPrompts) {
@@ -1525,6 +1527,8 @@ object ChatSessionStore {
             session.optimisticRunning = false
             cancelOptimisticReconcile(session)
             session.runState = "idle"
+            session.pendingQuestion = null
+            session.pendingAuthPrompt = null
             closeWsInternal(session)
             if (listener != null) {
                 session.pendingReplacement = null
@@ -1636,9 +1640,11 @@ object ChatSessionStore {
         val prevRunState = session.runState
         val wasOptimisticOnlyRunning = session.optimisticRunning
         val prevPendingQuestion = session.pendingQuestion
+        val prevPendingAuth = session.pendingAuthPrompt
         session.runState = snap.runState
         session.optimisticRunning = false
         session.pendingQuestion = snap.pendingQuestion
+        session.pendingAuthPrompt = snap.pendingAuthPrompt
         session.runningSubagentsCount = snap.runningSubagentsCount
         if (snap.type == "snapshot") {
             session.needsStateResync = false
@@ -1649,7 +1655,8 @@ object ChatSessionStore {
             val app = AgyChatApp.instance
             when {
                 (prevRunState != "needs_review" && snap.runState == "needs_review") ||
-                    (prevPendingQuestion == null && snap.pendingQuestion != null) -> {
+                    (prevPendingQuestion == null && snap.pendingQuestion != null) ||
+                    (prevPendingAuth == null && snap.pendingAuthPrompt != null) -> {
                     SoundEffectManager.onSessionEvent(app, session.hostId, sKey, SoundEffectManager.CAT_INPUT_REQUIRED)
                 }
                 prevRunState != "error" && snap.runState == "error" -> {

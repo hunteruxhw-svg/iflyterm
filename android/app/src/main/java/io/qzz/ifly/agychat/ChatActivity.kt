@@ -47,6 +47,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.snackbar.Snackbar
 import io.noties.markwon.AbstractMarkwonPlugin
@@ -64,6 +65,7 @@ import io.qzz.ifly.agychat.data.ChatSessionStore
 import io.qzz.ifly.agychat.data.ChatSnapshot
 import io.qzz.ifly.agychat.data.DownloadTaskStore
 import io.qzz.ifly.agychat.data.OptimisticPrompt
+import io.qzz.ifly.agychat.data.PendingAuthPrompt
 import io.qzz.ifly.agychat.data.SessionNotifier
 import io.qzz.ifly.agychat.data.SessionTeamInfo
 import io.qzz.ifly.agychat.databinding.ActivityChatBinding
@@ -229,6 +231,12 @@ class ChatActivity : AppCompatActivity() {
     private var activeQuestionKey: String = ""
     private var currentPendingQuestion: AgyPendingQuestion? = null
     private val questionStates = mutableListOf<QuestionDraftState>()
+    private var currentAuthPrompt: PendingAuthPrompt? = null
+    private var activeAuthSheet: BottomSheetDialog? = null
+    private var dismissedAuthPromptId: String = ""
+    private var authSheetOpen: Boolean = false
+    private var awaitingOAuthReturn: Boolean = false
+    private var awaitingOAuthPromptId: String = ""
 
     private data class QuestionDraftState(
         val selectedIndices: MutableSet<Int> = linkedSetOf(),
@@ -363,6 +371,11 @@ class ChatActivity : AppCompatActivity() {
         binding.btnAttachImage.setOnClickListener { openImagePicker() }
         binding.btnSlashCommands.setOnClickListener { showSlashCommandsSheet() }
         binding.btnMentionSession.setOnClickListener { showMentionSessionSheet() }
+        binding.btnAuthSecret.setOnClickListener { openManualSecretInputSheet() }
+        binding.btnAuthPromptAction.setOnClickListener {
+            currentAuthPrompt?.let { openAuthPromptSheet(it) }
+        }
+        binding.btnAuthPromptCancel.setOnClickListener { cancelCurrentAuthPrompt() }
         binding.btnSend.setOnClickListener { onPrimaryActionClicked() }
         binding.btnSteerSend.setOnClickListener { onSteerSendClicked() }
         binding.btnSend.setOnLongClickListener {
@@ -1710,6 +1723,33 @@ class ChatActivity : AppCompatActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (awaitingOAuthReturn) {
+            awaitingOAuthReturn = false
+            val targetPromptId = awaitingOAuthPromptId
+            awaitingOAuthPromptId = ""
+            val prompt = currentAuthPrompt
+            if (prompt != null &&
+                prompt.kind == "oauth_handoff" &&
+                prompt.promptId == targetPromptId &&
+                !authSheetOpen &&
+                activeSessionKind == "main"
+            ) {
+                binding.rootChat.post {
+                    if (isFinishing || isDestroyed || authSheetOpen) return@post
+                    val latest = currentAuthPrompt ?: return@post
+                    if (latest.promptId != targetPromptId) return@post
+                    val matched = AuthPromptSheetHelper.extractMatchingOAuthCallbackFromClipboard(this, latest)
+                    if (!matched.isNullOrBlank()) {
+                        Toast.makeText(this, "已识别到 OAuth 回调链接，请确认转发", Toast.LENGTH_SHORT).show()
+                        openAuthPromptSheet(latest, prefillCallbackUrl = matched)
+                    }
+                }
+            }
+        }
+    }
+
     private fun syncTabConversationAfterTerminal() {
         val pid = boundPid
         if (pid <= 0L) return
@@ -1760,6 +1800,7 @@ class ChatActivity : AppCompatActivity() {
         if (binding.barChatSearch.visibility == View.VISIBLE) {
             closeChatSearch()
         }
+        dismissActiveAuthSheet()
         if (warmSession.handedOffTo == null) {
             ChatSessionStore.saveDraft(warmSession, binding.etMessage.text.toString(), immediateSync = true)
         }
@@ -1811,6 +1852,11 @@ class ChatActivity : AppCompatActivity() {
         currentPendingQuestion = null
         questionStates.clear()
         updatePendingQuestionUi(null)
+        dismissActiveAuthSheet()
+        dismissedAuthPromptId = ""
+        awaitingOAuthReturn = false
+        awaitingOAuthPromptId = ""
+        updatePendingAuthPromptUi(null)
         ensureSlashCatalogLoaded(forceRefresh = false)
         updateSlashSuggestions()
         adapter.rebindSessionSets(nextSession.expandedToolIds, nextSession.expandedThinkingIds)
@@ -1882,6 +1928,7 @@ class ChatActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         stopMonitorPulse()
+        dismissActiveAuthSheet()
         if (::binding.isInitialized) {
             binding.btnScrollBottom.removeCallbacks(fadeScrollBottomFabRunnable)
             binding.btnScrollBottom.animate().cancel()
@@ -2251,6 +2298,7 @@ class ChatActivity : AppCompatActivity() {
         updateModeBars()
         renderQueuePanel()
         updatePendingQuestionUi(warmSession.pendingQuestion)
+        updatePendingAuthPromptUi(warmSession.pendingAuthPrompt)
         refreshActiveSearchIfOpen()
     }
 
@@ -2662,6 +2710,138 @@ class ChatActivity : AppCompatActivity() {
         }
     }
 
+    private fun dismissActiveAuthSheet() {
+        val dlg = activeAuthSheet
+        activeAuthSheet = null
+        authSheetOpen = false
+        if (dlg != null && dlg.isShowing) {
+            runCatching { dlg.dismiss() }
+        }
+    }
+
+    private fun openManualSecretInputSheet() {
+        if (isFinishing || isDestroyed || authSheetOpen) return
+        if (activeSessionKind != "main" || boundPid <= 0L) {
+            Toast.makeText(this, "请先在电脑终端恢复对话后再输入凭据", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val existing = currentAuthPrompt
+        if (existing != null) {
+            openAuthPromptSheet(existing)
+            return
+        }
+        authSheetOpen = true
+        activeAuthSheet = AuthPromptSheetHelper.showManualSecretSheet(
+            activity = this,
+            scope = scope,
+            wtPid = boundPid,
+            hostTag = HostTag(boundHostId, boundEpoch),
+            onCompleted = { msg ->
+                if (!isFinishing && !isDestroyed) {
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                }
+            },
+            onDismissed = {
+                activeAuthSheet = null
+                authSheetOpen = false
+            }
+        )
+    }
+
+    private fun updatePendingAuthPromptUi(prompt: PendingAuthPrompt?, clearDismissed: Boolean = true) {
+        if (!::binding.isInitialized) return
+        val expired = prompt != null && prompt.expiresAtMs > 0L && System.currentTimeMillis() >= prompt.expiresAtMs
+        val dismissed = prompt != null && prompt.promptId.isNotBlank() && prompt.promptId == dismissedAuthPromptId
+        val online = activeSessionKind == "main" && (boundPid > 0L || (prompt != null && prompt.kind == "askpass"))
+        if (!online || prompt == null || prompt.promptId.isBlank() || expired || dismissed) {
+            if (clearDismissed && (prompt == null || prompt.promptId.isBlank() || expired)) {
+                dismissedAuthPromptId = ""
+            }
+            currentAuthPrompt = null
+            binding.cardPendingAuthPrompt.visibility = View.GONE
+            return
+        }
+        if (dismissedAuthPromptId.isNotEmpty() && prompt.promptId != dismissedAuthPromptId) {
+            dismissedAuthPromptId = ""
+        }
+        currentAuthPrompt = prompt
+        binding.cardPendingAuthPrompt.visibility = View.VISIBLE
+        binding.tvAuthPromptTitle.text = prompt.title.ifBlank {
+            if (prompt.kind == "oauth_handoff") "需要完成网页授权登录" else "终端等待安全凭据"
+        }
+        binding.tvAuthPromptHint.text = when {
+            prompt.kind == "oauth_handoff" && prompt.deviceCode.isNotBlank() ->
+                "验证码 ${prompt.deviceCode} · 手机浏览器授权，不留痕"
+            prompt.kind == "oauth_handoff" && prompt.callbackPort > 0 ->
+                "手机浏览器授权后回传至本机 localhost:${prompt.callbackPort}"
+            prompt.sourceHint.isNotBlank() ->
+                "${prompt.sourceHint} · 不入聊天记录"
+            else ->
+                "直写终端，不进入聊天记录、不保存密码"
+        }
+        binding.btnAuthPromptAction.text = if (prompt.kind == "oauth_handoff") "去授权" else "去输入"
+    }
+
+    private fun openAuthPromptSheet(prompt: PendingAuthPrompt, prefillCallbackUrl: String = "") {
+        if (isFinishing || isDestroyed || authSheetOpen) return
+        authSheetOpen = true
+        activeAuthSheet = AuthPromptSheetHelper.showPromptSheet(
+            activity = this,
+            scope = scope,
+            prompt = prompt,
+            fallbackWtPid = boundPid,
+            hostTag = HostTag(boundHostId, boundEpoch),
+            prefillCallbackUrl = prefillCallbackUrl,
+            onBrowserLaunched = {
+                if (prompt.callbackPort >= 1024) {
+                    awaitingOAuthReturn = true
+                    awaitingOAuthPromptId = prompt.promptId
+                }
+            },
+            onCompleted = { msg ->
+                if (!isFinishing && !isDestroyed) {
+                    if (currentAuthPrompt?.promptId == prompt.promptId) {
+                        dismissedAuthPromptId = prompt.promptId
+                        updatePendingAuthPromptUi(null, clearDismissed = false)
+                    }
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                }
+            },
+            onExpired = {
+                if (!isFinishing && !isDestroyed && currentAuthPrompt?.promptId == prompt.promptId) {
+                    dismissedAuthPromptId = prompt.promptId
+                    updatePendingAuthPromptUi(null, clearDismissed = false)
+                }
+            },
+            onDismissed = {
+                activeAuthSheet = null
+                authSheetOpen = false
+            }
+        )
+    }
+
+    private fun cancelCurrentAuthPrompt() {
+        val prompt = currentAuthPrompt ?: return
+        val reqTag = HostTag(boundHostId, boundEpoch)
+        val pid = prompt.promptId
+        val targetWtPid = if (prompt.wtPid > 0L) prompt.wtPid else boundPid
+        dismissedAuthPromptId = pid
+        updatePendingAuthPromptUi(null, clearDismissed = false)
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    AgyChatApp.instance.api.cancelAuthPrompt(
+                        promptId = pid,
+                        wtPid = targetWtPid,
+                        sendCtrlC = false,
+                        hostTag = reqTag
+                    )
+                }
+            }
+        }
+        Toast.makeText(this, "已忽略本次认证提示", Toast.LENGTH_SHORT).show()
+    }
+
     private fun openEmbeddedTerminal() {
         returnedFromTerminal = true
         val targetPid = if (rootBoundPid > 0L) rootBoundPid else boundPid
@@ -2708,6 +2888,7 @@ class ChatActivity : AppCompatActivity() {
         if (binding.barChatSearch.visibility == View.VISIBLE) {
             closeChatSearch()
         }
+        dismissActiveAuthSheet()
 
         // Persist current session's scroll position and (for main session) unsent draft without breaking its tab binding.
         if (activeSessionKind == "main") {
@@ -2780,6 +2961,11 @@ class ChatActivity : AppCompatActivity() {
         currentPendingQuestion = null
         questionStates.clear()
         updatePendingQuestionUi(null)
+        dismissActiveAuthSheet()
+        dismissedAuthPromptId = ""
+        awaitingOAuthReturn = false
+        awaitingOAuthPromptId = ""
+        updatePendingAuthPromptUi(null)
         ensureSlashCatalogLoaded(forceRefresh = false)
         updateSlashSuggestions()
         adapter.rebindSessionSets(nextSession.expandedToolIds, nextSession.expandedThinkingIds)
@@ -3038,6 +3224,8 @@ class ChatActivity : AppCompatActivity() {
         binding.btnSlashCommands.alpha = if (binding.btnSlashCommands.isEnabled) 1f else 0.45f
         binding.btnMentionSession.isEnabled = !isSending && boundPid > 0L
         binding.btnMentionSession.alpha = if (binding.btnMentionSession.isEnabled) 1f else 0.45f
+        binding.btnAuthSecret.isEnabled = !isSending && boundPid > 0L
+        binding.btnAuthSecret.alpha = if (binding.btnAuthSecret.isEnabled) 1f else 0.45f
         binding.etMessage.isEnabled = !isSending
         renderPendingImagesPanel()
 

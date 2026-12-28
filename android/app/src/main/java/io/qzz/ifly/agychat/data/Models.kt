@@ -146,6 +146,53 @@ data class AgyPendingQuestion(
     val questions: List<AgyQuestion>
 )
 
+data class PendingAuthField(
+    val key: String,
+    val label: String,
+    val kind: String, // "text" | "password" | "otp" | "callback_url"
+    val placeholder: String = "",
+    val required: Boolean = true,
+    val value: String = ""
+) {
+    override fun toString(): String =
+        "PendingAuthField(key=$key, label=$label, kind=$kind, required=$required)"
+}
+
+data class PendingAuthPrompt(
+    val promptId: String,
+    val wtPid: Long,
+    val kind: String, // "askpass" | "pty_secret" | "oauth_handoff"
+    val title: String,
+    val sourceHint: String = "",
+    val processName: String = "",
+    val fields: List<PendingAuthField> = emptyList(),
+    val authorizeUrl: String = "",
+    val deviceCode: String = "",
+    val callbackPort: Int = 0,
+    val callbackPath: String = "",
+    val echoState: String = "unknown", // "disabled" | "enabled" | "unknown"
+    val createdAtMs: Long = 0L,
+    val expiresAtMs: Long = 0L
+) {
+    override fun toString(): String =
+        "PendingAuthPrompt(promptId=$promptId, wtPid=$wtPid, kind=$kind, title=$title, callbackPort=$callbackPort, echoState=$echoState)"
+}
+
+data class AuthSubmitResult(
+    val ok: Boolean,
+    val code: String = "",
+    val error: String = "",
+    val httpCode: Int = 0
+)
+
+data class OAuthCallbackResult(
+    val ok: Boolean,
+    val code: String = "",
+    val httpStatus: Int = 0,
+    val message: String = "",
+    val error: String = ""
+)
+
 data class AgyAnswerItem(
     val selectedIndices: List<Int>,
     val useOther: Boolean,
@@ -271,6 +318,7 @@ data class ChatSnapshot(
     val hasMore: Boolean,
     val items: List<AgyChatItem>,
     val pendingQuestion: AgyPendingQuestion? = null,
+    val pendingAuthPrompt: PendingAuthPrompt? = null,
     val context: AgyContextStats? = null,
     val runningTasksCount: Int = 0,
     val runningSubagentsCount: Int = 0,
@@ -511,6 +559,8 @@ object AgyJsonParser {
             } else null
         } else null
 
+        val pendingAuthPrompt = parsePendingAuthPrompt(root.optJSONObject("pending_auth_prompt"))
+
         val contextObj = root.optJSONObject("context")
         val contextStats = contextObj?.let { parseContextStats(it) }
         val queuedPrompts = if (root.has("queued_prompts") && !root.isNull("queued_prompts")) {
@@ -535,6 +585,7 @@ object AgyJsonParser {
             hasMore = root.optBoolean("has_more", false),
             items = items,
             pendingQuestion = pendingQuestion,
+            pendingAuthPrompt = pendingAuthPrompt,
             context = contextStats,
             runningTasksCount = root.optInt("running_tasks_count", 0),
             runningSubagentsCount = root.optInt("running_subagents_count", 0),
@@ -542,6 +593,48 @@ object AgyJsonParser {
             hasServerDraft = hasServerDraft,
             draftText = serverDraftText,
             draftUpdatedAt = serverDraftUpdatedAt
+        )
+    }
+
+    fun parsePendingAuthPrompt(o: JSONObject?): PendingAuthPrompt? {
+        if (o == null) return null
+        val promptId = o.optString("prompt_id", "").trim()
+        val kind = o.optString("kind", "").trim()
+        if (promptId.isEmpty() || kind.isEmpty()) return null
+        val fields = mutableListOf<PendingAuthField>()
+        val fArr = o.optJSONArray("fields")
+        if (fArr != null) {
+            for (i in 0 until fArr.length()) {
+                val fo = fArr.optJSONObject(i) ?: continue
+                val key = fo.optString("key", "").trim()
+                if (key.isEmpty()) continue
+                fields.add(
+                    PendingAuthField(
+                        key = key,
+                        label = fo.optString("label", key),
+                        kind = fo.optString("kind", "password"),
+                        placeholder = fo.optString("placeholder", ""),
+                        required = fo.optBoolean("required", true),
+                        value = fo.optString("value", "")
+                    )
+                )
+            }
+        }
+        return PendingAuthPrompt(
+            promptId = promptId,
+            wtPid = o.optLong("wt_pid", 0L),
+            kind = kind,
+            title = o.optString("title", "安全认证"),
+            sourceHint = o.optString("source_hint", ""),
+            processName = o.optString("process_name", ""),
+            fields = fields,
+            authorizeUrl = o.optString("authorize_url", ""),
+            deviceCode = o.optString("device_code", ""),
+            callbackPort = o.optInt("callback_port", 0),
+            callbackPath = o.optString("callback_path", ""),
+            echoState = o.optString("echo_state", "unknown"),
+            createdAtMs = o.optLong("created_at_ms", 0L),
+            expiresAtMs = o.optLong("expires_at_ms", 0L)
         )
     }
 

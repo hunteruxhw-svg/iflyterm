@@ -34,11 +34,17 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsAnimationCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.google.android.material.bottomsheet.BottomSheetDialog
+import io.qzz.ifly.agychat.data.PendingAuthPrompt
 import io.qzz.ifly.agychat.databinding.ActivityTerminalBinding
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -71,6 +77,13 @@ class TerminalActivity : AppCompatActivity() {
     private var hasPausedOnce = false
     private var globalLayoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
     private val imeSettledRunnable = Runnable { notifyWebImeSettled() }
+    private var authPollJob: Job? = null
+    private var currentAuthPrompt: PendingAuthPrompt? = null
+    private var activeAuthSheet: BottomSheetDialog? = null
+    private var dismissedAuthPromptId: String = ""
+    private var authSheetOpen: Boolean = false
+    private var awaitingOAuthReturn: Boolean = false
+    private var awaitingOAuthPromptId: String = ""
 
     private val hostSwitchListener = object : HostSwitchListener {
         override fun onHostSwitched(newHostId: String, newEpoch: Long) {
@@ -106,6 +119,10 @@ class TerminalActivity : AppCompatActivity() {
             loadTerminalPage()
         }
         binding.btnTermMore.setOnClickListener { showTerminalMoreMenu() }
+        binding.btnTermAuthAction.setOnClickListener {
+            currentAuthPrompt?.let { openTermAuthPromptSheet(it) }
+        }
+        binding.btnTermAuthCancel.setOnClickListener { cancelTermAuthPrompt() }
         setupShortcutKeyBar()
 
         app.addHostSwitchListener(hostSwitchListener)
@@ -118,7 +135,15 @@ class TerminalActivity : AppCompatActivity() {
         val app = AgyChatApp.instance
         if (app.getActiveHostId() != boundHostId || app.currentHostEpoch() != boundEpoch) {
             finish()
+            return
         }
+        startAuthPromptPolling()
+    }
+
+    override fun onStop() {
+        authPollJob?.cancel()
+        authPollJob = null
+        super.onStop()
     }
 
     override fun onResume() {
@@ -127,6 +152,28 @@ class TerminalActivity : AppCompatActivity() {
             AgyChatApp.instance.pokeNetworkAsync()
         }
         binding.webViewTerminal.onResume()
+        if (awaitingOAuthReturn) {
+            awaitingOAuthReturn = false
+            val targetPromptId = awaitingOAuthPromptId
+            awaitingOAuthPromptId = ""
+            val prompt = currentAuthPrompt
+            if (prompt != null &&
+                prompt.kind == "oauth_handoff" &&
+                prompt.promptId == targetPromptId &&
+                !authSheetOpen
+            ) {
+                binding.rootTerminal.post {
+                    if (isFinishing || isDestroyed || authSheetOpen) return@post
+                    val latest = currentAuthPrompt ?: return@post
+                    if (latest.promptId != targetPromptId) return@post
+                    val matched = AuthPromptSheetHelper.extractMatchingOAuthCallbackFromClipboard(this, latest)
+                    if (!matched.isNullOrBlank()) {
+                        Toast.makeText(this, "已识别到 OAuth 回调链接，请确认转发", Toast.LENGTH_SHORT).show()
+                        openTermAuthPromptSheet(latest, prefillCallbackUrl = matched)
+                    }
+                }
+            }
+        }
     }
 
     override fun onPause() {
@@ -136,6 +183,7 @@ class TerminalActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        dismissActiveTermAuthSheet()
         AgyChatApp.instance.removeHostSwitchListener(hostSwitchListener)
         scope.cancel()
         if (!::binding.isInitialized) {
@@ -169,6 +217,10 @@ class TerminalActivity : AppCompatActivity() {
                 title = if (barVisible) "隐藏虚拟快捷键栏" else "显示虚拟快捷键栏",
                 subtitle = "底部 Esc / Tab / Ctrl+C / 方向键 / 粘贴快捷栏"
             ) { setShortcutBarVisible(!barVisible) },
+            GlobalMoreSheetHelper.MenuItem.Action(
+                title = "安全凭据输入",
+                subtitle = "密码掩码直写终端，不留痕、不保存密码"
+            ) { openManualTermSecretSheet() },
             GlobalMoreSheetHelper.MenuItem.Action(
                 title = "刷新终端连接",
                 subtitle = "探测隧道并重新加载 ConPTY 终端"
@@ -638,6 +690,164 @@ class TerminalActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    private fun startAuthPromptPolling() {
+        authPollJob?.cancel()
+        if (wtPid <= 0L) return
+        val reqTag = HostTag(boundHostId, boundEpoch)
+        val pid = wtPid
+        authPollJob = scope.launch {
+            while (isActive && !isFinishing && !isDestroyed) {
+                try {
+                    val prompt = withContext(Dispatchers.IO) {
+                        AgyChatApp.instance.api.fetchPendingAuthPrompt(pid, hostTag = reqTag)
+                    }
+                    if (!isFinishing && !isDestroyed &&
+                        AgyChatApp.instance.getActiveHostId() == boundHostId &&
+                        AgyChatApp.instance.currentHostEpoch() == boundEpoch
+                    ) {
+                        updateTermAuthPromptUi(prompt)
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    // Best-effort polling; keep terminal usable on transient network errors.
+                }
+                delay(1500L)
+            }
+        }
+    }
+
+    private fun dismissActiveTermAuthSheet() {
+        val dlg = activeAuthSheet
+        activeAuthSheet = null
+        authSheetOpen = false
+        if (dlg != null && dlg.isShowing) {
+            runCatching { dlg.dismiss() }
+        }
+    }
+
+    private fun updateTermAuthPromptUi(prompt: PendingAuthPrompt?, clearDismissed: Boolean = true) {
+        if (!::binding.isInitialized) return
+        val expired = prompt != null && prompt.expiresAtMs > 0L && System.currentTimeMillis() >= prompt.expiresAtMs
+        val dismissed = prompt != null && prompt.promptId.isNotBlank() && prompt.promptId == dismissedAuthPromptId
+        if (prompt == null || prompt.promptId.isBlank() || expired || dismissed) {
+            if (clearDismissed && (prompt == null || prompt.promptId.isBlank() || expired)) {
+                dismissedAuthPromptId = ""
+            }
+            currentAuthPrompt = null
+            binding.cardTermAuthPrompt.visibility = View.GONE
+            return
+        }
+        if (dismissedAuthPromptId.isNotEmpty() && prompt.promptId != dismissedAuthPromptId) {
+            dismissedAuthPromptId = ""
+        }
+        currentAuthPrompt = prompt
+        binding.cardTermAuthPrompt.visibility = View.VISIBLE
+        binding.tvTermAuthTitle.text = prompt.title.ifBlank {
+            if (prompt.kind == "oauth_handoff") "需要完成网页授权登录" else "终端等待安全凭据"
+        }
+        binding.tvTermAuthHint.text = when {
+            prompt.kind == "oauth_handoff" && prompt.deviceCode.isNotBlank() ->
+                "验证码 ${prompt.deviceCode} · 手机浏览器授权"
+            prompt.kind == "oauth_handoff" && prompt.callbackPort > 0 ->
+                "手机浏览器授权后回传至本机 localhost:${prompt.callbackPort}"
+            prompt.sourceHint.isNotBlank() ->
+                "${prompt.sourceHint} · 不留痕"
+            else ->
+                "直写终端，不留痕、不保存密码"
+        }
+        binding.btnTermAuthAction.text = if (prompt.kind == "oauth_handoff") "去授权" else "去输入"
+    }
+
+    private fun openTermAuthPromptSheet(prompt: PendingAuthPrompt, prefillCallbackUrl: String = "") {
+        if (isFinishing || isDestroyed || authSheetOpen) return
+        authSheetOpen = true
+        activeAuthSheet = AuthPromptSheetHelper.showPromptSheet(
+            activity = this,
+            scope = scope,
+            prompt = prompt,
+            fallbackWtPid = wtPid,
+            hostTag = HostTag(boundHostId, boundEpoch),
+            prefillCallbackUrl = prefillCallbackUrl,
+            onBrowserLaunched = {
+                if (prompt.callbackPort >= 1024) {
+                    awaitingOAuthReturn = true
+                    awaitingOAuthPromptId = prompt.promptId
+                }
+            },
+            onCompleted = { msg ->
+                if (!isFinishing && !isDestroyed) {
+                    if (currentAuthPrompt?.promptId == prompt.promptId) {
+                        dismissedAuthPromptId = prompt.promptId
+                        updateTermAuthPromptUi(null, clearDismissed = false)
+                    }
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                }
+            },
+            onExpired = {
+                if (!isFinishing && !isDestroyed && currentAuthPrompt?.promptId == prompt.promptId) {
+                    dismissedAuthPromptId = prompt.promptId
+                    updateTermAuthPromptUi(null, clearDismissed = false)
+                }
+            },
+            onDismissed = {
+                activeAuthSheet = null
+                authSheetOpen = false
+            }
+        )
+    }
+
+    private fun openManualTermSecretSheet() {
+        if (isFinishing || isDestroyed || authSheetOpen) return
+        val existing = currentAuthPrompt
+        if (existing != null) {
+            openTermAuthPromptSheet(existing)
+            return
+        }
+        if (wtPid <= 0L) {
+            Toast.makeText(this, "请先进入具体终端标签后再输入安全凭据", Toast.LENGTH_SHORT).show()
+            return
+        }
+        authSheetOpen = true
+        activeAuthSheet = AuthPromptSheetHelper.showManualSecretSheet(
+            activity = this,
+            scope = scope,
+            wtPid = wtPid,
+            hostTag = HostTag(boundHostId, boundEpoch),
+            onCompleted = { msg ->
+                if (!isFinishing && !isDestroyed) {
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                }
+            },
+            onDismissed = {
+                activeAuthSheet = null
+                authSheetOpen = false
+            }
+        )
+    }
+
+    private fun cancelTermAuthPrompt() {
+        val prompt = currentAuthPrompt ?: return
+        val reqTag = HostTag(boundHostId, boundEpoch)
+        val pid = prompt.promptId
+        val targetWtPid = if (prompt.wtPid > 0L) prompt.wtPid else wtPid
+        dismissedAuthPromptId = pid
+        updateTermAuthPromptUi(null, clearDismissed = false)
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    AgyChatApp.instance.api.cancelAuthPrompt(
+                        promptId = pid,
+                        wtPid = targetWtPid,
+                        sendCtrlC = false,
+                        hostTag = reqTag
+                    )
+                }
+            }
+        }
+        Toast.makeText(this, "已忽略本次认证提示", Toast.LENGTH_SHORT).show()
     }
 
     private fun applyBottomPadding(bottomPx: Int) {
