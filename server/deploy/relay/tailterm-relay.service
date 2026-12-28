@@ -15,7 +15,7 @@ Environment="GOMEMLIMIT=128MiB"
 Environment="GOGC=50"
 ExecStart=/opt/iflyterm-relay/iflyterm-relay \
   --listen :443 \
-  --public-host relay.ifly.qzz.io \
+  --public-host relay.example.com \
   --tls-cert /etc/iflyterm-relay/certs/fullchain.pem \
   --tls-key /etc/iflyterm-relay/certs/privkey.pem \
   --token-file /etc/iflyterm-relay/relay.token \

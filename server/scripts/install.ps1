@@ -9,6 +9,7 @@
     5. 输出手机端配对与直连指引（无需依赖 Tailscale，支持公网加密中转或局域网/反代直连）
 .EXAMPLE
     .\scripts\install.ps1
+    .\scripts\install.ps1 -Pair
     .\scripts\install.ps1 -NoAuth -Port 7681
     .\scripts\install.ps1 -DryRun
 #>
@@ -329,7 +330,7 @@ Write-Host "`n连接方式（开箱即用，不依赖任何第三方组网工具
 Write-Host "  1) 官方公网加密中转（推荐，跨网即用，首次按提示点 Star 或输入邀请码）：" -ForegroundColor White
 Write-Host "     iflyterm pair --relay --wait" -ForegroundColor Yellow
 Write-Host "  2) 局域网 / 自建中转：" -ForegroundColor White
-Write-Host "     iflyterm pair --relay --relay-url wss://<你的中转域名>/v1 --relay-token <令牌> --wait" -ForegroundColor Gray
+Write-Host "     iflyterm pair --relay --relay-url wss://<你的中转域名>/v1 --relay-token-file <令牌文件路径> --wait" -ForegroundColor Gray
 Write-Host "     将反向代理指向 http://127.0.0.1:$Port/，或按需以 --bind 监听指定地址" -ForegroundColor Gray
 Write-Host "`n常用管理命令：" -ForegroundColor Cyan
 Write-Host "  中转登录/主机管理：  iflyterm relay login / hosts / unbind / transfer" -ForegroundColor Gray

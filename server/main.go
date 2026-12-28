@@ -77,9 +77,9 @@ func printUsage() {
   iflyterm web [--port 7681] [--bind <ip>] [--no-auth]                    前台启动 Web 与移动端服务
   iflyterm web-daemon start|stop|status [--no-auth]                       后台启停 Web 与移动端守护服务
   iflyterm pair [--port 7681] [--json]                                    输出 Tailscale / 直连配对链接
-  iflyterm pair --relay [--relay-url wss://...] [--wait]                  生成零信任 E2EE 公网中转一次性配对链接
+  iflyterm pair --relay [--invite <码>] [--relay-url wss://...] [--wait]  生成零信任 E2EE 公网中转配对链接（默认官方中转）
   iflyterm devices list|revoke <id>                                       查看或吊销已配对手机设备
-  iflyterm relay status|config                                            查看或配置公网中转服务端
+  iflyterm relay status|login|hosts|unbind|transfer|refresh|config        管理官方中转通行证、主机名额或自建中转配置
   iflyterm hook install|uninstall|notify [--port 7681]                    安装、移除或触发 CLI 生命周期 Hook
   iflyterm upgrade [--check] [--stage-only] [--force] [--no-restart]      检查并升级服务端到最新正式版本
   iflyterm rollback [--no-restart] [--no-freeze]                          回退到升级前自动备份的上一个稳定版本
