@@ -235,7 +235,9 @@ class ChatActivity : AppCompatActivity() {
     private var activeAuthSheet: BottomSheetDialog? = null
     private var dismissedAuthPromptId: String = ""
     private var authSheetOpen: Boolean = false
+    private var authSheetGen: Long = 0L
     private var awaitingOAuthReturn: Boolean = false
+    private var awaitingOAuthPaused: Boolean = false
     private var awaitingOAuthPromptId: String = ""
 
     private data class QuestionDraftState(
@@ -1723,28 +1725,48 @@ class ChatActivity : AppCompatActivity() {
         }
     }
 
+    override fun onPause() {
+        if (awaitingOAuthReturn) {
+            awaitingOAuthPaused = true
+        }
+        super.onPause()
+    }
+
     override fun onResume() {
         super.onResume()
-        if (awaitingOAuthReturn) {
-            awaitingOAuthReturn = false
-            val targetPromptId = awaitingOAuthPromptId
-            awaitingOAuthPromptId = ""
-            val prompt = currentAuthPrompt
-            if (prompt != null &&
-                prompt.kind == "oauth_handoff" &&
-                prompt.promptId == targetPromptId &&
-                !authSheetOpen &&
-                activeSessionKind == "main"
-            ) {
-                binding.rootChat.post {
-                    if (isFinishing || isDestroyed || authSheetOpen) return@post
-                    val latest = currentAuthPrompt ?: return@post
-                    if (latest.promptId != targetPromptId) return@post
-                    val matched = AuthPromptSheetHelper.extractMatchingOAuthCallbackFromClipboard(this, latest)
-                    if (!matched.isNullOrBlank()) {
-                        Toast.makeText(this, "已识别到 OAuth 回调链接，请确认转发", Toast.LENGTH_SHORT).show()
-                        openAuthPromptSheet(latest, prefillCallbackUrl = matched)
-                    }
+        if (hasWindowFocus()) {
+            consumePendingOAuthReturnIfFocused()
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            consumePendingOAuthReturnIfFocused()
+        }
+    }
+
+    private fun consumePendingOAuthReturnIfFocused() {
+        if (!awaitingOAuthReturn || !awaitingOAuthPaused) return
+        awaitingOAuthReturn = false
+        awaitingOAuthPaused = false
+        val targetPromptId = awaitingOAuthPromptId
+        awaitingOAuthPromptId = ""
+        val prompt = currentAuthPrompt
+        if (prompt != null &&
+            prompt.kind == "oauth_handoff" &&
+            prompt.promptId == targetPromptId &&
+            !authSheetOpen &&
+            activeSessionKind == "main"
+        ) {
+            binding.rootChat.post {
+                if (isFinishing || isDestroyed || authSheetOpen) return@post
+                val latest = currentAuthPrompt ?: return@post
+                if (latest.promptId != targetPromptId) return@post
+                val matched = AuthPromptSheetHelper.extractMatchingOAuthCallbackFromClipboard(this, latest)
+                if (!matched.isNullOrBlank()) {
+                    Toast.makeText(this, "已识别到 OAuth 回调链接，请确认转发", Toast.LENGTH_SHORT).show()
+                    openAuthPromptSheet(latest, prefillCallbackUrl = matched)
                 }
             }
         }
@@ -1855,6 +1877,7 @@ class ChatActivity : AppCompatActivity() {
         dismissActiveAuthSheet()
         dismissedAuthPromptId = ""
         awaitingOAuthReturn = false
+        awaitingOAuthPaused = false
         awaitingOAuthPromptId = ""
         updatePendingAuthPromptUi(null)
         ensureSlashCatalogLoaded(forceRefresh = false)
@@ -2711,6 +2734,7 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun dismissActiveAuthSheet() {
+        authSheetGen++
         val dlg = activeAuthSheet
         activeAuthSheet = null
         authSheetOpen = false
@@ -2730,8 +2754,9 @@ class ChatActivity : AppCompatActivity() {
             openAuthPromptSheet(existing)
             return
         }
+        val myGen = ++authSheetGen
         authSheetOpen = true
-        activeAuthSheet = AuthPromptSheetHelper.showManualSecretSheet(
+        val shown = AuthPromptSheetHelper.showManualSecretSheet(
             activity = this,
             scope = scope,
             wtPid = boundPid,
@@ -2742,10 +2767,16 @@ class ChatActivity : AppCompatActivity() {
                 }
             },
             onDismissed = {
-                activeAuthSheet = null
-                authSheetOpen = false
+                if (authSheetGen == myGen) {
+                    activeAuthSheet = null
+                    authSheetOpen = false
+                }
             }
         )
+        if (authSheetGen == myGen) {
+            activeAuthSheet = shown
+            if (shown == null) authSheetOpen = false
+        }
     }
 
     private fun updatePendingAuthPromptUi(prompt: PendingAuthPrompt?, clearDismissed: Boolean = true) {
@@ -2784,8 +2815,14 @@ class ChatActivity : AppCompatActivity() {
 
     private fun openAuthPromptSheet(prompt: PendingAuthPrompt, prefillCallbackUrl: String = "") {
         if (isFinishing || isDestroyed || authSheetOpen) return
+        if (prompt.expiresAtMs > 0L && System.currentTimeMillis() >= prompt.expiresAtMs) {
+            updatePendingAuthPromptUi(null, clearDismissed = true)
+            Toast.makeText(this, "认证提示已过期", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val myGen = ++authSheetGen
         authSheetOpen = true
-        activeAuthSheet = AuthPromptSheetHelper.showPromptSheet(
+        val shown = AuthPromptSheetHelper.showPromptSheet(
             activity = this,
             scope = scope,
             prompt = prompt,
@@ -2795,6 +2832,7 @@ class ChatActivity : AppCompatActivity() {
             onBrowserLaunched = {
                 if (prompt.callbackPort >= 1024) {
                     awaitingOAuthReturn = true
+                    awaitingOAuthPaused = false
                     awaitingOAuthPromptId = prompt.promptId
                 }
             },
@@ -2807,6 +2845,12 @@ class ChatActivity : AppCompatActivity() {
                     Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                 }
             },
+            onCanceled = {
+                if (!isFinishing && !isDestroyed && currentAuthPrompt?.promptId == prompt.promptId) {
+                    dismissedAuthPromptId = prompt.promptId
+                    updatePendingAuthPromptUi(null, clearDismissed = false)
+                }
+            },
             onExpired = {
                 if (!isFinishing && !isDestroyed && currentAuthPrompt?.promptId == prompt.promptId) {
                     dismissedAuthPromptId = prompt.promptId
@@ -2814,10 +2858,16 @@ class ChatActivity : AppCompatActivity() {
                 }
             },
             onDismissed = {
-                activeAuthSheet = null
-                authSheetOpen = false
+                if (authSheetGen == myGen) {
+                    activeAuthSheet = null
+                    authSheetOpen = false
+                }
             }
         )
+        if (authSheetGen == myGen) {
+            activeAuthSheet = shown
+            if (shown == null) authSheetOpen = false
+        }
     }
 
     private fun cancelCurrentAuthPrompt() {
@@ -2964,6 +3014,7 @@ class ChatActivity : AppCompatActivity() {
         dismissActiveAuthSheet()
         dismissedAuthPromptId = ""
         awaitingOAuthReturn = false
+        awaitingOAuthPaused = false
         awaitingOAuthPromptId = ""
         updatePendingAuthPromptUi(null)
         ensureSlashCatalogLoaded(forceRefresh = false)

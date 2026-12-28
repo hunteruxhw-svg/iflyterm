@@ -229,16 +229,18 @@ func TestAndroidUnbindListBindingsAndSignedAuthPost(t *testing.T) {
 
 func TestAndroidRedactSecretsJSONAndHeaders(t *testing.T) {
 	// Test redaction directly using the same regex/logic without pulling cgo bridge.go in non-cgo unit tests
-	sample := `{"relay_token":"super_secret_tok","access_token":"gho_1234567890","code_verifier":"verif_abc=xyz","passport":"secret_pass_1","pair_ticket":"secret_pt_2","transfer_code":"secret_tc_3","exchange":"secret_ex_4","passphrase":"correct horse battery staple","password":"my spaced secret!","callback_url":"http://localhost:8976/oauth/callback?code=oauth_code_99&state=st_77","otp":"482910","pin":"9042","api_key":"sk_live_abc123","pat":"ghp_pat_secret","token":"bare_tok_xyz","id_token":"jwt_id_11","refresh_token":"rt_secret_22","verification_code":"vc_5566","auth_code":"ac_7788"} client_secret=cs_pref_1 db_password="db pass two" auth_token=at_pref_3 ssh_passphrase="ssh key phrase" cf_api_key=cf_key_4 git_pat=gp_pref_5 user_pin=6789 encoded=https://example.com/auth%3Fcode%3Denc%2Bcode%2F1%3D%26state%3Denc_st_2 X-TT-Cert: ` + androidVecPassportCert + ` ift1.aaa.bbb.ccc path=/safe/dir my_path=/safe/sub pinned=true re_pinned=true`
+	sample := `{"relay_token":"super_secret_tok","access_token":"gho_1234567890","code_verifier":"verif_abc=xyz","passport":"secret_pass_1","pair_ticket":"secret_pt_2","transfer_code":"secret_tc_3","exchange":"secret_ex_4","passphrase":"correct horse battery staple","password":"my spaced secret!","callback_url":"http://localhost:8976/oauth/callback?code=oauth_code_99&state=st_77","otp":"482910","totp":"112233","hotp":"445566","pin":"9042","api_key":"sk_live_abc123","pat":"ghp_pat_secret","token":"bare_tok_xyz","id_token":"jwt_id_11","refresh_token":"rt_secret_22","verification_code":"vc_5566","auth_code":"ac_7788","clientSecret":"cs_camel_1","accessToken":"at_camel_2","refreshToken":"rt_camel_3","idToken":"id_camel_4","deviceCode":"dc_camel_5","authCode":"ac_camel_6"} client_secret=cs_pref_1 db_password="db pass two" password='single quoted secret' auth_token=at_pref_3 ssh_passphrase="ssh key phrase" cf_api_key=cf_key_4 git_pat=gp_pref_5 user_pin=6789 Authorization: Basic dXNlcjpwYXNzMTIz frag=https://example.com/cb#code=frag_code_99&state=frag_st_88 encoded=https://example.com/auth%3Fcode%3Denc%2Bcode%2F1%3A2%253%404%7C5%3D%26state%3Denc_st_2%23token%3Denc_frag_tok X-TT-Cert: ` + androidVecPassportCert + ` ift1.aaa.bbb.ccc path=/safe/dir my_path=/safe/sub pinned=true re_pinned=true`
 	got := redactSampleForTest(sample)
 	for _, needle := range []string{
 		"super_secret_tok", "gho_1234567890", "verif_abc", "aaa.bbb",
 		"secret_pass_1", "secret_pt_2", "secret_tc_3", "secret_ex_4",
 		"correct", "horse", "battery", "staple", "spaced", "secret!",
-		"oauth_code_99", "st_77", "482910", "9042", "sk_live_abc123",
+		"oauth_code_99", "st_77", "482910", "112233", "445566", "9042", "sk_live_abc123",
 		"ghp_pat_secret", "bare_tok_xyz", "jwt_id_11", "rt_secret_22",
-		"vc_5566", "ac_7788", "cs_pref_1", "db pass", "at_pref_3",
-		"ssh key", "cf_key_4", "gp_pref_5", "6789", "enc%2Bcode%2F1", "enc_st_2",
+		"vc_5566", "ac_7788", "cs_camel_1", "at_camel_2", "rt_camel_3", "id_camel_4",
+		"dc_camel_5", "ac_camel_6", "single quoted secret", "dXNlcjpwYXNzMTIz",
+		"frag_code_99", "frag_st_88", "cs_pref_1", "db pass", "at_pref_3",
+		"ssh key", "cf_key_4", "gp_pref_5", "6789", "enc%2Bcode", "%3A2%253%404%7C5", "enc_st_2", "enc_frag_tok",
 	} {
 		if bytes.Contains([]byte(got), []byte(needle)) {
 			t.Fatalf("redaction leaked %q: %s", needle, got)

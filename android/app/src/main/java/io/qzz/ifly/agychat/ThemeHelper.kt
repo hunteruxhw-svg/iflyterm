@@ -13,6 +13,7 @@ import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.ImageButton
@@ -319,6 +320,7 @@ object ThemeHelper {
         subtitle: String = "",
         isDangerous: Boolean = false,
         cancelable: Boolean = true,
+        secure: Boolean = false,
         onPositive: () -> Unit,
         onNeutral: (() -> Unit)? = null,
         onNegative: (() -> Unit)? = null,
@@ -437,6 +439,9 @@ object ThemeHelper {
             }
         }
         sheet.setContentView(root)
+        if (secure) {
+            sheet.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
         sheet.show()
         return sheet
     }

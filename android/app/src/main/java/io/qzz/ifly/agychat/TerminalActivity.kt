@@ -82,7 +82,9 @@ class TerminalActivity : AppCompatActivity() {
     private var activeAuthSheet: BottomSheetDialog? = null
     private var dismissedAuthPromptId: String = ""
     private var authSheetOpen: Boolean = false
+    private var authSheetGen: Long = 0L
     private var awaitingOAuthReturn: Boolean = false
+    private var awaitingOAuthPaused: Boolean = false
     private var awaitingOAuthPromptId: String = ""
 
     private val hostSwitchListener = object : HostSwitchListener {
@@ -152,25 +154,38 @@ class TerminalActivity : AppCompatActivity() {
             AgyChatApp.instance.pokeNetworkAsync()
         }
         binding.webViewTerminal.onResume()
-        if (awaitingOAuthReturn) {
-            awaitingOAuthReturn = false
-            val targetPromptId = awaitingOAuthPromptId
-            awaitingOAuthPromptId = ""
-            val prompt = currentAuthPrompt
-            if (prompt != null &&
-                prompt.kind == "oauth_handoff" &&
-                prompt.promptId == targetPromptId &&
-                !authSheetOpen
-            ) {
-                binding.rootTerminal.post {
-                    if (isFinishing || isDestroyed || authSheetOpen) return@post
-                    val latest = currentAuthPrompt ?: return@post
-                    if (latest.promptId != targetPromptId) return@post
-                    val matched = AuthPromptSheetHelper.extractMatchingOAuthCallbackFromClipboard(this, latest)
-                    if (!matched.isNullOrBlank()) {
-                        Toast.makeText(this, "已识别到 OAuth 回调链接，请确认转发", Toast.LENGTH_SHORT).show()
-                        openTermAuthPromptSheet(latest, prefillCallbackUrl = matched)
-                    }
+        if (hasWindowFocus()) {
+            consumePendingTermOAuthReturnIfFocused()
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            consumePendingTermOAuthReturnIfFocused()
+        }
+    }
+
+    private fun consumePendingTermOAuthReturnIfFocused() {
+        if (!awaitingOAuthReturn || !awaitingOAuthPaused) return
+        awaitingOAuthReturn = false
+        awaitingOAuthPaused = false
+        val targetPromptId = awaitingOAuthPromptId
+        awaitingOAuthPromptId = ""
+        val prompt = currentAuthPrompt
+        if (prompt != null &&
+            prompt.kind == "oauth_handoff" &&
+            prompt.promptId == targetPromptId &&
+            !authSheetOpen
+        ) {
+            binding.rootTerminal.post {
+                if (isFinishing || isDestroyed || authSheetOpen) return@post
+                val latest = currentAuthPrompt ?: return@post
+                if (latest.promptId != targetPromptId) return@post
+                val matched = AuthPromptSheetHelper.extractMatchingOAuthCallbackFromClipboard(this, latest)
+                if (!matched.isNullOrBlank()) {
+                    Toast.makeText(this, "已识别到 OAuth 回调链接，请确认转发", Toast.LENGTH_SHORT).show()
+                    openTermAuthPromptSheet(latest, prefillCallbackUrl = matched)
                 }
             }
         }
@@ -178,6 +193,9 @@ class TerminalActivity : AppCompatActivity() {
 
     override fun onPause() {
         hasPausedOnce = true
+        if (awaitingOAuthReturn) {
+            awaitingOAuthPaused = true
+        }
         binding.webViewTerminal.onPause()
         super.onPause()
     }
@@ -720,6 +738,7 @@ class TerminalActivity : AppCompatActivity() {
     }
 
     private fun dismissActiveTermAuthSheet() {
+        authSheetGen++
         val dlg = activeAuthSheet
         activeAuthSheet = null
         authSheetOpen = false
@@ -730,6 +749,7 @@ class TerminalActivity : AppCompatActivity() {
 
     private fun updateTermAuthPromptUi(prompt: PendingAuthPrompt?, clearDismissed: Boolean = true) {
         if (!::binding.isInitialized) return
+        val wasVisible = binding.cardTermAuthPrompt.visibility == View.VISIBLE
         val expired = prompt != null && prompt.expiresAtMs > 0L && System.currentTimeMillis() >= prompt.expiresAtMs
         val dismissed = prompt != null && prompt.promptId.isNotBlank() && prompt.promptId == dismissedAuthPromptId
         if (prompt == null || prompt.promptId.isBlank() || expired || dismissed) {
@@ -738,6 +758,7 @@ class TerminalActivity : AppCompatActivity() {
             }
             currentAuthPrompt = null
             binding.cardTermAuthPrompt.visibility = View.GONE
+            if (wasVisible) scheduleWebImeSettled()
             return
         }
         if (dismissedAuthPromptId.isNotEmpty() && prompt.promptId != dismissedAuthPromptId) {
@@ -745,6 +766,7 @@ class TerminalActivity : AppCompatActivity() {
         }
         currentAuthPrompt = prompt
         binding.cardTermAuthPrompt.visibility = View.VISIBLE
+        if (!wasVisible) scheduleWebImeSettled()
         binding.tvTermAuthTitle.text = prompt.title.ifBlank {
             if (prompt.kind == "oauth_handoff") "需要完成网页授权登录" else "终端等待安全凭据"
         }
@@ -763,8 +785,14 @@ class TerminalActivity : AppCompatActivity() {
 
     private fun openTermAuthPromptSheet(prompt: PendingAuthPrompt, prefillCallbackUrl: String = "") {
         if (isFinishing || isDestroyed || authSheetOpen) return
+        if (prompt.expiresAtMs > 0L && System.currentTimeMillis() >= prompt.expiresAtMs) {
+            updateTermAuthPromptUi(null, clearDismissed = true)
+            Toast.makeText(this, "认证提示已过期", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val myGen = ++authSheetGen
         authSheetOpen = true
-        activeAuthSheet = AuthPromptSheetHelper.showPromptSheet(
+        val shown = AuthPromptSheetHelper.showPromptSheet(
             activity = this,
             scope = scope,
             prompt = prompt,
@@ -774,6 +802,7 @@ class TerminalActivity : AppCompatActivity() {
             onBrowserLaunched = {
                 if (prompt.callbackPort >= 1024) {
                     awaitingOAuthReturn = true
+                    awaitingOAuthPaused = false
                     awaitingOAuthPromptId = prompt.promptId
                 }
             },
@@ -786,6 +815,12 @@ class TerminalActivity : AppCompatActivity() {
                     Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                 }
             },
+            onCanceled = {
+                if (!isFinishing && !isDestroyed && currentAuthPrompt?.promptId == prompt.promptId) {
+                    dismissedAuthPromptId = prompt.promptId
+                    updateTermAuthPromptUi(null, clearDismissed = false)
+                }
+            },
             onExpired = {
                 if (!isFinishing && !isDestroyed && currentAuthPrompt?.promptId == prompt.promptId) {
                     dismissedAuthPromptId = prompt.promptId
@@ -793,10 +828,16 @@ class TerminalActivity : AppCompatActivity() {
                 }
             },
             onDismissed = {
-                activeAuthSheet = null
-                authSheetOpen = false
+                if (authSheetGen == myGen) {
+                    activeAuthSheet = null
+                    authSheetOpen = false
+                }
             }
         )
+        if (authSheetGen == myGen) {
+            activeAuthSheet = shown
+            if (shown == null) authSheetOpen = false
+        }
     }
 
     private fun openManualTermSecretSheet() {
@@ -810,8 +851,9 @@ class TerminalActivity : AppCompatActivity() {
             Toast.makeText(this, "请先进入具体终端标签后再输入安全凭据", Toast.LENGTH_SHORT).show()
             return
         }
+        val myGen = ++authSheetGen
         authSheetOpen = true
-        activeAuthSheet = AuthPromptSheetHelper.showManualSecretSheet(
+        val shown = AuthPromptSheetHelper.showManualSecretSheet(
             activity = this,
             scope = scope,
             wtPid = wtPid,
@@ -822,10 +864,16 @@ class TerminalActivity : AppCompatActivity() {
                 }
             },
             onDismissed = {
-                activeAuthSheet = null
-                authSheetOpen = false
+                if (authSheetGen == myGen) {
+                    activeAuthSheet = null
+                    authSheetOpen = false
+                }
             }
         )
+        if (authSheetGen == myGen) {
+            activeAuthSheet = shown
+            if (shown == null) authSheetOpen = false
+        }
     }
 
     private fun cancelTermAuthPrompt() {

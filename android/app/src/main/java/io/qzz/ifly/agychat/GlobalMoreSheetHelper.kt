@@ -524,12 +524,23 @@ object GlobalMoreSheetHelper {
 
     fun openExternalUrl(context: Activity, url: String) {
         val trimmed = url.trim()
-        if (!AgyChatApp.isValidHttpOrHttpsUrl(trimmed)) {
-            Toast.makeText(context, "已拦截不支持的链接协议", Toast.LENGTH_SHORT).show()
+        if (!AgyChatApp.isValidHttpOrHttpsUrl(trimmed) ||
+            trimmed.contains('\\') ||
+            trimmed.any { it.code <= 0x20 || it.code == 0x7F }
+        ) {
+            Toast.makeText(context, "已拦截不支持或不安全的链接", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val uri = runCatching { Uri.parse(trimmed) }.getOrNull()
+        if (uri == null || !uri.userInfo.isNullOrEmpty() || uri.encodedAuthority?.contains('@') == true) {
+            Toast.makeText(context, "已拦截包含认证信息的链接", Toast.LENGTH_SHORT).show()
             return
         }
         runCatching {
-            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(trimmed)))
+            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+            }
+            context.startActivity(intent)
         }.onFailure {
             Toast.makeText(context, "无法打开链接: ${it.message}", Toast.LENGTH_SHORT).show()
         }

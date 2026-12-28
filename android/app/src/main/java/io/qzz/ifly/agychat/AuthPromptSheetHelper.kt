@@ -38,6 +38,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Arrays
 import java.util.Locale
+import java.util.WeakHashMap
 
 /**
  * Ephemeral, secure mobile authentication bottom sheet for SSH / DevOps / Wrangler OAuth prompts.
@@ -46,6 +47,13 @@ import java.util.Locale
  * strips copy/cut/share actions while preserving paste, and wipes buffers immediately after use.
  */
 object AuthPromptSheetHelper {
+
+    private data class SecureWindowState(
+        val hadFlagBefore: Boolean,
+        var refCount: Int
+    )
+
+    private val secureWindowRefs = WeakHashMap<Activity, SecureWindowState>()
 
     fun showPromptSheet(
         activity: Activity,
@@ -56,6 +64,7 @@ object AuthPromptSheetHelper {
         prefillCallbackUrl: String = "",
         onBrowserLaunched: (() -> Unit)? = null,
         onCompleted: (String) -> Unit,
+        onCanceled: (() -> Unit)? = null,
         onExpired: (() -> Unit)? = null,
         onDismissed: (() -> Unit)? = null
     ): BottomSheetDialog? {
@@ -91,6 +100,7 @@ object AuthPromptSheetHelper {
             manualMode = false,
             hostTag = hostTag,
             onCompleted = onCompleted,
+            onCanceled = onCanceled,
             onExpired = onExpired,
             onDismissed = onDismissed
         )
@@ -134,6 +144,7 @@ object AuthPromptSheetHelper {
             manualMode = true,
             hostTag = hostTag,
             onCompleted = onCompleted,
+            onCanceled = null,
             onExpired = null,
             onDismissed = onDismissed
         )
@@ -147,14 +158,17 @@ object AuthPromptSheetHelper {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return "请先粘贴浏览器跳转后的 localhost 回调链接"
         if (trimmed.length > 8192) return "回调链接长度超出安全限制"
+        if (trimmed.contains('\\') || trimmed.any { it.code <= 0x20 || it.code == 0x7F }) {
+            return "回调链接包含非法字符"
+        }
         val uri = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return "回调链接格式无效"
         if (!"http".equals(uri.scheme, ignoreCase = true)) {
             return "回调链接必须为 http://localhost 协议"
         }
-        if (!uri.userInfo.isNullOrEmpty() || !uri.fragment.isNullOrEmpty()) {
+        if (!uri.userInfo.isNullOrEmpty() || uri.encodedAuthority?.contains('@') == true || !uri.fragment.isNullOrEmpty()) {
             return "回调链接不得包含认证信息或片段 (#)"
         }
-        val host = uri.host?.lowercase(Locale.ROOT).orEmpty()
+        val host = uri.host?.lowercase(Locale.ROOT)?.trim('[', ']').orEmpty()
         if (host != "localhost" && host != "127.0.0.1" && host != "::1") {
             return "回调链接主机必须为 localhost / 127.0.0.1 / ::1"
         }
@@ -210,16 +224,28 @@ object AuthPromptSheetHelper {
     private fun parseSafeAuthorizeUri(rawUrl: String): Uri? {
         val trimmed = rawUrl.trim()
         if (trimmed.isEmpty() || trimmed.length > 8192) return null
+        if (trimmed.contains('\\') || trimmed.any { it.code <= 0x20 || it.code == 0x7F }) return null
         val uri = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return null
         if (!"https".equals(uri.scheme, ignoreCase = true)) return null
-        if (uri.host.isNullOrBlank()) return null
+        if (!uri.userInfo.isNullOrEmpty() || uri.encodedAuthority?.contains('@') == true) return null
+        val host = uri.host?.trim('[', ']').orEmpty()
+        if (host.isBlank() || host.contains('\\') || host.contains('@')) return null
         return uri
     }
 
     private fun acquireSecureWindow(activity: Activity, sheet: BottomSheetDialog): () -> Unit {
-        val hadFlag = (activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE) != 0
-        if (!hadFlag) {
-            activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        synchronized(secureWindowRefs) {
+            val state = secureWindowRefs[activity]
+            if (state == null) {
+                val hadFlag = (activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE) != 0
+                secureWindowRefs[activity] = SecureWindowState(hadFlagBefore = hadFlag, refCount = 1)
+                if (!hadFlag) {
+                    activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            } else {
+                state.refCount += 1
+                activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
         }
         sheet.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         @Suppress("DEPRECATION")
@@ -228,7 +254,21 @@ object AuthPromptSheetHelper {
         return {
             if (!released) {
                 released = true
-                if (!hadFlag && !activity.isDestroyed) {
+                val shouldClear = synchronized(secureWindowRefs) {
+                    val state = secureWindowRefs[activity]
+                    if (state == null) {
+                        false
+                    } else {
+                        state.refCount -= 1
+                        if (state.refCount <= 0) {
+                            secureWindowRefs.remove(activity)
+                            !state.hadFlagBefore
+                        } else {
+                            false
+                        }
+                    }
+                }
+                if (shouldClear && !activity.isDestroyed) {
                     runCatching { activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
                 }
             }
@@ -309,6 +349,7 @@ object AuthPromptSheetHelper {
         manualMode: Boolean,
         hostTag: HostTag,
         onCompleted: (String) -> Unit,
+        onCanceled: (() -> Unit)?,
         onExpired: (() -> Unit)?,
         onDismissed: (() -> Unit)?
     ): BottomSheetDialog? {
@@ -490,6 +531,7 @@ object AuthPromptSheetHelper {
                 positiveText = "确认发送",
                 negativeText = "取消",
                 isDangerous = true,
+                secure = true,
                 onPositive = {
                     activeConfirmDialog = null
                     onConfirmed()
@@ -497,7 +539,6 @@ object AuthPromptSheetHelper {
                 onNegative = { activeConfirmDialog = null },
                 onCancel = { activeConfirmDialog = null }
             )
-            confirmDialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
             activeConfirmDialog = confirmDialog
         }
 
@@ -613,6 +654,7 @@ object AuthPromptSheetHelper {
             btnCancel.isEnabled = false
             wipeInputs()
             if (!manualMode && prompt.promptId.isNotBlank()) {
+                onCanceled?.invoke()
                 scope.launch(Dispatchers.IO) {
                     runCatching {
                         AgyChatApp.instance.api.cancelAuthPrompt(

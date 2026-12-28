@@ -48,7 +48,7 @@ var (
 	reRelayNodeID  = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
 	reRelaySub     = regexp.MustCompile(`^(gh:[0-9]{1,20}|inv:[0-9a-f]{16}|vip:[a-z0-9_-]{1,32})$`)
 	reRelayB64U    = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
-	secretRedactRe = regexp.MustCompile(`(?i)(ift1(?:\.|%2e)[A-Za-z0-9_-]+(?:\.|%2e)[A-Za-z0-9_-]+(?:(?:\.|%2e)[A-Za-z0-9_-]+)?|tskey-auth-[A-Za-z0-9_-]+|Bearer\s+[A-Za-z0-9._-]+|([?&](?:code|state|rt|pt|exchange|passport|pair_ticket|transfer_code|nonce|mobile_nonce|local_token|id_token|refresh_token|access_token|token)=)[^&\s"]+|(?:%3f|%26)(?:code|state|id_token|refresh_token|access_token|token)%3d(?:%(?:2b|2f|3d)|[A-Za-z0-9._~-])+|(X-TailTerm-Local-Token:\s*[^\s]+)|(X-TT-Cert:\s*[^\s]+)|(X-TT-Sig:\s*[^\s]+)|\b(?:IFT|TR)-[0-9A-Za-z-]{8,}\b|(?:(?:[A-Za-z0-9_]*_)?(?:relay_token|relay_passport|passport|pair_ticket|transfer_code|exchange|device_code|access_token|id_token|refresh_token|code_verifier|mobile_nonce|user_seed|tt_local_token|admin_token|wt_mirror_token|pair_code|pairCode|auth_key|authKey|callback_url|callbackUrl|passphrase|passcode|verification_code|auth_code|api[_-]?key|apiKey|password|secret|token)|(?:[A-Za-z0-9_]*_|\b)(?:pin|otp|2fa|mfa|pat))\b"?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|[^\s&",}]+))`)
+	secretRedactRe = regexp.MustCompile(`(?i)(ift1(?:\.|%2e)[A-Za-z0-9_-]+(?:\.|%2e)[A-Za-z0-9_-]+(?:(?:\.|%2e)[A-Za-z0-9_-]+)?|tskey-auth-[A-Za-z0-9_-]+|(?:Bearer|Basic)\s+[A-Za-z0-9._+/=-]+|([?&#](?:code|state|rt|pt|exchange|passport|pair_ticket|transfer_code|nonce|mobile_nonce|local_token|id_token|refresh_token|access_token|token)=)[^&#\s"']+|(?:%3f|%26|%23)(?:code|state|id_token|refresh_token|access_token|token)%3d(?:%(?:0[0-9bce-f]|1[0-9a-f]|2[14589a-f]|[3-9a-f][0-9a-f])|[A-Za-z0-9._~-])+|(X-TailTerm-Local-Token:\s*[^\s]+)|(X-TT-Cert:\s*[^\s]+)|(X-TT-Sig:\s*[^\s]+)|\b(?:IFT|TR)-[0-9A-Za-z-]{8,}\b|(?:(?:[A-Za-z0-9_]*_)?(?:relay_token|relayToken|relay_passport|relayPassport|passport|pair_ticket|pairTicket|transfer_code|transferCode|exchange|device_code|deviceCode|access_token|accessToken|id_token|idToken|refresh_token|refreshToken|code_verifier|codeVerifier|mobile_nonce|mobileNonce|user_seed|userSeed|tt_local_token|localToken|admin_token|adminToken|wt_mirror_token|pair_code|pairCode|auth_key|authKey|callback_url|callbackUrl|passphrase|passcode|verification_code|verificationCode|auth_code|authCode|clientSecret|api[_-]?key|apiKey|password|secret|token)|(?:[A-Za-z0-9_]*_|\b)(?:pin|otp|totp|hotp|2fa|mfa|pat))\b"?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&"',}]+))`)
 
 	// Offline dual-root public keys (public keys only; private keys are stored strictly offline).
 	relayBuiltinRootKeys = map[string]ed25519.PublicKey{
@@ -77,11 +77,18 @@ func redactTsnetText(s string) string {
 			return "tskey-auth-***"
 		case strings.HasPrefix(low, "bearer "):
 			return "Bearer ***"
+		case strings.HasPrefix(low, "basic "):
+			return "Basic ***"
 		case strings.HasPrefix(low, "x-tailterm-local-token:"):
 			return "X-TailTerm-Local-Token: ***"
 		case strings.HasPrefix(low, "x-tt-sig:"):
 			return "X-TT-Sig: ***"
 		default:
+			if strings.HasPrefix(low, "%3f") || strings.HasPrefix(low, "%26") || strings.HasPrefix(low, "%23") {
+				if idx := strings.Index(low, "%3d"); idx > 0 {
+					return m[:idx+3] + "***"
+				}
+			}
 			colon := strings.IndexByte(m, ':')
 			eq := strings.IndexByte(m, '=')
 			if colon > 0 && (eq < 0 || colon < eq) {
