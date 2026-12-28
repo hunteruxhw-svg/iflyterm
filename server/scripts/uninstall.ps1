@@ -184,10 +184,12 @@ $manifestHooksPath = if ($manifest -and $manifest.hooks_json) {
 $agyHooksJson = if ($manifestHooksPath -and $manifestHooksPath.StartsWith($geminiRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
     $manifestHooksPath
 } else {
-    Join-Path $env:USERPROFILE '.gemini\antigravity-cli\hooks.json'
+    Join-Path $env:USERPROFILE '.gemini\config\hooks.json'
 }
 $hookFiles = @(
     $agyHooksJson,
+    (Join-Path $env:USERPROFILE '.gemini\config\hooks.json'),
+    (Join-Path $env:USERPROFILE '.gemini\antigravity-cli\hooks.json'),
     (Join-Path $env:USERPROFILE '.claude\settings.json')
 ) | Select-Object -Unique
 $ourHookPattern = '(?i)(?:agy-wt-bridge\.ps1|iflyterm-hook\.sh|(?:iflyterm|wt-mirror|tailterm).*hook\s+notify\b|hook\s+notify\b.*(?:--port\s+\d+.*--event|--event\s+\S+.*--port))'
@@ -196,13 +198,31 @@ foreach ($hooksJson in $hookFiles) {
     try {
         $hooksObj = (Get-Content $hooksJson -Raw -Encoding UTF8) | ConvertFrom-Json
         $hookChanged = $false
+        if ($hooksObj.PSObject.Properties['iflyterm']) {
+            $hooksObj.PSObject.Properties.Remove('iflyterm')
+            $hookChanged = $true
+        }
         if ($hooksObj.PSObject.Properties['hooks']) {
             foreach ($prop in @($hooksObj.hooks.PSObject.Properties)) {
-                $kept = @($prop.Value | Where-Object {
-                    -not ($_.hooks | Where-Object { $_.command -match $ourHookPattern })
-                })
-                if ($kept.Count -ne @($prop.Value).Count) {
-                    $hooksObj.hooks.($prop.Name) = $kept
+                $keptGroups = @()
+                $groupChanged = $false
+                foreach ($grp in @($prop.Value)) {
+                    if ($null -ne $grp -and $grp.PSObject.Properties['hooks']) {
+                        $origInner = @($grp.hooks)
+                        $keptInner = @($origInner | Where-Object { -not ($_.command -match $ourHookPattern) })
+                        if ($keptInner.Count -ne $origInner.Count) {
+                            $groupChanged = $true
+                        }
+                        if ($keptInner.Count -gt 0) {
+                            $grp.hooks = $keptInner
+                            $keptGroups += $grp
+                        }
+                    } else {
+                        $keptGroups += $grp
+                    }
+                }
+                if ($groupChanged) {
+                    $hooksObj.hooks.($prop.Name) = $keptGroups
                     $hookChanged = $true
                 }
             }

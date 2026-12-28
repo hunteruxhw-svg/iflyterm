@@ -1519,10 +1519,10 @@ func TestHookNotifyExtractsConvAndPostsLoopback(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	if err := postHookNotification(srv.URL, "secret-hook-tok", 4242, "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa", "Stop"); err != nil {
+	if err := postHookNotification(srv.URL, "secret-hook-tok", 7788, 4242, "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa", "Stop"); err != nil {
 		t.Fatalf("postHookNotification failed: %v", err)
 	}
-	if gotTok != "secret-hook-tok" || gotPayload.AgyPID != 4242 || gotPayload.Event != "Stop" || gotPayload.ConversationID != "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa" {
+	if gotTok != "secret-hook-tok" || gotPayload.WTPID != 7788 || gotPayload.AgyPID != 4242 || gotPayload.Event != "Stop" || gotPayload.ConversationID != "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa" {
 		t.Fatalf("unexpected hook post: tok=%q payload=%+v", gotTok, gotPayload)
 	}
 

@@ -24,13 +24,16 @@ func main() {
 		printUsage()
 		os.Exit(0)
 	}
-	// Ultra-fast path for CLI lifecycle hooks & askpass: bypass startup guard and update re-exec
-	// checks so invocations complete immediately with zero state-file contention.
+	// Ultra-fast path for CLI lifecycle hooks, askpass, and peer IPC: bypass startup guard and
+	// update re-exec checks so invocations complete immediately with zero state-file contention.
 	if os.Args[1] == "hook" && len(os.Args) >= 3 && strings.EqualFold(os.Args[2], "notify") {
 		os.Exit(runHookNotify(os.Args[3:]))
 	}
 	if os.Args[1] == "askpass" {
 		os.Exit(runAskpassCLI(os.Args[2:]))
+	}
+	if os.Args[1] == "peer" {
+		os.Exit(runPeerCLI(os.Args[2:]))
 	}
 	guardDecision := evaluateStartupGuard(os.Args)
 	maybeApplyStagedUpdateAndReexec(os.Args)
@@ -88,6 +91,7 @@ func printUsage() {
   iflyterm devices list|revoke <id>                                       查看或吊销已配对手机设备
   iflyterm relay status|login|hosts|unbind|transfer|refresh|config        管理官方中转通行证、主机名额或自建中转配置
   iflyterm hook install|uninstall|notify [--port 7681]                    安装、移除或触发 CLI 生命周期 Hook
+  iflyterm peer list|send|status [...]                                    查询同机活跃 Agent 会话并执行跨会话协同通信
   iflyterm askpass [提示文案]                                             作为 SSH_ASKPASS/GIT_ASKPASS 桥接手机安全密码输入
   iflyterm upgrade [--check] [--stage-only] [--force] [--no-restart]      检查并升级服务端到最新正式版本
   iflyterm rollback [--no-restart] [--no-freeze]                          回退到升级前自动备份的上一个稳定版本

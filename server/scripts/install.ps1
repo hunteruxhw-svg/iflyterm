@@ -1039,13 +1039,15 @@ try {
     # ------------------------------------------------------------------------
     Write-Step "3/4 配置 AI CLI 会话感知 Hook"
     $agyDir = Join-Path $env:USERPROFILE '.gemini\antigravity-cli'
+    $agyConfigDir = Join-Path $env:USERPROFILE '.gemini\config'
     $claudeDir = Join-Path $env:USERPROFILE '.claude'
-    if ($SkipHook -or ((-not (Test-Path $agyDir)) -and (-not (Test-Path $claudeDir)))) {
+    $hasAgy = (Test-Path $agyDir) -or (Test-Path $agyConfigDir)
+    if ($SkipHook -or ((-not $hasAgy) -and (-not (Test-Path $claudeDir)))) {
         Write-Info "未检测到 Antigravity / Claude Code 目录（或已跳过），跳过 Hook 安装。"
     } else {
-        $hooksJson = Join-Path $agyDir 'hooks.json'
+        $hooksJson = Join-Path $agyConfigDir 'hooks.json'
         $manifest.hook_script = ''
-        $manifest.hooks_json = if (Test-Path $agyDir) { $hooksJson } else { '' }
+        $manifest.hooks_json = if ($hasAgy) { $hooksJson } else { '' }
         if (-not $DryRun) {
             & $installedExe hook install --port $Port | Out-Host
             if ($LASTEXITCODE -eq 0) {

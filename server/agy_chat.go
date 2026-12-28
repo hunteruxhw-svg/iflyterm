@@ -1425,7 +1425,7 @@ func (m *agyManager) updateHookState(wtPID, agyPID uint32, convID, event string)
 	isStopEvent := evLower == "stop" || evLower == "idle"
 	runState := ""
 	switch evLower {
-	case "pretooluse", "userpromptsubmit", "running":
+	case "pretooluse", "userpromptsubmit", "preinvocation", "running":
 		runState = "running"
 	case "stop", "idle":
 		runState = "idle"
@@ -3452,6 +3452,83 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 	return tabs, convs
 }
 
+// listLiveTabsOnly returns currently live terminal tabs with cached bindings and hook state,
+// bypassing full conversation history scanning and transcript hydration so latency stays <10ms.
+func (m *agyManager) listLiveTabsOnly(getCachedTitle func(uint32) string) []AgyTabSummary {
+	liveSessions := listLiveSessions()
+	m.mu.RLock()
+	bindings := make(map[uint32]agyBinding, len(m.bindingsByWT))
+	for pid, b := range m.bindingsByWT {
+		bindings[pid] = b
+	}
+	customTitles := make(map[string]string, len(m.customTitles))
+	for cid, ct := range m.customTitles {
+		customTitles[cid] = ct
+	}
+	m.mu.RUnlock()
+
+	tabs := make([]AgyTabSummary, 0, len(liveSessions))
+	for _, ls := range liveSessions {
+		b, hasBind := bindings[ls.Info.PID]
+		convID := ""
+		prov := ""
+		bindSrc := ""
+		hasAgy := false
+		hookRunState := ""
+		var agyPID uint32
+		if hasBind && !b.Cleared && isValidConvID(b.ConversationID) &&
+			sameSessionStart(b.SessionStartedAt, ls.Info.StartedAt) &&
+			!isSubagentTranscript(b.ConversationID) {
+			convID = b.ConversationID
+			prov = b.Provider
+			bindSrc = b.Source
+			agyPID = b.AgyPID
+			if agyPID == 0 {
+				agyPID = b.AgentPID
+			}
+			hasAgy = true
+			if b.RunState != "" {
+				hookRunState = freshHookRunState(b.RunState, b.UpdatedAt)
+			}
+		}
+		liveT := m.liveTitle(ls.Info.PID, getCachedTitle)
+		title := ""
+		if convID != "" {
+			title = customTitles[convID]
+		}
+		if title == "" {
+			title = liveT
+		}
+		if title == "" {
+			title = ls.Info.Title
+		}
+		if title == "" {
+			title = ls.File.Title
+		}
+		cwd := ls.Info.Cwd
+		if cwd == "" {
+			cwd = ls.File.Cwd
+		}
+		runState := "idle"
+		if convID != "" {
+			runState = resolveEffectiveRunState("idle", hookRunState, liveT)
+		}
+		tabs = append(tabs, AgyTabSummary{
+			WTPID:          ls.Info.PID,
+			AgyPID:         agyPID,
+			HasAgy:         hasAgy,
+			Provider:       prov,
+			Title:          title,
+			Cwd:            cwd,
+			ConversationID: convID,
+			BindSource:     bindSrc,
+			RunState:       runState,
+			LastActiveAt:   ls.Info.LastActivity.UnixMilli(),
+		})
+	}
+	return tabs
+}
+
 func (m *agyManager) activeTabsSnapshotForTeam() []AgyTabSummary {
 	type cand struct {
 		tab       AgyTabSummary
@@ -5216,7 +5293,19 @@ func registerAgyChatRoutes(
 		if !checkAuth(w, r) {
 			return
 		}
-		mgr.authPrompts.TouchMobileActivity()
+		if isRemoteOrMobileClient(r) && !strings.EqualFold(strings.TrimSpace(r.Header.Get(peerClientHeaderKey)), peerClientHeaderVal) {
+			mgr.authPrompts.TouchMobileActivity()
+		}
+		if r.URL.Query().Get("tabs_only") == "1" {
+			tabs := mgr.listLiveTabsOnly(getCachedTitle)
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tabs":          tabs,
+				"conversations": []AgyConversationSummary{},
+			})
+			return
+		}
 		tabs, convs := mgr.listConversationsAndTabs(getCachedTitle)
 		if mgr.teams != nil {
 			nowTeam := time.Now()

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -148,5 +149,101 @@ func TestHookInstallAndUninstallIdempotent(t *testing.T) {
 	stopArr2 := root2["hooks"].(map[string]any)["Stop"].([]any)
 	if len(stopArr2) != 1 {
 		t.Fatalf("expected only user Stop hook after uninstall, got %d: %s", len(stopArr2), string(raw2))
+	}
+}
+
+func TestRunHookCLIAntigravityConfigAndLegacyCleanup(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
+	t.Setenv("IFLYTERM_STATE_DIR", filepath.Join(tmpHome, "state"))
+
+	agyLegacyDir := filepath.Join(tmpHome, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(agyLegacyDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	legacyHooksPath := filepath.Join(agyLegacyDir, "hooks.json")
+	legacyJSON := `{"hooks":{"Stop":[{"matcher":"","hooks":[{"type":"command","command":"\"C:\\bin\\iflyterm.exe\" hook notify --port 7681 --event Stop"},{"type":"command","command":"echo third-party"}]}]}}`
+	if err := os.WriteFile(legacyHooksPath, []byte(legacyJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	agyConfigDir := filepath.Join(tmpHome, ".gemini", "config")
+	if err := os.MkdirAll(agyConfigDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	agyHooksPath := filepath.Join(agyConfigDir, "hooks.json")
+	existingAgy := `{"user-guard":{"enabled":true,"Stop":[{"type":"command","command":"echo keep-user"}]}}`
+	if err := os.WriteFile(agyHooksPath, []byte(existingAgy), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if code := runHookCLI([]string{"install", "--port", "7681"}); code != 0 {
+		t.Fatalf("hook install failed with code %d", code)
+	}
+
+	raw, err := os.ReadFile(agyHooksPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var root map[string]any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := root["user-guard"]; !ok {
+		t.Fatalf("existing user-guard entry lost: %s", string(raw))
+	}
+	entry, ok := root["iflyterm"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected named top-level iflyterm entry, got: %s", string(raw))
+	}
+	for _, flatEv := range []string{"SessionStart", "PreInvocation", "Stop"} {
+		arr, ok := entry[flatEv].([]any)
+		if !ok || len(arr) != 1 {
+			t.Fatalf("expected flat 1-item %s array, got: %s", flatEv, string(raw))
+		}
+		h := arr[0].(map[string]any)
+		cmd, _ := h["command"].(string)
+		if !strings.Contains(cmd, "--cli agy") || !strings.Contains(cmd, "--event "+flatEv) {
+			t.Fatalf("unexpected command for %s: %q", flatEv, cmd)
+		}
+	}
+	preTool, ok := entry["PreToolUse"].([]any)
+	if !ok || len(preTool) != 1 {
+		t.Fatalf("expected grouped PreToolUse entry, got: %s", string(raw))
+	}
+	if _, hasMatcher := preTool[0].(map[string]any)["matcher"]; !hasMatcher {
+		t.Fatalf("PreToolUse must contain matcher group: %s", string(raw))
+	}
+
+	// Legacy file must have our hook cleaned while preserving third-party hook in the same matcher group.
+	legacyAfter, err := os.ReadFile(legacyHooksPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(legacyAfter), "hook notify") {
+		t.Fatalf("expected legacy iflyterm hook cleaned, got: %s", string(legacyAfter))
+	}
+	if !strings.Contains(string(legacyAfter), "echo third-party") {
+		t.Fatalf("expected third-party hook in same matcher group preserved, got: %s", string(legacyAfter))
+	}
+
+	// Uninstall must remove only "iflyterm" and keep "user-guard".
+	if code := runHookCLI([]string{"uninstall"}); code != 0 {
+		t.Fatalf("hook uninstall failed with code %d", code)
+	}
+	raw2, err := os.ReadFile(agyHooksPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var root2 map[string]any
+	if err := json.Unmarshal(raw2, &root2); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := root2["iflyterm"]; ok {
+		t.Fatalf("expected iflyterm entry removed on uninstall: %s", string(raw2))
+	}
+	if _, ok := root2["user-guard"]; !ok {
+		t.Fatalf("expected user-guard preserved on uninstall: %s", string(raw2))
 	}
 }
