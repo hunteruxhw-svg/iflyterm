@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import io.qzz.ifly.agychat.AgyChatApp
 import io.qzz.ifly.agychat.HostTag
+import io.qzz.ifly.agychat.UiFormatHelper
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -29,8 +30,231 @@ data class OptimisticPrompt(
     var status: String = "sending", // sending | sent | unconfirmed | failed
     var errorMsg: String = "",
     var isSteer: Boolean = false,
-    var sentAt: Long = 0L
+    var sentAt: Long = 0L,
+    var baselineLastSeq: Int = -1,
+    var baselineKnown: Boolean = false
 )
+
+internal object OptimisticPromptReconciler {
+    const val CLOCK_SKEW_MS = 15_000L
+    private const val TRUNCATION_MIN_PREFIX_CHARS = 64
+    private const val UNINITIALIZED_TAIL_WINDOW = 40
+    private val COLLAPSE_WS_RE = Regex("\\s+")
+    private val PEER_INJECTION_PREFIX_RE = Regex("^\\[(?:REQ|ACK|DONE|PING)\\b")
+
+    fun normalizePromptForMatch(text: String): String {
+        val unified = text
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .replace("\u001B[200~", "")
+            .replace("\u001B[201~", "")
+        val sb = StringBuilder(unified.length)
+        for (ch in unified) {
+            if (ch == '\u200B' || ch == '\u200C' || ch == '\u200D' || ch == '\uFEFF') continue
+            val code = ch.code
+            if (ch == '\n' || ch == '\t') {
+                sb.append(ch)
+            } else if (code < 0x20 || code == 0x7F || (code in 0x80..0x9F)) {
+                continue
+            } else {
+                sb.append(ch)
+            }
+        }
+        return sb.toString().trim()
+    }
+
+    private fun collapseWhitespaceForMatch(text: String): String {
+        if (text.isEmpty()) return ""
+        return COLLAPSE_WS_RE.replace(text, " ").trim()
+    }
+
+    private fun stripTrailingEllipsis(text: String): String {
+        var s = text.trimEnd()
+        while (s.endsWith("...") || s.endsWith("…")) {
+            s = if (s.endsWith("...")) s.dropLast(3).trimEnd() else s.dropLast(1).trimEnd()
+        }
+        return s
+    }
+
+    fun promptsMatch(optText: String, realContent: String): Boolean {
+        val normOpt = normalizePromptForMatch(optText)
+        val normReal = normalizePromptForMatch(realContent)
+        if (normOpt.isEmpty() || normReal.isEmpty()) return false
+        if (normOpt == normReal) return true
+        val colOpt = collapseWhitespaceForMatch(normOpt)
+        val colReal = collapseWhitespaceForMatch(normReal)
+        if (colOpt.isNotEmpty() && colOpt == colReal) return true
+        val trimOpt = stripTrailingEllipsis(colOpt)
+        val trimReal = stripTrailingEllipsis(colReal)
+        val minLen = minOf(trimOpt.length, trimReal.length)
+        if (minLen >= TRUNCATION_MIN_PREFIX_CHARS &&
+            (trimOpt.startsWith(trimReal) || trimReal.startsWith(trimOpt))
+        ) {
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Computes the highest historical item seq that strictly predates [opt] so a prompt sent from
+     * a blank or uninitialized tab neither falsely matches old history nor misses an already-landed
+     * turn in [items].
+     */
+    fun calibrateBaselineSeq(
+        opt: OptimisticPrompt,
+        items: List<AgyChatItem>,
+        parseIsoUtcMillis: (String) -> Long? = { UiFormatHelper.parseIsoUtcMillis(it) }
+    ): Int {
+        var baseline = -1
+        for (item in items) {
+            val ts = parseIsoUtcMillis(item.createdAt)
+            if (ts != null) {
+                if (ts >= opt.createdAt - CLOCK_SKEW_MS) {
+                    break
+                }
+            } else if (item.role == "user" && promptsMatch(opt.text, item.content)) {
+                break
+            }
+            if (item.seq > baseline) {
+                baseline = item.seq
+            }
+        }
+        return baseline
+    }
+
+    private fun isCrossSessionInjectionMismatch(optText: String, realContent: String): Boolean {
+        val normReal = normalizePromptForMatch(realContent)
+        if (!PEER_INJECTION_PREFIX_RE.containsMatchIn(normReal)) return false
+        val normOpt = normalizePromptForMatch(optText)
+        return !PEER_INJECTION_PREFIX_RE.containsMatchIn(normOpt)
+    }
+
+    private fun hasActivityAfterIndex(items: List<AgyChatItem>, userIdx: Int): Boolean {
+        for (i in (userIdx + 1) until items.size) {
+            val r = items[i].role
+            if (r == "assistant" || r == "tool") return true
+        }
+        return false
+    }
+
+    /**
+     * Reconciles pending optimistic bubbles against authoritative transcript items in two passes:
+     * 1) Text-based 1-to-1 match (active sending/sent prompts prioritized over stale unconfirmed)
+     *    across all user items newer than each prompt's baselineLastSeq.
+     * 2) Sequence+activity fallback for sent prompts whose CLI-expanded text diverged, using
+     *    session-scoped [consumedUserSeqs] so a seq matched by an earlier prompt can never be
+     *    reused across snapshots to wrongly retire a later prompt.
+     */
+    fun reconcile(
+        prompts: MutableList<OptimisticPrompt>,
+        items: List<AgyChatItem>,
+        runState: String,
+        nowMs: Long,
+        reconcileDelayMs: Long,
+        runningGraceMs: Long,
+        consumedUserSeqs: MutableSet<Int> = HashSet(),
+        parseIsoUtcMillis: (String) -> Long? = { UiFormatHelper.parseIsoUtcMillis(it) }
+    ) {
+        if (prompts.isEmpty()) return
+        val removedIds = HashSet<String>()
+
+        // Pass 1a: prioritize active (sending/sent) prompts for text 1-to-1 match.
+        for (opt in prompts) {
+            if (opt.status != "sending" && opt.status != "sent") continue
+            val matchedSeq = findTextMatchSeq(opt, items, consumedUserSeqs, parseIsoUtcMillis)
+            if (matchedSeq != null) {
+                consumedUserSeqs.add(matchedSeq)
+                removedIds.add(opt.id)
+            }
+        }
+        // Pass 1b: allow remaining unconsumed user items to self-heal stale unconfirmed prompts.
+        for (opt in prompts) {
+            if (opt.status != "unconfirmed" || removedIds.contains(opt.id)) continue
+            val matchedSeq = findTextMatchSeq(opt, items, consumedUserSeqs, parseIsoUtcMillis)
+            if (matchedSeq != null) {
+                consumedUserSeqs.add(matchedSeq)
+                removedIds.add(opt.id)
+            }
+        }
+
+        // Pass 2: sequence + subsequent assistant/tool activity fallback for sent prompts
+        // (e.g. slash commands or @file mentions expanded by the CLI).
+        for (opt in prompts) {
+            if (opt.status != "sent" || removedIds.contains(opt.id) || !opt.baselineKnown) continue
+            var fallbackSeq: Int? = null
+            for (idx in items.indices) {
+                val item = items[idx]
+                if (item.role != "user") continue
+                if (item.seq <= opt.baselineLastSeq) continue
+                if (consumedUserSeqs.contains(item.seq)) continue
+                if (isCrossSessionInjectionMismatch(opt.text, item.content)) continue
+                if (hasActivityAfterIndex(items, idx)) {
+                    fallbackSeq = item.seq
+                    break
+                }
+            }
+            if (fallbackSeq != null) {
+                consumedUserSeqs.add(fallbackSeq)
+                removedIds.add(opt.id)
+            }
+        }
+
+        // Pass 3: remove matched prompts and apply timeout / unconfirmed transitions to survivors.
+        val it = prompts.iterator()
+        while (it.hasNext()) {
+            val opt = it.next()
+            if (removedIds.contains(opt.id)) {
+                it.remove()
+                continue
+            }
+            if (opt.status == "failed") continue
+            if (opt.status == "sent") {
+                val sentBase = if (opt.sentAt > 0L) opt.sentAt else opt.createdAt
+                val elapsed = nowMs - sentBase
+                val normOpt = normalizePromptForMatch(opt.text)
+                if (runState == "running") {
+                    if (elapsed >= runningGraceMs) {
+                        it.remove()
+                    }
+                } else if (elapsed >= reconcileDelayMs) {
+                    if (normOpt.startsWith("/")) {
+                        it.remove()
+                    } else {
+                        opt.status = "unconfirmed"
+                        opt.errorMsg = "终端未确认收到该消息，请检查终端状态或点击重发"
+                    }
+                }
+            }
+        }
+    }
+
+    private fun findTextMatchSeq(
+        opt: OptimisticPrompt,
+        items: List<AgyChatItem>,
+        consumedSeqs: Set<Int>,
+        parseIsoUtcMillis: (String) -> Long?
+    ): Int? {
+        if (opt.baselineKnown) {
+            for (item in items) {
+                if (item.role != "user") continue
+                if (item.seq <= opt.baselineLastSeq) continue
+                if (consumedSeqs.contains(item.seq)) continue
+                if (promptsMatch(opt.text, item.content)) return item.seq
+            }
+            return null
+        }
+        val startIdx = (items.size - UNINITIALIZED_TAIL_WINDOW).coerceAtLeast(0)
+        for (i in startIdx until items.size) {
+            val item = items[i]
+            if (item.role != "user") continue
+            if (consumedSeqs.contains(item.seq)) continue
+            val ts = parseIsoUtcMillis(item.createdAt)
+            if (ts != null && ts < opt.createdAt - CLOCK_SKEW_MS) continue
+            if (promptsMatch(opt.text, item.content)) return item.seq
+        }
+        return null
+    }
+}
 
 /**
  * Application-scoped in-memory cache + warm WebSocket pool (60s idle TTL)
@@ -220,6 +444,7 @@ object ChatSessionStore {
         @Volatile
         var flushingDeletes: Boolean = false
         val optimisticPrompts = mutableListOf<OptimisticPrompt>()
+        val reconciledUserSeqs = HashSet<Int>()
         var optimisticRunning: Boolean = false
         var optimisticReconcileRunnable: Runnable? = null
         var optimisticReconcileRetries: Int = 0
@@ -743,6 +968,7 @@ object ChatSessionStore {
         session.boundPid = 0L
         session.pendingReplacement = null
         session.optimisticPrompts.clear()
+        session.reconciledUserSeqs.clear()
         session.optimisticRunning = false
         cancelOptimisticReconcile(session)
         if (session.runState == "running") {
@@ -929,7 +1155,7 @@ object ChatSessionStore {
         persistPendingDeletes(session)
         persistQueue(session)
         val wasIdle = session.runState != "running"
-        val opt = OptimisticPrompt(text = item.text, status = "sending", isSteer = true)
+        val opt = createOptimisticPrompt(session, item.text, steer = true)
         session.optimisticPrompts.add(opt)
         if (wasIdle) {
             session.optimisticRunning = true
@@ -951,10 +1177,12 @@ object ChatSessionStore {
                     active.pendingDeleteQueueIds.remove(id)
                     persistPendingDeletes(active)
                     if (active.optimisticPrompts.any { it.id == opt.id }) {
+                        val now = System.currentTimeMillis()
                         opt.status = "sent"
-                        opt.sentAt = System.currentTimeMillis()
+                        opt.sentAt = now
                         active.optimisticReconcileRetries = 0
-                        scheduleOptimisticReconcile(active)
+                        val effectiveRunState = if (active.optimisticRunning) "idle" else active.runState
+                        reconcileOptimisticLocked(active, effectiveRunState, now)
                     }
                     if (app.getActiveHostId() == expectedHostId && app.currentHostEpoch() == expectedEpoch) {
                         reconcileServerQueueLocked(active, serverList)
@@ -971,7 +1199,10 @@ object ChatSessionStore {
                     persistPendingDeletes(active)
                     // Always remove the temporary optimistic bubble; on non-404 failure restore item back
                     // into the queue so there is a single source of truth with zero double-send risk.
-                    active.optimisticPrompts.remove(opt)
+                    active.optimisticPrompts.removeAll { it.id == opt.id }
+                    if (active.optimisticPrompts.isEmpty()) {
+                        active.reconciledUserSeqs.clear()
+                    }
                     if (active.optimisticRunning && active.runState == "running" &&
                         active.optimisticPrompts.none { it.status == "sending" || it.status == "sent" }
                     ) {
@@ -1086,6 +1317,23 @@ object ChatSessionStore {
         persistQueue(session)
     }
 
+    private fun createOptimisticPrompt(
+        session: WarmSession,
+        text: String,
+        steer: Boolean
+    ): OptimisticPrompt {
+        val baselineKnown = session.initialized &&
+            (session.conversationId.isNotBlank() || session.items.isNotEmpty())
+        val baselineSeq = if (baselineKnown) (session.items.maxOfOrNull { it.seq } ?: -1) else -1
+        return OptimisticPrompt(
+            text = text,
+            status = "sending",
+            isSteer = steer,
+            baselineLastSeq = baselineSeq,
+            baselineKnown = baselineKnown
+        )
+    }
+
     /** Immediately sends text (normal Enter or Alt+M steer) with strict HostTag isolation. */
     fun dispatchNow(
         session: WarmSession,
@@ -1103,7 +1351,7 @@ object ChatSessionStore {
 
         val prevRunState = session.runState
         val wasIdle = prevRunState != "running"
-        val opt = OptimisticPrompt(text = text, status = "sending", isSteer = steer)
+        val opt = createOptimisticPrompt(session, text, steer = steer)
         session.optimisticPrompts.add(opt)
         if (wasIdle) {
             session.optimisticRunning = true
@@ -1133,10 +1381,12 @@ object ChatSessionStore {
                 mainHandler.post {
                     val active = resolveActiveSession(session)
                     if (active.optimisticPrompts.none { it.id == opt.id }) return@post
+                    val now = System.currentTimeMillis()
                     opt.status = "sent"
-                    opt.sentAt = System.currentTimeMillis()
+                    opt.sentAt = now
                     active.optimisticReconcileRetries = 0
-                    scheduleOptimisticReconcile(active)
+                    val effectiveRunState = if (active.optimisticRunning) "idle" else active.runState
+                    reconcileOptimisticLocked(active, effectiveRunState, now)
                     active.listener?.onSessionUpdated(active, isIncremental = true)
                 }
             } catch (t: Throwable) {
@@ -1170,6 +1420,9 @@ object ChatSessionStore {
         val idx = session.optimisticPrompts.indexOfFirst { it.id == optId }
         if (idx >= 0) {
             session.optimisticPrompts.removeAt(idx)
+            if (session.optimisticPrompts.isEmpty()) {
+                session.reconciledUserSeqs.clear()
+            }
             if (session.optimisticPrompts.none { it.status == "sending" || it.status == "sent" }) {
                 cancelOptimisticReconcile(session)
                 if (session.optimisticRunning && session.runState == "running") {
@@ -1181,8 +1434,32 @@ object ChatSessionStore {
         }
     }
 
-    private fun normalizePromptForMatch(text: String): String {
-        return text.replace("\r\n", "\n").replace("\r", "\n").trim()
+    private fun reconcileOptimisticLocked(session: WarmSession, runState: String, now: Long) {
+        if (session.optimisticPrompts.isNotEmpty()) {
+            OptimisticPromptReconciler.reconcile(
+                prompts = session.optimisticPrompts,
+                items = session.items,
+                runState = runState,
+                nowMs = now,
+                reconcileDelayMs = OPTIMISTIC_RECONCILE_DELAY_MS,
+                runningGraceMs = OPTIMISTIC_RUNNING_GRACE_MS,
+                consumedUserSeqs = session.reconciledUserSeqs
+            )
+        }
+        if (session.optimisticPrompts.isEmpty()) {
+            session.reconciledUserSeqs.clear()
+        }
+        if (session.optimisticPrompts.any { it.status == "sent" }) {
+            scheduleOptimisticReconcile(session)
+        } else {
+            cancelOptimisticReconcile(session)
+            if (session.optimisticRunning && session.runState == "running" &&
+                session.optimisticPrompts.none { it.status == "sending" }
+            ) {
+                session.runState = "idle"
+                session.optimisticRunning = false
+            }
+        }
     }
 
     private fun cancelOptimisticReconcile(session: WarmSession) {
@@ -1524,6 +1801,7 @@ object ChatSessionStore {
             val nextTitle = snap.title.ifBlank { if (snap.conversationId.isBlank()) "新对话" else "" }
             session.boundPid = 0L
             session.optimisticPrompts.clear()
+            session.reconciledUserSeqs.clear()
             session.optimisticRunning = false
             cancelOptimisticReconcile(session)
             session.runState = "idle"
@@ -1593,10 +1871,26 @@ object ChatSessionStore {
                     persistDraftLocalOnly(session, "", dirty = false, syncedAt = 0L)
                     saveDraft(target, carried, immediateSync = true)
                 }
+                if (session.reconciledUserSeqs.isNotEmpty()) {
+                    target.reconciledUserSeqs.addAll(session.reconciledUserSeqs)
+                    session.reconciledUserSeqs.clear()
+                }
                 if (session.optimisticPrompts.isNotEmpty()) {
                     val existingOptIds = target.optimisticPrompts.map { it.id }.toHashSet()
                     session.optimisticPrompts.filter { existingOptIds.add(it.id) }
-                        .forEach { target.optimisticPrompts.add(it) }
+                        .forEach { opt ->
+                            if (target.initialized) {
+                                val calibrated = OptimisticPromptReconciler.calibrateBaselineSeq(opt, target.items)
+                                if (!opt.baselineKnown || opt.baselineLastSeq < calibrated) {
+                                    opt.baselineLastSeq = calibrated
+                                    opt.baselineKnown = true
+                                }
+                            } else {
+                                opt.baselineKnown = false
+                                opt.baselineLastSeq = -1
+                            }
+                            target.optimisticPrompts.add(opt)
+                        }
                     session.optimisticPrompts.clear()
                 }
                 val listener = session.listener
@@ -1674,6 +1968,7 @@ object ChatSessionStore {
             session.contextStats = null
             session.expandedToolIds.clear()
             session.expandedThinkingIds.clear()
+            session.reconciledUserSeqs.clear()
             // Intentionally preserve optimisticPrompts here: snapCleared on a non-blank conversation
             // already took the switchedToDifferentConv branch above, so reaching here means a brand-new
             // blank tab received an initial/late empty snapshot before the transcript appeared on disk.
@@ -1781,44 +2076,19 @@ object ChatSessionStore {
             }
         }
 
-        if (session.optimisticPrompts.isNotEmpty()) {
-            val recentUserTexts = session.items.takeLast(8)
-                .filter { it.role == "user" }
-                .map { normalizePromptForMatch(it.content) }
-                .toSet()
-            val now = System.currentTimeMillis()
-            val it = session.optimisticPrompts.iterator()
-            while (it.hasNext()) {
-                val opt = it.next()
-                if (opt.status == "failed") continue
-                val normOpt = normalizePromptForMatch(opt.text)
-                if (recentUserTexts.contains(normOpt)) {
-                    it.remove()
-                    continue
-                }
-                if (opt.status == "sent") {
-                    val sentBase = if (opt.sentAt > 0L) opt.sentAt else opt.createdAt
-                    val elapsed = now - sentBase
-                    if (snap.runState == "running") {
-                        if (elapsed >= OPTIMISTIC_RUNNING_GRACE_MS) {
-                            it.remove()
-                        }
-                    } else if (elapsed >= OPTIMISTIC_RECONCILE_DELAY_MS) {
-                        if (normOpt.startsWith("/")) {
-                            it.remove()
-                        } else {
-                            opt.status = "unconfirmed"
-                            opt.errorMsg = "终端未确认收到该消息，请检查终端状态或点击重发"
-                        }
-                    }
+        if (session.initialized &&
+            (session.conversationId.isNotBlank() || session.items.isNotEmpty()) &&
+            session.optimisticPrompts.isNotEmpty()
+        ) {
+            for (opt in session.optimisticPrompts) {
+                if (!opt.baselineKnown) {
+                    opt.baselineLastSeq = OptimisticPromptReconciler.calibrateBaselineSeq(opt, session.items)
+                    opt.baselineKnown = true
                 }
             }
         }
-        if (session.optimisticPrompts.any { it.status == "sent" }) {
-            scheduleOptimisticReconcile(session)
-        } else {
-            cancelOptimisticReconcile(session)
-        }
+
+        reconcileOptimisticLocked(session, snap.runState, System.currentTimeMillis())
 
         if (snap.queuedPrompts != null) {
             session.serverQueueSupported = true
