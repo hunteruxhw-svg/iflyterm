@@ -29,7 +29,7 @@ iFlyTerm 采用「**离线双根信任锚 + 在线双热密钥隔离**」架构�
 | 场景 | 触发时机 | 操作说明 |
 |---|---|---|
 | **① 首次初始化发布** | 刚部署完 `auth.ifly.qzz.io` | 使用 `primary` 签发 `serial = 1` 的 `directory.json`，包含初始 `k1`、`r1` 公钥与默认节点 `wss://relay-term.ifly.qzz.io:18445/v1`，上传至 `/admin/directory`。 |
-| **② 90 天目录例行续签** | `directory.json` 有效期上限 90 天；剩余 `< 14 天` 时看板与状态告警 | 保持节点与公钥不变，将 `--serial` 加 1，使用 `primary` 重新离线签发一份 90 天有效的新 `directory.json` 并发布。 |
+| **② 180 天目录例行续签** | `directory.json` 有效期上限 180 天（半年）；剩余 `< 14 天` 时看板与状态告警 | 保持节点与公钥不变，将 `--serial` 加 1，使用 `primary` 重新离线签发一份 180 天有效的新 `directory.json` 并发布。 |
 | **③ 新增 / 扩容 / 下线中转节点** | 新增第二/三个区域节点（如新加坡/日本/欧洲），或将旧节点切换为 `draining` / `disabled` | 修改 `--node` 列表并令 `--serial` 加 1，用 `primary` 签发发布。PC 与 Android 端会在目录同步后自动识别新官方节点（含官方域隔离校验）。 |
 | **④ 在线热私钥 `k1` / `r1` 轮换或疑似泄露** | 定期轮换，或怀疑 Cloudflare Worker 中的 `k1` / `r1` 私钥泄露 | 1) 生成新热密钥 `k2`（或 `r2`）并更新 Worker Secret 与 `ISSUER_KID` / `REVOCATION_KID`；<br>2) 使用 `primary` 签发 `serial + 1` 的新目录：在 `issuer_pubkeys` / `revocation_pubkeys` 中加入新公钥，并将泄露的旧 `k1` / `r1` 加入 `--revoked-kid`；<br>3) 发布后，全网 Relay 同步目录即秒级清退所有由旧 `kid` 签发的活跃连接。 |
 
@@ -37,7 +37,7 @@ iFlyTerm 采用「**离线双根信任锚 + 在线双热密钥隔离**」架构�
 
 **平时永远不要动 `backup` 私钥，应与 `primary` 分开异地冷存。** 仅在以下两种极端场景启用：
 
-1. **`primary` 离线私钥丢失或损坏**：无法再签发新 `directory.json`（导致 90 天后目录过期、无法新增节点或轮换热密钥）。
+1. **`primary` 离线私钥丢失或损坏**：无法再签发新 `directory.json`（导致 180 天后目录过期、无法新增节点或轮换热密钥）。
 2. **`primary` 离线私钥疑似泄露**：担心攻击者签发恶意 `directory.json` 注入假节点或假发证公钥。
 
 **应急接管流程**：
@@ -58,7 +58,7 @@ node scripts/sign-directory.mjs \
   --signer primary \
   --root-seed-file /secure-usb/root-primary.seed.b64 \
   --serial 2 \
-  --ttl-days 90 \
+  --ttl-days 180 \
   --issuer-pub "k1=<ISSUER_K1_PUB_B64U>" \
   --revocation-pub "r1=<REVOCATION_R1_PUB_B64U>" \
   --node "main|官方默认节点|cn|wss://relay-term.ifly.qzz.io:18445/v1|active|100|true" \
@@ -73,7 +73,7 @@ node scripts/sign-directory.mjs \
   --signer primary \
   --root-seed-file /secure-usb/root-primary.seed.b64 \
   --serial 3 \
-  --ttl-days 90 \
+  --ttl-days 180 \
   --issuer-pub "k2=<NEW_ISSUER_K2_PUB_B64U>" \
   --revocation-pub "r1=<REVOCATION_R1_PUB_B64U>" \
   --revoked-kid k1 \
@@ -169,4 +169,4 @@ npm run deploy:iflyterm-auth
 - **批量发邀请码**：浏览器打开 `https://auth.ifly.qzz.io/admin`，填写备注、数量（1~100）、等级（`free`/`vip`）、最大主机数、码有效期、证周期与是否开启自动续期，点击生成并一键下载 CSV（自动防公式注入）。
 - **紧急封禁某用户或单张证**：调用 `/admin/users/ban` 或 `/admin/certs/revoke`，`auth.ifly.qzz.io` 会立即 `serial++` 重签 `/v1/revocations.json` 并清边缘缓存；Relay 同步后毫秒级踢断活跃控制面与数据桥接。
 - **Relay 侧离线应急吊销**（即使 `auth.ifly.qzz.io` 不可达）：编辑 Relay 本地 `--revoked-file` 后执行 `systemctl reload iflyterm-relay`（发送 `SIGHUP` 热重载，不中断在线隧道）。
-- **目录到期预警**：建议在日历设置每 **75 天** 提醒一次，提前 15 天使用 `primary` 签发下一期 `directory.json`。
+- **目录到期预警**：建议在日历设置每 **150 天**（约 5 个月）提醒一次，提前 30 天使用 `primary` 签发下一期 180 天有效期的 `directory.json`。
