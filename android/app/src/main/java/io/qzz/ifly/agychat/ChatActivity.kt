@@ -4,6 +4,7 @@ import android.Manifest
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -36,6 +37,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.view.ContentInfoCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsAnimationCompat
@@ -72,11 +74,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.lang.ref.Reference
 import java.net.URLDecoder
 import java.util.Locale
 
@@ -87,6 +92,13 @@ class ChatActivity : AppCompatActivity() {
         const val EXTRA_WT_PID = "wt_pid"
         const val EXTRA_TITLE = "title"
         const val EXTRA_CWD = "cwd"
+        private val RECEIVE_IMAGE_MIME_TYPES = arrayOf(
+            "image/*",
+            "image/png",
+            "image/jpeg",
+            "image/webp",
+            "image/gif"
+        )
     }
 
     private lateinit var binding: ActivityChatBinding
@@ -120,6 +132,7 @@ class ChatActivity : AppCompatActivity() {
     private val pageSize = 25
     private val pendingImageUris = mutableListOf<Uri>()
     private val maxPendingImages = 4
+    private var inFlightPastedImages = 0
     private var chatSearchMatches: List<Int> = emptyList()
     private var chatSearchIndex: Int = -1
     private var chatSearchJob: Job? = null
@@ -161,13 +174,13 @@ class ChatActivity : AppCompatActivity() {
         if (uris.isNullOrEmpty()) return@registerForActivityResult
         var added = 0
         for (u in uris) {
-            if (pendingImageUris.size >= maxPendingImages) break
+            if (pendingImageUris.size + inFlightPastedImages >= maxPendingImages) break
             if (!pendingImageUris.contains(u)) {
                 pendingImageUris.add(u)
                 added++
             }
         }
-        if (added == 0 && pendingImageUris.size >= maxPendingImages) {
+        if (added == 0 && pendingImageUris.size + inFlightPastedImages >= maxPendingImages) {
             Toast.makeText(this, "单条消息最多附加 $maxPendingImages 张图片", Toast.LENGTH_SHORT).show()
         }
         renderPendingImagesPanel()
@@ -354,7 +367,11 @@ class ChatActivity : AppCompatActivity() {
         binding.btnSteerSend.setOnClickListener { onSteerSendClicked() }
         binding.btnSend.setOnLongClickListener {
             val txt = binding.etMessage.text.toString().trim()
-            if ((txt.isNotEmpty() || pendingImageUris.isNotEmpty()) && boundPid > 0L && !isSending) {
+            if ((txt.isNotEmpty() || pendingImageUris.isNotEmpty()) &&
+                boundPid > 0L &&
+                !isSending &&
+                inFlightPastedImages == 0
+            ) {
                 showSendOptionsDialog(txt)
                 true
             } else false
@@ -476,6 +493,8 @@ class ChatActivity : AppCompatActivity() {
             }
         })
 
+        setupInputImagePaste()
+
         // 0ms instant restore from warm in-memory cache if this conversation was opened before.
         if (warmSession.initialized) {
             syncFromWarmSession(isIncremental = false, restoringFromCache = true)
@@ -590,7 +609,7 @@ class ChatActivity : AppCompatActivity() {
             return
         }
         val editable = binding.etMessage.text
-        val cur = editable.toString()
+        val cur = editable?.toString().orEmpty()
         val rawStart = binding.etMessage.selectionStart
         val rawEnd = binding.etMessage.selectionEnd
         val start = if (rawStart < 0) cur.length else rawStart.coerceIn(0, cur.length)
@@ -602,8 +621,12 @@ class ChatActivity : AppCompatActivity() {
             append(displayPath)
             if (needTrailingSpace) append(' ')
         }
-        editable.replace(start, end, token)
-        binding.etMessage.setSelection((start + token.length).coerceAtMost(binding.etMessage.text.length))
+        if (editable != null) {
+            editable.replace(start, end, token)
+        } else {
+            binding.etMessage.setText(token)
+        }
+        binding.etMessage.setSelection((start + token.length).coerceAtMost(binding.etMessage.text?.length ?: 0))
         binding.etMessage.requestFocus()
         Toast.makeText(this, "已引用路径到输入框", Toast.LENGTH_SHORT).show()
     }
@@ -1293,12 +1316,179 @@ class ChatActivity : AppCompatActivity() {
         sheet.show()
     }
 
+    private fun setupInputImagePaste() {
+        ViewCompat.setOnReceiveContentListener(
+            binding.etMessage,
+            RECEIVE_IMAGE_MIME_TYPES
+        ) { _, payload ->
+            val desc = payload.clip.description
+            val split = payload.partition { item -> isImageClipItem(item, desc) }
+            val imageContent = split.first
+            val remaining = split.second
+            if (imageContent != null) {
+                handleReceivedImageContent(imageContent)
+            }
+            remaining
+        }
+    }
+
+    private fun isImageClipItem(item: ClipData.Item, desc: ClipDescription): Boolean {
+        val uri = item.uri ?: return false
+        val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
+        if (scheme != "content") return false
+        val resolvedMime = runCatching { contentResolver.getType(uri)?.lowercase(Locale.ROOT).orEmpty() }
+            .getOrDefault("")
+        if (resolvedMime.isNotEmpty() &&
+            resolvedMime != "*/*" &&
+            resolvedMime != "application/octet-stream"
+        ) {
+            return resolvedMime.startsWith("image/")
+        }
+        for (i in 0 until desc.mimeTypeCount) {
+            if (desc.getMimeType(i).lowercase(Locale.ROOT).startsWith("image/")) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun handleReceivedImageContent(imageContent: ContentInfoCompat) {
+        val clip = imageContent.clip
+        val fallbackMime = (0 until clip.description.mimeTypeCount)
+            .map { clip.description.getMimeType(it).lowercase(Locale.ROOT) }
+            .firstOrNull { it.startsWith("image/") && it != "image/*" }
+        val rawUris = mutableListOf<Uri>()
+        for (i in 0 until clip.itemCount) {
+            val u = clip.getItemAt(i)?.uri ?: continue
+            if (!rawUris.contains(u)) rawUris.add(u)
+        }
+        if (rawUris.isEmpty()) return
+
+        if (activeSessionKind != "main" || boundPid <= 0L) {
+            Toast.makeText(this, "请先在电脑终端恢复对话后再发送图片", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (isSending) {
+            Toast.makeText(this, "正在发送中，请稍候", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val availableSlots = maxPendingImages - (pendingImageUris.size + inFlightPastedImages)
+        if (availableSlots <= 0) {
+            Toast.makeText(this, "单条消息最多附加 $maxPendingImages 张图片", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val truncatedByLimit = rawUris.size > availableSlots
+        val toImport = rawUris.take(availableSlots)
+        val targetSession = warmSession
+        val importCount = toImport.size
+        inFlightPastedImages += importCount
+        updateActionButton()
+
+        scope.launch(Dispatchers.IO) {
+            var accounted = true
+            try {
+                // Run IO immediately on Dispatchers.IO while keeping imageContent strongly reachable
+                // so short-lived IME / clipboard URI read grants stay valid during copy.
+                val imported = mutableListOf<Uri>()
+                try {
+                    for (src in toImport) {
+                        ensureActive()
+                        val cached = ChatImageHelper.cachePastedImageUri(
+                            context = this@ChatActivity,
+                            sourceUri = src,
+                            fallbackMime = fallbackMime
+                        )
+                        if (cached != null) imported.add(cached)
+                    }
+                } catch (ce: CancellationException) {
+                    ChatImageHelper.cleanupPastedImageFilesAsync(this@ChatActivity, imported)
+                    throw ce
+                } finally {
+                    if (Build.VERSION.SDK_INT >= 28) {
+                        Reference.reachabilityFence(imageContent)
+                    }
+                }
+
+                withContext(Dispatchers.Main) {
+                    if (accounted) {
+                        inFlightPastedImages = (inFlightPastedImages - importCount).coerceAtLeast(0)
+                        accounted = false
+                    }
+                    if (isFinishing || isDestroyed ||
+                        isSending ||
+                        warmSession !== targetSession ||
+                        activeSessionKind != "main" ||
+                        boundPid <= 0L
+                    ) {
+                        ChatImageHelper.cleanupPastedImageFilesAsync(this@ChatActivity, imported)
+                        if (!isFinishing && !isDestroyed) {
+                            updateActionButton()
+                        }
+                        return@withContext
+                    }
+
+                    val existingHashes = pendingImageUris.mapNotNull {
+                        ChatImageHelper.pastedImageHash(this@ChatActivity, it)
+                    }.toMutableSet()
+                    var added = 0
+                    var duplicateCount = 0
+                    val unusedCleanup = mutableListOf<Uri>()
+                    for (u in imported) {
+                        val h = ChatImageHelper.pastedImageHash(this@ChatActivity, u)
+                        if (pendingImageUris.contains(u) || (h != null && !existingHashes.add(h))) {
+                            duplicateCount++
+                            unusedCleanup.add(u)
+                            continue
+                        }
+                        if (pendingImageUris.size >= maxPendingImages) {
+                            unusedCleanup.add(u)
+                            continue
+                        }
+                        pendingImageUris.add(u)
+                        added++
+                    }
+                    if (unusedCleanup.isNotEmpty()) {
+                        ChatImageHelper.cleanupPastedImageFilesAsync(this@ChatActivity, unusedCleanup)
+                    }
+                    if (added > 0) {
+                        binding.rootChat.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                        renderPendingImagesPanel()
+                        updateActionButton()
+                        if (truncatedByLimit || unusedCleanup.size > duplicateCount) {
+                            Toast.makeText(
+                                this@ChatActivity,
+                                "单条消息最多附加 $maxPendingImages 张图片",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    } else {
+                        updateActionButton()
+                        if (duplicateCount > 0) {
+                            Toast.makeText(this@ChatActivity, "该图片已在待发送列表中", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(this@ChatActivity, "无法读取剪贴板中的图片", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            } finally {
+                if (accounted) {
+                    withContext(NonCancellable + Dispatchers.Main.immediate) {
+                        inFlightPastedImages = (inFlightPastedImages - importCount).coerceAtLeast(0)
+                        if (!isFinishing && !isDestroyed) {
+                            updateActionButton()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private fun openImagePicker() {
         if (boundPid <= 0L) {
             Toast.makeText(this, "请先在电脑终端恢复对话后再发送图片", Toast.LENGTH_SHORT).show()
             return
         }
-        if (pendingImageUris.size >= maxPendingImages) {
+        if (pendingImageUris.size + inFlightPastedImages >= maxPendingImages) {
             Toast.makeText(this, "单条消息最多附加 $maxPendingImages 张图片", Toast.LENGTH_SHORT).show()
             return
         }
@@ -1357,6 +1547,7 @@ class ChatActivity : AppCompatActivity() {
                     setOnClickListener {
                         if (isSending) return@setOnClickListener
                         pendingImageUris.remove(uri)
+                        ChatImageHelper.cleanupPastedImageFilesAsync(this@ChatActivity, listOf(uri))
                         renderPendingImagesPanel()
                         updateActionButton()
                     }
@@ -1609,6 +1800,13 @@ class ChatActivity : AppCompatActivity() {
         lastQueueRenderKey = ""
         slashDismissedText = ""
         lastSlashRenderKey = ""
+        if (!isSending && pendingImageUris.isNotEmpty()) {
+            val staleImages = pendingImageUris.toList()
+            pendingImageUris.clear()
+            ChatImageHelper.cleanupPastedImageFilesAsync(this, staleImages)
+            renderPendingImagesPanel()
+            updateActionButton()
+        }
         activeQuestionKey = ""
         currentPendingQuestion = null
         questionStates.clear()
@@ -1699,6 +1897,9 @@ class ChatActivity : AppCompatActivity() {
         }
         globalLayoutListener?.let {
             window.decorView.viewTreeObserver.removeOnGlobalLayoutListener(it)
+        }
+        if (!isChangingConfigurations && !isSending && pendingImageUris.isNotEmpty()) {
+            ChatImageHelper.cleanupPastedImageFilesAsync(applicationContext, pendingImageUris.toList())
         }
         super.onDestroy()
         scope.cancel()
@@ -2826,9 +3027,10 @@ class ChatActivity : AppCompatActivity() {
     private fun updateActionButton() {
         val hasText = binding.etMessage.text.toString().trim().isNotEmpty()
         val hasImages = pendingImageUris.isNotEmpty()
+        val isImportingImages = inFlightPastedImages > 0
         val hasPayload = hasText || hasImages
         val isRunning = runState == "running"
-        val isStopMode = isRunning && !hasPayload && !isSending
+        val isStopMode = isRunning && !hasPayload && !isSending && !isImportingImages
 
         binding.btnAttachImage.isEnabled = !isSending && boundPid > 0L
         binding.btnAttachImage.alpha = if (binding.btnAttachImage.isEnabled) 1f else 0.45f
@@ -2840,16 +3042,18 @@ class ChatActivity : AppCompatActivity() {
         renderPendingImagesPanel()
 
         // Show direct Alt+M steer button right next to Send when Agent is busy and user has text or images.
-        binding.btnSteerSend.visibility = if (isRunning && hasPayload && boundPid > 0L && !isSending) View.VISIBLE else View.GONE
+        binding.btnSteerSend.visibility =
+            if (isRunning && hasPayload && boundPid > 0L && !isSending && !isImportingImages) View.VISIBLE else View.GONE
         binding.etMessage.hint = when {
             isSending -> "发送中…"
+            isImportingImages -> "正在读取图片…"
             hasImages -> "添加图片说明…"
             isRunning -> "追加消息…"
             else -> "输入消息…"
         }
 
         when {
-            isSending -> {
+            isSending || isImportingImages -> {
                 binding.btnSend.isEnabled = false
                 binding.btnSend.setImageResource(R.drawable.ic_send_up)
                 binding.btnSend.imageTintList = android.content.res.ColorStateList.valueOf(
@@ -2857,7 +3061,7 @@ class ChatActivity : AppCompatActivity() {
                 )
                 binding.btnSend.alpha = 1f
                 binding.btnSend.setBackgroundResource(R.drawable.bg_circle_disabled)
-                binding.btnSend.contentDescription = "发送中"
+                binding.btnSend.contentDescription = if (isSending) "发送中" else "正在读取图片"
             }
             isStopMode -> {
                 binding.btnSend.isEnabled = true
@@ -2894,6 +3098,10 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun onPrimaryActionClicked() {
+        if (inFlightPastedImages > 0) {
+            Toast.makeText(this, "正在读取图片，请稍候", Toast.LENGTH_SHORT).show()
+            return
+        }
         val text = binding.etMessage.text.toString().trim()
         val hasImages = pendingImageUris.isNotEmpty()
         if (runState == "running" && text.isEmpty() && !hasImages) {
@@ -2922,6 +3130,10 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun onSteerSendClicked() {
+        if (inFlightPastedImages > 0) {
+            Toast.makeText(this, "正在读取图片，请稍候", Toast.LENGTH_SHORT).show()
+            return
+        }
         val text = binding.etMessage.text.toString().trim()
         if ((text.isEmpty() && pendingImageUris.isEmpty()) || boundPid <= 0L || isSending) return
         binding.btnSteerSend.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
@@ -2929,7 +3141,7 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun sendWithOptionalImages(text: String, steer: Boolean, enqueue: Boolean) {
-        if (isSending) return
+        if (isSending || inFlightPastedImages > 0) return
         if (pendingImageUris.isEmpty()) {
             if (text.isEmpty()) return
             if (enqueue) enqueueText(text) else dispatchTextNow(text, steer = steer)
@@ -2966,7 +3178,7 @@ class ChatActivity : AppCompatActivity() {
                     return@launch
                 }
                 val finalPrompt = ChatImageHelper.buildPromptWithImages(uploadedPaths, text)
-                pendingImageUris.clear()
+                pendingImageUris.removeAll(uris.toSet())
                 renderPendingImagesPanel()
                 isSending = false
                 if (warmSession === targetSession) {

@@ -8,14 +8,23 @@ import android.media.ExifInterface
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.LruCache
+import androidx.core.content.FileProvider
 import io.qzz.ifly.agychat.data.AgyApiClient
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.security.MessageDigest
 import java.util.Locale
+import java.util.UUID
 
 data class PreparedUploadImage(
     val bytes: ByteArray,
@@ -33,6 +42,11 @@ object ChatImageHelper {
     private const val PASS_THROUGH_MAX_BYTES = 4 * 1024 * 1024
     private const val MAX_UPLOAD_BYTES = 12 * 1024 * 1024
     private const val MAX_THUMB_FETCH_BYTES = 12 * 1024 * 1024
+    private const val MAX_PASTED_COPY_BYTES = 24 * 1024 * 1024
+    private const val PASTED_CACHE_DIR = "pasted_images"
+    private const val PASTED_CACHE_MAX_AGE_MS = 24L * 60L * 60L * 1000L
+    private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val pastedFileNameRe = Regex("""^pasted_([0-9a-f]{16})_[0-9a-f]{8}\.[a-z0-9]+$""")
 
     private val attachedImageLineRe = Regex("""^\[附图路径:\s*(.+?)]\s*$""")
 
@@ -267,6 +281,146 @@ object ChatImageHelper {
                 if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else -1L
             } ?: -1L
         }.getOrDefault(-1L)
+    }
+
+    /**
+     * Copies a clipboard / IME image URI into app-private cache and returns a stable FileProvider
+     * content URI so temporary clipboard/IME read grants never expire before preview or upload.
+     * Validates that the payload is a real decodable image and caps reads at 24 MiB.
+     */
+    fun cachePastedImageUri(
+        context: Context,
+        sourceUri: Uri,
+        fallbackMime: String? = null
+    ): Uri? {
+        val appCtx = context.applicationContext
+        val dir = File(appCtx.cacheDir, PASTED_CACHE_DIR)
+        if (!dir.exists() && !dir.mkdirs()) return null
+        cleanupOldPastedImages(dir)
+
+        val tmpFile = File(dir, "tmp_${UUID.randomUUID()}.bin")
+        return try {
+            val md = MessageDigest.getInstance("SHA-256")
+            var total = 0L
+            val opened = appCtx.contentResolver.openInputStream(sourceUri)?.use { input ->
+                FileOutputStream(tmpFile).use { out ->
+                    val buf = ByteArray(32 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        if (n == 0) continue
+                        total += n
+                        if (total > MAX_PASTED_COPY_BYTES) {
+                            throw IOException("pasted_image_too_large")
+                        }
+                        md.update(buf, 0, n)
+                        out.write(buf, 0, n)
+                    }
+                    out.flush()
+                }
+                true
+            } ?: false
+            if (!opened || total <= 0L) {
+                tmpFile.delete()
+                return null
+            }
+
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(tmpFile.absolutePath, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                tmpFile.delete()
+                return null
+            }
+
+            val crMime = runCatching { appCtx.contentResolver.getType(sourceUri) }.getOrNull()
+            val ext = extensionForImageMime(bounds.outMimeType)
+                ?: extensionForImageMime(crMime)
+                ?: extensionForImageMime(fallbackMime)
+                ?: "png"
+
+            val hashHex = md.digest().take(8).joinToString("") { "%02x".format(it) }
+            val nonce = UUID.randomUUID().toString().replace("-", "").take(8)
+            val finalFile = File(dir, "pasted_${hashHex}_${nonce}.$ext")
+            if (!tmpFile.renameTo(finalFile)) {
+                tmpFile.delete()
+                return null
+            }
+
+            FileProvider.getUriForFile(
+                appCtx,
+                "${appCtx.packageName}.fileprovider",
+                finalFile
+            )
+        } catch (ce: CancellationException) {
+            tmpFile.delete()
+            throw ce
+        } catch (_: Exception) {
+            tmpFile.delete()
+            null
+        }
+    }
+
+    /** Extracts the 16-hex content hash for a cached pasted-image URI so duplicates can be detected without sharing files. */
+    fun pastedImageHash(context: Context, uri: Uri): String? {
+        val appCtx = context.applicationContext
+        if (uri.scheme != "content" || uri.authority != "${appCtx.packageName}.fileprovider") return null
+        val segs = uri.pathSegments
+        if (segs.size != 2 || segs[0] != PASTED_CACHE_DIR) return null
+        return pastedFileNameRe.matchEntire(segs[1])?.groupValues?.getOrNull(1)
+    }
+
+    /** Asynchronously deletes cached pasted-image files independently of Activity lifecycle cancellation. */
+    fun cleanupPastedImageFilesAsync(context: Context, uris: Collection<Uri>) {
+        if (uris.isEmpty()) return
+        val appCtx = context.applicationContext
+        val snapshot = uris.toList()
+        cleanupScope.launch {
+            for (u in snapshot) {
+                cleanupPastedImageFile(appCtx, u)
+            }
+        }
+    }
+
+    /** Deletes a cached pasted-image temp file if [uri] belongs to our pasted_images FileProvider path. */
+    fun cleanupPastedImageFile(context: Context, uri: Uri) {
+        val appCtx = context.applicationContext
+        if (uri.scheme != "content" || uri.authority != "${appCtx.packageName}.fileprovider") return
+        val segs = uri.pathSegments
+        if (segs.size != 2 || segs[0] != PASTED_CACHE_DIR) return
+        val name = segs[1]
+        if (name.isBlank() || name.contains('/') || name.contains('\\') || name.contains("..")) return
+        runCatching {
+            val dir = File(appCtx.cacheDir, PASTED_CACHE_DIR).canonicalFile
+            val target = File(dir, name).canonicalFile
+            if (target.parentFile == dir && target.isFile) {
+                target.delete()
+            }
+        }
+    }
+
+    private fun cleanupOldPastedImages(dir: File) {
+        val cutoff = System.currentTimeMillis() - PASTED_CACHE_MAX_AGE_MS
+        runCatching {
+            dir.listFiles()?.forEach { f ->
+                if (f.isFile && f.lastModified() in 1L until cutoff) {
+                    f.delete()
+                }
+            }
+        }
+    }
+
+    private fun extensionForImageMime(mime: String?): String? {
+        return when (mime?.trim()?.lowercase(Locale.ROOT)) {
+            "image/png" -> "png"
+            "image/jpeg", "image/jpg" -> "jpg"
+            "image/webp" -> "webp"
+            "image/gif" -> "gif"
+            "image/bmp", "image/x-ms-bmp" -> "bmp"
+            "image/heic" -> "heic"
+            "image/heif" -> "heif"
+            "image/avif" -> "avif"
+            else -> null
+        }
     }
 
     fun queryImageDisplayName(context: Context, uri: Uri): String {
