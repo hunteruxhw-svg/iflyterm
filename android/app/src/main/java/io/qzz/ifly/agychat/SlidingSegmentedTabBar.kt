@@ -78,7 +78,7 @@ class SlidingSegmentedTabBar(
         clipToPadding = false
         clipChildren = false
 
-        addView(indicatorView, LayoutParams(0, LayoutParams.MATCH_PARENT))
+        addView(indicatorView, LayoutParams(0, 0))
         addView(tabsRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
         val hasSubtitles = items.any { it.subtitle.isNotBlank() }
@@ -196,26 +196,59 @@ class SlidingSegmentedTabBar(
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
-        val innerW = (measuredWidth - paddingLeft - paddingRight).coerceAtLeast(0)
-        val innerH = (measuredHeight - paddingTop - paddingBottom).coerceAtLeast(0)
-        if (innerW > 0 && innerH > 0) {
-            val totalGaps = gapPx * (tabCount - 1)
-            val slotW = ((innerW - totalGaps).toFloat() / tabCount).coerceAtLeast(1f)
-            indicatorView.measure(
-                MeasureSpec.makeMeasureSpec(slotW.roundToInt(), MeasureSpec.EXACTLY),
+        val padH = paddingLeft + paddingRight
+        val padV = paddingTop + paddingBottom
+        val wMode = MeasureSpec.getMode(widthMeasureSpec)
+        val wSize = MeasureSpec.getSize(widthMeasureSpec)
+        val hMode = MeasureSpec.getMode(heightMeasureSpec)
+        val hSize = MeasureSpec.getSize(heightMeasureSpec)
+
+        // Measure tabsRow solely to determine natural bar dimensions. Never let the plain
+        // indicatorView participate in FrameLayout's AT_MOST measurement because View.getDefaultSize
+        // expands a MATCH_PARENT plain View to the entire AT_MOST parent height (e.g. full screen
+        // inside a BottomSheetDialog LinearLayout).
+        val rowWSpec = if (wMode == MeasureSpec.UNSPECIFIED) {
+            MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+        } else {
+            MeasureSpec.makeMeasureSpec((wSize - padH).coerceAtLeast(0), wMode)
+        }
+        val rowHSpec = when (hMode) {
+            MeasureSpec.EXACTLY -> MeasureSpec.makeMeasureSpec((hSize - padV).coerceAtLeast(0), MeasureSpec.EXACTLY)
+            MeasureSpec.AT_MOST -> MeasureSpec.makeMeasureSpec((hSize - padV).coerceAtLeast(0), MeasureSpec.AT_MOST)
+            else -> MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+        }
+        tabsRow.measure(rowWSpec, rowHSpec)
+
+        val desiredW = max(tabsRow.measuredWidth + padH, suggestedMinimumWidth)
+        val desiredH = max(tabsRow.measuredHeight + padV, suggestedMinimumHeight)
+        val finalW = resolveSize(desiredW, widthMeasureSpec)
+        val finalH = resolveSize(desiredH, heightMeasureSpec)
+
+        val innerW = (finalW - padH).coerceAtLeast(0)
+        val innerH = (finalH - padV).coerceAtLeast(0)
+        if (tabsRow.measuredWidth != innerW || tabsRow.measuredHeight != innerH) {
+            tabsRow.measure(
+                MeasureSpec.makeMeasureSpec(innerW, MeasureSpec.EXACTLY),
                 MeasureSpec.makeMeasureSpec(innerH, MeasureSpec.EXACTLY)
             )
         }
+
+        val totalGaps = gapPx * (tabCount - 1)
+        val slotW = ((innerW - totalGaps).toFloat() / tabCount).coerceAtLeast(0f).roundToInt()
+        indicatorView.measure(
+            MeasureSpec.makeMeasureSpec(slotW, MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(innerH, MeasureSpec.EXACTLY)
+        )
+        setMeasuredDimension(finalW, finalH)
     }
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
-        super.onLayout(changed, left, top, right, bottom)
-        val innerW = width - paddingLeft - paddingRight
-        val innerH = height - paddingTop - paddingBottom
+        val innerW = (right - left - paddingLeft - paddingRight).coerceAtLeast(0)
+        val innerH = (bottom - top - paddingTop - paddingBottom).coerceAtLeast(0)
+        tabsRow.layout(paddingLeft, paddingTop, paddingLeft + innerW, paddingTop + innerH)
         if (innerW > 0 && innerH > 0) {
             val totalGaps = gapPx * (tabCount - 1)
-            val slotW = ((innerW - totalGaps).toFloat() / tabCount).coerceAtLeast(1f)
+            val slotW = ((innerW - totalGaps).toFloat() / tabCount).coerceAtLeast(0f)
             val targetW = slotW.roundToInt()
             if (indicatorView.measuredWidth != targetW || indicatorView.measuredHeight != innerH) {
                 indicatorView.measure(
@@ -224,6 +257,8 @@ class SlidingSegmentedTabBar(
                 )
             }
             indicatorView.layout(paddingLeft, paddingTop, paddingLeft + targetW, paddingTop + innerH)
+        } else {
+            indicatorView.layout(paddingLeft, paddingTop, paddingLeft, paddingTop)
         }
         updateIndicatorTranslation()
     }
@@ -232,7 +267,7 @@ class SlidingSegmentedTabBar(
         val innerW = width - paddingLeft - paddingRight
         if (innerW <= 0) return
         val totalGaps = gapPx * (tabCount - 1)
-        val slotW = ((innerW - totalGaps).toFloat() / tabCount).coerceAtLeast(1f)
+        val slotW = ((innerW - totalGaps).toFloat() / tabCount).coerceAtLeast(0f)
         val stride = slotW + gapPx
         indicatorView.translationX = currentPosition * stride
     }
@@ -419,16 +454,17 @@ class SwipeableTabPager(
             (wSize - paddingLeft - paddingRight).coerceAtLeast(0),
             MeasureSpec.EXACTLY
         )
-        val childHeightSpec = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY) {
-            MeasureSpec.makeMeasureSpec(
+        val hMode = MeasureSpec.getMode(heightMeasureSpec)
+        val childHeightSpec = when (hMode) {
+            MeasureSpec.EXACTLY -> MeasureSpec.makeMeasureSpec(
                 (MeasureSpec.getSize(heightMeasureSpec) - paddingTop - paddingBottom).coerceAtLeast(0),
                 MeasureSpec.EXACTLY
             )
-        } else {
-            MeasureSpec.makeMeasureSpec(
+            MeasureSpec.AT_MOST -> MeasureSpec.makeMeasureSpec(
                 (MeasureSpec.getSize(heightMeasureSpec) - paddingTop - paddingBottom).coerceAtLeast(0),
-                MeasureSpec.getMode(heightMeasureSpec)
+                MeasureSpec.AT_MOST
             )
+            else -> MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
         }
 
         var maxPageHeight = 0

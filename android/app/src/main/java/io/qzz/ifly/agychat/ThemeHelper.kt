@@ -49,7 +49,13 @@ class MaxHeightScrollView(context: Context, private val maxHeightPx: Int) : Nest
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val capped = if (maxHeightPx > 0) {
-            MeasureSpec.makeMeasureSpec(maxHeightPx, MeasureSpec.AT_MOST)
+            val mode = MeasureSpec.getMode(heightMeasureSpec)
+            val size = MeasureSpec.getSize(heightMeasureSpec)
+            when (mode) {
+                MeasureSpec.EXACTLY -> MeasureSpec.makeMeasureSpec(minOf(size, maxHeightPx), MeasureSpec.EXACTLY)
+                MeasureSpec.AT_MOST -> MeasureSpec.makeMeasureSpec(minOf(size, maxHeightPx), MeasureSpec.AT_MOST)
+                else -> MeasureSpec.makeMeasureSpec(maxHeightPx, MeasureSpec.AT_MOST)
+            }
         } else {
             heightMeasureSpec
         }
