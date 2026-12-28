@@ -44,11 +44,24 @@ data class ServerHealthInfo(
     val hostOs: String = "",
     val hostName: String = "",
     val serverVersion: String = "",
+    val versionMissing: Boolean = false,
     val stagedUpdateVersion: String = "",
+    val remoteUpgradeState: String = "",
+    val remoteUpgradeTarget: String = "",
+    val remoteUpgradeError: String = "",
     val lkgVersion: String = "",
     val frozenVersions: List<String> = emptyList(),
     val lastRollback: ServerRollbackInfo? = null,
     val updatedAtMs: Long = 0L
+)
+
+data class ServerUpgradeTriggerResult(
+    val ok: Boolean,
+    val status: String,
+    val currentVersion: String = "",
+    val targetVersion: String = "",
+    val error: String = "",
+    val httpCode: Int = 200
 )
 
 data class FsCompleteEntry(
@@ -76,6 +89,9 @@ data class ConversationsPayload(
     val hostName: String = "",
     val serverVersion: String = "",
     val stagedUpdateVersion: String = "",
+    val remoteUpgradeState: String = "",
+    val remoteUpgradeTarget: String = "",
+    val remoteUpgradeError: String = "",
     val lkgVersion: String = "",
     val frozenVersions: List<String> = emptyList(),
     val lastRollback: ServerRollbackInfo? = null
@@ -320,6 +336,9 @@ object AgyJsonParser {
             hostName = root.optString("host_name", ""),
             serverVersion = root.optString("server_version", ""),
             stagedUpdateVersion = root.optString("staged_update_version", ""),
+            remoteUpgradeState = root.optString("remote_upgrade_state", ""),
+            remoteUpgradeTarget = root.optString("remote_upgrade_target", ""),
+            remoteUpgradeError = root.optString("remote_upgrade_error", ""),
             lkgVersion = root.optString("lkg_version", ""),
             frozenVersions = frozenList,
             lastRollback = lastRollback

@@ -184,6 +184,8 @@ if [[ "${INSTALL_SERVICE}" == "1" ]]; then
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <key>AbandonProcessGroup</key>
+  <true/>
   <key>ProcessType</key>
   <string>Interactive</string>
   <key>EnvironmentVariables</key>

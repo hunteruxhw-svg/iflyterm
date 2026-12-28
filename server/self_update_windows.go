@@ -218,3 +218,42 @@ func spawnDetachedWebStart(targetExe string, startArgs []string) error {
 	}
 	return err
 }
+
+func spawnDetachedUpgrade(targetExe string) (uint32, error) {
+	baseEnv := envWithSetVar(os.Environ(), updateReexecGuardEnv, "1")
+	baseEnv = envWithSetVar(baseEnv, remoteUpgradeTriggerEnv, "1")
+
+	logPath := filepath.Join(stateRootDir(), "upgrade.log")
+	tryStart := func(flags uint32) (uint32, error) {
+		cmd := exec.Command(targetExe, "upgrade")
+		cmd.Env = baseEnv
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			HideWindow:    true,
+			CreationFlags: flags,
+		}
+		logFile, lerr := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+		if lerr == nil {
+			cmd.Stdout = logFile
+			cmd.Stderr = logFile
+		}
+		err := cmd.Start()
+		if logFile != nil {
+			_ = logFile.Close()
+		}
+		if err != nil {
+			return 0, err
+		}
+		var pid uint32
+		if cmd.Process != nil {
+			pid = uint32(cmd.Process.Pid)
+			_ = cmd.Process.Release()
+		}
+		return pid, nil
+	}
+
+	baseFlags := uint32(windows.CREATE_NO_WINDOW | windows.DETACHED_PROCESS | windows.CREATE_NEW_PROCESS_GROUP)
+	if pid, err := tryStart(baseFlags | windows.CREATE_BREAKAWAY_FROM_JOB); err == nil {
+		return pid, nil
+	}
+	return tryStart(baseFlags)
+}

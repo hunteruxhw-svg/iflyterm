@@ -19,6 +19,7 @@ import io.qzz.ifly.agychat.data.DuplicateHostMatch
 import io.qzz.ifly.agychat.data.HostProfile
 import io.qzz.ifly.agychat.data.HostStore
 import io.qzz.ifly.agychat.data.ServerHealthInfo
+import io.qzz.ifly.agychat.data.ServerUpgradeManager
 import io.qzz.ifly.agychat.data.SessionNotifier
 import io.qzz.ifly.agychat.data.SoundEffectManager
 import org.json.JSONArray
@@ -526,6 +527,8 @@ class AgyChatApp : Application() {
         switchToIt: Boolean = true
     ): HostProfile {
         val saved = HostStore.upsertHost(profile, relayTokenUpdate)
+        clearServerHealth(saved.id)
+        ServerUpgradeManager.clearHost(saved.id)
         SlashCompletionHelper.clearHostCache(saved.id)
         SoundEffectManager.clearHostCache(saved.id)
         DiagLogStore.log(
@@ -550,6 +553,7 @@ class AgyChatApp : Application() {
         ChatImageHelper.clearHostThumbnails(hostId)
         SlashCompletionHelper.clearHostCache(hostId)
         SoundEffectManager.clearHostCache(hostId)
+        ServerUpgradeManager.clearHost(hostId)
         DiagLogStore.clearHostOfflineErrors(hostId)
         DiagLogStore.log("HostStore", "deleted host=$hostId wasActive=$wasActive nextActive=$nextActiveId")
         if (wasActive) {
@@ -652,6 +656,8 @@ class AgyChatApp : Application() {
                 lastUsedAt = System.currentTimeMillis()
             )
             val saved = HostStore.upsertHost(profile, relayTokenUpdate = effectiveToken)
+            clearServerHealth(saved.id)
+            ServerUpgradeManager.clearHost(saved.id)
             DiagLogStore.log("Relay", "pairing succeeded: host=${saved.id} deviceId=${res.deviceId} pc=${saved.name}")
 
             val shouldAutoSwitch = activeHostEpoch.get() == pairStartEpoch || getActiveHostId().isBlank()

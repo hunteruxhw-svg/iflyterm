@@ -683,6 +683,51 @@ class AgyApiClient(
         }
     }
 
+    fun triggerServerUpgrade(manual: Boolean, hostTag: HostTag): ServerUpgradeTriggerResult {
+        val base = requireBaseUrl()
+        val body = JSONObject().apply { put("manual", manual) }
+        val req = newReq("$base/api/server/upgrade", hostTag)
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (resp.code == 404 || resp.code == 405) {
+                return ServerUpgradeTriggerResult(
+                    ok = false,
+                    status = "unsupported",
+                    error = "旧版服务端不支持远程自动升级",
+                    httpCode = resp.code
+                )
+            }
+            if (!resp.isSuccessful) {
+                return ServerUpgradeTriggerResult(
+                    ok = false,
+                    status = "http_error",
+                    error = "HTTP ${resp.code}: ${raw.take(120)}".trim(),
+                    httpCode = resp.code
+                )
+            }
+            return try {
+                val obj = JSONObject(raw)
+                ServerUpgradeTriggerResult(
+                    ok = obj.optBoolean("ok", false),
+                    status = obj.optString("status", "").ifBlank { if (obj.optBoolean("ok", false)) "started" else "failed" },
+                    currentVersion = obj.optString("current_version", ""),
+                    targetVersion = obj.optString("target_version", ""),
+                    error = obj.optString("error", ""),
+                    httpCode = resp.code
+                )
+            } catch (_: Throwable) {
+                ServerUpgradeTriggerResult(
+                    ok = false,
+                    status = "failed",
+                    error = "服务端升级响应格式异常",
+                    httpCode = resp.code
+                )
+            }
+        }
+    }
+
     private fun postJson(url: String, body: JSONObject, hostTag: HostTag): String {
         val req = newReq(url, hostTag)
             .post(body.toString().toRequestBody(jsonMedia))

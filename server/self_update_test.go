@@ -702,3 +702,209 @@ func TestAutoApplyCommandFilterEnvAndRestartArgs(t *testing.T) {
 		t.Fatalf("unexpected fallback restart args: %v", args2)
 	}
 }
+
+func TestTriggerRemoteServerUpgradeAndStateNormalization(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("IFLYTERM_STATE_DIR", tmpDir)
+	t.Setenv("IFLYTERM_AUTO_UPDATE", "1")
+
+	origVer := buildVersion
+	origSpawn := spawnDetachedUpgradeFn
+	t.Cleanup(func() {
+		buildVersion = origVer
+		spawnDetachedUpgradeFn = origSpawn
+	})
+
+	// 1. Dev builds must be skipped automatically.
+	buildVersion = "dev-abc1234"
+	spawnCount := 0
+	spawnDetachedUpgradeFn = func(targetExe string) (uint32, error) {
+		spawnCount++
+		return uint32(os.Getpid()), nil
+	}
+	if status, _, cur, _ := triggerRemoteServerUpgrade(false); status != "dev_skipped" || cur != "dev-abc1234" || spawnCount != 0 {
+		t.Fatalf("dev build expected dev_skipped without spawn, got status=%q cur=%q spawns=%d", status, cur, spawnCount)
+	}
+
+	// 2. Disabled auto-update rejects automatic trigger, allows manual trigger.
+	buildVersion = "v0.5.3"
+	t.Setenv("IFLYTERM_AUTO_UPDATE", "0")
+	if status, errMsg, _, _ := triggerRemoteServerUpgrade(false); status != "disabled" || errMsg == "" || spawnCount != 0 {
+		t.Fatalf("auto trigger with IFLYTERM_AUTO_UPDATE=0 expected disabled, got status=%q err=%q spawns=%d", status, errMsg, spawnCount)
+	}
+	if status, errMsg, _, _ := triggerRemoteServerUpgrade(true); status != "started" || errMsg != "" || spawnCount != 1 {
+		t.Fatalf("manual trigger with IFLYTERM_AUTO_UPDATE=0 expected started, got status=%q err=%q spawns=%d", status, errMsg, spawnCount)
+	}
+	// Reset state for subsequent checks.
+	_ = os.Remove(remoteUpgradeStatePathReadOnly())
+
+	// 3. Normal trigger starts detached helper and writes running state; concurrent call returns in_progress.
+	t.Setenv("IFLYTERM_AUTO_UPDATE", "1")
+	status, errMsg, cur, _ := triggerRemoteServerUpgrade(false)
+	if status != "started" || errMsg != "" || cur != "v0.5.3" || spawnCount != 2 {
+		t.Fatalf("expected started with 2 spawns, got status=%q err=%q cur=%q spawns=%d", status, errMsg, cur, spawnCount)
+	}
+	if st, _, _ := remoteUpgradeSummaryForAPI(); st != "running" {
+		t.Fatalf("expected running summary, got %q", st)
+	}
+	if status2, _, _, _ := triggerRemoteServerUpgrade(false); status2 != "in_progress" || spawnCount != 2 {
+		t.Fatalf("concurrent trigger expected in_progress without respawning, got status=%q spawns=%d", status2, spawnCount)
+	}
+
+	// 4. Stale running state (exceeded timeout, missing StartedAt, or PID=0 startup timeout) transitions to failed
+	// and MUST NOT permanently deadlock subsequent retries in cooldown!
+	now := time.Now().UTC()
+	stale := remoteUpgradeState{
+		State:       "running",
+		FromVersion: "v0.5.3",
+		PID:         uint32(os.Getpid()),
+		StartedAt:   now.Add(-remoteUpgradeStaleTimeout - time.Minute),
+	}
+	norm, valid, recovered := normalizeRemoteUpgradeState(stale, "v0.5.3", now)
+	if !valid || !recovered || norm.State != "failed" || norm.Error == "" {
+		t.Fatalf("stale running state expected recovered failed, got valid=%v recovered=%v state=%+v", valid, recovered, norm)
+	}
+	saveRemoteUpgradeState(stale)
+	if statusRetry, _, _, _ := triggerRemoteServerUpgrade(false); statusRetry != "started" || spawnCount != 3 {
+		t.Fatalf("stale running state must allow immediate retry without cooldown deadlock, got status=%q spawns=%d", statusRetry, spawnCount)
+	}
+
+	// 4a. Corrupted running state with zero StartedAt recovers as failed.
+	zeroStart := remoteUpgradeState{State: "running", FromVersion: "v0.5.3"}
+	if nz, vz, rz := normalizeRemoteUpgradeState(zeroStart, "v0.5.3", now); !vz || !rz || nz.State != "failed" {
+		t.Fatalf("zero StartedAt running state expected recovered failed, got valid=%v recovered=%v state=%+v", vz, rz, nz)
+	}
+
+	// 4b. PID == 0 running state beyond startup timeout transitions to failed.
+	pidZero := remoteUpgradeState{
+		State:       "running",
+		FromVersion: "v0.5.3",
+		PID:         0,
+		StartedAt:   now.Add(-remoteUpgradePIDStartupTimeout - 5*time.Second),
+	}
+	if n0, v0, r0 := normalizeRemoteUpgradeState(pidZero, "v0.5.3", now); !v0 || !r0 || n0.State != "failed" {
+		t.Fatalf("pid=0 startup timeout expected recovered failed, got valid=%v recovered=%v state=%+v", v0, r0, n0)
+	}
+
+	// 4c. Succeeded within 30s grace period returns in_progress (no cooldown/double-spawn); beyond 30s transitions to failed.
+	freshSucc := remoteUpgradeState{
+		State:         "succeeded",
+		FromVersion:   "v0.5.3",
+		TargetVersion: "v0.6.0",
+		StartedAt:     now.Add(-20 * time.Second),
+		FinishedAt:    now.Add(-10 * time.Second),
+	}
+	saveRemoteUpgradeState(freshSucc)
+	if stSucc, _, _, _ := triggerRemoteServerUpgrade(false); stSucc != "in_progress" || spawnCount != 3 {
+		t.Fatalf("fresh succeeded within grace period expected in_progress, got %q spawns=%d", stSucc, spawnCount)
+	}
+	if stSuccM, _, _, _ := triggerRemoteServerUpgrade(true); stSuccM != "in_progress" || spawnCount != 3 {
+		t.Fatalf("manual trigger during succeeded grace period expected in_progress, got %q spawns=%d", stSuccM, spawnCount)
+	}
+	staleSucc := remoteUpgradeState{
+		State:         "succeeded",
+		FromVersion:   "v0.5.3",
+		TargetVersion: "v0.6.0",
+		StartedAt:     now.Add(-2 * time.Minute),
+		FinishedAt:    now.Add(-remoteUpgradeSucceededGrace - 10*time.Second),
+	}
+	if ns, vs, rs := normalizeRemoteUpgradeState(staleSucc, "v0.5.3", now); !vs || !rs || ns.State != "failed" {
+		t.Fatalf("stale succeeded on old version expected failed, got valid=%v recovered=%v state=%+v", vs, rs, ns)
+	}
+
+	// 4d. up_to_date beyond 60s cooldown (still within 6h TTL) returns up_to_date for auto trigger without respawning.
+	saveRemoteUpgradeState(remoteUpgradeState{
+		State:         "up_to_date",
+		FromVersion:   "v0.5.3",
+		TargetVersion: "v0.5.3",
+		StartedAt:     now.Add(-6 * time.Minute),
+		FinishedAt:    now.Add(-5 * time.Minute),
+	})
+	if stUtd, _, _, _ := triggerRemoteServerUpgrade(false); stUtd != "up_to_date" || spawnCount != 3 {
+		t.Fatalf("auto trigger within 6h up_to_date TTL expected up_to_date without spawn, got %q spawns=%d", stUtd, spawnCount)
+	}
+
+	// 5. Recent failed state enforces cooldown on automatic triggers.
+	saveRemoteUpgradeState(remoteUpgradeState{
+		State:         "failed",
+		FromVersion:   "v0.5.3",
+		TargetVersion: "v0.6.0",
+		Error:         "network unreachable",
+		StartedAt:     now.Add(-10 * time.Second),
+		FinishedAt:    now.Add(-5 * time.Second),
+	})
+	if st, target, e := remoteUpgradeSummaryForAPI(); st != "failed" || target != "v0.6.0" || e != "network unreachable" {
+		t.Fatalf("unexpected failed summary: state=%q target=%q err=%q", st, target, e)
+	}
+	if status3, _, _, _ := triggerRemoteServerUpgrade(false); status3 != "cooldown" || spawnCount != 3 {
+		t.Fatalf("expected cooldown on rapid auto retry, got status=%q spawns=%d", status3, spawnCount)
+	}
+
+	// 6. Once server boots on a newer version, old state clears automatically.
+	buildVersion = "v0.6.0"
+	if st, target, e := remoteUpgradeSummaryForAPI(); st != "" || target != "" || e != "" {
+		t.Fatalf("upgraded server must clear old remote upgrade state, got state=%q target=%q err=%q", st, target, e)
+	}
+}
+
+func TestServerUpgradeHTTPRouteValidation(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("IFLYTERM_STATE_DIR", tmpDir)
+	t.Setenv("IFLYTERM_AUTO_UPDATE", "1")
+
+	origVer := buildVersion
+	origSpawn := spawnDetachedUpgradeFn
+	t.Cleanup(func() {
+		buildVersion = origVer
+		spawnDetachedUpgradeFn = origSpawn
+	})
+	buildVersion = "v0.5.3"
+	spawnDetachedUpgradeFn = func(targetExe string) (uint32, error) {
+		return uint32(os.Getpid()), nil
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/server/upgrade", func(w http.ResponseWriter, r *http.Request) {
+		handleServerUpgradeHTTP(w, r, func(http.ResponseWriter, *http.Request) bool { return true })
+	})
+
+	// GET -> 405
+	reqGet := httptest.NewRequest(http.MethodGet, "/api/server/upgrade", nil)
+	recGet := httptest.NewRecorder()
+	mux.ServeHTTP(recGet, reqGet)
+	if recGet.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /api/server/upgrade expected 405, got %d", recGet.Code)
+	}
+
+	// Malformed JSON -> 400
+	reqBad := httptest.NewRequest(http.MethodPost, "/api/server/upgrade", strings.NewReader("{bad"))
+	recBad := httptest.NewRecorder()
+	mux.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("malformed JSON expected 400, got %d", recBad.Code)
+	}
+
+	// Oversized body (> 4096 bytes) -> 413
+	bigBody := `{"manual":false,"pad":"` + strings.Repeat("a", 5000) + `"}`
+	reqBig := httptest.NewRequest(http.MethodPost, "/api/server/upgrade", strings.NewReader(bigBody))
+	recBig := httptest.NewRecorder()
+	mux.ServeHTTP(recBig, reqBig)
+	if recBig.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized body expected 413, got %d", recBig.Code)
+	}
+
+	// Valid POST -> 200 JSON with status=started
+	reqOK := httptest.NewRequest(http.MethodPost, "/api/server/upgrade", strings.NewReader(`{"manual":true}`))
+	recOK := httptest.NewRecorder()
+	mux.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("valid POST expected 200, got %d: %s", recOK.Code, recOK.Body.String())
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(recOK.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("invalid JSON response: %v", err)
+	}
+	if payload["ok"] != true || payload["status"] != "started" || payload["current_version"] != "v0.5.3" {
+		t.Fatalf("unexpected response payload: %+v", payload)
+	}
+}

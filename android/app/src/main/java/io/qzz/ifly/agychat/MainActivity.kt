@@ -1,5 +1,7 @@
 package io.qzz.ifly.agychat
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -47,6 +49,7 @@ import io.qzz.ifly.agychat.data.DuplicateHostMatch
 import io.qzz.ifly.agychat.data.HostProfile
 import io.qzz.ifly.agychat.data.HostStore
 import io.qzz.ifly.agychat.data.ServerHealthInfo
+import io.qzz.ifly.agychat.data.ServerUpgradeManager
 import io.qzz.ifly.agychat.data.SessionNotifier
 import io.qzz.ifly.agychat.databinding.ActivityMainBinding
 import io.qzz.ifly.agychat.databinding.ItemConversationBinding
@@ -373,7 +376,10 @@ class MainActivity : AppCompatActivity() {
             pageGroups = listOf(
                 GlobalMoreSheetHelper.MenuGroup(title = "主机与连接", items = hostItems),
                 GlobalMoreSheetHelper.MenuGroup(title = "常用功能", items = toolItems)
-            )
+            ),
+            onServerUpgradeStateChanged = {
+                if (!isFinishing && !isDestroyed) updateHostHeaderUi()
+            }
         )
     }
 
@@ -386,21 +392,68 @@ class MainActivity : AppCompatActivity() {
             binding.tvAppVersion.text = appVersionLabel
         } else {
             val osTag = if (active.osHint.isNotBlank()) "[${active.osBadge()}] " else ""
-            binding.tvHostSwitcher.text = "$osTag${active.name} ▾"
             val health = app.getServerHealth(active.id)
-            val serverVerTag = health?.serverVersion?.takeIf { it.isNotBlank() }?.let { " · 服务端 $it" }.orEmpty()
-            val healthWarn = when {
-                health != null && health.frozenVersions.isNotEmpty() -> " · ⚠ 已冻结 ${health.frozenVersions.size} 版"
-                health?.lastRollback != null -> " · ⚠ 已自动回退"
-                health != null && health.stagedUpdateVersion.isNotBlank() -> " · 待升级 ${health.stagedUpdateVersion}"
+            val upgradeStatus = ServerUpgradeManager.getHostStatus(active.id, health)
+            val hasHeaderWarn = upgradeStatus.kind == ServerUpgradeManager.StatusKind.WARNING_OUTDATED ||
+                (health != null && (health.frozenVersions.isNotEmpty() || health.lastRollback != null))
+            val amberColor = ContextCompat.getColor(this, R.color.status_amber)
+            val blueColor = ContextCompat.getColor(this, R.color.accent_blue)
+
+            if (hasHeaderWarn) {
+                val titleSb = SpannableStringBuilder("⚠ ")
+                titleSb.setSpan(
+                    ForegroundColorSpan(amberColor),
+                    0,
+                    1,
+                    Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                titleSb.append("$osTag${active.name} ▾")
+                binding.tvHostSwitcher.text = titleSb
+            } else {
+                binding.tvHostSwitcher.text = "$osTag${active.name} ▾"
+            }
+
+            val serverVerTag = when {
+                health == null -> ""
+                health.versionMissing -> " · 服务端 旧版"
+                health.serverVersion.isNotBlank() -> " · 服务端 ${health.serverVersion}"
                 else -> ""
             }
-            binding.tvAppVersion.text = buildString {
-                append(appVersionLabel)
-                if (serverVerTag.isNotEmpty()) append(serverVerTag)
-                if (healthWarn.isNotEmpty()) append(healthWarn)
-                else if (count > 1) append(" · 共 ${count} 台主机")
+            val subSb = SpannableStringBuilder()
+            fun appendColored(text: String, color: Int) {
+                val s = subSb.length
+                subSb.append(text)
+                subSb.setSpan(ForegroundColorSpan(color), s, subSb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
+            when {
+                upgradeStatus.kind == ServerUpgradeManager.StatusKind.UPGRADING -> {
+                    appendColored("↻ ${upgradeStatus.shortLabel}", blueColor)
+                    if (serverVerTag.isNotEmpty()) subSb.append(serverVerTag)
+                }
+                health != null && health.frozenVersions.isNotEmpty() -> {
+                    appendColored("⚠ 已冻结 ${health.frozenVersions.size} 版", amberColor)
+                    if (serverVerTag.isNotEmpty()) subSb.append(serverVerTag)
+                }
+                upgradeStatus.kind == ServerUpgradeManager.StatusKind.WARNING_OUTDATED -> {
+                    appendColored("⚠ ${upgradeStatus.shortLabel}", amberColor)
+                    if (serverVerTag.isNotEmpty()) subSb.append(serverVerTag)
+                }
+                health?.lastRollback != null -> {
+                    appendColored("⚠ 已自动回退", amberColor)
+                    if (serverVerTag.isNotEmpty()) subSb.append(serverVerTag)
+                }
+                health != null && health.stagedUpdateVersion.isNotBlank() -> {
+                    subSb.append(appVersionLabel)
+                    if (serverVerTag.isNotEmpty()) subSb.append(serverVerTag)
+                    appendColored(" · 待升级 ${health.stagedUpdateVersion}", blueColor)
+                }
+                else -> {
+                    subSb.append(appVersionLabel)
+                    if (serverVerTag.isNotEmpty()) subSb.append(serverVerTag)
+                    if (count > 1) subSb.append(" · 共 ${count} 台主机")
+                }
+            }
+            binding.tvAppVersion.text = subSb
         }
     }
 
@@ -1305,26 +1358,40 @@ class MainActivity : AppCompatActivity() {
                 if (payload.hostOs.isNotBlank() || payload.hostName.isNotBlank()) {
                     HostStore.updateHostMetaFromServer(reqHostId, payload.hostOs, payload.hostName)
                 }
-                if (payload.serverVersion.isNotBlank() || payload.lkgVersion.isNotBlank() ||
-                    payload.frozenVersions.isNotEmpty() || payload.lastRollback != null ||
-                    payload.stagedUpdateVersion.isNotBlank()
-                ) {
-                    app.updateServerHealth(
-                        ServerHealthInfo(
-                            hostId = reqHostId,
-                            hostOs = payload.hostOs,
-                            hostName = payload.hostName,
-                            serverVersion = payload.serverVersion,
-                            stagedUpdateVersion = payload.stagedUpdateVersion,
-                            lkgVersion = payload.lkgVersion,
-                            frozenVersions = payload.frozenVersions,
-                            lastRollback = payload.lastRollback,
-                            updatedAtMs = System.currentTimeMillis()
-                        )
-                    )
-                } else {
-                    app.clearServerHealth(reqHostId)
-                }
+                val healthInfo = ServerHealthInfo(
+                    hostId = reqHostId,
+                    hostOs = payload.hostOs,
+                    hostName = payload.hostName,
+                    serverVersion = payload.serverVersion,
+                    versionMissing = payload.serverVersion.isBlank(),
+                    stagedUpdateVersion = payload.stagedUpdateVersion,
+                    remoteUpgradeState = payload.remoteUpgradeState,
+                    remoteUpgradeTarget = payload.remoteUpgradeTarget,
+                    remoteUpgradeError = payload.remoteUpgradeError,
+                    lkgVersion = payload.lkgVersion,
+                    frozenVersions = payload.frozenVersions,
+                    lastRollback = payload.lastRollback,
+                    updatedAtMs = System.currentTimeMillis()
+                )
+                app.updateServerHealth(healthInfo)
+                ServerUpgradeManager.onServerHealthObserved(
+                    app = app,
+                    scope = scope,
+                    hostEpoch = reqEpoch,
+                    health = healthInfo,
+                    onStateChanged = {
+                        if (!isFinishing && !isDestroyed) updateHostHeaderUi()
+                    },
+                    onUpgraded = { fromV, toV ->
+                        if (!isFinishing && !isDestroyed) {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "电脑端「${app.getActiveHostName()}」已升级：$fromV → $toV",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                )
                 updateHostHeaderUi()
                 lastLoadedOk = true
                 lastFetchError = ""
@@ -1704,11 +1771,25 @@ class MainActivity : AppCompatActivity() {
                     marginEnd = (10 * dp).toInt()
                 })
 
+                val hHealth = app.getServerHealth(h.id)
+                val upSt = ServerUpgradeManager.getHostStatus(h.id, hHealth)
+                val amberColor = ContextCompat.getColor(this@MainActivity, R.color.status_amber)
+                val blueColor = ContextCompat.getColor(this@MainActivity, R.color.accent_blue)
+
                 val infoCol = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                 }
                 val tvName = TextView(this).apply {
-                    text = if (isCurrent) "● ${h.name}" else h.name
+                    val baseName = if (isCurrent) "● ${h.name}" else h.name
+                    if (upSt.kind == ServerUpgradeManager.StatusKind.WARNING_OUTDATED) {
+                        val sb = SpannableStringBuilder("$baseName ")
+                        val s = sb.length
+                        sb.append("⚠")
+                        sb.setSpan(ForegroundColorSpan(amberColor), s, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        text = sb
+                    } else {
+                        text = baseName
+                    }
                     textSize = 14.5f
                     setTypeface(typeface, Typeface.BOLD)
                     setTextColor(ContextCompat.getColor(this@MainActivity, if (isCurrent) R.color.accent_blue else R.color.text_primary))
@@ -1725,7 +1806,43 @@ class MainActivity : AppCompatActivity() {
                 }
                 infoCol.addView(tvName)
                 infoCol.addView(tvSub)
+                if (upSt.kind == ServerUpgradeManager.StatusKind.WARNING_OUTDATED) {
+                    infoCol.addView(TextView(this).apply {
+                        text = "⚠ 服务端 ${upSt.currentVersion} · ${upSt.shortLabel}"
+                        textSize = 11f
+                        setTextColor(amberColor)
+                        maxLines = 1
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                        setPadding(0, (2 * dp).toInt(), 0, 0)
+                    })
+                } else if (upSt.kind == ServerUpgradeManager.StatusKind.UPGRADING) {
+                    infoCol.addView(TextView(this).apply {
+                        text = "↻ ${upSt.shortLabel}"
+                        textSize = 11f
+                        setTextColor(blueColor)
+                        maxLines = 1
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                        setPadding(0, (2 * dp).toInt(), 0, 0)
+                    })
+                }
                 card.addView(infoCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+                if (upSt.kind == ServerUpgradeManager.StatusKind.WARNING_OUTDATED) {
+                    val btnUpgrade = TextView(this).apply {
+                        text = "升级"
+                        textSize = 12f
+                        setTypeface(typeface, Typeface.BOLD)
+                        setTextColor(amberColor)
+                        setPadding((8 * dp).toInt(), (6 * dp).toInt(), (8 * dp).toInt(), (6 * dp).toInt())
+                        isClickable = true
+                        isFocusable = true
+                        setOnClickListener {
+                            sheet.dismiss()
+                            showServerUpgradeSheet(h, upSt)
+                        }
+                    }
+                    card.addView(btnUpgrade)
+                }
 
                 val btnEdit = TextView(this).apply {
                     text = "编辑"
@@ -1831,6 +1948,83 @@ class MainActivity : AppCompatActivity() {
 
         sheet.setContentView(root)
         sheet.show()
+    }
+
+    private fun showServerUpgradeSheet(
+        host: HostProfile,
+        status: ServerUpgradeManager.HostVersionStatus
+    ) {
+        val app = AgyChatApp.instance
+        val isCurrent = host.id == app.getActiveHostId()
+        val health = app.getServerHealth(host.id)
+        val hasFrozen = health != null && health.frozenVersions.isNotEmpty()
+        val isWinHost = host.osHint.equals("windows", ignoreCase = true) ||
+            (health?.hostOs.equals("windows", ignoreCase = true))
+        val cliCmd = if (hasFrozen) {
+            if (isWinHost) "iflyterm upgrade --unfreeze all; iflyterm upgrade"
+            else "iflyterm upgrade --unfreeze all && iflyterm upgrade"
+        } else {
+            "iflyterm upgrade"
+        }
+        val options = buildList {
+            if (isCurrent && status.canRemoteRetry) {
+                add(
+                    ThemeHelper.SheetAction(
+                        title = "重试远程自动升级",
+                        subtitle = "主动向电脑端发送升级指令（不影响已打开终端）"
+                    ) {
+                        ServerUpgradeManager.triggerManualUpgrade(
+                            app = app,
+                            scope = scope,
+                            hostId = host.id,
+                            onStateChanged = {
+                                if (!isFinishing && !isDestroyed) updateHostHeaderUi()
+                            },
+                            onFeedback = { msg ->
+                                if (!isFinishing && !isDestroyed) {
+                                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        )
+                    }
+                )
+            }
+            add(
+                ThemeHelper.SheetAction(
+                    title = if (hasFrozen) "复制解冻并升级命令" else "复制电脑端升级命令",
+                    subtitle = "$cliCmd（在电脑终端运行即可一键升级）"
+                ) {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("iflyterm_upgrade", cliCmd))
+                    Toast.makeText(this@MainActivity, "已复制命令：$cliCmd", Toast.LENGTH_SHORT).show()
+                }
+            )
+            add(
+                ThemeHelper.SheetAction(
+                    title = "打开电脑端最新安装包页面",
+                    subtitle = "GitHub Releases（如旧版不支持自动升级可手动覆盖安装）"
+                ) {
+                    try {
+                        startActivity(
+                            Intent(
+                                Intent.ACTION_VIEW,
+                                Uri.parse("https://github.com/${AppUpdateManager.REPO_SLUG}/releases/latest")
+                            )
+                        )
+                    } catch (_: Throwable) {
+                        Toast.makeText(this@MainActivity, "无法打开浏览器", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            )
+        }
+        ThemeHelper.showActionSheet(
+            context = this,
+            title = "⚠ 服务端版本过低（${host.name}）",
+            subtitle = status.detailMessage.ifBlank {
+                "当前服务端 ${status.currentVersion}，建议升级至 ${status.expectedVersion} 及以上版本。"
+            },
+            options = options
+        )
     }
 
     // =========================================================================

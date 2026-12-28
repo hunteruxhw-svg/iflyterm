@@ -294,3 +294,180 @@ func spawnDetachedWebStart(targetExe string, startArgs []string) error {
 	}
 	return err
 }
+
+func xmlEscapePlist(s string) string {
+	r := strings.NewReplacer(
+		"&", "&amp;",
+		"<", "&lt;",
+		">", "&gt;",
+		"\"", "&quot;",
+		"'", "&apos;",
+	)
+	return r.Replace(s)
+}
+
+func remoteUpgradeForwardedEnv() [][2]string {
+	out := [][2]string{
+		{updateReexecGuardEnv, "1"},
+		{remoteUpgradeTriggerEnv, "1"},
+	}
+	if val, ok := os.LookupEnv("IFLYTERM_GH_PROXY"); ok {
+		// Preserve explicit empty string ("direct" mode without default proxy).
+		out = append(out, [2]string{"IFLYTERM_GH_PROXY", strings.TrimSpace(val)})
+	}
+	for _, key := range []string{
+		"IFLYTERM_STATE_DIR",
+		"WT_MIRROR_STATE_DIR",
+		"IFLYTERM_AUTO_UPDATE",
+		"XDG_STATE_HOME",
+		"HTTPS_PROXY",
+		"HTTP_PROXY",
+		"NO_PROXY",
+		"https_proxy",
+		"http_proxy",
+		"no_proxy",
+		"PATH",
+		"HOME",
+	} {
+		if val := strings.TrimSpace(os.Getenv(key)); val != "" {
+			out = append(out, [2]string{key, val})
+		}
+	}
+	return out
+}
+
+func cleanupOldLaunchdUpgradePlists(uid int) {
+	updDir := updatesDirReadOnly()
+	matches, err := filepath.Glob(filepath.Join(updDir, "launchd-upgrade-*.plist"))
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-10 * time.Minute)
+	for _, p := range matches {
+		fi, err := os.Stat(p)
+		if err != nil || fi.ModTime().After(cutoff) {
+			continue
+		}
+		base := strings.TrimSuffix(filepath.Base(p), ".plist")
+		label := "io.qzz.ifly.term." + base
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = exec.CommandContext(ctx, "launchctl", "bootout", fmt.Sprintf("gui/%d/%s", uid, label)).Run()
+		cancel()
+		_ = os.Remove(p)
+	}
+}
+
+func spawnDetachedUpgrade(targetExe string) (uint32, error) {
+	// On Linux under systemd --user, launch via systemd-run transient unit so restarting
+	// iflyterm.service does not kill the upgrader before its health-check/rollback completes.
+	if runtime.GOOS == "linux" {
+		if _, err := exec.LookPath("systemd-run"); err == nil {
+			unitName := fmt.Sprintf("iflyterm-remote-upgrade-%s", randomShortHex(4))
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			srArgs := []string{
+				"--user",
+				"--collect",
+				"--quiet",
+				"--unit=" + unitName,
+			}
+			for _, kv := range remoteUpgradeForwardedEnv() {
+				if kv[0] == "PATH" || kv[0] == "HOME" {
+					continue
+				}
+				srArgs = append(srArgs, "--setenv="+kv[0]+"="+kv[1])
+			}
+			srArgs = append(srArgs, "--", targetExe, "upgrade")
+			cmd := exec.CommandContext(ctx, "systemd-run", srArgs...)
+			if cmd.Run() == nil {
+				// Helper records its own PID on startup in remote_upgrade_state.json.
+				return 0, nil
+			}
+		}
+	}
+
+	// On macOS under LaunchAgent, spawn via an independent transient launchd job so
+	// `launchctl kickstart -k gui/<uid>/io.qzz.ifly.term` cannot kill the upgrader mid-restart.
+	if runtime.GOOS == "darwin" {
+		uid := os.Getuid()
+		domain := fmt.Sprintf("gui/%d", uid)
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		out, err := exec.CommandContext(ctx, "launchctl", "print", domain+"/io.qzz.ifly.term").Output()
+		cancel()
+		if err == nil && parseLaunchctlPID(string(out)) == uint32(os.Getpid()) {
+			cleanupOldLaunchdUpgradePlists(uid)
+			suffix := randomShortHex(4)
+			label := "io.qzz.ifly.term.launchd-upgrade-" + suffix
+			plistPath := filepath.Join(updatesDir(), "launchd-upgrade-"+suffix+".plist")
+			logPath := filepath.Join(stateRootDir(), "upgrade.log")
+			var envXML strings.Builder
+			for _, kv := range remoteUpgradeForwardedEnv() {
+				envXML.WriteString("    <key>")
+				envXML.WriteString(xmlEscapePlist(kv[0]))
+				envXML.WriteString("</key>\n    <string>")
+				envXML.WriteString(xmlEscapePlist(kv[1]))
+				envXML.WriteString("</string>\n")
+			}
+			plistContent := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>%s</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>%s</string>
+    <string>upgrade</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <false/>
+  <key>AbandonProcessGroup</key>
+  <true/>
+  <key>EnvironmentVariables</key>
+  <dict>
+%s  </dict>
+  <key>StandardOutPath</key>
+  <string>%s</string>
+  <key>StandardErrorPath</key>
+  <string>%s</string>
+</dict>
+</plist>
+`, xmlEscapePlist(label), xmlEscapePlist(targetExe), envXML.String(), xmlEscapePlist(logPath), xmlEscapePlist(logPath))
+			if atomicWriteFile(plistPath, []byte(plistContent)) == nil {
+				bCtx, bCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				bootErr := exec.CommandContext(bCtx, "launchctl", "bootstrap", domain, plistPath).Run()
+				bCancel()
+				if bootErr == nil {
+					return 0, nil
+				}
+				_ = os.Remove(plistPath)
+			}
+		}
+	}
+
+	cmd := exec.Command(targetExe, "upgrade")
+	env := envWithSetVar(os.Environ(), updateReexecGuardEnv, "1")
+	env = envWithSetVar(env, remoteUpgradeTriggerEnv, "1")
+	cmd.Env = env
+	configureDetachedDaemonCmd(cmd)
+	logFile, lerr := os.OpenFile(filepath.Join(stateRootDir(), "upgrade.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if lerr == nil {
+		cmd.Stdout = logFile
+		cmd.Stderr = logFile
+	}
+	err := cmd.Start()
+	if logFile != nil {
+		_ = logFile.Close()
+	}
+	if err != nil {
+		return 0, err
+	}
+	var pid uint32
+	if cmd.Process != nil {
+		pid = uint32(cmd.Process.Pid)
+		_ = cmd.Process.Release()
+	}
+	return pid, nil
+}

@@ -40,9 +40,17 @@ const (
 	updateReleaseAPIURL         = "https://api.github.com/repos/" + updateRepoSlug + "/releases/latest"
 	updateDefaultPrimaryProxy   = "https://gh.ifly.qzz.io/"
 	updateReexecGuardEnv        = "IFLYTERM_REEXEC_GUARD"
+	remoteUpgradeTriggerEnv     = "IFLYTERM_REMOTE_UPGRADE_TRIGGER"
 	updateUnifiedLockName       = "update.lock"
 
-	updateCheckInterval    = 6 * time.Hour
+	updateCheckInterval            = 6 * time.Hour
+	remoteUpgradeMinAutoCooldown   = 60 * time.Second
+	remoteUpgradeMinManualCooldown = 15 * time.Second
+	remoteUpgradeStaleTimeout      = 6 * time.Minute
+	remoteUpgradePIDStartupTimeout = 30 * time.Second
+	remoteUpgradeSucceededGrace    = 30 * time.Second
+	remoteUpgradeUpToDateTTL       = 6 * time.Hour
+	remoteUpgradeStateLockName     = "remote_upgrade_state.lock"
 	maxReleaseMetadataSize = 2 * 1024 * 1024   // 2 MiB
 	maxChecksumsSize       = 256 * 1024        // 256 KiB
 	maxSignatureSize       = 4 * 1024          // 4 KiB
@@ -77,6 +85,9 @@ var (
 		curVer       string
 		resultVer    string
 	}
+
+	remoteUpgradeMu        sync.Mutex
+	spawnDetachedUpgradeFn = spawnDetachedUpgrade
 )
 
 type updateProxyTier struct {
@@ -110,6 +121,16 @@ type updateCheckState struct {
 	LastCheckedAt time.Time `json:"last_checked_at"`
 	LatestVersion string    `json:"latest_version,omitempty"`
 	LastError     string    `json:"last_error,omitempty"`
+}
+
+type remoteUpgradeState struct {
+	State         string    `json:"state"` // "running" | "succeeded" | "up_to_date" | "failed"
+	FromVersion   string    `json:"from_version"`
+	TargetVersion string    `json:"target_version,omitempty"`
+	Error         string    `json:"error,omitempty"`
+	PID           uint32    `json:"pid,omitempty"`
+	StartedAt     time.Time `json:"started_at"`
+	FinishedAt    time.Time `json:"finished_at,omitempty"`
 }
 
 func currentVersion() string {
@@ -404,6 +425,278 @@ func stagedMetaPath() string {
 
 func checkStatePath() string {
 	return filepath.Join(updatesDir(), "check_state.json")
+}
+
+func remoteUpgradeStatePathReadOnly() string {
+	return filepath.Join(updatesDirReadOnly(), "remote_upgrade_state.json")
+}
+
+func remoteUpgradeStatePath() string {
+	return filepath.Join(updatesDir(), "remote_upgrade_state.json")
+}
+
+func loadRemoteUpgradeState() (remoteUpgradeState, bool) {
+	var st remoteUpgradeState
+	raw, err := os.ReadFile(remoteUpgradeStatePathReadOnly())
+	if err != nil {
+		return st, false
+	}
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return st, false
+	}
+	st.State = strings.TrimSpace(st.State)
+	if st.State == "" {
+		return st, false
+	}
+	return st, true
+}
+
+func withRemoteUpgradeStateLock(fn func()) bool {
+	lockPath := filepath.Join(updatesDir(), remoteUpgradeStateLockName)
+	var unlock func()
+	for i := 0; i < 20; i++ {
+		if u, ok := tryAcquireOSFileLock(lockPath); ok {
+			unlock = u
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if unlock != nil {
+		defer unlock()
+		fn()
+		return true
+	}
+	return false
+}
+
+func saveRemoteUpgradeStateLocked(st remoteUpgradeState) {
+	data, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = atomicWriteFile(remoteUpgradeStatePath(), append(data, '\n'))
+}
+
+func saveRemoteUpgradeState(st remoteUpgradeState) {
+	if !withRemoteUpgradeStateLock(func() {
+		saveRemoteUpgradeStateLocked(st)
+	}) {
+		// Best-effort atomic fallback if lock is momentarily contended.
+		saveRemoteUpgradeStateLocked(st)
+	}
+}
+
+func truncateRemoteUpgradeErr(msg string) string {
+	s := strings.TrimSpace(msg)
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	runes := []rune(s)
+	if len(runes) > 160 {
+		return string(runes[:160]) + "…"
+	}
+	return s
+}
+
+// normalizeRemoteUpgradeState resolves stale "running" states (dead PID, PID-0 startup failure,
+// or exceeded timeout), stale "succeeded" states that never restarted onto the new version,
+// and clears obsolete records after the server has already upgraded to a newer version.
+func normalizeRemoteUpgradeState(st remoteUpgradeState, curVer string, now time.Time) (remoteUpgradeState, bool, bool) {
+	if st.FromVersion != "" && isNewerSemver(curVer, st.FromVersion) {
+		return remoteUpgradeState{}, false, false
+	}
+	if st.TargetVersion != "" && !isDevVersion(curVer) && !isNewerSemver(st.TargetVersion, curVer) && st.State != "up_to_date" {
+		return remoteUpgradeState{}, false, false
+	}
+	recoveredStale := false
+	if st.State == "running" {
+		missingStart := st.StartedAt.IsZero()
+		staleByTime := !missingStart && now.Sub(st.StartedAt) > remoteUpgradeStaleTimeout
+		pidZeroTimeout := st.PID == 0 && !missingStart && now.Sub(st.StartedAt) > remoteUpgradePIDStartupTimeout
+		deadPID := st.PID != 0 && !isProcessAlive(st.PID) && (missingStart || now.Sub(st.StartedAt) > 3*time.Second)
+		if missingStart || staleByTime || pidZeroTimeout || deadPID {
+			recoveredStale = true
+			st.State = "failed"
+			if strings.TrimSpace(st.Error) == "" {
+				switch {
+				case missingStart:
+					st.Error = "服务端升级状态异常，请重试或手动执行 iflyterm upgrade"
+				case staleByTime:
+					st.Error = "服务端升级超时未完成，请在电脑端手动执行 iflyterm upgrade"
+				case pidZeroTimeout:
+					st.Error = "服务端升级进程启动超时，请在电脑端手动执行 iflyterm upgrade"
+				default:
+					st.Error = "服务端升级进程提前退出，请在电脑端手动执行 iflyterm upgrade"
+				}
+			}
+			// Derive FinishedAt from StartedAt (not live `now`) so recovered stale states
+			// never cause a permanent cooldown deadlock on future retries.
+			if staleByTime && !missingStart {
+				st.FinishedAt = st.StartedAt.Add(remoteUpgradeStaleTimeout)
+			} else if !missingStart {
+				st.FinishedAt = st.StartedAt
+			}
+		}
+	} else if st.State == "succeeded" && (st.FinishedAt.IsZero() || now.Sub(st.FinishedAt) > remoteUpgradeSucceededGrace) {
+		recoveredStale = true
+		st.State = "failed"
+		if strings.TrimSpace(st.Error) == "" {
+			st.Error = "新版本已安装，旧服务未能自动重启，请在电脑端手动重启 web 服务"
+		}
+	}
+	if st.State == "up_to_date" && !st.FinishedAt.IsZero() && now.Sub(st.FinishedAt) > remoteUpgradeUpToDateTTL {
+		return remoteUpgradeState{}, false, false
+	}
+	return st, true, recoveredStale
+}
+
+// remoteUpgradeSummaryForAPI returns the current remote-upgrade status for /api/agy/conversations.
+func remoteUpgradeSummaryForAPI() (state, targetVer, errMsg string) {
+	st, ok := loadRemoteUpgradeState()
+	if !ok {
+		return "", "", ""
+	}
+	norm, valid, _ := normalizeRemoteUpgradeState(st, currentVersion(), time.Now().UTC())
+	if !valid {
+		return "", "", ""
+	}
+	return norm.State, norm.TargetVersion, norm.Error
+}
+
+// triggerRemoteServerUpgrade validates guards/cooldown and launches a detached `iflyterm upgrade`
+// process so the running web daemon can be upgraded safely without killing the upgrader mid-restart.
+func triggerRemoteServerUpgrade(manual bool) (status, errMsg, curVer, targetVer string) {
+	remoteUpgradeMu.Lock()
+	defer remoteUpgradeMu.Unlock()
+
+	curVer = currentVersion()
+	if isDevVersion(curVer) {
+		return "dev_skipped", "", curVer, ""
+	}
+	enabled, _ := isAutoUpdateEnabled()
+	if !manual && !enabled {
+		return "disabled", "服务端已禁用自动升级 (IFLYTERM_AUTO_UPDATE=0)", curVer, ""
+	}
+
+	now := time.Now().UTC()
+	cooldown := remoteUpgradeMinAutoCooldown
+	if manual {
+		cooldown = remoteUpgradeMinManualCooldown
+	}
+	if prev, ok := loadRemoteUpgradeState(); ok {
+		if norm, valid, recoveredStale := normalizeRemoteUpgradeState(prev, curVer, now); valid {
+			if recoveredStale {
+				// Persist recovered stale failure once so future polls don't re-derive it,
+				// and allow this trigger to proceed immediately instead of deadlocking in cooldown.
+				saveRemoteUpgradeState(norm)
+			} else {
+				if norm.State == "running" || norm.State == "succeeded" {
+					return "in_progress", "", curVer, norm.TargetVersion
+				}
+				if !manual && norm.State == "up_to_date" {
+					return "up_to_date", "", curVer, norm.TargetVersion
+				}
+				lastTs := norm.FinishedAt
+				if lastTs.IsZero() {
+					lastTs = norm.StartedAt
+				}
+				if !lastTs.IsZero() && now.Sub(lastTs) < cooldown {
+					if norm.State == "up_to_date" {
+						return "up_to_date", "", curVer, norm.TargetVersion
+					}
+					return "cooldown", norm.Error, curVer, norm.TargetVersion
+				}
+			}
+		}
+	}
+
+	targetExe, err := resolveCurrentExecutable()
+	if err != nil {
+		msg := truncateRemoteUpgradeErr(fmt.Sprintf("无法定位服务端程序: %v", err))
+		saveRemoteUpgradeState(remoteUpgradeState{
+			State:       "failed",
+			FromVersion: curVer,
+			Error:       msg,
+			StartedAt:   now,
+			FinishedAt:  now,
+		})
+		return "failed", msg, curVer, ""
+	}
+
+	// Persist "running" before spawning so fast-exiting helpers and concurrent polls see a consistent state.
+	initial := remoteUpgradeState{
+		State:       "running",
+		FromVersion: curVer,
+		StartedAt:   now,
+	}
+	saveRemoteUpgradeState(initial)
+
+	pid, err := spawnDetachedUpgradeFn(targetExe)
+	if err != nil {
+		msg := truncateRemoteUpgradeErr(fmt.Sprintf("启动服务端升级进程失败: %v", err))
+		saveRemoteUpgradeState(remoteUpgradeState{
+			State:       "failed",
+			FromVersion: curVer,
+			Error:       msg,
+			StartedAt:   now,
+			FinishedAt:  time.Now().UTC(),
+		})
+		return "failed", msg, curVer, ""
+	}
+	if pid != 0 {
+		// Serialize PID writeback with child state writes via OS file lock to eliminate TOCTOU races.
+		// If the lock cannot be acquired, skip PID writeback rather than risking an unserialized overwrite.
+		_ = withRemoteUpgradeStateLock(func() {
+			if latest, ok := loadRemoteUpgradeState(); ok &&
+				latest.State == "running" &&
+				latest.StartedAt.Equal(now) &&
+				latest.PID == 0 {
+				latest.PID = pid
+				saveRemoteUpgradeStateLocked(latest)
+			}
+		})
+	}
+	return "started", "", curVer, ""
+}
+
+func handleServerUpgradeHTTP(w http.ResponseWriter, r *http.Request, checkAuth func(http.ResponseWriter, *http.Request) bool) {
+	if checkAuth != nil && !checkAuth(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	var req struct {
+		Manual bool `json:"manual"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			http.Error(w, "invalid JSON body", http.StatusBadRequest)
+			return
+		}
+	}
+	status, errMsg, curVer, targetVer := triggerRemoteServerUpgrade(req.Manual)
+	ok := status == "started" || status == "in_progress" || status == "up_to_date" || status == "dev_skipped"
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	resp := map[string]any{
+		"ok":              ok,
+		"status":          status,
+		"current_version": curVer,
+	}
+	if targetVer != "" {
+		resp["target_version"] = targetVer
+	}
+	if errMsg != "" {
+		resp["error"] = errMsg
+	}
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func loadCheckState() updateCheckState {
@@ -1570,13 +1863,35 @@ func runUpgradeCLI(args []string) int {
 		return unfreezeVersionsCLI(unfreezeTarget)
 	}
 
+	curVer := currentVersion()
+	remoteTriggered := os.Getenv(remoteUpgradeTriggerEnv) == "1"
+	remoteStartedAt := time.Now().UTC()
+	recordRemoteState := func(state, targetVer, errMsg string) {
+		if !remoteTriggered {
+			return
+		}
+		st := remoteUpgradeState{
+			State:         state,
+			FromVersion:   curVer,
+			TargetVersion: targetVer,
+			Error:         truncateRemoteUpgradeErr(errMsg),
+			PID:           uint32(os.Getpid()),
+			StartedAt:     remoteStartedAt,
+		}
+		if state != "running" {
+			st.FinishedAt = time.Now().UTC()
+		}
+		saveRemoteUpgradeState(st)
+	}
+	recordRemoteState("running", "", "")
+
 	tiers, err := buildUpdateProxyTiers(customProxy)
 	if err != nil {
+		recordRemoteState("failed", "", fmt.Sprintf("代理配置错误: %v", err))
 		fmt.Fprintf(os.Stderr, "代理配置错误: %v\n", err)
 		return 2
 	}
 
-	curVer := currentVersion()
 	fmt.Printf("当前版本: %s (%s/%s)\n", curVer, runtime.GOOS, runtime.GOARCH)
 	fmt.Println("正在检查最新正式版本...")
 
@@ -1585,6 +1900,7 @@ func runUpgradeCLI(args []string) int {
 
 	rel, err := fetchLatestServerRelease(ctx, tiers)
 	if err != nil {
+		recordRemoteState("failed", "", fmt.Sprintf("检查更新失败: %v", err))
 		fmt.Fprintf(os.Stderr, "检查更新失败: %v\n", err)
 		return 1
 	}
@@ -1597,12 +1913,15 @@ func runUpgradeCLI(args []string) int {
 
 	needsUpgrade := force || isDevVersion(curVer) || isNewerSemver(rel.VersionTag, curVer)
 	if !needsUpgrade {
+		recordRemoteState("up_to_date", rel.VersionTag, "")
 		fmt.Printf("当前已是最新版本 (%s，检查来源: %s)。\n", rel.VersionTag, rel.CheckedVia)
 		return 0
 	}
+	recordRemoteState("running", rel.VersionTag, "")
 
 	fmt.Printf("发现新版本: %s -> %s（检查来源: %s，安装包: %s）\n", curVer, rel.VersionTag, rel.CheckedVia, rel.AssetName)
 	if info, frozen := isVersionFrozen(rel.VersionTag); frozen && !force {
+		recordRemoteState("failed", rel.VersionTag, fmt.Sprintf("版本 %s 因先前异常已冻结（%s）", rel.VersionTag, info.Reason))
 		fmt.Fprintf(os.Stderr, "版本 %s 因先前异常已被主动冻结（原因: %s）。\n", rel.VersionTag, info.Reason)
 		fmt.Fprintf(os.Stderr, "为防止破坏终端会话已拒绝自动安装；如需强行安装，请加 --force 或先执行 iflyterm upgrade --unfreeze %s。\n", rel.VersionTag)
 		return 1
@@ -1618,6 +1937,7 @@ func runUpgradeCLI(args []string) int {
 
 	dlUnlock, dlLocked := acquireUpdateLock(downloadLockName)
 	if !dlLocked {
+		recordRemoteState("failed", rel.VersionTag, "另一个下载/升级任务正在进行中")
 		fmt.Fprintln(os.Stderr, "另一个下载/升级任务正在进行中，请稍后再试。")
 		return 1
 	}
@@ -1627,6 +1947,7 @@ func runUpgradeCLI(args []string) int {
 	})
 	dlUnlock()
 	if err != nil {
+		recordRemoteState("failed", rel.VersionTag, fmt.Sprintf("下载或校验失败: %v", err))
 		fmt.Fprintf(os.Stderr, "下载或校验失败: %v\n", err)
 		return 1
 	}
@@ -1639,12 +1960,14 @@ func runUpgradeCLI(args []string) int {
 
 	targetExe, err := resolveCurrentExecutable()
 	if err != nil {
+		recordRemoteState("failed", rel.VersionTag, fmt.Sprintf("无法定位当前可执行文件: %v", err))
 		fmt.Fprintf(os.Stderr, "无法定位当前可执行文件: %v\n", err)
 		return 1
 	}
 
 	unlock, locked := acquireGuardLockWithRetry(guardLockTimeout)
 	if !locked {
+		recordRemoteState("failed", rel.VersionTag, "另一个升级守护操作正在进行中")
 		fmt.Fprintln(os.Stderr, "另一个升级守护操作正在进行中，请稍后再试。")
 		return 1
 	}
@@ -1661,6 +1984,7 @@ func runUpgradeCLI(args []string) int {
 	}
 	if err := installWithSafetyNetLocked(targetExe, meta.BinaryPath, meta.BinarySHA256, curVer, rel.VersionTag); err != nil {
 		unlock()
+		recordRemoteState("failed", rel.VersionTag, fmt.Sprintf("安装新版本失败: %v", err))
 		fmt.Fprintf(os.Stderr, "安装新版本失败: %v\n", err)
 		return 1
 	}
@@ -1672,15 +1996,25 @@ func runUpgradeCLI(args []string) int {
 		if wasRunning && !startedOK {
 			fmt.Fprintf(os.Stderr, "[警告] 新版 %s web 守护进程启动失败，正在自动冻结并回退至稳定版本...\n", rel.VersionTag)
 			if rolledTo, rbErr := rollbackAndFreezeNow(targetExe, rel.VersionTag, "升级后 web 守护进程未能健康启动"); rbErr == nil {
+				recordRemoteState("failed", rel.VersionTag, fmt.Sprintf("升级 %s 启动失败，已自动回退至 %s", rel.VersionTag, rolledTo))
 				fmt.Fprintf(os.Stderr, "[iFlyTerm] 已自动回退至 %s 并冻结 %s，正在重新拉起 web 服务...\n", rolledTo, rel.VersionTag)
 				restartWebDaemonWithFallback(targetExe, prevInfo, managedBySvc)
 				return 1
 			} else {
+				recordRemoteState("failed", rel.VersionTag, fmt.Sprintf("升级启动失败且回退异常: %v", rbErr))
 				fmt.Fprintf(os.Stderr, "[警告] 自动回退失败: %v（请检查 web.log 或运行 iflyterm rollback）\n", rbErr)
 				return 1
 			}
 		}
+		if wasRunning && prevInfo.PID != 0 {
+			if curInfo, alive := readRunningWebDaemonInfo(); alive && curInfo.PID == prevInfo.PID {
+				recordRemoteState("failed", rel.VersionTag, "新版本已安装，但旧 web 服务未能自动重启，请手动重启 web 服务")
+				fmt.Printf("已安装新版本 %s，请手动重启旧 web 服务以生效。\n", rel.VersionTag)
+				return 0
+			}
+		}
 	}
+	recordRemoteState("succeeded", rel.VersionTag, "")
 	fmt.Printf("升级完成: %s -> %s\n", curVer, rel.VersionTag)
 	return 0
 }

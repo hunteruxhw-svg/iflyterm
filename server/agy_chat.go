@@ -4438,6 +4438,15 @@ func registerAgyChatRoutes(
 		if stagedVer := stagedUpdateVersionForAPI(); stagedVer != "" {
 			resp["staged_update_version"] = stagedVer
 		}
+		if upState, upTarget, upErr := remoteUpgradeSummaryForAPI(); upState != "" {
+			resp["remote_upgrade_state"] = upState
+			if upTarget != "" {
+				resp["remote_upgrade_target"] = upTarget
+			}
+			if upErr != "" {
+				resp["remote_upgrade_error"] = upErr
+			}
+		}
 		if lkgVer, frozenVers, lastRB := serverGuardSummaryForAPI(); lkgVer != "" || len(frozenVers) > 0 || lastRB != nil {
 			if lkgVer != "" {
 				resp["lkg_version"] = lkgVer
@@ -4450,6 +4459,11 @@ func registerAgyChatRoutes(
 			}
 		}
 		_ = json.NewEncoder(w).Encode(resp)
+	})
+
+	// Trigger a safe detached self-upgrade of the desktop server (e.g. requested by Android client).
+	mux.HandleFunc("/api/server/upgrade", func(w http.ResponseWriter, r *http.Request) {
+		handleServerUpgradeHTTP(w, r, checkAuth)
 	})
 
 	// Fetch chat messages for a conversation with backward pagination (before_seq + limit).

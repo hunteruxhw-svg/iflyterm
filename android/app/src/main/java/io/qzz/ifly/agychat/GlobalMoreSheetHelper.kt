@@ -24,6 +24,7 @@ import androidx.lifecycle.LifecycleOwner
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import io.qzz.ifly.agychat.data.AppUpdateManager
+import io.qzz.ifly.agychat.data.ServerUpgradeManager
 import io.qzz.ifly.agychat.data.SoundEffectManager
 import kotlinx.coroutines.CoroutineScope
 
@@ -48,6 +49,7 @@ object GlobalMoreSheetHelper {
             val value: String = "",
             val subtitle: String = "",
             val isDangerous: Boolean = false,
+            val isWarning: Boolean = false,
             val showChevron: Boolean = true,
             val dismissOnClick: Boolean = true,
             val onClick: (() -> Unit)? = null
@@ -67,7 +69,8 @@ object GlobalMoreSheetHelper {
         pageGroups: List<MenuGroup>,
         includeDownloadsShortcut: Boolean = true,
         includeDiagShortcut: Boolean = true,
-        includeUpdateShortcut: Boolean = true
+        includeUpdateShortcut: Boolean = true,
+        onServerUpgradeStateChanged: (() -> Unit)? = null
     ) {
         val (sheet, root) = createSettingsSheet(context)
         root.addView(ThemeHelper.createSheetHeader(context, "更多", pageSubtitle))
@@ -139,20 +142,30 @@ object GlobalMoreSheetHelper {
             )
         }
         val app = AgyChatApp.instance
-        val serverHealth = app.getServerHealth()
+        val activeHostId = app.getActiveHostId()
+        val serverHealth = app.getServerHealth(activeHostId)
+        val upgradeStatus = ServerUpgradeManager.getHostStatus(activeHostId, serverHealth)
         if (serverHealth != null && (serverHealth.serverVersion.isNotBlank() ||
+                serverHealth.versionMissing ||
                 serverHealth.frozenVersions.isNotEmpty() || serverHealth.lastRollback != null)
         ) {
             val statusSummary = when {
+                upgradeStatus.kind == ServerUpgradeManager.StatusKind.UPGRADING -> "↻ ${upgradeStatus.shortLabel}"
                 serverHealth.frozenVersions.isNotEmpty() -> "⚠ 已冻结 ${serverHealth.frozenVersions.joinToString(", ")}"
+                upgradeStatus.kind == ServerUpgradeManager.StatusKind.WARNING_OUTDATED -> "⚠ ${upgradeStatus.shortLabel}"
                 serverHealth.lastRollback != null -> "⚠ 已回退至 ${serverHealth.lastRollback.toVersion}"
                 serverHealth.stagedUpdateVersion.isNotBlank() -> "待升级 ${serverHealth.stagedUpdateVersion}"
                 else -> "运行正常"
             }
+            val displayVer = when {
+                serverHealth.versionMissing -> "⚠ 旧版本"
+                upgradeStatus.kind == ServerUpgradeManager.StatusKind.WARNING_OUTDATED -> "⚠ ${serverHealth.serverVersion}"
+                else -> serverHealth.serverVersion.ifBlank { "已连接" }
+            }
             sysItems.add(
                 MenuItem.Action(
                     title = "当前主机服务端状态",
-                    value = serverHealth.serverVersion.ifBlank { "已连接" },
+                    value = displayVer,
                     subtitle = buildString {
                         append(app.getActiveHostName())
                         append(" · ")
@@ -161,9 +174,11 @@ object GlobalMoreSheetHelper {
                             append(" · 稳定备份 ${serverHealth.lkgVersion}")
                         }
                     },
-                    isDangerous = serverHealth.frozenVersions.isNotEmpty()
+                    isDangerous = serverHealth.frozenVersions.isNotEmpty(),
+                    isWarning = serverHealth.frozenVersions.isEmpty() &&
+                        upgradeStatus.kind == ServerUpgradeManager.StatusKind.WARNING_OUTDATED
                 ) {
-                    showAboutSheet(context, scope)
+                    showAboutSheet(context, scope, onServerUpgradeStateChanged)
                 }
             )
         }
@@ -172,7 +187,7 @@ object GlobalMoreSheetHelper {
                 title = "关于 iFlyTerm",
                 value = "v${BuildConfig.VERSION_NAME}"
             ) {
-                showAboutSheet(context, scope)
+                showAboutSheet(context, scope, onServerUpgradeStateChanged)
             }
         )
         allGroups.add(MenuGroup(title = "系统与关于", items = sysItems))
@@ -197,7 +212,11 @@ object GlobalMoreSheetHelper {
         attachLifecycleAndShow(context, sheet, root)
     }
 
-    fun showAboutSheet(context: Activity, scope: CoroutineScope) {
+    fun showAboutSheet(
+        context: Activity,
+        scope: CoroutineScope,
+        onServerUpgradeStateChanged: (() -> Unit)? = null
+    ) {
         val dp = context.resources.displayMetrics.density
         val (sheet, root) = createSettingsSheet(context)
 
@@ -235,12 +254,14 @@ object GlobalMoreSheetHelper {
         root.addView(hero)
 
         val app = AgyChatApp.instance
-        val serverHealth = app.getServerHealth()
+        val activeHostId = app.getActiveHostId()
+        val serverHealth = app.getServerHealth(activeHostId)
+        val upgradeStatus = ServerUpgradeManager.getHostStatus(activeHostId, serverHealth)
         val versionCopyText = buildString {
             append("iFlyTerm v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE}) / Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
-            if (serverHealth != null && serverHealth.serverVersion.isNotBlank()) {
+            if (serverHealth != null && (serverHealth.serverVersion.isNotBlank() || serverHealth.versionMissing)) {
                 append("\nHost: ${app.getActiveHostName()} (${serverHealth.hostOs.ifBlank { "unknown" }})")
-                append("\nServer: ${serverHealth.serverVersion}")
+                append("\nServer: ${if (serverHealth.versionMissing) "legacy/unknown" else serverHealth.serverVersion}")
                 if (serverHealth.lkgVersion.isNotBlank()) append(" | LKG: ${serverHealth.lkgVersion}")
                 if (serverHealth.stagedUpdateVersion.isNotBlank()) append(" | Staged: ${serverHealth.stagedUpdateVersion}")
                 if (serverHealth.frozenVersions.isNotEmpty()) append(" | Frozen: ${serverHealth.frozenVersions.joinToString(",")}")
@@ -252,6 +273,7 @@ object GlobalMoreSheetHelper {
 
         val body = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         if (serverHealth != null && (serverHealth.serverVersion.isNotBlank() ||
+                serverHealth.versionMissing ||
                 serverHealth.lkgVersion.isNotBlank() || serverHealth.frozenVersions.isNotEmpty() ||
                 serverHealth.lastRollback != null)
         ) {
@@ -259,19 +281,91 @@ object GlobalMoreSheetHelper {
             hostStatusItems.add(
                 MenuItem.Action(
                     title = "当前主机服务端版本",
-                    value = serverHealth.serverVersion.ifBlank { "未知" },
+                    value = if (serverHealth.versionMissing) "⚠ 旧版本" else serverHealth.serverVersion.ifBlank { "未知" },
                     subtitle = buildString {
                         append(app.getActiveHostName())
                         if (serverHealth.hostOs.isNotBlank()) append(" (${serverHealth.hostOs})")
-                        if (serverHealth.stagedUpdateVersion.isNotBlank()) {
-                            append(" · 已预下载 ${serverHealth.stagedUpdateVersion}")
+                        when {
+                            upgradeStatus.kind == ServerUpgradeManager.StatusKind.UPGRADING ->
+                                append(" · ${upgradeStatus.shortLabel}")
+                            upgradeStatus.kind == ServerUpgradeManager.StatusKind.WARNING_OUTDATED ->
+                                append(" · ⚠ ${upgradeStatus.shortLabel}")
+                            serverHealth.stagedUpdateVersion.isNotBlank() ->
+                                append(" · 已预下载 ${serverHealth.stagedUpdateVersion}")
                         }
                     },
+                    isWarning = upgradeStatus.kind == ServerUpgradeManager.StatusKind.WARNING_OUTDATED,
                     showChevron = false,
                     dismissOnClick = false,
                     onClick = null
                 )
             )
+            val canTriggerRemote = upgradeStatus.kind != ServerUpgradeManager.StatusKind.UPGRADING &&
+                !ServerUpgradeManager.isUnsupported(activeHostId) &&
+                (upgradeStatus.canRemoteRetry ||
+                    (serverHealth.stagedUpdateVersion.isNotBlank() && serverHealth.frozenVersions.isEmpty()))
+            if (canTriggerRemote) {
+                hostStatusItems.add(
+                    MenuItem.Action(
+                        title = if (upgradeStatus.kind == ServerUpgradeManager.StatusKind.WARNING_OUTDATED) {
+                            "重试远程升级服务端"
+                        } else {
+                            "立即远程升级服务端"
+                        },
+                        value = upgradeStatus.expectedVersion,
+                        subtitle = if (upgradeStatus.detailMessage.isNotBlank()) {
+                            upgradeStatus.detailMessage
+                        } else {
+                            "通知电脑端立即拉取并切换到最新正式版本（不影响已打开终端）"
+                        }
+                    ) {
+                        ServerUpgradeManager.triggerManualUpgrade(
+                            app = app,
+                            scope = scope,
+                            hostId = activeHostId,
+                            onStateChanged = { onServerUpgradeStateChanged?.invoke() },
+                            onFeedback = { msg ->
+                                if (!context.isFinishing && !context.isDestroyed) {
+                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        )
+                    }
+                )
+            }
+            if (upgradeStatus.kind == ServerUpgradeManager.StatusKind.WARNING_OUTDATED) {
+                val isWinHost = serverHealth.hostOs.equals("windows", ignoreCase = true)
+                val cliCmd = if (serverHealth.frozenVersions.isNotEmpty()) {
+                    if (isWinHost) {
+                        "iflyterm upgrade --unfreeze all; iflyterm upgrade"
+                    } else {
+                        "iflyterm upgrade --unfreeze all && iflyterm upgrade"
+                    }
+                } else {
+                    "iflyterm upgrade"
+                }
+                hostStatusItems.add(
+                    MenuItem.Action(
+                        title = "复制电脑端手动升级命令",
+                        value = "复制",
+                        subtitle = upgradeStatus.detailMessage.ifBlank { "在电脑终端运行 $cliCmd 即可升级" },
+                        dismissOnClick = false
+                    ) {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("iflyterm_upgrade", cliCmd))
+                        Toast.makeText(context, "已复制命令：$cliCmd", Toast.LENGTH_SHORT).show()
+                    }
+                )
+                hostStatusItems.add(
+                    MenuItem.Action(
+                        title = "打开电脑端最新安装包页面",
+                        value = "Releases",
+                        subtitle = "如旧版不支持自动升级可下载最新安装包覆盖"
+                    ) {
+                        openExternalUrl(context, "$GITHUB_REPO_URL/releases/latest")
+                    }
+                )
+            }
             hostStatusItems.add(
                 MenuItem.Action(
                     title = "已校验稳定备份 (LKG)",
@@ -358,6 +452,7 @@ object GlobalMoreSheetHelper {
                     )
                 ),
                 isFirst = serverHealth == null || (serverHealth.serverVersion.isBlank() &&
+                    !serverHealth.versionMissing &&
                     serverHealth.lkgVersion.isBlank() && serverHealth.frozenVersions.isEmpty() &&
                     serverHealth.lastRollback == null)
             )
@@ -612,7 +707,11 @@ object GlobalMoreSheetHelper {
             setTextColor(
                 ContextCompat.getColor(
                     context,
-                    if (item.isDangerous) R.color.status_red else R.color.text_primary
+                    when {
+                        item.isDangerous -> R.color.status_red
+                        item.isWarning -> R.color.status_amber
+                        else -> R.color.text_primary
+                    }
                 )
             )
         })
