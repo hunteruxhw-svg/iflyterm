@@ -14,8 +14,28 @@ import (
 	"strings"
 	"time"
 
+	"wt-mirror/internal/relaydir"
 	"wt-mirror/internal/relayproto"
 )
+
+// AdminAPIError preserves structured error_code / quota fields returned by local RelayAdminServer.
+type AdminAPIError struct {
+	Status     int
+	Code       string
+	Message    string
+	MaxHosts   int
+	BoundCount int
+}
+
+func (e *AdminAPIError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	if e.Code != "" {
+		return e.Code
+	}
+	return fmt.Sprintf("admin HTTP %d", e.Status)
+}
 
 type adminInfoFile struct {
 	PID   uint32 `json:"pid"`
@@ -150,6 +170,8 @@ func (as *RelayAdminServer) handleReload(w http.ResponseWriter, r *http.Request)
 		Enabled    *bool   `json:"enabled"`
 		RelayURL   *string `json:"relay_url"`
 		RelayToken *string `json:"relay_token"`
+		AuthURL    *string `json:"auth_url"`
+		Rebind     bool    `json:"rebind"`
 		WaitSec    int     `json:"wait_sec"`
 	}
 	_ = json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&req)
@@ -175,16 +197,40 @@ func (as *RelayAdminServer) handleReload(w http.ResponseWriter, r *http.Request)
 	if req.RelayToken != nil {
 		cfg.RelayToken = strings.TrimSpace(*req.RelayToken)
 	}
+	if req.AuthURL != nil {
+		a := strings.TrimRight(strings.TrimSpace(*req.AuthURL), "/")
+		if a != "" {
+			if _, aerr := validateAuthBaseURL(a); aerr != nil {
+				writeAdminJSON(w, http.StatusBadRequest, map[string]any{"error": aerr.Error()})
+				return
+			}
+		}
+		cfg.AuthURL = a
+	}
+	if cfg.Enabled && strings.TrimSpace(cfg.RelayURL) == "" {
+		cfg.RelayURL = relaydir.DefaultOfficialRelayURL
+	}
 	if err := saveRelayConfig(cfg); err != nil {
 		writeAdminJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	as.mgr.StartOrReload(cfg)
+	as.mgr.StartOrReloadWithRebind(cfg, req.Rebind)
 	if cfg.Enabled && req.WaitSec > 0 {
 		if req.WaitSec > 15 {
 			req.WaitSec = 15
 		}
-		_ = as.mgr.WaitRegistered(time.Duration(req.WaitSec) * time.Second)
+		if werr := as.mgr.WaitRegistered(time.Duration(req.WaitSec) * time.Second); werr != nil {
+			var rce *RelayConnectError
+			if errors.As(werr, &rce) {
+				writeAdminJSON(w, http.StatusBadGateway, map[string]any{
+					"error":       rce.Error(),
+					"error_code":  rce.Code,
+					"max_hosts":   rce.MaxHosts,
+					"bound_count": rce.BoundCount,
+				})
+				return
+			}
+		}
 	}
 	writeAdminJSON(w, http.StatusOK, as.mgr.Status())
 }
@@ -197,6 +243,7 @@ func (as *RelayAdminServer) handlePairStart(w http.ResponseWriter, r *http.Reque
 	var req struct {
 		RelayURL   string `json:"relay_url"`
 		RelayToken string `json:"relay_token"`
+		AuthURL    string `json:"auth_url"`
 		TTLSec     int    `json:"ttl_sec"`
 	}
 	_ = json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&req)
@@ -217,13 +264,22 @@ func (as *RelayAdminServer) handlePairStart(w http.ResponseWriter, r *http.Reque
 		cfg.RelayToken = t
 		changed = true
 	}
-	if cfg.RelayURL != "" && !cfg.Enabled {
-		cfg.Enabled = true
+	if a := strings.TrimRight(strings.TrimSpace(req.AuthURL), "/"); a != "" && a != cfg.AuthURL {
+		if _, aerr := validateAuthBaseURL(a); aerr != nil {
+			writeAdminJSON(w, http.StatusBadRequest, map[string]any{"error": aerr.Error()})
+			return
+		}
+		cfg.AuthURL = a
 		changed = true
 	}
 	if cfg.RelayURL == "" {
-		writeAdminJSON(w, http.StatusBadRequest, map[string]any{"error": "尚未配置 Relay 地址，请通过 --relay-url 指定（如 wss://relay.example.com/v1）"})
-		return
+		cfg.RelayURL = relaydir.DefaultOfficialRelayURL
+		cfg.Enabled = true
+		changed = true
+	}
+	if !cfg.Enabled {
+		cfg.Enabled = true
+		changed = true
 	}
 	if _, _, uerr := relayproto.BuildRelayWSURL(cfg.RelayURL, relayproto.PathPC, ""); uerr != nil {
 		writeAdminJSON(w, http.StatusBadRequest, map[string]any{"error": uerr.Error()})
@@ -237,12 +293,21 @@ func (as *RelayAdminServer) handlePairStart(w http.ResponseWriter, r *http.Reque
 	}
 	st := as.mgr.Status()
 	if changed || !st.Enabled || !st.Connected {
-		if changed || !st.Enabled {
-			as.mgr.StartOrReload(cfg)
-		}
+		// Explicit pair --relay authorizes one-shot rebind when disconnected or unbound.
+		as.mgr.StartOrReloadWithRebind(cfg, true)
 		if err := as.mgr.WaitRegistered(10 * time.Second); err != nil {
+			var rce *RelayConnectError
+			if errors.As(err, &rce) {
+				writeAdminJSON(w, http.StatusBadGateway, map[string]any{
+					"error":       rce.Error(),
+					"error_code":  rce.Code,
+					"max_hosts":   rce.MaxHosts,
+					"bound_count": rce.BoundCount,
+				})
+				return
+			}
 			writeAdminJSON(w, http.StatusBadGateway, map[string]any{
-				"error": fmt.Sprintf("连接中转服务器失败（%s）：%v", cfg.RelayURL, err),
+				"error": fmt.Sprintf("连接中转服务器失败（%s）：%v", cfg.RelayURL, relayproto.RedactSecrets(err.Error())),
 			})
 			return
 		}
@@ -334,6 +399,23 @@ func readLiveAdminInfo() (*adminInfoFile, bool) {
 	return &info, true
 }
 
+func waitLiveAdminInfo(maxWait time.Duration) (*adminInfoFile, bool) {
+	if info, ok := readLiveAdminInfo(); ok {
+		return info, true
+	}
+	if maxWait <= 0 {
+		return nil, false
+	}
+	deadline := time.Now().Add(maxWait)
+	for time.Now().Before(deadline) {
+		time.Sleep(250 * time.Millisecond)
+		if info, ok := readLiveAdminInfo(); ok {
+			return info, true
+		}
+	}
+	return nil, false
+}
+
 func callRelayAdmin(method, path string, body any, out any, timeout time.Duration) (int, error) {
 	info, alive := readLiveAdminInfo()
 	if !alive {
@@ -367,12 +449,24 @@ func callRelayAdmin(method, path string, body any, out any, timeout time.Duratio
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 	if resp.StatusCode >= 400 {
 		var errObj struct {
-			Error string `json:"error"`
+			Error      string `json:"error"`
+			ErrorCode  string `json:"error_code"`
+			MaxHosts   int    `json:"max_hosts"`
+			BoundCount int    `json:"bound_count"`
 		}
-		if json.Unmarshal(raw, &errObj) == nil && errObj.Error != "" {
-			return resp.StatusCode, errors.New(errObj.Error)
+		if json.Unmarshal(raw, &errObj) == nil && (errObj.Error != "" || errObj.ErrorCode != "") {
+			return resp.StatusCode, &AdminAPIError{
+				Status:     resp.StatusCode,
+				Code:       errObj.ErrorCode,
+				Message:    errObj.Error,
+				MaxHosts:   errObj.MaxHosts,
+				BoundCount: errObj.BoundCount,
+			}
 		}
-		return resp.StatusCode, fmt.Errorf("admin HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return resp.StatusCode, &AdminAPIError{
+			Status:  resp.StatusCode,
+			Message: fmt.Sprintf("admin HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw))),
+		}
 	}
 	if out != nil && len(raw) > 0 {
 		if err := json.Unmarshal(raw, out); err != nil {

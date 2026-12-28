@@ -3,7 +3,7 @@ set -euo pipefail
 
 # iFlyTerm macOS / Linux Installer
 # Usage:
-#   ./scripts/install.sh [--bin-dir ~/.local/bin] [--port 7681] [--bind 127.0.0.1] [--with-auth|--no-auth] [--no-hooks] [--no-service]
+#   ./scripts/install.sh [--bin-dir ~/.local/bin] [--port 7681] [--bind 127.0.0.1] [--with-auth|--no-auth] [--no-hooks] [--no-service] [--pair]
 
 BIN_DIR="${HOME}/.local/bin"
 PORT="7681"
@@ -11,6 +11,7 @@ BIND_ADDR="127.0.0.1"
 NO_AUTH="0"
 INSTALL_HOOKS="1"
 INSTALL_SERVICE="1"
+RUN_PAIR="0"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -31,8 +32,10 @@ while [[ $# -gt 0 ]]; do
       INSTALL_HOOKS="0"; shift ;;
     --no-service)
       INSTALL_SERVICE="0"; shift ;;
+    --pair)
+      RUN_PAIR="1"; shift ;;
     -h|--help)
-      echo "Usage: $0 [--bin-dir DIR] [--port 7681] [--bind 127.0.0.1|auto] [--with-auth|--no-auth] [--no-hooks] [--no-service]"
+      echo "Usage: $0 [--bin-dir DIR] [--port 7681] [--bind 127.0.0.1|auto] [--with-auth|--no-auth] [--no-hooks] [--no-service] [--pair]"
       exit 0 ;;
     *)
       echo "Unknown option: $1" >&2
@@ -46,6 +49,10 @@ if ! [[ "${PORT}" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
 fi
 if [[ "${BIND_ADDR}" != "auto" && "${BIND_ADDR}" != "" ]] && ! [[ "${BIND_ADDR}" =~ ^[0-9A-Za-z:][0-9A-Za-z._:-]*$ ]]; then
   echo "错误：--bind 参数包含非法字符（当前值: ${BIND_ADDR}）" >&2
+  exit 1
+fi
+if [[ -z "${BIN_DIR}" ]] || [[ "${BIN_DIR}" == *[$'"\047`$\r\n']* ]] || [[ "${BIN_DIR}" =~ [[:cntrl:]] ]]; then
+  echo "错误：--bin-dir 包含不安全字符（禁止引号、反引号、\$ 或控制字符）" >&2
   exit 1
 fi
 
@@ -126,12 +133,43 @@ fi
 mkdir -p "${STATE_DIR}"
 chmod 700 "${STATE_DIR}"
 
-# PATH check
+# PATH check & $SHELL-aware idempotent PATH injection (tagged # iFlyTerm PATH for clean uninstall)
 case ":${PATH}:" in
   *":${BIN_DIR}:"*) ;;
   *)
-    echo "[提示] ${BIN_DIR} 尚未在当前 PATH 中，建议加入您的 shell 配置："
-    echo "       export PATH=\"${BIN_DIR}:\$PATH\""
+    SHELL_NAME="$(basename "${SHELL:-}")"
+    RC_FILE=""
+    case "${SHELL_NAME}" in
+      zsh)
+        RC_FILE="${HOME}/.zshrc"
+        ;;
+      bash)
+        if [[ "${OS}" == "Darwin" && ! -f "${HOME}/.bashrc" ]]; then
+          RC_FILE="${HOME}/.bash_profile"
+        else
+          RC_FILE="${HOME}/.bashrc"
+        fi
+        ;;
+    esac
+    if [[ -n "${RC_FILE}" ]]; then
+      DESIRED_PATH_LINE="export PATH=\"${BIN_DIR}:\$PATH\" # iFlyTerm PATH"
+      if grep -Fq '# iFlyTerm PATH' "${RC_FILE}" 2>/dev/null; then
+        if ! grep -Fqx "${DESIRED_PATH_LINE}" "${RC_FILE}" 2>/dev/null; then
+          tmp_rc="${RC_FILE}.iflyterm.tmp.$$"
+          (grep -Fv '# iFlyTerm PATH' "${RC_FILE}" || true) > "${tmp_rc}"
+          printf '%s\n' "${DESIRED_PATH_LINE}" >> "${tmp_rc}"
+          cat "${tmp_rc}" > "${RC_FILE}" && rm -f "${tmp_rc}"
+          echo "      已更新 ${RC_FILE} 中的 iFlyTerm PATH 为 ${BIN_DIR}"
+        fi
+      else
+        printf '\n%s\n' "${DESIRED_PATH_LINE}" >> "${RC_FILE}"
+        echo "      已自动将 ${BIN_DIR} 写入 ${RC_FILE}（新开终端生效）"
+      fi
+    else
+      echo "[提示] ${BIN_DIR} 尚未在当前 PATH 中，建议加入您的 shell 配置："
+      echo "       export PATH=\"${BIN_DIR}:\$PATH\""
+    fi
+    export PATH="${BIN_DIR}:${PATH}"
     ;;
 esac
 
@@ -216,6 +254,10 @@ EOF
 
       SD_BIN="${TARGET_BIN//\\/\\\\}"
       SD_BIN="${SD_BIN//\"/\\\"}"
+      SD_BIN="${SD_BIN//%/%%}"
+      SD_BIN_DIR="${BIN_DIR//\\/\\\\}"
+      SD_BIN_DIR="${SD_BIN_DIR//\"/\\\"}"
+      SD_BIN_DIR="${SD_BIN_DIR//%/%%}"
       EXEC_LINE="\"${SD_BIN}\" web --port ${PORT}"
       if [[ -n "${BIND_ADDR}" && "${BIND_ADDR}" != "auto" ]]; then
         EXEC_LINE="${EXEC_LINE} --bind ${BIND_ADDR}"
@@ -235,7 +277,7 @@ ExecStart=${EXEC_LINE}
 Restart=on-failure
 RestartSec=3
 KillMode=process
-Environment="PATH=${BIN_DIR}:/usr/local/bin:/usr/bin:/bin"
+Environment="PATH=${SD_BIN_DIR}:/usr/local/bin:/usr/bin:/bin"
 Environment="LANG=C.UTF-8"
 
 [Install]
@@ -274,17 +316,37 @@ EOF
     fi
     "${TARGET_BIN}" "${DAEMON_ARGS[@]}"
   fi
+  # Wait up to 5s for local admin interface to become reachable before exiting or pairing.
+  READY="0"
+  for _ in $(seq 1 20); do
+    st="$("${TARGET_BIN}" relay status --json 2>/dev/null || true)"
+    if [[ -n "${st}" && "${st}" != *"web daemon not running"* ]]; then
+      READY="1"
+      break
+    fi
+    sleep 0.25
+  done
+  if [[ "${READY}" == "1" ]]; then
+    echo "      后台守护管理面已就绪"
+  else
+    echo "      [警告] 等待后台守护就绪超时（5s），如配对失败可稍后重试 ${TARGET_BIN} pair --relay --wait"
+  fi
 else
   echo "[3/4] 跳过后台服务注册 (--no-service)"
 fi
 
 echo "[4/4] 安装完成！"
 echo
-echo "下一步（手机配对，不依赖 Tailscale）："
-echo "  1) 公网端到端加密中转（推荐，跨网即用）："
+if [[ "${RUN_PAIR}" == "1" ]]; then
+  echo "正在启动官方公网加密中转配对向导..."
+  exec "${TARGET_BIN}" pair --relay --wait
+fi
+echo "下一步（手机配对，开箱即用）："
+echo "  1) 官方公网加密中转（推荐，跨网即用，首次按提示点 Star 或输入邀请码）："
+echo "     ${TARGET_BIN} pair --relay --wait"
+echo "  2) 局域网 / 自建中转："
 echo "     ${TARGET_BIN} pair --relay --relay-url wss://<your-relay>/v1 --wait"
-echo "  2) 局域网 / 自建反向代理直连："
-echo "     本地服务已监听 http://127.0.0.1:${PORT}/（如需直连可配合反向代理或 --bind 参数）"
+echo "     本地服务已监听 http://127.0.0.1:${PORT}/"
 echo
 echo "日常在终端中启动可镜像的会话："
 echo "  ${TARGET_BIN} run                  # 启动并镜像当前终端"

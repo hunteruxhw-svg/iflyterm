@@ -24,6 +24,7 @@ param(
     [switch]$SkipTerminalConfig,
     [switch]$SkipHook,
     [switch]$SkipTailscale,
+    [switch]$Pair,
     [switch]$DryRun
 )
 
@@ -132,17 +133,24 @@ if (-not $DryRun) {
         [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
         Write-Ok "已更新用户 PATH -> $InstallDir"
     }
+    # Immediately refresh current PowerShell session PATH so `iflyterm` works without reopening shell.
+    if (-not (($env:Path -split ';') | Where-Object { $_.TrimEnd('\') -ieq $InstallDir.TrimEnd('\') })) {
+        $env:Path = "$InstallDir;$env:Path"
+    }
     if ($DefaultCwd) {
         [Environment]::SetEnvironmentVariable('WT_MIRROR_DEFAULT_CWD', $DefaultCwd, 'User')
     }
 }
 Write-Ok "程序路径：$installedExe"
 
-# Track manifest for clean uninstall (inheriting original WT settings from legacy TailTerm manifest if migrating).
-$legacyManifest = $null
+# Track manifest for clean uninstall (prefer existing iFlyTerm manifest, fallback to legacy TailTerm manifest).
+$prevManifest = $null
+if (Test-Path $manifestPath) {
+    try { $prevManifest = (Get-Content $manifestPath -Raw -Encoding UTF8) | ConvertFrom-Json } catch {}
+}
 $legacyManifestPath = Join-Path (Join-Path $env:LOCALAPPDATA 'TailTerm') 'install-manifest.json'
-if (Test-Path $legacyManifestPath) {
-    try { $legacyManifest = (Get-Content $legacyManifestPath -Raw -Encoding UTF8) | ConvertFrom-Json } catch {}
+if (-not $prevManifest -and (Test-Path $legacyManifestPath)) {
+    try { $prevManifest = (Get-Content $legacyManifestPath -Raw -Encoding UTF8) | ConvertFrom-Json } catch {}
 }
 $manifest = [ordered]@{
     installed_at    = (Get-Date).ToString('o')
@@ -152,8 +160,8 @@ $manifest = [ordered]@{
     task_name       = $taskName
     wt_settings     = ''
     wt_profile_guid = ''
-    wt_orig_cmdline = if ($legacyManifest) { $legacyManifest.wt_orig_cmdline } else { $null }
-    wt_had_cmdline  = if ($legacyManifest) { [bool]$legacyManifest.wt_had_cmdline } else { $false }
+    wt_orig_cmdline = if ($prevManifest) { $prevManifest.wt_orig_cmdline } else { $null }
+    wt_had_cmdline  = if ($prevManifest) { [bool]$prevManifest.wt_had_cmdline } else { $false }
     hook_script     = ''
     hooks_json      = ''
 }
@@ -193,7 +201,7 @@ if ($SkipTerminalConfig) {
                 } elseif ($curCmd -match '(tailterm|wt-mirror)\.exe"?\s+run\s+--\s*(.+)$') {
                     $innerShell = $Matches[2].Trim()
                     $wrappedCmd = "`"$installedExe`" run -- $innerShell"
-                    if (-not $legacyManifest) {
+                    if (-not $prevManifest) {
                         $manifest.wt_had_cmdline = $true
                         $manifest.wt_orig_cmdline = $innerShell
                     }
@@ -265,8 +273,20 @@ if (-not $DryRun) {
     $principal = New-ScheduledTaskPrincipal -UserId $taskUserId -LogonType Interactive -RunLevel Limited
     Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
     Start-ScheduledTask -TaskName $taskName
-    Start-Sleep -Seconds 2
-    Write-Ok "计划任务 $taskName 已注册并启动（监听 127.0.0.1:$Port）"
+    $ready = $false
+    for ($i = 0; $i -lt 20; $i++) {
+        Start-Sleep -Milliseconds 250
+        $stOut = (& $installedExe relay status --json 2>$null) -join "`n"
+        if ($LASTEXITCODE -eq 0 -and $stOut -and ($stOut -notmatch 'web daemon not running')) {
+            $ready = $true
+            break
+        }
+    }
+    if ($ready) {
+        Write-Ok "计划任务 $taskName 已注册并就绪（监听 127.0.0.1:$Port）"
+    } else {
+        Write-Warn "计划任务 $taskName 已启动，等待管理面就绪超时（5s），如配对失败可稍后重试"
+    }
 } else {
     Write-Ok "[DryRun] 将注册计划任务 $taskName -> `"$installedExe`" $webArgs"
 }
@@ -305,16 +325,23 @@ if (-not $DryRun) {
 # ----------------------------------------------------------------------------
 Write-Step "5/5 输出手机端配对与直连指引"
 Write-Ok "本地服务已就绪：http://127.0.0.1:$Port/"
-Write-Host "`n连接方式（按需选择，均不强制依赖 Tailscale）：" -ForegroundColor Cyan
-Write-Host "  1) 公网端到端加密中转（推荐，跨网即用）：" -ForegroundColor White
-Write-Host "     iflyterm pair --relay --relay-url wss://<你的中转域名>/v1 --relay-token <令牌> --wait" -ForegroundColor Yellow
-Write-Host "  2) 局域网 / 自建反向代理直连：" -ForegroundColor White
+Write-Host "`n连接方式（开箱即用，不依赖任何第三方组网工具）：" -ForegroundColor Cyan
+Write-Host "  1) 官方公网加密中转（推荐，跨网即用，首次按提示点 Star 或输入邀请码）：" -ForegroundColor White
+Write-Host "     iflyterm pair --relay --wait" -ForegroundColor Yellow
+Write-Host "  2) 局域网 / 自建中转：" -ForegroundColor White
+Write-Host "     iflyterm pair --relay --relay-url wss://<你的中转域名>/v1 --relay-token <令牌> --wait" -ForegroundColor Gray
 Write-Host "     将反向代理指向 http://127.0.0.1:$Port/，或按需以 --bind 监听指定地址" -ForegroundColor Gray
 Write-Host "`n常用管理命令：" -ForegroundColor Cyan
+Write-Host "  中转登录/主机管理：  iflyterm relay login / hosts / unbind / transfer" -ForegroundColor Gray
 Write-Host "  查看/吊销已授权手机：iflyterm devices list / iflyterm devices revoke <设备ID>" -ForegroundColor Gray
 Write-Host "  检查/升级服务端：    iflyterm upgrade --check / iflyterm upgrade" -ForegroundColor Gray
 if (-not $NoAuth) {
     Write-Host "`n提示：当前默认启用了 Bearer Token 鉴权（位于 $env:LOCALAPPDATA\wt-mirror\web-token）。" -ForegroundColor Gray
     Write-Host "如仅在本机或受信任私有网络使用且希望免 Token 访问，可重跑：.\scripts\install.ps1 -NoAuth" -ForegroundColor Gray
 }
-Write-Host "`n安装完成！请重开一个 Windows Terminal 窗口使透明包壳生效。" -ForegroundColor Green
+if ($Pair -and (-not $DryRun)) {
+    Write-Step "启动官方公网加密中转配对向导"
+    & $installedExe pair --relay --wait
+} else {
+    Write-Host "`n安装完成！当前窗口已可直接运行 iflyterm；重开 Windows Terminal 窗口后透明包壳生效。" -ForegroundColor Green
+}

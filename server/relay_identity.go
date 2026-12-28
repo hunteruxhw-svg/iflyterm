@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"wt-mirror/internal/relaydir"
 	"wt-mirror/internal/relayproto"
 )
 
@@ -19,6 +20,36 @@ type RelayConfig struct {
 	Enabled    bool   `json:"enabled"`
 	RelayURL   string `json:"relay_url"`
 	RelayToken string `json:"relay_token,omitempty"`
+	AuthURL    string `json:"auth_url,omitempty"`
+}
+
+func (c RelayConfig) EffectiveRelayURL() string {
+	if u := strings.TrimSpace(c.RelayURL); u != "" {
+		return u
+	}
+	return relaydir.DefaultOfficialRelayURL
+}
+
+func (c RelayConfig) EffectiveAuthURL() string {
+	if u := strings.TrimSpace(c.AuthURL); u != "" {
+		return strings.TrimRight(u, "/")
+	}
+	if env := strings.TrimRight(strings.TrimSpace(os.Getenv("IFLYTERM_AUTH_URL")), "/"); env != "" {
+		return env
+	}
+	return relaydir.DefaultAuthBaseURL
+}
+
+func passportSubFromToken(tok string) string {
+	tok = strings.TrimSpace(tok)
+	if !relayproto.IsPassportToken(tok) {
+		return ""
+	}
+	fp, err := relayproto.ParseFullPassport(tok)
+	if err != nil {
+		return ""
+	}
+	return fp.Payload.Sub
 }
 
 // AuthorizedDevice represents a paired mobile device keyed uniquely by DeviceFP.
@@ -93,6 +124,7 @@ func loadRelayConfig() (RelayConfig, error) {
 func saveRelayConfig(cfg RelayConfig) error {
 	cfg.RelayURL = strings.TrimSpace(cfg.RelayURL)
 	cfg.RelayToken = strings.TrimSpace(cfg.RelayToken)
+	cfg.AuthURL = strings.TrimRight(strings.TrimSpace(cfg.AuthURL), "/")
 	raw, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
@@ -100,6 +132,42 @@ func saveRelayConfig(cfg RelayConfig) error {
 	return withRelayStoreLock(func() error {
 		return atomicWriteFile(relayConfigPath(), append(raw, '\n'))
 	})
+}
+
+// casUpdateRelayToken atomically updates RelayToken on disk under a single OS lock
+// ONLY if the persisted token still matches oldTok (prevents background auto-renew
+// from overwriting a concurrently switched account or token).
+func casUpdateRelayToken(oldTok, newTok string) (bool, error) {
+	oldTok = strings.TrimSpace(oldTok)
+	newTok = strings.TrimSpace(newTok)
+	updated := false
+	err := withRelayStoreLock(func() error {
+		raw, rerr := os.ReadFile(relayConfigPath())
+		if rerr != nil {
+			if os.IsNotExist(rerr) {
+				return nil
+			}
+			return rerr
+		}
+		var cfg RelayConfig
+		if uerr := json.Unmarshal(raw, &cfg); uerr != nil {
+			return uerr
+		}
+		if strings.TrimSpace(cfg.RelayToken) != oldTok {
+			return nil
+		}
+		cfg.RelayToken = newTok
+		out, merr := json.MarshalIndent(cfg, "", "  ")
+		if merr != nil {
+			return merr
+		}
+		if werr := atomicWriteFile(relayConfigPath(), append(out, '\n')); werr != nil {
+			return werr
+		}
+		updated = true
+		return nil
+	})
+	return updated, err
 }
 
 func loadAuthorizedDevicesMapLocked() (map[string]*AuthorizedDevice, error) {

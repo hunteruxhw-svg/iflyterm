@@ -84,6 +84,16 @@ else
   echo "[2/3] 未找到 ${TARGET_BIN}，跳过二进制移除"
 fi
 
+# Clean # iFlyTerm PATH entries added by install.sh
+for rc in "${HOME}/.zshrc" "${HOME}/.bashrc" "${HOME}/.bash_profile"; do
+  if [[ -f "${rc}" ]] && grep -Fq '# iFlyTerm PATH' "${rc}" 2>/dev/null; then
+    tmp_rc="${rc}.iflyterm.tmp.$$"
+    (grep -Fv '# iFlyTerm PATH' "${rc}" || true) > "${tmp_rc}"
+    cat "${tmp_rc}" > "${rc}" && rm -f "${tmp_rc}"
+    echo "      已从 ${rc} 移除 iFlyTerm PATH 配置"
+  fi
+done
+
 if [[ "${PURGE}" == "1" ]]; then
   CLEAN_STATE="${STATE_DIR%/}"
   CLEAN_HOME="${HOME%/}"

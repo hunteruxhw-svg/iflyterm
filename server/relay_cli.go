@@ -2,13 +2,19 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"runtime"
 	"strings"
 	"time"
+
+	"wt-mirror/internal/relaydir"
+	"wt-mirror/internal/relayproto"
 )
 
 func readFirstTokenFromFile(path string) (string, error) {
@@ -26,7 +32,24 @@ func readFirstTokenFromFile(path string) (string, error) {
 	return "", fmt.Errorf("令牌文件 %s 中没有有效令牌", path)
 }
 
-func resolveRelayTokenInput(explicitToken, tokenFile string, prompt bool) (string, error) {
+func readSingleLineFromStdin() (string, error) {
+	raw, err := io.ReadAll(io.LimitReader(os.Stdin, 16*1024))
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		if line != "" {
+			return line, nil
+		}
+	}
+	return "", errors.New("标准输入为空")
+}
+
+func resolveRelayTokenInput(explicitToken, tokenFile string, tokenStdin, prompt bool) (string, error) {
+	if tokenStdin {
+		return readSingleLineFromStdin()
+	}
 	if tokenFile != "" {
 		return readFirstTokenFromFile(tokenFile)
 	}
@@ -49,15 +72,106 @@ func resolveRelayTokenInput(explicitToken, tokenFile string, prompt bool) (strin
 	return "", nil
 }
 
+func runInteractiveDeviceAuth(ctx context.Context, authURL string) (*DevicePollResp, error) {
+	cli := newRelayAuthClient(authURL, nil)
+	start, err := cli.DeviceStart(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("初始化设备授权失败: %w", err)
+	}
+
+	fmt.Fprintln(os.Stderr, "==========================================")
+	fmt.Fprintln(os.Stderr, "  iFlyTerm 官方公网中转首次登录")
+	fmt.Fprintln(os.Stderr, "==========================================")
+	fmt.Fprintf(os.Stderr, "授权码   : %s\n", start.UserCode)
+	fmt.Fprintf(os.Stderr, "授权链接 : %s\n", start.VerificationURI)
+	fmt.Fprintln(os.Stderr, "")
+	fmt.Fprintln(os.Stderr, "任选以下方式完成授权（有效期 10 分钟）：")
+	fmt.Fprintln(os.Stderr, "  1) 新用户：用浏览器打开上方链接，登录 GitHub 并给 kegechen/iflyterm 点 Star")
+	fmt.Fprintln(os.Stderr, "  2) 已有账号：用已登录的 iFlyTerm 手机 App「扫一扫」直接批准（免开浏览器）")
+	fmt.Fprintln(os.Stderr, "  3) 有邀请码：按 Ctrl+C 取消，改用 iflyterm pair --relay --invite <邀请码>")
+	fmt.Fprintln(os.Stderr, "==========================================")
+	fmt.Fprintln(os.Stderr, "正在等待授权完成...")
+
+	interval := time.Duration(start.Interval) * time.Second
+	if interval < 3*time.Second {
+		interval = 5 * time.Second
+	}
+	deadline := time.Now().Add(time.Duration(start.ExpiresIn) * time.Second)
+	if start.ExpiresIn <= 0 {
+		deadline = time.Now().Add(10 * time.Minute)
+	}
+
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(interval):
+		}
+		pollCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		res, perr := cli.DevicePoll(pollCtx, start.DeviceCode)
+		cancel()
+		if perr != nil {
+			var apiErr *AuthAPIError
+			if errors.As(perr, &apiErr) && (apiErr.Code == "expired_token" || apiErr.Code == "already_consumed" || apiErr.Status == 403) {
+				return nil, perr
+			}
+			continue
+		}
+		switch res.Status {
+		case "ok":
+			if !relayproto.IsPassportToken(res.Passport) {
+				return nil, errors.New("服务端返回的通行证格式无效")
+			}
+			fmt.Fprintf(os.Stderr, "[OK] 已领取官方中转通行证（账号=%s, 等级=%s）\n", res.Sub, res.Tier)
+			return res, nil
+		case "slow_down":
+			interval += 2 * time.Second
+		case "authorization_pending":
+		}
+	}
+	return nil, errors.New("设备授权超时（10 分钟），请重新执行")
+}
+
+func printBoundHostsGuidance(relayURL, token string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	resp, err := RelayListBindings(ctx, relayURL, token, nil)
+	if err != nil || resp == nil {
+		fmt.Fprintln(os.Stderr, "提示：可在手机 App「中转名额管理」或执行 iflyterm relay hosts 查看并解绑旧主机。")
+		return
+	}
+	fmt.Fprintln(os.Stderr, "\n当前账号已绑定的主机列表：")
+	fmt.Fprintf(os.Stderr, "%-34s %-20s %-6s %-19s\n", "节点ID (node_id)", "主机名", "在线", "最近活跃")
+	fmt.Fprintln(os.Stderr, strings.Repeat("-", 84))
+	for _, b := range resp.Bindings {
+		onStr := "离线"
+		if b.Online {
+			onStr = "在线"
+		}
+		lastStr := "-"
+		if b.LastSeen > 0 {
+			lastStr = time.Unix(b.LastSeen, 0).Local().Format("2006-01-02 15:04:05")
+		}
+		fmt.Fprintf(os.Stderr, "%-34s %-20s %-6s %-19s\n", b.NodeID, b.HostLabel, onStr, lastStr)
+	}
+	fmt.Fprintln(os.Stderr, "\n解绑任一旧主机后重新运行配对：")
+	fmt.Fprintln(os.Stderr, "  iflyterm relay unbind <node_id>")
+	fmt.Fprintln(os.Stderr, "  iflyterm pair --relay --wait")
+}
+
 func runRelayPairCLI(args []string) int {
 	var (
-		relayURL   string
-		relayToken string
-		tokenFile  string
-		ttl        = 5 * time.Minute
-		waitPair   bool
-		asJSON     bool
-		promptTok  bool
+		relayURL    string
+		relayToken  string
+		tokenFile   string
+		tokenStdin  bool
+		inviteCode  string
+		inviteStdin bool
+		authURL     string
+		ttl         = 5 * time.Minute
+		waitPair    bool
+		asJSON      bool
+		promptTok   bool
 	)
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
@@ -68,9 +182,18 @@ func runRelayPairCLI(args []string) int {
 			waitPair = true
 		case "--prompt-token":
 			promptTok = true
+		case "--token-stdin":
+			tokenStdin = true
+		case "--invite-stdin":
+			inviteStdin = true
 		case "--relay-url":
 			if i+1 < len(args) {
 				relayURL = strings.TrimSpace(args[i+1])
+				i++
+			}
+		case "--auth-url":
+			if i+1 < len(args) {
+				authURL = strings.TrimRight(strings.TrimSpace(args[i+1]), "/")
 				i++
 			}
 		case "--relay-token":
@@ -83,6 +206,11 @@ func runRelayPairCLI(args []string) int {
 				tokenFile = strings.TrimSpace(args[i+1])
 				i++
 			}
+		case "--invite":
+			if i+1 < len(args) {
+				inviteCode = strings.TrimSpace(args[i+1])
+				i++
+			}
 		case "--ttl":
 			if i+1 < len(args) {
 				if d, err := time.ParseDuration(args[i+1]); err == nil && d >= 30*time.Second && d <= 30*time.Minute {
@@ -93,13 +221,22 @@ func runRelayPairCLI(args []string) int {
 		}
 	}
 
-	tok, err := resolveRelayTokenInput(relayToken, tokenFile, promptTok)
+	if inviteStdin {
+		c, err := readSingleLineFromStdin()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "读取邀请码失败: %v\n", err)
+			return 1
+		}
+		inviteCode = c
+	}
+
+	tok, err := resolveRelayTokenInput(relayToken, tokenFile, tokenStdin, promptTok)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "读取中转令牌失败: %v\n", err)
 		return 1
 	}
 
-	if _, alive := readLiveAdminInfo(); !alive {
+	if _, alive := waitLiveAdminInfo(3 * time.Second); !alive {
 		fmt.Fprintln(os.Stderr, "错误：iFlyTerm web 守护进程未运行。")
 		if runtime.GOOS == "windows" {
 			fmt.Fprintln(os.Stderr, "请先启动服务（例如计划任务 iFlyTerm-Web 或 iflyterm web-daemon start --no-auth），再执行 pair --relay。")
@@ -109,14 +246,85 @@ func runRelayPairCLI(args []string) int {
 		return 1
 	}
 
+	existingCfg, _ := loadRelayConfig()
+	effAuthURL := authURL
+	if effAuthURL == "" {
+		effAuthURL = existingCfg.EffectiveAuthURL()
+	}
+
+	// 1) Explicit invite code redemption
+	if inviteCode != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		resp, rerr := newRelayAuthClient(effAuthURL, nil).RedeemInvite(ctx, inviteCode)
+		cancel()
+		if rerr != nil {
+			fmt.Fprintf(os.Stderr, "邀请码兑换失败: %v\n", rerr)
+			return 1
+		}
+		tok = resp.Passport
+		if relayURL == "" {
+			relayURL = relaydir.DefaultOfficialRelayURL
+		}
+		fmt.Fprintf(os.Stderr, "[OK] 邀请码兑换成功（账号=%s, 等级=%s）\n", resp.Sub, resp.Tier)
+	}
+
+	// 2) Official default zero-config device auth when no self-hosted --relay-url and no existing token
+	targetRelayURL := relayURL
+	if targetRelayURL == "" {
+		targetRelayURL = existingCfg.RelayURL
+	}
+	if targetRelayURL == "" {
+		targetRelayURL = relaydir.DefaultOfficialRelayURL
+	}
+	needDeviceAuth := false
+	if tok == "" && existingCfg.RelayToken == "" && relayURL == "" && IsOfficialRelayURL(targetRelayURL) {
+		needDeviceAuth = true
+	} else if tok == "" && relayproto.IsPassportToken(existingCfg.RelayToken) && IsOfficialRelayURL(targetRelayURL) {
+		if fp, perr := relayproto.ParseFullPassport(existingCfg.RelayToken); perr == nil && time.Now().Unix() >= fp.Payload.EXP {
+			// Try silent refresh first (in case another device renewed the same sub)
+			rctx, rcancel := context.WithTimeout(context.Background(), 8*time.Second)
+			if ref, rerr := newRelayAuthClient(effAuthURL, nil).RefreshPassport(rctx, existingCfg.RelayToken); rerr == nil && ref != nil && relayproto.IsPassportToken(ref.Passport) {
+				tok = ref.Passport
+				fmt.Fprintln(os.Stderr, "[OK] 已从云端同步最新续期通行证。")
+			} else {
+				fmt.Fprintln(os.Stderr, "[提示] 当前中转通行证已过期，启动重新登录流程...")
+				needDeviceAuth = true
+			}
+			rcancel()
+		}
+	}
+
+	if needDeviceAuth {
+		polled, derr := runInteractiveDeviceAuth(context.Background(), effAuthURL)
+		if derr != nil {
+			fmt.Fprintf(os.Stderr, "官方中转登录失败: %v\n", derr)
+			return 1
+		}
+		tok = polled.Passport
+		if relayURL == "" {
+			relayURL = relaydir.DefaultOfficialRelayURL
+		}
+	}
+
 	reqBody := map[string]any{
 		"relay_url":   relayURL,
 		"relay_token": tok,
+		"auth_url":    authURL,
 		"ttl_sec":     int(ttl.Seconds()),
 	}
 	var res PairStartResult
-	if _, err := callRelayAdmin(http.MethodPost, "/admin/relay/pair/start", reqBody, &res, 15*time.Second); err != nil {
+	if _, err := callRelayAdmin(http.MethodPost, "/admin/relay/pair/start", reqBody, &res, 20*time.Second); err != nil {
 		fmt.Fprintf(os.Stderr, "启动公网加密中转配对失败: %v\n", err)
+		var adminErr *AdminAPIError
+		if errors.As(err, &adminErr) && adminErr.Code == "host_limit_reached" {
+			effTok := tok
+			if effTok == "" {
+				effTok = existingCfg.RelayToken
+			}
+			if effTok != "" {
+				printBoundHostsGuidance(targetRelayURL, effTok)
+			}
+		}
 		return 1
 	}
 
@@ -129,7 +337,7 @@ func runRelayPairCLI(args []string) int {
 		fmt.Println("==========================================")
 		fmt.Printf("中转地址   : %s\n", res.RelayURL)
 		fmt.Printf("电脑节点ID : %s\n", res.NodeID)
-		fmt.Printf("电脑指纹   : %s...%s\n", res.PCFP[:12], res.PCFP[len(res.PCFP)-12:])
+		fmt.Printf("电脑指纹   : %s\n", shortFingerprint(res.PCFP, 12, 12))
 		fmt.Printf("有效期至   : %s（一次性消费，失败 5 次自动作废）\n", res.ExpiresAt.Local().Format("15:04:05"))
 		fmt.Printf("授权库路径 : %s\n", authorizedDevicesPath())
 		fmt.Println()
@@ -152,8 +360,8 @@ func runRelayPairCLI(args []string) int {
 		}
 		if st.Consumed && st.PairedDevice != nil {
 			d := st.PairedDevice
-			fmt.Fprintf(os.Stderr, "\n[OK] 配对成功！已授权设备：%s (%s) 指纹=%s...%s\n",
-				d.DeviceName, d.DeviceID, d.DeviceFP[:10], d.DeviceFP[len(d.DeviceFP)-10:])
+			fmt.Fprintf(os.Stderr, "\n[OK] 配对成功！已授权设备：%s (%s) 指纹=%s\n",
+				d.DeviceName, d.DeviceID, shortFingerprint(d.DeviceFP, 10, 10))
 			return 0
 		}
 		if st.Locked {
@@ -259,11 +467,52 @@ func runDevicesCLI(args []string) int {
 	}
 }
 
+func applyRelayConfigUpdate(cfg RelayConfig, rebind bool) int {
+	if _, alive := readLiveAdminInfo(); alive {
+		req := map[string]any{
+			"enabled":  cfg.Enabled,
+			"rebind":   rebind,
+			"wait_sec": 10,
+		}
+		if cfg.RelayURL != "" {
+			req["relay_url"] = cfg.RelayURL
+		}
+		if cfg.RelayToken != "" {
+			req["relay_token"] = cfg.RelayToken
+		}
+		if cfg.AuthURL != "" {
+			req["auth_url"] = cfg.AuthURL
+		}
+		var st RelayStatusSnapshot
+		if _, err := callRelayAdmin(http.MethodPost, "/admin/relay/reload", req, &st, 15*time.Second); err != nil {
+			fmt.Fprintf(os.Stderr, "热更新配置失败: %v\n", err)
+			var adminErr *AdminAPIError
+			if errors.As(err, &adminErr) && adminErr.Code == "host_limit_reached" && cfg.RelayToken != "" {
+				printBoundHostsGuidance(cfg.EffectiveRelayURL(), cfg.RelayToken)
+			}
+			return 1
+		}
+		fmt.Printf("已保存并热加载中转配置（enabled=%v, connected=%v, url=%s）\n", st.Enabled, st.Connected, st.RelayURL)
+		return 0
+	}
+	if err := saveRelayConfig(cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "保存配置失败: %v\n", err)
+		return 1
+	}
+	fmt.Printf("已保存到 %s（当前 web 守护进程未运行，下次启动后生效）。\n", relayConfigPath())
+	return 0
+}
+
 func runRelayCLI(args []string) int {
 	if len(args) == 0 {
 		fmt.Println("用法:")
-		fmt.Println("  iflyterm relay status [--json]                                  查看公网中转隧道状态")
-		fmt.Println("  iflyterm relay config --url wss://... [--token-file <f>] [--disable]  保存并热加载中转配置")
+		fmt.Println("  iflyterm relay status [--json]                                         查看公网中转隧道状态")
+		fmt.Println("  iflyterm relay login [--invite <码>|--transfer <码>|--token-stdin]     登录/切换官方中转通行证")
+		fmt.Println("  iflyterm relay hosts [--json]                                          查看云端已绑定主机名额")
+		fmt.Println("  iflyterm relay unbind <node_id|self>                                   主动解绑指定主机并释放名额")
+		fmt.Println("  iflyterm relay transfer                                                生成 5 分钟转移码供其他电脑登录")
+		fmt.Println("  iflyterm relay refresh [--invite <码>]                                 同步续期通行证")
+		fmt.Println("  iflyterm relay config --url wss://... [--token-file <f>] [--disable]   保存并热加载自建中转配置")
 		return 1
 	}
 	switch args[0] {
@@ -290,6 +539,13 @@ func runRelayCLI(args []string) int {
 				st.NodeID = id.NodeID
 				st.PCFP = id.SPKIFP
 			}
+			if relayproto.IsPassportToken(cfg.RelayToken) {
+				if fp, err := relayproto.ParseFullPassport(cfg.RelayToken); err == nil {
+					st.PassportSub = fp.Payload.Sub
+					st.PassportTier = fp.Payload.Tier
+					st.PassportExp = fp.Payload.EXP
+				}
+			}
 		}
 		if asJSON {
 			b, _ := json.MarshalIndent(st, "", "  ")
@@ -301,6 +557,10 @@ func runRelayCLI(args []string) int {
 		fmt.Printf("中转地址   : %s\n", st.RelayURL)
 		fmt.Printf("电脑节点ID : %s\n", st.NodeID)
 		fmt.Printf("电脑指纹   : %s\n", st.PCFP)
+		if st.PassportSub != "" {
+			expStr := time.Unix(st.PassportExp, 0).Local().Format("2006-01-02 15:04")
+			fmt.Printf("官方账号   : %s (%s, 有效期至 %s)\n", st.PassportSub, st.PassportTier, expStr)
+		}
 		fmt.Printf("活跃会话数 : %d\n", st.ActiveSessions)
 		fmt.Printf("已登记设备 : %d\n", st.DevicesCount)
 		if st.LastError != "" {
@@ -308,11 +568,258 @@ func runRelayCLI(args []string) int {
 		}
 		return 0
 
+	case "login":
+		var (
+			inviteCode    string
+			inviteStdin   bool
+			transferCode  string
+			transferStdin bool
+			tokenFile     string
+			tokenStdin    bool
+			relayURL      string
+			authURL       string
+		)
+		for i := 1; i < len(args); i++ {
+			switch args[i] {
+			case "--invite-stdin":
+				inviteStdin = true
+			case "--transfer-stdin":
+				transferStdin = true
+			case "--token-stdin":
+				tokenStdin = true
+			case "--invite":
+				if i+1 < len(args) {
+					inviteCode = strings.TrimSpace(args[i+1])
+					i++
+				}
+			case "--transfer":
+				if i+1 < len(args) {
+					transferCode = strings.TrimSpace(args[i+1])
+					i++
+				}
+			case "--token-file":
+				if i+1 < len(args) {
+					tokenFile = strings.TrimSpace(args[i+1])
+					i++
+				}
+			case "--url", "--relay-url":
+				if i+1 < len(args) {
+					relayURL = strings.TrimSpace(args[i+1])
+					i++
+				}
+			case "--auth-url":
+				if i+1 < len(args) {
+					authURL = strings.TrimRight(strings.TrimSpace(args[i+1]), "/")
+					i++
+				}
+			}
+		}
+		cfg, _ := loadRelayConfig()
+		if authURL != "" {
+			cfg.AuthURL = authURL
+		}
+		effAuth := cfg.EffectiveAuthURL()
+		var newTok string
+		var err error
+		switch {
+		case tokenStdin:
+			newTok, err = readSingleLineFromStdin()
+		case tokenFile != "":
+			newTok, err = readFirstTokenFromFile(tokenFile)
+		case inviteStdin || inviteCode != "":
+			if inviteStdin {
+				inviteCode, err = readSingleLineFromStdin()
+			}
+			if err == nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+				resp, rerr := newRelayAuthClient(effAuth, nil).RedeemInvite(ctx, inviteCode)
+				cancel()
+				if rerr != nil {
+					err = rerr
+				} else {
+					newTok = resp.Passport
+					fmt.Printf("[OK] 邀请码兑换成功（账号=%s, 等级=%s）\n", resp.Sub, resp.Tier)
+				}
+			}
+		case transferStdin || transferCode != "":
+			if transferStdin {
+				transferCode, err = readSingleLineFromStdin()
+			}
+			if err == nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+				resp, rerr := newRelayAuthClient(effAuth, nil).RedeemTransfer(ctx, transferCode)
+				cancel()
+				if rerr != nil {
+					err = rerr
+				} else {
+					newTok = resp.Passport
+					fmt.Printf("[OK] 转移码登录成功（账号=%s, 等级=%s）\n", resp.Sub, resp.Tier)
+				}
+			}
+		default:
+			polled, derr := runInteractiveDeviceAuth(context.Background(), effAuth)
+			if derr != nil {
+				err = derr
+			} else {
+				newTok = polled.Passport
+			}
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "登录失败: %v\n", err)
+			return 1
+		}
+		cfg.Enabled = true
+		cfg.RelayToken = newTok
+		if relayURL != "" {
+			cfg.RelayURL = relayURL
+		} else if cfg.RelayURL == "" || (relayproto.IsPassportToken(newTok) && !IsOfficialRelayURL(cfg.RelayURL)) {
+			cfg.RelayURL = relaydir.DefaultOfficialRelayURL
+		}
+		return applyRelayConfigUpdate(cfg, true)
+
+	case "hosts":
+		asJSON := len(args) > 1 && args[1] == "--json"
+		cfg, err := loadRelayConfig()
+		if err != nil || cfg.RelayToken == "" {
+			fmt.Fprintln(os.Stderr, "尚未配置中转通行证，请先执行 iflyterm relay login。")
+			return 1
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		resp, err := RelayListBindings(ctx, cfg.EffectiveRelayURL(), cfg.RelayToken, nil)
+		cancel()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "查询云端绑定主机失败: %v\n", err)
+			return 1
+		}
+		if asJSON {
+			b, _ := json.MarshalIndent(resp, "", "  ")
+			fmt.Println(string(b))
+			return 0
+		}
+		limitStr := "不限"
+		if resp.MaxHosts > 0 {
+			limitStr = fmt.Sprintf("%d/%d 台", len(resp.Bindings), resp.MaxHosts)
+		}
+		fmt.Printf("账号: %s | 等级: %s | 已绑定: %s\n", resp.Sub, resp.Tier, limitStr)
+		if len(resp.Bindings) == 0 {
+			fmt.Println("当前没有已绑定主机。")
+			return 0
+		}
+		fmt.Printf("%-34s %-20s %-6s %-19s\n", "节点ID (node_id)", "主机名", "在线", "最近活跃")
+		fmt.Println(strings.Repeat("-", 84))
+		for _, b := range resp.Bindings {
+			onStr := "离线"
+			if b.Online {
+				onStr = "在线"
+			}
+			lastStr := "-"
+			if b.LastSeen > 0 {
+				lastStr = time.Unix(b.LastSeen, 0).Local().Format("2006-01-02 15:04:05")
+			}
+			fmt.Printf("%-34s %-20s %-6s %-19s\n", b.NodeID, b.HostLabel, onStr, lastStr)
+		}
+		return 0
+
+	case "unbind":
+		if len(args) < 2 || strings.TrimSpace(args[1]) == "" {
+			fmt.Fprintln(os.Stderr, "用法: iflyterm relay unbind <node_id|self>")
+			return 1
+		}
+		cfg, err := loadRelayConfig()
+		if err != nil || cfg.RelayToken == "" {
+			fmt.Fprintln(os.Stderr, "尚未配置中转通行证。")
+			return 1
+		}
+		target := strings.TrimSpace(args[1])
+		if strings.EqualFold(target, "self") {
+			id, ierr := loadOrCreatePCIdentity()
+			if ierr != nil {
+				fmt.Fprintf(os.Stderr, "读取本机节点ID失败: %v\n", ierr)
+				return 1
+			}
+			target = id.NodeID
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		resp, uerr := RelayUnbindHost(ctx, cfg.EffectiveRelayURL(), cfg.RelayToken, target, nil)
+		cancel()
+		if uerr != nil {
+			fmt.Fprintf(os.Stderr, "解绑失败: %v\n", uerr)
+			return 1
+		}
+		fmt.Printf("[OK] 已解绑主机 %s（was_bound=%v, kicked_sessions=%d）\n", target, resp.WasBound, resp.KickedSessions)
+		return 0
+
+	case "transfer":
+		cfg, err := loadRelayConfig()
+		if err != nil || !relayproto.IsPassportToken(cfg.RelayToken) {
+			fmt.Fprintln(os.Stderr, "当前未登录官方 ift1 通行证，请先执行 iflyterm relay login。")
+			return 1
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		resp, derr := newRelayAuthClient(cfg.EffectiveAuthURL(), nil).DelegatePC(ctx, cfg.RelayToken)
+		cancel()
+		if derr != nil {
+			fmt.Fprintf(os.Stderr, "生成跨机转移码失败: %v\n", derr)
+			return 1
+		}
+		fmt.Println("==========================================")
+		fmt.Printf("  一次性转移码（%d 秒内有效）: %s\n", resp.ExpiresIn, resp.TransferCode)
+		fmt.Println("==========================================")
+		fmt.Printf("在另一台电脑运行：\n  iflyterm relay login --transfer %s\n", resp.TransferCode)
+		return 0
+
+	case "refresh":
+		var inviteCode string
+		for i := 1; i < len(args); i++ {
+			if args[i] == "--invite" && i+1 < len(args) {
+				inviteCode = strings.TrimSpace(args[i+1])
+				i++
+			}
+		}
+		cfg, err := loadRelayConfig()
+		if err != nil || !relayproto.IsPassportToken(cfg.RelayToken) {
+			fmt.Fprintln(os.Stderr, "当前未登录官方 ift1 通行证。")
+			return 1
+		}
+		cli := newRelayAuthClient(cfg.EffectiveAuthURL(), nil)
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		var resp *PassportIssueResp
+		if inviteCode != "" {
+			resp, err = cli.RenewInvite(ctx, cfg.RelayToken, inviteCode)
+		} else {
+			resp, err = cli.RefreshPassport(ctx, cfg.RelayToken)
+			if err != nil {
+				// Fallback to auto-renew if account hasn't been renewed on another device yet
+				if resp2, err2 := cli.AutoRenewPassport(ctx, cfg.RelayToken); err2 == nil {
+					resp, err = resp2, nil
+				}
+			}
+		}
+		cancel()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "刷新通行证失败: %v\n", err)
+			return 1
+		}
+		if resp == nil || !relayproto.IsPassportToken(resp.Passport) {
+			fmt.Fprintln(os.Stderr, "刷新通行证失败: 服务端未返回有效通行证")
+			return 1
+		}
+		if _, perr := relayproto.ParseFullPassport(resp.Passport); perr != nil {
+			fmt.Fprintf(os.Stderr, "刷新通行证失败: 返回通行证格式无效 (%v)\n", perr)
+			return 1
+		}
+		cfg.RelayToken = resp.Passport
+		fmt.Printf("[OK] 通行证已更新（账号=%s, 等级=%s, 有效期至 %s）\n",
+			resp.Sub, resp.Tier, time.Unix(resp.EXP, 0).Local().Format("2006-01-02 15:04"))
+		return applyRelayConfigUpdate(cfg, false)
+
 	case "config":
 		var (
 			relayURL   string
 			relayToken string
 			tokenFile  string
+			tokenStdin bool
+			authURL    string
 			disable    bool
 			promptTok  bool
 		)
@@ -322,9 +829,16 @@ func runRelayCLI(args []string) int {
 				disable = true
 			case "--prompt-token":
 				promptTok = true
+			case "--token-stdin":
+				tokenStdin = true
 			case "--url", "--relay-url":
 				if i+1 < len(args) {
 					relayURL = strings.TrimSpace(args[i+1])
+					i++
+				}
+			case "--auth-url":
+				if i+1 < len(args) {
+					authURL = strings.TrimRight(strings.TrimSpace(args[i+1]), "/")
 					i++
 				}
 			case "--token", "--relay-token":
@@ -339,48 +853,33 @@ func runRelayCLI(args []string) int {
 				}
 			}
 		}
-		tok, err := resolveRelayTokenInput(relayToken, tokenFile, promptTok)
+		tok, err := resolveRelayTokenInput(relayToken, tokenFile, tokenStdin, promptTok)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "读取令牌失败: %v\n", err)
 			return 1
 		}
-		enabled := !disable
-		if _, alive := readLiveAdminInfo(); alive {
-			req := map[string]any{
-				"enabled":  enabled,
-				"wait_sec": 6,
-			}
-			if relayURL != "" {
-				req["relay_url"] = relayURL
-			}
-			if tok != "" {
-				req["relay_token"] = tok
-			}
-			var st RelayStatusSnapshot
-			if _, err := callRelayAdmin(http.MethodPost, "/admin/relay/reload", req, &st, 12*time.Second); err != nil {
-				fmt.Fprintf(os.Stderr, "热更新配置失败: %v\n", err)
-				return 1
-			}
-			fmt.Printf("已保存并热加载中转配置（enabled=%v, connected=%v, url=%s）\n", st.Enabled, st.Connected, st.RelayURL)
-			return 0
-		}
 		cfg, _ := loadRelayConfig()
-		cfg.Enabled = enabled
+		cfg.Enabled = !disable
 		if relayURL != "" {
 			cfg.RelayURL = relayURL
 		}
 		if tok != "" {
 			cfg.RelayToken = tok
 		}
-		if err := saveRelayConfig(cfg); err != nil {
-			fmt.Fprintf(os.Stderr, "保存配置失败: %v\n", err)
-			return 1
+		if authURL != "" {
+			cfg.AuthURL = authURL
 		}
-		fmt.Printf("已保存到 %s（当前 web 守护进程未运行，下次启动后生效）。\n", relayConfigPath())
-		return 0
+		return applyRelayConfigUpdate(cfg, false)
 
 	default:
 		fmt.Fprintf(os.Stderr, "未知子命令: relay %s\n", args[0])
 		return 1
 	}
+}
+
+func shortFingerprint(fp string, head, tail int) string {
+	if len(fp) <= head+tail+3 {
+		return fp
+	}
+	return fp[:head] + "..." + fp[len(fp)-tail:]
 }
