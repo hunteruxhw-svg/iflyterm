@@ -124,6 +124,8 @@ class ChatActivity : AppCompatActivity() {
     private var slashCatalog: List<AgySlashCommand> = emptyList()
     private var slashCatalogKey: String = ""
     private var slashCatalogJob: Job? = null
+    private var mentionTabsFetchJob: Job? = null
+    private var lastMentionTabsFetchMs: Long = 0L
     private var slashDismissedText: String = ""
     private var lastSlashRenderKey: String = ""
     private var monitorPulseAnim: ObjectAnimator? = null
@@ -827,6 +829,32 @@ class ChatActivity : AppCompatActivity() {
         lastSlashRenderKey = ""
     }
 
+    private fun ensureMentionTabsFresh() {
+        val now = System.currentTimeMillis()
+        if (mentionTabsFetchJob?.isActive == true || now - lastMentionTabsFetchMs < 15_000L) {
+            return
+        }
+        val app = AgyChatApp.instance
+        if (app.getActiveHostId() != boundHostId || app.currentHostEpoch() != boundEpoch) return
+        lastMentionTabsFetchMs = now
+        val reqTag = HostTag(boundHostId, boundEpoch)
+        mentionTabsFetchJob = scope.launch {
+            try {
+                val payload = withContext(Dispatchers.IO) {
+                    app.api.fetchConversations(hostTag = reqTag)
+                }
+                if (isFinishing || isDestroyed || app.getActiveHostId() != boundHostId || app.currentHostEpoch() != boundEpoch) return@launch
+                ChatSessionStore.putCachedConversations(boundHostId, payload)
+                lastSlashRenderKey = ""
+                updateSlashSuggestions()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                // Keep any previously cached tabs cleanly on transient failure.
+            }
+        }
+    }
+
     private fun updateSlashSuggestions() {
         if (!::binding.isInitialized || isFinishing || isDestroyed) return
         if (activeSessionKind != "main" || boundPid <= 0L || isSending) {
@@ -839,7 +867,21 @@ class ChatActivity : AppCompatActivity() {
             return
         }
         val catalog = slashCatalog.ifEmpty { SlashCompletionHelper.defaultLocalCatalog(activeProviderName()) }
-        val result = SlashCompletionHelper.resolveSuggestions(raw, catalog)
+        var result = SlashCompletionHelper.resolveSuggestions(raw, catalog)
+        if (result == null) {
+            val cursor = binding.etMessage.selectionStart.takeIf { it >= 0 } ?: raw.length
+            if (SlashCompletionHelper.extractMentionToken(raw, cursor) != null) {
+                val cachedTabs = ChatSessionStore.getCachedConversations(boundHostId)?.tabs.orEmpty()
+                ensureMentionTabsFresh()
+                result = SlashCompletionHelper.resolveSessionMentions(
+                    rawText = raw,
+                    cursorPos = cursor,
+                    currentConvId = conversationId,
+                    currentBoundPid = boundPid,
+                    tabs = cachedTabs
+                )
+            }
+        }
         if (result == null || result.rows.isEmpty()) {
             hideSlashSuggestions()
             return
@@ -847,7 +889,8 @@ class ChatActivity : AppCompatActivity() {
         val renderKey = buildString {
             append(result.headerTitle).append('|')
             for (r in result.rows) {
-                append(r.primary).append(':').append(r.replacementText).append('|')
+                append(r.primary).append(':').append(r.replacementText)
+                    .append(':').append(r.replaceStart).append('-').append(r.replaceEnd).append('|')
             }
         }
         binding.panelSlashSuggest.visibility = View.VISIBLE
@@ -883,6 +926,21 @@ class ChatActivity : AppCompatActivity() {
                 ChatSessionStore.saveDraft(warmSession, "")
                 hideSlashSuggestions()
                 showEditTitleSheet()
+                return@renderInlineSuggestions
+            }
+            if (picked.replaceStart >= 0 && picked.replaceEnd >= picked.replaceStart) {
+                val cur = binding.etMessage.text?.toString().orEmpty()
+                val s = picked.replaceStart.coerceIn(0, cur.length)
+                val e = picked.replaceEnd.coerceIn(s, cur.length)
+                val hasTrailingSpace = cur.getOrNull(e)?.isWhitespace() == true
+                val insertText = if (hasTrailingSpace) picked.replacementText.trimEnd() else picked.replacementText
+                val updated = cur.substring(0, s) + insertText + cur.substring(e)
+                val newCursor = (s + insertText.length).coerceIn(0, updated.length)
+                slashDismissedText = ""
+                binding.etMessage.setText(updated)
+                binding.etMessage.setSelection(newCursor)
+                binding.etMessage.requestFocus()
+                hideSlashSuggestions()
                 return@renderInlineSuggestions
             }
             if (!picked.hasNextStage) {
@@ -1494,6 +1552,7 @@ class ChatActivity : AppCompatActivity() {
         }
         scrollBottomFabTargetAlpha = 0f
         slashCatalogJob?.cancel()
+        mentionTabsFetchJob?.cancel()
         AgyChatApp.instance.removeHostSwitchListener(hostSwitchListener)
         if (::warmSession.isInitialized) {
             ChatSessionStore.detach(warmSession, sessionListener)
@@ -3000,6 +3059,16 @@ class ChatActivity : AppCompatActivity() {
 
         // 1. 当前会话
         val sessionItems = mutableListOf<GlobalMoreSheetHelper.MenuItem>()
+        val shortCode = UiFormatHelper.shortSessionCode(conversationId)
+        if (shortCode.isNotEmpty()) {
+            sessionItems.add(
+                GlobalMoreSheetHelper.MenuItem.Action(
+                    title = "会话编号",
+                    value = shortCode,
+                    subtitle = "点击复制短码，便于跨会话协作与 @ 提及"
+                ) { UiFormatHelper.copySessionCode(this, conversationId) }
+            )
+        }
         if (activeSessionKind == "main" && conversationId.isNotBlank()) {
             sessionItems.add(
                 GlobalMoreSheetHelper.MenuItem.Action(

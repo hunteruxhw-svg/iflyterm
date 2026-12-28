@@ -16,6 +16,7 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import io.qzz.ifly.agychat.data.AgySlashArgOption
 import io.qzz.ifly.agychat.data.AgySlashCommand
+import io.qzz.ifly.agychat.data.AgyTabSummary
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
@@ -189,8 +190,123 @@ object SlashCompletionHelper {
         val description: String,
         val replacementText: String,
         val hasNextStage: Boolean = false,
-        val isRenameAction: Boolean = false
+        val isRenameAction: Boolean = false,
+        val replaceStart: Int = -1,
+        val replaceEnd: Int = -1
     )
+
+    data class MentionToken(
+        val atIndex: Int,
+        val endIndex: Int,
+        val query: String
+    )
+
+    /**
+     * Detects an active "@" mention token ending at [cursorPos] (e.g. "@", "@c6", "通知 @#c6").
+     * Ignores email-like patterns such as "foo@bar.com" where "@" is preceded by a word character.
+     */
+    fun extractMentionToken(rawText: String, cursorPos: Int): MentionToken? {
+        if (rawText.isEmpty()) return null
+        val cursor = cursorPos.coerceIn(0, rawText.length)
+        if (cursor <= 0) return null
+        var idx = cursor - 1
+        while (idx >= 0) {
+            val ch = rawText[idx]
+            if (ch.isWhitespace()) return null
+            if (ch == '@') {
+                if (idx > 0) {
+                    val prev = rawText[idx - 1]
+                    val isAsciiEmailLocal = (prev in 'a'..'z') || (prev in 'A'..'Z') || (prev in '0'..'9') ||
+                        prev == '_' || prev == '.' || prev == '-' || prev == '+' || prev == '@'
+                    if (isAsciiEmailLocal) {
+                        return null
+                    }
+                }
+                val after = rawText.substring(idx + 1, cursor)
+                if (after.contains('@')) return null
+                return MentionToken(
+                    atIndex = idx,
+                    endIndex = cursor,
+                    query = after.removePrefix("#").lowercase(Locale.ROOT)
+                )
+            }
+            idx--
+        }
+        return null
+    }
+
+    /**
+     * Resolves real-time "@" active-session mention suggestions for cross-session coordination.
+     */
+    fun resolveSessionMentions(
+        rawText: String,
+        cursorPos: Int,
+        currentConvId: String,
+        currentBoundPid: Long,
+        tabs: List<AgyTabSummary>
+    ): SuggestionResult? {
+        val token = extractMentionToken(rawText, cursorPos) ?: return null
+        val q = token.query
+        val candidates = tabs.mapNotNull { tab ->
+            if (!tab.hasAgy || tab.conversationId.isBlank()) return@mapNotNull null
+            if (currentConvId.isNotBlank() && tab.conversationId == currentConvId) return@mapNotNull null
+            if (currentBoundPid > 0L && tab.wtPid == currentBoundPid) return@mapNotNull null
+            val code = UiFormatHelper.shortSessionCode(tab.conversationId)
+            if (code.isEmpty()) return@mapNotNull null
+            val bareCode = code.removePrefix("#").lowercase(Locale.ROOT)
+            val titleLower = tab.title.lowercase(Locale.ROOT)
+            val cwdLower = tab.cwd.lowercase(Locale.ROOT)
+            val matchTier = when {
+                q.isEmpty() -> 0
+                bareCode.startsWith(q) -> 0
+                bareCode.contains(q) -> 1
+                titleLower.contains(q) -> 2
+                cwdLower.contains(q) -> 3
+                else -> return@mapNotNull null
+            }
+            val stateTier = when (tab.runState) {
+                "needs_review" -> 0
+                "error" -> 1
+                "running" -> 2
+                else -> 3
+            }
+            Triple(matchTier * 10 + stateTier, code, tab)
+        }.sortedWith(
+            compareBy<Triple<Int, String, AgyTabSummary>>({ it.first }, { it.third.wtPid })
+        ).take(8)
+
+        if (candidates.isEmpty()) return null
+        val rows = candidates.map { (_, code, tab) ->
+            val badge = when (tab.runState) {
+                "needs_review" -> "待审核"
+                "error" -> "出错"
+                "running" -> "运行中"
+                else -> "活跃"
+            }
+            val fallbackTitle = tab.cwd.substringAfterLast('\\').substringAfterLast('/').ifBlank { "PID ${tab.wtPid}" }
+            val title = tab.title.ifBlank { fallbackTitle }
+            val desc = buildString {
+                append("PID ${tab.wtPid}")
+                if (tab.cwd.isNotBlank()) append(" · ${tab.cwd}")
+            }
+            SuggestionRow(
+                primary = "@$code",
+                badge = badge,
+                title = title,
+                description = desc,
+                replacementText = "@$code ",
+                hasNextStage = false,
+                replaceStart = token.atIndex,
+                replaceEnd = token.endIndex
+            )
+        }
+        val header = if (q.isEmpty()) {
+            "@ 提及活跃会话 (${rows.size})"
+        } else {
+            "@ 匹配 \"$q\" (${rows.size})"
+        }
+        return SuggestionResult(headerTitle = header, rows = rows)
+    }
 
     data class SuggestionResult(
         val headerTitle: String,
@@ -426,6 +542,11 @@ object SlashCompletionHelper {
                     setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
                     setBackgroundResource(R.drawable.bg_badge_version)
                     setPadding((6 * dp).toInt(), (1.5f * dp).toInt(), (6 * dp).toInt(), (1.5f * dp).toInt())
+                }, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    marginStart = (6 * dp).toInt()
                 })
             }
             item.addView(topRow)

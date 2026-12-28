@@ -189,7 +189,7 @@ class MainActivity : AppCompatActivity() {
         },
         onLongClick = { row ->
             when (row) {
-                is ListRow.TabRow -> confirmCloseTab(row.tab)
+                is ListRow.TabRow -> showTabActionSheet(row.tab)
                 is ListRow.HistoryRow -> showHistoryActionSheet(row.conv, row.isHidden)
                 is ListRow.LoadMoreHistory -> {
                     if (row.hiddenCount > 0) {
@@ -609,6 +609,40 @@ class MainActivity : AppCompatActivity() {
         updateHostHeaderUi()
         Toast.makeText(this, "已导入并切换至：${saved.name}", Toast.LENGTH_LONG).show()
         refreshStatusUi()
+    }
+
+    private fun showTabActionSheet(tab: AgyTabSummary) {
+        val code = UiFormatHelper.shortSessionCode(tab.conversationId)
+        if (code.isEmpty()) {
+            confirmCloseTab(tab)
+            return
+        }
+        val displayTitle = tab.title.ifBlank { "PID ${tab.wtPid}" }
+        val options = listOf(
+            ThemeHelper.SheetAction(
+                title = "复制会话编号 $code",
+                subtitle = "可在其他会话中 @ 提及或指定跨会话协作"
+            ) {
+                UiFormatHelper.copySessionCode(this@MainActivity, tab.conversationId)
+            },
+            ThemeHelper.SheetAction(
+                title = "关闭电脑终端标签",
+                subtitle = "历史对话记录仍会保留，随时可恢复",
+                isDangerous = true
+            ) {
+                confirmCloseTab(tab)
+            }
+        )
+        val sub = buildString {
+            append("$code · PID ${tab.wtPid}")
+            if (tab.cwd.isNotBlank()) append(" · ${tab.cwd}")
+        }
+        ThemeHelper.showActionSheet(
+            context = this,
+            title = displayTitle,
+            subtitle = sub,
+            options = options
+        )
     }
 
     private fun confirmCloseTab(tab: AgyTabSummary) {
@@ -1335,30 +1369,39 @@ class MainActivity : AppCompatActivity() {
 
     private fun showHistoryActionSheet(conv: AgyConversationSummary, isHidden: Boolean) {
         adapter.closeOpenSwipe(animate = true)
+        val code = UiFormatHelper.shortSessionCode(conv.conversationId)
         val displayTitle = conv.title.ifBlank { conv.conversationId.substringAfter(':').take(8) }
-        val options = if (isHidden) {
-            listOf(
-                ThemeHelper.SheetAction(
-                    title = "恢复显示到历史对话",
-                    subtitle = "重新显示在主列表「历史对话」中"
-                ) {
-                    unhideHistoryConversationWithUndo(conv)
-                },
-                ThemeHelper.SheetAction(
-                    title = "打开历史对话",
-                    subtitle = "查看历史消息或继续恢复到终端"
-                ) {
-                    openHistoryConversation(conv)
-                }
-            )
-        } else {
-            listOf(
-                ThemeHelper.SheetAction(
-                    title = "不显示（标记完成）",
-                    subtitle = "移入底部「更多历史对话」，随时可查看或恢复"
-                ) {
-                    hideHistoryConversationWithUndo(conv)
-                },
+        val options = buildList {
+            if (code.isNotEmpty()) {
+                add(
+                    ThemeHelper.SheetAction(
+                        title = "复制会话编号 $code",
+                        subtitle = "用于快速定位或在其他会话中引用"
+                    ) {
+                        UiFormatHelper.copySessionCode(this@MainActivity, conv.conversationId)
+                    }
+                )
+            }
+            if (isHidden) {
+                add(
+                    ThemeHelper.SheetAction(
+                        title = "恢复显示到历史对话",
+                        subtitle = "重新显示在主列表「历史对话」中"
+                    ) {
+                        unhideHistoryConversationWithUndo(conv)
+                    }
+                )
+            } else {
+                add(
+                    ThemeHelper.SheetAction(
+                        title = "不显示（标记完成）",
+                        subtitle = "移入底部「更多历史对话」，随时可查看或恢复"
+                    ) {
+                        hideHistoryConversationWithUndo(conv)
+                    }
+                )
+            }
+            add(
                 ThemeHelper.SheetAction(
                     title = "打开历史对话",
                     subtitle = "查看历史消息或继续恢复到终端"
@@ -1367,10 +1410,11 @@ class MainActivity : AppCompatActivity() {
                 }
             )
         }
+        val baseSub = if (isHidden) "已完成的历史对话 · ${conv.messageCount} 条记录" else "历史对话 · ${conv.messageCount} 条记录"
         ThemeHelper.showActionSheet(
             context = this,
             title = displayTitle,
-            subtitle = if (isHidden) "已完成的历史对话 · ${conv.messageCount} 条记录" else "历史对话 · ${conv.messageCount} 条记录",
+            subtitle = if (code.isNotEmpty()) "$code · $baseSub" else baseSub,
             options = options
         )
     }
@@ -1436,16 +1480,19 @@ class MainActivity : AppCompatActivity() {
         latestPayload = payload
         val hostId = AgyChatApp.instance.getActiveHostId()
         val q = searchQuery.lowercase(Locale.ROOT)
+        val qBare = q.removePrefix("#")
         val rows = mutableListOf<ListRow>()
         val chatTabs = payload.tabs.filter { t ->
+            val code = UiFormatHelper.shortSessionCode(t.conversationId)
             t.hasAgy && (q.isEmpty() ||
                 t.title.lowercase(Locale.ROOT).contains(q) ||
                 t.preview.lowercase(Locale.ROOT).contains(q) ||
                 t.provider.lowercase(Locale.ROOT).contains(q) ||
-                t.cwd.lowercase(Locale.ROOT).contains(q))
+                t.cwd.lowercase(Locale.ROOT).contains(q) ||
+                (code.isNotEmpty() && (code.contains(q) || (qBare.isNotEmpty() && code.removePrefix("#").contains(qBare)))))
         }
         if (chatTabs.isNotEmpty()) {
-            rows.add(ListRow.Header("chat_tabs", "活跃对话终端（长按可关闭标签）"))
+            rows.add(ListRow.Header("chat_tabs", "活跃对话终端（长按可复制编号或关闭）"))
             chatTabs.forEach { t ->
                 val draft = ChatSessionStore.getDraftFor(t.conversationId, t.wtPid).trim()
                 rows.add(ListRow.TabRow(t, draft))
@@ -1461,10 +1508,12 @@ class MainActivity : AppCompatActivity() {
             otherTabs.forEach { t -> rows.add(ListRow.TabRow(t, "")) }
         }
         val history = payload.conversations.filter { c ->
+            val code = UiFormatHelper.shortSessionCode(c.conversationId)
             c.boundPid == 0L && (q.isEmpty() ||
                 c.title.lowercase(Locale.ROOT).contains(q) ||
                 c.provider.lowercase(Locale.ROOT).contains(q) ||
-                c.preview.lowercase(Locale.ROOT).contains(q))
+                c.preview.lowercase(Locale.ROOT).contains(q) ||
+                (code.isNotEmpty() && (code.contains(q) || (qBare.isNotEmpty() && code.removePrefix("#").contains(qBare)))))
         }
         val hiddenIds = ChatSessionStore.getHiddenHistoryIds(hostId)
         val visibleHistory = history.filter { it.conversationId !in hiddenIds }
@@ -2726,7 +2775,9 @@ class ConversationListAdapter(
                 b.tvPreview.text = tab.preview.ifBlank { "点击进入实时对话..." }
             }
             val rel = formatRelativeTime(tab.updatedAt)
+            val shortCode = UiFormatHelper.shortSessionCode(tab.conversationId)
             b.tvMeta.text = buildString {
+                if (shortCode.isNotEmpty()) append("$shortCode · ")
                 if (rel.isNotBlank()) append("$rel · ")
                 append(tab.cwd.ifBlank { "PID ${tab.wtPid}" })
             }
@@ -2791,7 +2842,9 @@ class ConversationListAdapter(
                 b.tvPreview.text = conv.preview.ifBlank { "${conv.messageCount} 条记录" }
             }
             val rel = formatRelativeTime(conv.updatedAt)
-            b.tvMeta.text = "${conv.messageCount} 条记录 · ${rel.ifBlank { conv.updatedAt.take(16).replace('T', ' ') }}"
+            val shortCode = UiFormatHelper.shortSessionCode(conv.conversationId)
+            val codePrefix = if (shortCode.isNotEmpty()) "$shortCode · " else ""
+            b.tvMeta.text = "${codePrefix}${conv.messageCount} 条记录 · ${rel.ifBlank { conv.updatedAt.take(16).replace('T', ' ') }}"
             if (row.isHidden) {
                 b.tvBadge.text = "✓ 已完成"
                 b.tvBadge.setTypeface(null, Typeface.NORMAL)

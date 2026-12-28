@@ -1,6 +1,10 @@
 package io.qzz.ifly.agychat
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.Color
+import android.widget.Toast
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -149,5 +153,27 @@ object UiFormatHelper {
                 Color.parseColor("#475569")
             )
         }
+    }
+
+    /**
+     * Derives a stable, immutable 4-char human-friendly short ID (e.g. "#c6ac")
+     * from a conversation UUID ("agy:c6acaa3f-..." -> "#c6ac").
+     */
+    fun shortSessionCode(conversationId: String): String {
+        val raw = conversationId.substringAfter(':').trim()
+        if (raw.isEmpty()) return ""
+        val clean = raw.filter { it.isLetterOrDigit() }.lowercase(Locale.US)
+        if (clean.isEmpty()) return ""
+        return "#${clean.take(4)}"
+    }
+
+    /** Copies the conversation's short code (e.g. "#c6ac") to clipboard with Toast feedback. */
+    fun copySessionCode(context: Context, conversationId: String): Boolean {
+        val code = shortSessionCode(conversationId)
+        if (code.isEmpty()) return false
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return false
+        cm.setPrimaryClip(ClipData.newPlainText("session_code", code))
+        Toast.makeText(context, "已复制会话编号 $code", Toast.LENGTH_SHORT).show()
+        return true
     }
 }
