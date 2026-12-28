@@ -55,11 +55,51 @@ foreach ($tn in $taskNames) {
     }
 }
 if (-not $DryRun) {
-    $webCmdRe = '^(?i)(?:"[^"]*\\|[^"\s]*\\)?(?:iflyterm|tailterm|wt-mirror)(?:\.exe)?"?\s+web(?:\s|$)'
+    foreach ($stopExe in @(
+        (Join-Path $InstallDir 'iflyterm.exe'),
+        (Join-Path $InstallDir 'tailterm.exe'),
+        (Join-Path $InstallDir 'wt-mirror.exe')
+    )) {
+        if (Test-Path $stopExe) {
+            try { & $stopExe web-daemon stop 2>$null | Out-Null } catch {}
+            break
+        }
+    }
+    $webCmdRe = '(?i)(?:^|["\\])(?:iflyterm|tailterm|wt-mirror)(?:\.exe)?"?\s+web(?:\s|$)'
     $webProcs = Get-CimInstance Win32_Process -Filter "Name='iflyterm.exe' OR Name='tailterm.exe' OR Name='wt-mirror.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -match $webCmdRe }
     foreach ($p in $webProcs) {
         Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Clean up any iFlyTerm-Web firewall rules (covers custom ports as well as default 7681).
+$fwRules = @(Get-NetFirewallRule -DisplayName 'iFlyTerm-Web (Port *)' -ErrorAction SilentlyContinue)
+if ($fwRules.Count -gt 0) {
+    $ruleNames = ($fwRules | Select-Object -ExpandProperty DisplayName -Unique) -join ', '
+    if ($DryRun) {
+        Write-Ok "[DryRun] 将移除 Windows 防火墙规则：$ruleNames"
+    } else {
+        $removedFw = $false
+        try {
+            $fwRules | Remove-NetFirewallRule -ErrorAction Stop
+            $removedFw = $true
+        } catch {
+            Write-Warn "移除防火墙规则（$ruleNames）需要管理员权限，正在请求系统确认（UAC）..."
+            try {
+                $psExe = if (Get-Command powershell.exe -ErrorAction SilentlyContinue) { 'powershell.exe' } else { 'pwsh.exe' }
+                $rmCmd = "Get-NetFirewallRule -DisplayName 'iFlyTerm-Web (Port *)' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction Stop"
+                $proc = Start-Process -FilePath $psExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', $rmCmd) -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop
+                if ($proc -and $proc.ExitCode -eq 0) {
+                    $removedFw = (@(Get-NetFirewallRule -DisplayName 'iFlyTerm-Web (Port *)' -ErrorAction SilentlyContinue).Count -eq 0)
+                }
+            } catch {}
+        }
+        if ($removedFw) {
+            Write-Ok "已移除 Windows 防火墙规则：$ruleNames"
+        } else {
+            Write-Warn "未能自动移除防火墙规则（$ruleNames），如需清理请以管理员身份执行：Get-NetFirewallRule -DisplayName 'iFlyTerm-Web (Port *)' | Remove-NetFirewallRule"
+        }
     }
 }
 
@@ -169,7 +209,9 @@ foreach ($hooksJson in $hookFiles) {
         }
         if ($hookChanged) {
             if (-not $DryRun) {
-                ($hooksObj | ConvertTo-Json -Depth 15) | Set-Content -Path $hooksJson -Encoding UTF8
+                # Write UTF-8 WITHOUT BOM so Claude Code (~/.claude/settings.json) and JSON parsers never choke on PS 5.1 BOM.
+                $hookJsonText = ($hooksObj | ConvertTo-Json -Depth 15)
+                [System.IO.File]::WriteAllText($hooksJson, $hookJsonText, (New-Object System.Text.UTF8Encoding($false)))
             }
             Write-Ok "已从 $hooksJson 移除 iFlyTerm Hook（保留了其它已有 Hook）"
         } elseif (-not $hookUninstalledByCli) {
@@ -205,6 +247,11 @@ if (-not $DryRun) {
             Write-Warn "安全拦截：拒绝递归删除系统或用户根目录 $resolvedInstallDir"
         } else {
             try {
+                # Step out of InstallDir if current working directory is inside it so Remove-Item won't fail with file-in-use.
+                $curDir = [System.IO.Path]::GetFullPath((Get-Location).Path).TrimEnd('\')
+                if ($curDir -ieq $resolvedInstallDir -or $curDir.StartsWith("$resolvedInstallDir\", [System.StringComparison]::OrdinalIgnoreCase)) {
+                    Set-Location $env:USERPROFILE
+                }
                 Remove-Item $resolvedInstallDir -Recurse -Force -ErrorAction Stop
                 Write-Ok "已删除安装目录 $resolvedInstallDir"
             } catch {
