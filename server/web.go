@@ -701,6 +701,7 @@ func runWebServer(args []string) (exitCode int) {
 			return
 		}
 		defer ws.Close()
+		ws.SetReadIdleTimeout(70 * time.Second)
 
 		bconn, err := net.DialTimeout("tcp", chosen.File.Addr, 3*time.Second)
 		if err != nil {

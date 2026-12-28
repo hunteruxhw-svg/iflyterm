@@ -38,21 +38,28 @@ type relayTunnelManager struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu           sync.Mutex
-	sess         *yamux.Session
-	tlsConn      *tls.Conn
-	outerWS      *websocket.Conn
-	connCancel   context.CancelFunc
-	sessionEpoch uint64
-	attemptSeq   uint64
-	connecting   bool
-	terminalErr  string // non-empty when revoked or hard fatal
-	lastErr      string
-	lastState    string // running | starting | pc_offline | revoked | error
-	stateChanged chan struct{}
-	pokeCh       chan struct{}
-	lastPokeAt   time.Time
-	closed       bool
+	mu                  sync.Mutex
+	sess                *yamux.Session
+	tlsConn             *tls.Conn
+	outerWS             *websocket.Conn
+	connCancel          context.CancelFunc
+	sessionEpoch        uint64
+	attemptSeq          uint64
+	lastAttemptAt       time.Time
+	connecting          bool
+	probing             bool
+	resetBackoffPending bool
+	terminalErr         string // non-empty when revoked or hard fatal
+	lastErr             string
+	lastState           string // running | starting | pc_offline | revoked | error
+	stateChanged        chan struct{}
+	pokeCh              chan struct{}
+	lastPokeAt          time.Time
+	lastProxyPokeAt     time.Time
+	closed              bool
+
+	// Optional dial override for unit tests; defaults to m.dialMuxSession.
+	dialFn func() (*yamux.Session, *tls.Conn, *websocket.Conn, context.CancelFunc, string, error)
 }
 
 func newRelayTunnelManager(cfg relayClientConfig, id *relayIdentity, tr *http.Transport, gen uint64, onStatus func(uint64, func(*statusSnapshot))) *relayTunnelManager {
@@ -115,57 +122,121 @@ func (m *relayTunnelManager) notifyStatus(fn func(*statusSnapshot)) {
 	}
 }
 
-// PokeNetwork probes the current yamux session (2s timeout) and immediately triggers 0-backoff reconnect if stale.
-func (m *relayTunnelManager) PokeNetwork(reason string) {
-	if m.transport != nil {
-		m.transport.CloseIdleConnections()
+func (m *relayTunnelManager) signalPokeLocked(resetBackoff bool) {
+	if resetBackoff {
+		m.resetBackoffPending = true
 	}
+	select {
+	case m.pokeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (m *relayTunnelManager) drainPokeLocked() {
+	m.resetBackoffPending = false
+	for {
+		select {
+		case <-m.pokeCh:
+		default:
+			return
+		}
+	}
+}
+
+func pingSessionWithTimeout(ctx context.Context, sess *yamux.Session, timeout time.Duration) (time.Duration, error) {
+	type pingRes struct {
+		rtt time.Duration
+		err error
+	}
+	ch := make(chan pingRes, 1)
+	go func() {
+		rtt, err := sess.Ping()
+		ch <- pingRes{rtt: rtt, err: err}
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case res := <-ch:
+		return res.rtt, res.err
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case <-timer.C:
+		return 0, errors.New("yamux ping timeout")
+	}
+}
+
+// PokeNetwork asynchronously probes the current yamux session (2s timeout) and triggers fast reconnect if stale.
+// Never blocks callers (e.g. Android ConnectivityManager callbacks or tunnelExecutor).
+func (m *relayTunnelManager) PokeNetwork(reason string) {
+	isExplicit := reason != "proxy_error"
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
 		return
 	}
 	now := time.Now()
-	// Trailing/available dedup: do not throttle if last poke was >1.5s ago.
-	if reason != "force" && now.Sub(m.lastPokeAt) < 1500*time.Millisecond {
-		m.mu.Unlock()
-		return
-	}
-	m.lastPokeAt = now
 	sess := m.sess
+	tr := m.transport
+	hasActiveSess := sess != nil && !sess.IsClosed()
+	if !isExplicit {
+		// When no session is active, proxy_error must NOT consume the explicit network poke window
+		// or wake maintainLoop (avoiding reconnect storms and preserving immediate onAvailable recovery).
+		if !hasActiveSess {
+			m.mu.Unlock()
+			return
+		}
+		if now.Sub(m.lastProxyPokeAt) < 1500*time.Millisecond {
+			m.mu.Unlock()
+			return
+		}
+		m.lastProxyPokeAt = now
+	} else {
+		// Trailing/available dedup: throttle non-force explicit pokes within 1.5s BEFORE closing idle HTTP connections.
+		if reason != "force" && now.Sub(m.lastPokeAt) < 1500*time.Millisecond {
+			m.mu.Unlock()
+			return
+		}
+		m.lastPokeAt = now
+	}
+	shouldProbe := hasActiveSess && !m.probing
+	if shouldProbe {
+		m.probing = true
+	}
+	if !hasActiveSess && isExplicit {
+		m.signalPokeLocked(true)
+	}
 	m.mu.Unlock()
 
-	if sess != nil && !sess.IsClosed() {
-		done := make(chan time.Duration, 1)
-		errCh := make(chan error, 1)
-		go func() {
-			rtt, err := sess.Ping()
-			if err != nil {
-				errCh <- err
-				return
-			}
-			done <- rtt
-		}()
-		select {
-		case rtt := <-done:
-			m.notifyStatus(func(s *statusSnapshot) {
-				s.RTTMs = int(rtt.Milliseconds())
-			})
-			appendDiagLog("relay", fmt.Sprintf("pokeNetwork(%s): tunnel healthy rtt=%dms", reason, rtt.Milliseconds()))
-			return
-		case err := <-errCh:
-			appendDiagLog("relay", fmt.Sprintf("pokeNetwork(%s): ping failed (%v), forcing fast reconnect", reason, err))
-			m.dropSession(sess)
-		case <-time.After(2 * time.Second):
-			appendDiagLog("relay", fmt.Sprintf("pokeNetwork(%s): ping timeout (>2s), forcing fast reconnect", reason))
-			m.dropSession(sess)
-		}
+	if tr != nil {
+		tr.CloseIdleConnections()
 	}
 
-	// Signal maintainLoop for immediate 0-backoff reconnect.
-	select {
-	case m.pokeCh <- struct{}{}:
-	default:
+	if shouldProbe {
+		go func() {
+			defer func() {
+				m.mu.Lock()
+				m.probing = false
+				m.mu.Unlock()
+			}()
+			rtt, err := pingSessionWithTimeout(m.ctx, sess, 2*time.Second)
+			if m.ctx.Err() != nil {
+				return
+			}
+			if err == nil {
+				m.notifyStatus(func(s *statusSnapshot) {
+					s.RTTMs = int(rtt.Milliseconds())
+				})
+				appendDiagLog("relay", fmt.Sprintf("pokeNetwork(%s): tunnel healthy rtt=%dms", reason, rtt.Milliseconds()))
+				return
+			}
+			appendDiagLog("relay", fmt.Sprintf("pokeNetwork(%s): ping failed (%v), forcing fast reconnect", reason, err))
+			m.dropSession(sess)
+			m.mu.Lock()
+			if !m.closed {
+				m.signalPokeLocked(isExplicit)
+			}
+			m.mu.Unlock()
+		}()
 	}
 }
 
@@ -227,12 +298,9 @@ func (m *relayTunnelManager) OpenStream(ctx context.Context) (net.Conn, error) {
 			}
 			m.mu.Lock()
 			waitFromAttempt = m.attemptSeq
+			m.signalPokeLocked(false)
 			m.mu.Unlock()
 			pokedOnce = true
-			select {
-			case m.pokeCh <- struct{}{}:
-			default:
-			}
 			continue
 		}
 		if m.lastState == "revoked" {
@@ -243,27 +311,28 @@ func (m *relayTunnelManager) OpenStream(ctx context.Context) (net.Conn, error) {
 			m.mu.Unlock()
 			return nil, errors.New(errMsg)
 		}
-		// If a reconnect attempt has already completed with failure (pc_offline or error), fail fast without spin-looping!
-		if !m.connecting && (m.lastState == "pc_offline" || m.lastState == "error") && (pokedOnce && m.attemptSeq > waitFromAttempt || !pokedOnce) {
-			errMsg := m.lastErr
-			if errMsg == "" {
-				if m.lastState == "pc_offline" {
-					errMsg = "中转已连接，但目标电脑当前离线"
-				} else {
-					errMsg = "中转连接异常"
+		// Fast-fail without spin-looping if we already waited for one fresh attempt,
+		// or if a failed attempt completed within the 3s cooldown window.
+		if !m.connecting && (m.lastState == "pc_offline" || m.lastState == "error") {
+			recentlyFailed := m.attemptSeq > 0 && !m.lastAttemptAt.IsZero() && time.Since(m.lastAttemptAt) < 3*time.Second
+			if (pokedOnce && m.attemptSeq > waitFromAttempt) || (!pokedOnce && recentlyFailed) {
+				errMsg := m.lastErr
+				if errMsg == "" {
+					if m.lastState == "pc_offline" {
+						errMsg = "中转已连接，但目标电脑当前离线"
+					} else {
+						errMsg = "中转连接异常"
+					}
 				}
+				m.mu.Unlock()
+				return nil, errors.New(errMsg)
 			}
-			m.mu.Unlock()
-			return nil, errors.New(errMsg)
 		}
 		if !pokedOnce {
 			waitFromAttempt = m.attemptSeq
 			pokedOnce = true
 			if !m.connecting {
-				select {
-				case m.pokeCh <- struct{}{}:
-				default:
-				}
+				m.signalPokeLocked(false)
 			}
 		}
 		ch := m.stateChanged
@@ -294,9 +363,13 @@ func (m *relayTunnelManager) maintainLoop() {
 		}
 		m.mu.Lock()
 		m.connecting = true
+		dial := m.dialFn
 		m.mu.Unlock()
 
-		sess, tlsConn, outerWS, connCancel, errCode, err := m.dialMuxSession()
+		if dial == nil {
+			dial = m.dialMuxSession
+		}
+		sess, tlsConn, outerWS, connCancel, errCode, err := dial()
 		if m.ctx.Err() != nil {
 			if connCancel != nil {
 				connCancel()
@@ -317,6 +390,7 @@ func (m *relayTunnelManager) maintainLoop() {
 			m.mu.Lock()
 			m.connecting = false
 			m.attemptSeq++
+			m.lastAttemptAt = time.Now()
 			m.lastErr = err.Error()
 			switch errCode {
 			case "revoked":
@@ -360,7 +434,13 @@ func (m *relayTunnelManager) maintainLoop() {
 			case <-m.ctx.Done():
 				return
 			case <-m.pokeCh:
-				backoff = 1 * time.Second
+				m.mu.Lock()
+				reset := m.resetBackoffPending
+				m.resetBackoffPending = false
+				m.mu.Unlock()
+				if reset {
+					backoff = 1 * time.Second
+				}
 			case <-time.After(waitDur):
 			}
 			continue
@@ -373,6 +453,7 @@ func (m *relayTunnelManager) maintainLoop() {
 		m.mu.Lock()
 		m.connecting = false
 		m.attemptSeq++
+		m.lastAttemptAt = time.Now()
 		m.sess = sess
 		m.tlsConn = tlsConn
 		m.outerWS = outerWS
@@ -381,12 +462,17 @@ func (m *relayTunnelManager) maintainLoop() {
 		m.lastState = "running"
 		m.terminalErr = ""
 		m.lastErr = ""
+		m.drainPokeLocked()
 		m.broadcastStateLocked()
 		m.mu.Unlock()
 
 		rttMs := 0
-		if rtt, perr := sess.Ping(); perr == nil {
+		if rtt, perr := pingSessionWithTimeout(m.ctx, sess, 3*time.Second); perr == nil {
 			rttMs = int(rtt.Milliseconds())
+		}
+		if m.ctx.Err() != nil {
+			m.dropSession(sess)
+			return
 		}
 		m.notifyStatus(func(s *statusSnapshot) {
 			s.State = "running"
@@ -404,6 +490,9 @@ func (m *relayTunnelManager) maintainLoop() {
 			return
 		case <-sess.CloseChan():
 			m.dropSession(sess)
+			m.mu.Lock()
+			m.drainPokeLocked()
+			m.mu.Unlock()
 			if m.transport != nil {
 				m.transport.CloseIdleConnections()
 			}
