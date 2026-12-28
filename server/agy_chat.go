@@ -3555,9 +3555,156 @@ func lockWTWrite(wtPID uint32) func() {
 	return mu.Unlock
 }
 
+const (
+	maxBracketedPasteChunkBytes = 1024
+	maxDirectPromptBytes        = 128 * 1024
+	pasteChunkPaceDelay         = 15 * time.Millisecond
+	maxTotalPastePaceDelay      = 400 * time.Millisecond
+	minPostPasteSubmitDelay     = 120 * time.Millisecond
+	maxPostPasteSubmitDelay     = 800 * time.Millisecond
+	minBrokerSendTimeout        = 8 * time.Second
+	maxBrokerSendTimeout        = 45 * time.Second
+	perStepBrokerTimeout        = 10 * time.Second
+	minFinalStepTimeout         = 3 * time.Second
+)
+
+type brokerWriteStep struct {
+	data      []byte
+	waitAfter time.Duration
+}
+
+func postPasteSubmitDelay(byteLen, newlines int) time.Duration {
+	if byteLen < 0 {
+		byteLen = 0
+	}
+	if newlines < 0 {
+		newlines = 0
+	}
+	delay := minPostPasteSubmitDelay +
+		time.Duration(byteLen/512)*25*time.Millisecond +
+		time.Duration(newlines)*8*time.Millisecond
+	if delay < minPostPasteSubmitDelay {
+		return minPostPasteSubmitDelay
+	}
+	if delay > maxPostPasteSubmitDelay {
+		return maxPostPasteSubmitDelay
+	}
+	return delay
+}
+
+func defaultChunkWaitAfter(ch []byte) time.Duration {
+	if bytes.HasSuffix(ch, []byte("\x1b[201~")) || len(ch) > 2048 {
+		return postPasteSubmitDelay(len(ch), bytes.Count(ch, []byte("\n")))
+	}
+	return 100 * time.Millisecond
+}
+
+func splitUTF8Chunks(s string, maxBytes int) []string {
+	if s == "" {
+		return nil
+	}
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return []string{s}
+	}
+	parts := make([]string, 0, (len(s)+maxBytes-1)/maxBytes)
+	for start := 0; start < len(s); {
+		end := start + maxBytes
+		if end >= len(s) {
+			end = len(s)
+		} else {
+			// A valid UTF-8 rune is at most utf8.UTFMax (4) bytes long, so bound the
+			// backward scan to 3 bytes; if still not a RuneStart, the input contains
+			// invalid continuation bytes and cutting at start+maxBytes avoids O(N*maxBytes).
+			minEnd := end - (utf8.UTFMax - 1)
+			if minEnd < start {
+				minEnd = start
+			}
+			scan := end
+			for scan > minEnd && !utf8.RuneStart(s[scan]) {
+				scan--
+			}
+			if scan > start && utf8.RuneStart(s[scan]) {
+				end = scan
+			} else if scan == start {
+				_, sz := utf8.DecodeRuneInString(s[start:])
+				if sz <= 0 {
+					sz = 1
+				}
+				end = start + sz
+			}
+		}
+		parts = append(parts, s[start:end])
+		start = end
+	}
+	return parts
+}
+
+func buildBracketedPasteSteps(normalized string, submit []byte) []brokerWriteStep {
+	parts := splitUTF8Chunks(normalized, maxBracketedPasteChunkBytes)
+	if len(parts) == 0 {
+		if len(submit) > 0 {
+			return []brokerWriteStep{{data: submit}}
+		}
+		return nil
+	}
+	newlines := strings.Count(normalized, "\n")
+	submitWait := postPasteSubmitDelay(len(normalized), newlines)
+	steps := make([]brokerWriteStep, 0, len(parts)+1)
+	if len(parts) == 1 {
+		pasted := make([]byte, 0, len("\x1b[200~")+len(parts[0])+len("\x1b[201~"))
+		pasted = append(pasted, "\x1b[200~"...)
+		pasted = append(pasted, parts[0]...)
+		pasted = append(pasted, "\x1b[201~"...)
+		steps = append(steps, brokerWriteStep{data: pasted, waitAfter: submitWait})
+	} else {
+		// Cap cumulative inter-chunk pacing so large 64KB+ pastes rely primarily on
+		// real msgPong backpressure instead of burning seconds on synthetic sleeps.
+		pace := pasteChunkPaceDelay
+		if interChunks := len(parts) - 1; interChunks > 0 && time.Duration(interChunks)*pace > maxTotalPastePaceDelay {
+			pace = maxTotalPastePaceDelay / time.Duration(interChunks)
+		}
+		for i, part := range parts {
+			var buf []byte
+			wait := pace
+			switch i {
+			case 0:
+				buf = make([]byte, 0, len("\x1b[200~")+len(part))
+				buf = append(buf, "\x1b[200~"...)
+				buf = append(buf, part...)
+			case len(parts) - 1:
+				buf = make([]byte, 0, len(part)+len("\x1b[201~"))
+				buf = append(buf, part...)
+				buf = append(buf, "\x1b[201~"...)
+				wait = submitWait
+			default:
+				buf = []byte(part)
+			}
+			steps = append(steps, brokerWriteStep{data: buf, waitAfter: wait})
+		}
+	}
+	if len(submit) > 0 {
+		steps = append(steps, brokerWriteStep{data: submit})
+	}
+	return steps
+}
+
 // sendToWTBroker injects bytes into a live wt-mirror session's ConPTY via its internal TCP broker.
 // Writes to the same wtPID are serialized atomically so multi-chunk bracketed pastes never interleave.
 func sendToWTBroker(wtPID uint32, chunks ...[]byte) error {
+	steps := make([]brokerWriteStep, 0, len(chunks))
+	for _, ch := range chunks {
+		if len(ch) == 0 {
+			continue
+		}
+		steps = append(steps, brokerWriteStep{
+			data:      ch,
+			waitAfter: defaultChunkWaitAfter(ch),
+		})
+	}
+	return sendStepsToWTBroker(wtPID, steps...)
+}
+
+func sendStepsToWTBroker(wtPID uint32, steps ...brokerWriteStep) error {
 	unlock := lockWTWrite(wtPID)
 	defer unlock()
 
@@ -3572,24 +3719,69 @@ func sendToWTBroker(wtPID uint32, chunks ...[]byte) error {
 	if target == nil {
 		return fmt.Errorf("未找到活跃终端会话 PID=%d", wtPID)
 	}
-	return sendToBrokerAddr(target.File.Addr, target.File.Token, chunks...)
+	return sendStepsToBrokerAddr(target.File.Addr, target.File.Token, steps...)
 }
 
-// sendToBrokerAddr writes input chunks to a local broker and waits for a trailing msgPong barrier.
-// Because the broker processes msgIn and msgPing strictly serially in one goroutine, receiving
-// msgPong guarantees every chunk has been written to the PTY and avoids Windows TCP RST drops on close.
+// sendToBrokerAddr writes input chunks to a local broker with per-chunk msgPong barriers.
 func sendToBrokerAddr(addr, token string, chunks ...[]byte) error {
+	steps := make([]brokerWriteStep, 0, len(chunks))
+	for _, ch := range chunks {
+		if len(ch) == 0 {
+			continue
+		}
+		steps = append(steps, brokerWriteStep{
+			data:      ch,
+			waitAfter: defaultChunkWaitAfter(ch),
+		})
+	}
+	return sendStepsToBrokerAddr(addr, token, steps...)
+}
+
+// sendStepsToBrokerAddr writes input steps to a local broker and waits for a msgPong barrier
+// after every step BEFORE sleeping step.waitAfter. Because the broker processes msgIn and
+// msgPing strictly serially in one goroutine, the post-write settle delay (e.g. between
+// \x1b[201~ and \r) is guaranteed to start only after ConPTY WriteFile has actually returned,
+// preventing slow multi-KB pastes from arriving glued to the trailing Enter.
+func sendStepsToBrokerAddr(addr, token string, steps ...brokerWriteStep) error {
+	active := make([]brokerWriteStep, 0, len(steps))
+	totalBytes := 0
+	var totalWait time.Duration
+	for _, st := range steps {
+		if len(st.data) == 0 {
+			continue
+		}
+		active = append(active, st)
+		totalBytes += len(st.data)
+	}
+	if len(active) == 0 {
+		return nil
+	}
+	for i := 0; i < len(active)-1; i++ {
+		if active[i].waitAfter > 0 {
+			totalWait += active[i].waitAfter
+		}
+	}
+
 	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
 	if err != nil {
 		return fmt.Errorf("连接终端 broker 失败: %w", err)
 	}
 	defer conn.Close()
 
-	deadline := 6*time.Second + time.Duration(len(chunks))*200*time.Millisecond
-	if deadline > 15*time.Second {
-		deadline = 15 * time.Second
+	overallTimeout := minBrokerSendTimeout + totalWait + time.Duration(totalBytes/256)*250*time.Millisecond
+	if overallTimeout < minBrokerSendTimeout {
+		overallTimeout = minBrokerSendTimeout
 	}
-	_ = conn.SetDeadline(time.Now().Add(deadline))
+	if overallTimeout > maxBrokerSendTimeout {
+		overallTimeout = maxBrokerSendTimeout
+	}
+	overallDeadline := time.Now().Add(overallTimeout)
+
+	authDeadline := time.Now().Add(4 * time.Second)
+	if authDeadline.After(overallDeadline) {
+		authDeadline = overallDeadline
+	}
+	_ = conn.SetDeadline(authDeadline)
 
 	authPayload, _ := json.Marshal(authRequest{
 		Token:    token,
@@ -3606,60 +3798,127 @@ func sendToBrokerAddr(addr, token string, chunks ...[]byte) error {
 		return fmt.Errorf("终端 broker 认证失败")
 	}
 
-	ackToken := []byte("ack")
-	pongErrCh := make(chan error, 1)
+	// Clear socket read deadline before spawning the reader goroutine; per-step timeouts
+	// are enforced via write deadlines + select timers so the reader never suffers stale
+	// deadline races across step transitions or settle waits.
+	_ = conn.SetReadDeadline(time.Time{})
+
+	type brokerPongEvent struct {
+		token string
+		err   error
+	}
+	pongCh := make(chan brokerPongEvent, 16)
+	readerStop := make(chan struct{})
 	readerDone := make(chan struct{})
 	go func() {
 		defer close(readerDone)
 		for {
 			ft, fp, rerr := readFrame(conn)
 			if rerr != nil {
-				pongErrCh <- rerr
+				select {
+				case pongCh <- brokerPongEvent{err: rerr}:
+				case <-readerStop:
+				}
 				return
 			}
-			if ft == msgPong && string(fp) == string(ackToken) {
-				pongErrCh <- nil
-				return
+			if ft == msgPong {
+				select {
+				case pongCh <- brokerPongEvent{token: string(fp)}:
+				case <-readerStop:
+					return
+				}
 			}
 		}
 	}()
 	defer func() {
+		close(readerStop)
 		_ = conn.Close()
 		<-readerDone
 	}()
 
 	wroteAny := false
-	for i, ch := range chunks {
-		if len(ch) == 0 {
-			continue
+	for i, st := range active {
+		isLast := i == len(active)-1
+		remaining := time.Until(overallDeadline)
+		if remaining <= 0 {
+			if isLast && wroteAny {
+				// All preceding paste chunks (including \x1b[201~) already landed; grant a short
+				// final window so the trailing submit key (\r / Alt+M) is not starved.
+				remaining = minFinalStepTimeout
+			} else if wroteAny {
+				return fmt.Errorf("%w: 终端写入超过总时限", ErrBrokerAckTimeout)
+			} else {
+				return fmt.Errorf("终端写入超时")
+			}
 		}
-		if err := writeFrame(conn, msgIn, ch); err != nil {
+		stepTimeout := perStepBrokerTimeout
+		if stepTimeout > remaining {
+			stepTimeout = remaining
+		}
+		if isLast && wroteAny && stepTimeout < minFinalStepTimeout {
+			stepTimeout = minFinalStepTimeout
+		}
+		_ = conn.SetWriteDeadline(time.Now().Add(stepTimeout))
+
+		if err := writeFrame(conn, msgIn, st.data); err != nil {
 			if wroteAny {
 				return fmt.Errorf("%w: 终端分块写入中断: %v", ErrBrokerAckTimeout, err)
 			}
 			return err
 		}
 		wroteAny = true
-		if i+1 < len(chunks) {
-			gap := 100 * time.Millisecond
-			if len(ch) > 2048 {
-				gap = 160 * time.Millisecond
-			}
-			time.Sleep(gap)
-		}
-	}
-	if !wroteAny {
-		return nil
-	}
 
-	// Barrier: wait for broker msgPong so all prior msgIn frames are confirmed written to PTY,
-	// while the background reader continuously drains any interleaved msgOut/msgRetryState
-	// frames from older running brokers.
-	if err := writeFrame(conn, msgPing, ackToken); err != nil {
-		return fmt.Errorf("%w: 发送终端确认屏障失败: %v", ErrBrokerAckTimeout, err)
-	}
-	if err := <-pongErrCh; err != nil {
-		return fmt.Errorf("%w: 等待终端写入确认失败: %v", ErrBrokerAckTimeout, err)
+		// Barrier after every step: wait for broker msgPong so b.pty.Write(st.data) is
+		// guaranteed to have completed before any inter-step settle delay or subsequent step.
+		ackToken := fmt.Sprintf("ack-%d", i)
+		if err := writeFrame(conn, msgPing, []byte(ackToken)); err != nil {
+			return fmt.Errorf("%w: 发送终端确认屏障失败: %v", ErrBrokerAckTimeout, err)
+		}
+		stepTimer := time.NewTimer(stepTimeout)
+		for {
+			var ev brokerPongEvent
+			select {
+			case ev = <-pongCh:
+			case <-stepTimer.C:
+				return fmt.Errorf("%w: 等待终端写入确认超时", ErrBrokerAckTimeout)
+			}
+			if ev.err != nil {
+				stepTimer.Stop()
+				return fmt.Errorf("%w: 等待终端写入确认失败: %v", ErrBrokerAckTimeout, ev.err)
+			}
+			if ev.token == ackToken {
+				break
+			}
+		}
+		if !stepTimer.Stop() {
+			select {
+			case <-stepTimer.C:
+			default:
+			}
+		}
+
+		if !isLast && st.waitAfter > 0 {
+			wait := st.waitAfter
+			// If this is an intermediate paste chunk (not the pre-submit settle wait),
+			// trim synthetic pacing when overall budget is nearly exhausted; always preserve
+			// the pre-submit settle wait right before the final step, exiting early on disconnect.
+			if i+1 < len(active)-1 {
+				if rem := time.Until(overallDeadline); rem <= minFinalStepTimeout {
+					wait = 0
+				} else if avail := rem - minFinalStepTimeout; wait > avail {
+					wait = avail
+				}
+			}
+			if wait > 0 {
+				waitTimer := time.NewTimer(wait)
+				select {
+				case <-waitTimer.C:
+				case <-readerDone:
+					waitTimer.Stop()
+					return fmt.Errorf("%w: 终端写入等待期间连接断开", ErrBrokerAckTimeout)
+				}
+			}
+		}
 	}
 	return nil
 }
@@ -3686,7 +3945,8 @@ func sanitizeBracketedPaste(text string) string {
 	return b.String()
 }
 
-// sendAgyPrompt sends a chat message into an agy ConPTY tab using Bracketed Paste.
+// sendAgyPrompt sends a chat message into an agy ConPTY tab using UTF-8-safe chunked
+// Bracketed Paste with per-chunk PTY-write barriers and adaptive post-paste settle delay.
 // When steer=true, submits with Alt+M (ESC + 'm') so agy treats it as an immediate mid-turn steer
 // instead of queuing behind the active turn.
 func sendAgyPrompt(wtPID uint32, text string, steer bool) error {
@@ -3694,13 +3954,14 @@ func sendAgyPrompt(wtPID uint32, text string, steer bool) error {
 	if normalized == "" {
 		return fmt.Errorf("消息内容为空")
 	}
-	pasted := append([]byte("\x1b[200~"), []byte(normalized)...)
-	pasted = append(pasted, []byte("\x1b[201~")...)
+	if len(normalized) > maxDirectPromptBytes {
+		return fmt.Errorf("消息内容超过单次发送上限 (%d KB)", maxDirectPromptBytes/1024)
+	}
 	submit := []byte("\r")
 	if steer {
 		submit = []byte{0x1b, 'm'} // Alt+M
 	}
-	return sendToWTBroker(wtPID, pasted, submit)
+	return sendStepsToWTBroker(wtPID, buildBracketedPasteSteps(normalized, submit)...)
 }
 
 type agyAnswerItem struct {
@@ -3724,8 +3985,10 @@ func sendAgyQuestionAnswers(wtPID uint32, questions []AgyQuestion, answers []agy
 	if len(answers) > maxAnswerQuestions {
 		return fmt.Errorf("回答题数超过上限 (%d)", maxAnswerQuestions)
 	}
-	var chunks [][]byte
-	downKey := []byte("\x1b[B")
+	var steps []brokerWriteStep
+	downStep := brokerWriteStep{data: []byte("\x1b[B"), waitAfter: 100 * time.Millisecond}
+	enterStep := brokerWriteStep{data: []byte("\r"), waitAfter: 100 * time.Millisecond}
+	spaceStep := brokerWriteStep{data: []byte(" "), waitAfter: 100 * time.Millisecond}
 
 	for qi, ans := range answers {
 		var q AgyQuestion
@@ -3755,16 +4018,18 @@ func sendAgyQuestionAnswers(wtPID uint32, questions []AgyQuestion, answers []agy
 				}
 			}
 			for step := 0; step < targetIdx; step++ {
-				chunks = append(chunks, downKey)
-				if len(chunks) > maxAnswerChunks {
+				steps = append(steps, downStep)
+				if len(steps) > maxAnswerChunks {
 					return fmt.Errorf("按键序列超过安全上限")
 				}
 			}
-			chunks = append(chunks, []byte("\r"))
+			steps = append(steps, enterStep)
 			if useOther && otherText != "" {
-				pasted := append([]byte("\x1b[200~"), []byte(otherText)...)
-				pasted = append(pasted, []byte("\x1b[201~")...)
-				chunks = append(chunks, pasted, []byte("\r"))
+				pasteSteps := buildBracketedPasteSteps(otherText, []byte("\r"))
+				if len(pasteSteps) > 0 {
+					pasteSteps[len(pasteSteps)-1].waitAfter = 100 * time.Millisecond
+				}
+				steps = append(steps, pasteSteps...)
 			}
 		} else {
 			// Multi-select: walk 0..optCount-1 toggling selected options with Space, then optional "Other", then Enter.
@@ -3779,46 +4044,49 @@ func sendAgyQuestionAnswers(wtPID uint32, questions []AgyQuestion, answers []agy
 			for idx := 0; idx < optCount; idx++ {
 				if selSet[idx] {
 					for cur < idx {
-						chunks = append(chunks, downKey)
+						steps = append(steps, downStep)
 						cur++
-						if len(chunks) > maxAnswerChunks {
+						if len(steps) > maxAnswerChunks {
 							return fmt.Errorf("按键序列超过安全上限")
 						}
 					}
-					chunks = append(chunks, []byte(" "))
+					steps = append(steps, spaceStep)
 				}
 			}
 			if useOther && otherText != "" {
 				for cur < optCount {
-					chunks = append(chunks, downKey)
+					steps = append(steps, downStep)
 					cur++
-					if len(chunks) > maxAnswerChunks {
+					if len(steps) > maxAnswerChunks {
 						return fmt.Errorf("按键序列超过安全上限")
 					}
 				}
-				chunks = append(chunks, []byte(" "))
-				pasted := append([]byte("\x1b[200~"), []byte(otherText)...)
-				pasted = append(pasted, []byte("\x1b[201~")...)
-				chunks = append(chunks, pasted, []byte("\r"))
+				steps = append(steps, spaceStep)
+				pasteSteps := buildBracketedPasteSteps(otherText, []byte("\r"))
+				if len(pasteSteps) > 0 {
+					pasteSteps[len(pasteSteps)-1].waitAfter = 100 * time.Millisecond
+				}
+				steps = append(steps, pasteSteps...)
 			} else {
-				chunks = append(chunks, []byte("\r"))
+				steps = append(steps, enterStep)
 			}
 		}
-		if len(chunks) > maxAnswerChunks {
+		if len(steps) > maxAnswerChunks {
 			return fmt.Errorf("按键序列超过安全上限")
 		}
 	}
 	if len(questions) > 1 {
-		if len(chunks)+1 > maxAnswerChunks {
+		if len(steps)+1 > maxAnswerChunks {
 			return fmt.Errorf("按键序列超过安全上限")
 		}
 		// Multi-question pickers often show a final confirm screen; Enter submits it cleanly.
-		chunks = append(chunks, []byte("\r"))
+		steps = append(steps, enterStep)
 	}
-	if len(chunks) == 0 {
+	if len(steps) == 0 {
 		return fmt.Errorf("未选择任何选项")
 	}
-	return sendToWTBroker(wtPID, chunks...)
+	steps[len(steps)-1].waitAfter = 0
+	return sendStepsToWTBroker(wtPID, steps...)
 }
 
 func sendAgyControl(wtPID uint32, control string) error {
