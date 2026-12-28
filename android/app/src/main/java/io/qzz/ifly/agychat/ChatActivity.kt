@@ -1471,15 +1471,15 @@ class ChatActivity : AppCompatActivity() {
         updateTeamBadgeUi()
         if (activeSessionKind == "main" && boundPid > 0L) {
             ensureMentionTabsFresh(force = false)
-            teamRefreshJob?.cancel()
-            teamRefreshJob = scope.launch {
-                while (isActivityStarted && !isFinishing && !isDestroyed) {
-                    delay(15_000L)
-                    if (isActivityStarted && !isFinishing && !isDestroyed &&
-                        activeSessionKind == "main" && boundPid > 0L && rootConversationId.isNotBlank()
-                    ) {
-                        ensureMentionTabsFresh(force = false)
-                    }
+        }
+        teamRefreshJob?.cancel()
+        teamRefreshJob = scope.launch {
+            while (isActivityStarted && !isFinishing && !isDestroyed) {
+                delay(15_000L)
+                if (isActivityStarted && !isFinishing && !isDestroyed &&
+                    activeSessionKind == "main" && boundPid > 0L && rootConversationId.isNotBlank()
+                ) {
+                    ensureMentionTabsFresh(force = false)
                 }
             }
         }
@@ -1663,7 +1663,7 @@ class ChatActivity : AppCompatActivity() {
         teamRefreshJob?.cancel()
         teamRefreshJob = null
         stopMonitorPulse()
-        SessionNotifier.clearActiveChat()
+        SessionNotifier.clearActiveChat(boundHostId, conversationId, boundPid)
         if (::warmSession.isInitialized && ::binding.isInitialized) {
             // Persist draft unconditionally on exit (main session only).
             if (activeSessionKind == "main") {
@@ -2542,6 +2542,10 @@ class ChatActivity : AppCompatActivity() {
             boundPid = effectiveMainPid
             rootBoundPid = effectiveMainPid
             nextSession = ChatSessionStore.getOrCreate(conversationId, effectiveMainPid, displayTitle, hostId = boundHostId)
+            updateTeamBadgeUi()
+            if (effectiveMainPid > 0L && conversationId.isNotBlank()) {
+                ensureMentionTabsFresh(force = false)
+            }
         } else {
             activeSessionKind = entry.kind.ifBlank { "subagent" }
             val prefix = if (activeSessionKind == "btw") "/btw" else "子Agent"
@@ -3271,9 +3275,14 @@ class ChatActivity : AppCompatActivity() {
                 if (activeSessionKind == "main" && conversationId == targetConv) {
                     boundPid = pid
                     rootBoundPid = pid
+                    if (isActivityStarted) {
+                        SessionNotifier.setActiveChat(boundHostId, conversationId, boundPid)
+                    }
                     updateModeBars()
                     renderQueuePanel()
                     ensureSlashCatalogLoaded(forceRefresh = false)
+                    updateTeamBadgeUi()
+                    ensureMentionTabsFresh(force = true)
                 } else if (rootConversationId == targetConv) {
                     rootBoundPid = pid
                 }

@@ -157,11 +157,20 @@ object RelayAccountStore {
                 if (renewSeed.isNotEmpty()) put("renew_seed", renewSeed)
                 put("accounts", accObj)
             }
-            tmp.writeText(root.toString(), Charsets.UTF_8)
+            val bytes = root.toString().toByteArray(Charsets.UTF_8)
+            java.io.FileOutputStream(tmp).use { fos ->
+                fos.write(bytes)
+                fos.flush()
+                fos.fd.sync()
+            }
             if (!tmp.renameTo(dst)) {
                 dst.createNewFile()
                 runCatching { Os.chmod(dst.absolutePath, 0b110_000_000) }
-                dst.writeText(root.toString(), Charsets.UTF_8)
+                java.io.FileOutputStream(dst).use { fos ->
+                    fos.write(bytes)
+                    fos.flush()
+                    fos.fd.sync()
+                }
                 tmp.delete()
             }
             tmp = null
@@ -297,8 +306,12 @@ object RelayAccountStore {
         val obj = runCatching { JSONObject(bodyText) }.getOrNull() ?: return null
         val passport = obj.optString("passport", "").trim()
         if (!passport.startsWith("ift1.")) return null
-        val meta = TsnetBridge.parsePassport(passport, stateDir, DEFAULT_OFFICIAL_RELAY_URL, "")
-        if (!meta.ok || meta.scope != "full" || meta.expired || meta.sub.isBlank()) return null
+        var meta = TsnetBridge.parsePassport(passport, stateDir, DEFAULT_OFFICIAL_RELAY_URL, "")
+        if (!meta.trustEnforced || (!meta.ok && !meta.sigVerified && meta.isPassport)) {
+            TsnetBridge.syncRelayDirectory(stateDir)
+            meta = TsnetBridge.parsePassport(passport, stateDir, DEFAULT_OFFICIAL_RELAY_URL, "")
+        }
+        if (!meta.ok || !meta.trustEnforced || !meta.sigVerified || meta.scope != "full" || meta.expired || meta.sub.isBlank()) return null
         return RelayAccountEntry(
             sub = meta.sub,
             passport = passport,
@@ -378,7 +391,7 @@ object RelayAccountStore {
     fun refreshAccount(stateDir: String, sub: String): AuthOpResult {
         val acc = getAccount(sub) ?: return AuthOpResult(ok = false, error = "未找到账号 $sub")
         var res = TsnetBridge.signedAuthPost(AUTH_BASE_URL, "/v1/auth/refresh", "{}", acc.passport)
-        if (!res.ok && !acc.isExpired()) {
+        if (!res.ok) {
             val ar = TsnetBridge.signedAuthPost(AUTH_BASE_URL, "/v1/auth/auto-renew", "{}", acc.passport)
             if (ar.ok) res = ar
         }

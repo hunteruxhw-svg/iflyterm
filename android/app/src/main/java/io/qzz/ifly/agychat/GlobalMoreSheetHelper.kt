@@ -312,7 +312,13 @@ object GlobalMoreSheetHelper {
                         } else {
                             "立即远程升级服务端"
                         },
-                        value = upgradeStatus.expectedVersion,
+                        value = if (upgradeStatus.kind != ServerUpgradeManager.StatusKind.WARNING_OUTDATED &&
+                            serverHealth.stagedUpdateVersion.isNotBlank()
+                        ) {
+                            serverHealth.stagedUpdateVersion
+                        } else {
+                            upgradeStatus.expectedVersion
+                        },
                         subtitle = if (upgradeStatus.detailMessage.isNotBlank()) {
                             upgradeStatus.detailMessage
                         } else {

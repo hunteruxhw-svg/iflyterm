@@ -48,7 +48,7 @@ object DiagLogStore {
         override fun initialValue(): SimpleDateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", Locale.US)
     }
     private val secretRe = Regex(
-        """(ift1(?:\.|%2e)[A-Za-z0-9_-]+(?:\.|%2e)[A-Za-z0-9_-]+(?:(?:\.|%2e)[A-Za-z0-9_-]+)?|tskey-auth-[A-Za-z0-9_-]+|Bearer\s+[A-Za-z0-9._-]+|([?&](?:code|rt|pt|exchange|nonce|mobile_nonce|local_token|token)=)[^&\s"]+|X-TailTerm-Local-Token:\s*[^\s]+|X-TT-Cert:\s*[^\s]+|X-TT-Sig:\s*[^\s]+|\b(?:IFT|TR)-[0-9A-Za-z-]{8,}\b|(?:relay_token|relay_passport|device_code|access_token|code_verifier|mobile_nonce|tt_local_token|admin_token|wt_mirror_token|pair_code|pairCode|auth_key|authKey|password|secret)"?\s*[:=]\s*"?[^\s&",}]+)""",
+        """(ift1(?:\.|%2e)[A-Za-z0-9_-]+(?:\.|%2e)[A-Za-z0-9_-]+(?:(?:\.|%2e)[A-Za-z0-9_-]+)?|tskey-auth-[A-Za-z0-9_-]+|Bearer\s+[A-Za-z0-9._-]+|([?&](?:code|rt|pt|exchange|passport|pair_ticket|transfer_code|nonce|mobile_nonce|local_token|token)=)[^&\s"]+|X-TailTerm-Local-Token:\s*[^\s]+|X-TT-Cert:\s*[^\s]+|X-TT-Sig:\s*[^\s]+|\b(?:IFT|TR)-[0-9A-Za-z-]{8,}\b|(?:relay_token|relay_passport|passport|pair_ticket|transfer_code|exchange|device_code|access_token|code_verifier|mobile_nonce|tt_local_token|admin_token|wt_mirror_token|pair_code|pairCode|auth_key|authKey|password|secret)"?\s*[:=]\s*"?[^\s&",}]+)""",
         RegexOption.IGNORE_CASE
     )
 
@@ -97,7 +97,7 @@ object DiagLogStore {
         val net = describeActiveNetwork(context)
         log(
             "OfflineSnap",
-            "reason=$reason | mode=$mode target=$target | tunnel=${st.state}(ip=${st.tailscaleIp},port=${st.proxyPort},rtt=${st.rttMs}ms,err=${st.lastError.take(100)}) | net=$net"
+            "reason=$reason | mode=$mode target=$target | tunnel=${st.state}(ip=${st.tailscaleIp},port=${st.proxyPort},rtt=${st.rttMs}ms,err=${redact(st.lastError).take(100)}) | net=$net"
         )
         flushNativeLogsToDisk("offline_snap")
     }

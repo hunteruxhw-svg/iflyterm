@@ -10,6 +10,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
 import com.google.android.material.button.MaterialButton
 import io.qzz.ifly.agychat.data.HostProfile
 import io.qzz.ifly.agychat.data.RelayAccountEntry
@@ -19,6 +21,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Modular helper for official public Relay open-access UI flows:
@@ -34,16 +37,18 @@ object RelayAccountHelper {
         Thread(r, "relay-ui-auth").apply { isDaemon = true }
     }
 
-    private fun isAlive(activity: Activity): Boolean = !activity.isFinishing && !activity.isDestroyed
+    private val quotaOpInFlight = AtomicBoolean(false)
+
+    private fun isAlive(activity: Activity): Boolean {
+        if (activity.isFinishing || activity.isDestroyed) return false
+        if (activity is LifecycleOwner && !activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            return false
+        }
+        return true
+    }
 
     private fun hotUpdateActiveRelayToken(account: RelayAccountEntry) {
-        val active = AgyChatApp.instance.getActiveHost() ?: return
-        if (active.mode == ConnectionMode.RELAY && active.relaySub == account.sub) {
-            val stateDir = AgyChatApp.instance.getRelayStateDir().absolutePath
-            if (RelayAccountStore.isOfficialRelayUrl(stateDir, active.relayUrl)) {
-                TsnetBridge.updateRelayToken(account.passport)
-            }
-        }
+        AgyChatApp.instance.hotUpdateActiveRelayTokenAsync(account.sub, account.passport)
     }
 
     fun launchGitHubPkceLogin(activity: Activity) {
@@ -63,7 +68,11 @@ object RelayAccountHelper {
         val exchange = uri.getQueryParameter("exchange")?.trim().orEmpty()
         val nonce = uri.getQueryParameter("nonce")?.trim().orEmpty()
         if (exchange.isEmpty() || nonce.isEmpty()) return
-        val verifier = RelayAccountStore.consumePendingPkceForNonce(nonce) ?: return
+        val verifier = RelayAccountStore.consumePendingPkceForNonce(nonce)
+        if (verifier == null) {
+            Toast.makeText(activity, "登录会话已失效或超时，请重新点击登录", Toast.LENGTH_LONG).show()
+            return
+        }
 
         Toast.makeText(activity, "正在验证官方中转通行证...", Toast.LENGTH_SHORT).show()
         val app = AgyChatApp.instance
@@ -381,10 +390,16 @@ object RelayAccountHelper {
         allAccounts: List<RelayAccountEntry>
     ) {
         if (!isAlive(activity)) return
+        if (!quotaOpInFlight.compareAndSet(false, true)) {
+            Toast.makeText(activity, "正在处理中，请稍候…", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val latestAccount = RelayAccountStore.getAccount(account.sub) ?: account
+        val latestAllAccounts = RelayAccountStore.listAccounts().ifEmpty { allAccounts }
         val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
-        val expDate = fmt.format(Date(account.exp * 1000L))
-        val remDays = account.remainingSec() / 86400L
-        val statusLine = if (account.isExpired()) "已过期（$expDate）" else "有效至 $expDate（剩余 ${remDays} 天）"
+        val expDate = fmt.format(Date(latestAccount.exp * 1000L))
+        val remDays = latestAccount.remainingSec() / 86400L
+        val statusLine = if (latestAccount.isExpired()) "已过期（$expDate）" else "有效至 $expDate（剩余 ${remDays} 天）"
 
         Toast.makeText(activity, "正在查询云端绑定主机...", Toast.LENGTH_SHORT).show()
         val stateDir = AgyChatApp.instance.getRelayStateDir().absolutePath
@@ -392,18 +407,22 @@ object RelayAccountHelper {
         val relayUrl = AgyChatApp.instance.getActiveHost()
             ?.takeIf {
                 it.mode == ConnectionMode.RELAY &&
-                    it.relaySub == account.sub &&
+                    it.relaySub == latestAccount.sub &&
                     RelayAccountStore.isOfficialRelayUrl(stateDir, it.relayUrl)
             }
             ?.relayUrl
             ?: RelayAccountStore.DEFAULT_OFFICIAL_RELAY_URL
 
         ioExec.execute {
-            val bindingsRes = if (account.isExpired()) null else TsnetBridge.listRelayBindings(relayUrl, account.passport)
+            val bindingsRes = try {
+                if (latestAccount.isExpired()) null else TsnetBridge.listRelayBindings(relayUrl, latestAccount.passport)
+            } finally {
+                quotaOpInFlight.set(false)
+            }
             activity.runOnUiThread {
                 if (!isAlive(activity)) return@runOnUiThread
                 val sb = StringBuilder()
-                sb.append("账号：${account.sub}（${account.tier}）\n")
+                sb.append("账号：${latestAccount.sub}（${latestAccount.tier}）\n")
                 sb.append("状态：$statusLine\n")
                 val entries = bindingsRes?.takeIf { it.ok }?.bindings.orEmpty()
                 if (bindingsRes != null && bindingsRes.ok) {
@@ -443,18 +462,39 @@ object RelayAccountHelper {
                                         subtitle = "${if (target.online) "在线" else "离线"} · ID: ${target.nodeId.take(12)}...",
                                         isDangerous = true
                                     ) {
-                                        ioExec.execute {
-                                            val ur = TsnetBridge.unbindRelayHost(relayUrl, account.passport, target.nodeId)
-                                            activity.runOnUiThread {
-                                                if (!isAlive(activity)) return@runOnUiThread
-                                                if (ur.ok) {
-                                                    Toast.makeText(activity, "已远程解绑 $label", Toast.LENGTH_LONG).show()
-                                                    loadAndShowAccountQuota(activity, account, allAccounts)
-                                                } else {
-                                                    Toast.makeText(activity, "解绑失败：${ur.error}", Toast.LENGTH_LONG).show()
+                                        ThemeHelper.showConfirmSheet(
+                                            context = activity,
+                                            title = "确认解绑「$label」？",
+                                            subtitle = "节点 ID: ${target.nodeId.take(16)}...",
+                                            message = "解绑后将立即断开该电脑的中转连接并释放免费名额；之后需在电脑端重新运行 iflyterm pair --relay 绑定。",
+                                            positiveText = "确认解绑",
+                                            negativeText = "取消",
+                                            isDangerous = true,
+                                            onPositive = {
+                                                if (!quotaOpInFlight.compareAndSet(false, true)) {
+                                                    Toast.makeText(activity, "正在处理中，请稍候…", Toast.LENGTH_SHORT).show()
+                                                    return@showConfirmSheet
+                                                }
+                                                val freshAcc = RelayAccountStore.getAccount(latestAccount.sub) ?: latestAccount
+                                                ioExec.execute {
+                                                    val ur = try {
+                                                        TsnetBridge.unbindRelayHost(relayUrl, freshAcc.passport, target.nodeId)
+                                                    } finally {
+                                                        quotaOpInFlight.set(false)
+                                                    }
+                                                    activity.runOnUiThread {
+                                                        if (!isAlive(activity)) return@runOnUiThread
+                                                        if (ur.ok) {
+                                                            Toast.makeText(activity, "已远程解绑 $label", Toast.LENGTH_LONG).show()
+                                                            val reloaded = RelayAccountStore.getAccount(freshAcc.sub) ?: freshAcc
+                                                            loadAndShowAccountQuota(activity, reloaded, RelayAccountStore.listAccounts())
+                                                        } else {
+                                                            Toast.makeText(activity, "解绑失败：${ur.error}", Toast.LENGTH_LONG).show()
+                                                        }
+                                                    }
                                                 }
                                             }
-                                        }
+                                        )
                                     }
                                 }
                             )
@@ -465,13 +505,23 @@ object RelayAccountHelper {
                     onNeutral = {
                         val actions = mutableListOf(
                             ThemeHelper.SheetAction("刷新当前通行证", "向官方认证服务同步最新有效期") {
+                                if (!quotaOpInFlight.compareAndSet(false, true)) {
+                                    Toast.makeText(activity, "正在处理中，请稍候…", Toast.LENGTH_SHORT).show()
+                                    return@SheetAction
+                                }
+                                Toast.makeText(activity, "正在刷新通行证...", Toast.LENGTH_SHORT).show()
                                 ioExec.execute {
-                                    val r = RelayAccountStore.refreshAccount(stateDir, account.sub)
+                                    val r = try {
+                                        RelayAccountStore.refreshAccount(stateDir, latestAccount.sub)
+                                    } finally {
+                                        quotaOpInFlight.set(false)
+                                    }
                                     activity.runOnUiThread {
                                         if (!isAlive(activity)) return@runOnUiThread
                                         if (r.ok && r.account != null) {
                                             hotUpdateActiveRelayToken(r.account)
                                             Toast.makeText(activity, "通行证已刷新！", Toast.LENGTH_SHORT).show()
+                                            loadAndShowAccountQuota(activity, r.account, RelayAccountStore.listAccounts())
                                         } else {
                                             Toast.makeText(activity, "刷新失败：${r.error}", Toast.LENGTH_LONG).show()
                                         }
@@ -479,25 +529,25 @@ object RelayAccountHelper {
                                 }
                             },
                             ThemeHelper.SheetAction("使用邀请码续期 / 兑换", "输入 IFT-xxxx 邀请码领取或延长有效期") {
-                                showRedeemInviteDialog(activity, if (account.sub.startsWith("inv:")) account.sub else null)
+                                showRedeemInviteDialog(activity, if (latestAccount.sub.startsWith("inv:")) latestAccount.sub else null)
                             },
                             ThemeHelper.SheetAction("GitHub 重新登录", "在浏览器重新授权并签发新通行证") {
                                 launchGitHubPkceLogin(activity)
                             }
                         )
-                        if (allAccounts.size > 1) {
+                        if (latestAllAccounts.size > 1) {
                             actions.add(
-                                ThemeHelper.SheetAction("切换查看其他账号", "当前已保存 ${allAccounts.size} 个官方账号") {
+                                ThemeHelper.SheetAction("切换查看其他账号", "当前已保存 ${latestAllAccounts.size} 个官方账号") {
                                     ThemeHelper.showActionSheet(
                                         context = activity,
                                         title = "切换官方账号",
-                                        options = allAccounts.map { acc ->
+                                        options = latestAllAccounts.map { acc ->
                                             ThemeHelper.SheetAction(
                                                 title = acc.sub,
                                                 subtitle = acc.tier
                                             ) {
                                                 RelayAccountStore.setPrimarySub(acc.sub)
-                                                loadAndShowAccountQuota(activity, acc, allAccounts)
+                                                loadAndShowAccountQuota(activity, acc, RelayAccountStore.listAccounts())
                                             }
                                         }
                                     )
@@ -507,7 +557,7 @@ object RelayAccountHelper {
                         ThemeHelper.showActionSheet(
                             context = activity,
                             title = "账号操作",
-                            subtitle = account.sub,
+                            subtitle = latestAccount.sub,
                             options = actions
                         )
                     }

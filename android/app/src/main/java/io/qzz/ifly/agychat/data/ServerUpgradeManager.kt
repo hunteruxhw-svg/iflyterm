@@ -1,5 +1,7 @@
 package io.qzz.ifly.agychat.data
 
+import android.os.Handler
+import android.os.Looper
 import io.qzz.ifly.agychat.AgyChatApp
 import io.qzz.ifly.agychat.BuildConfig
 import io.qzz.ifly.agychat.HostSwitchingException
@@ -7,8 +9,8 @@ import io.qzz.ifly.agychat.HostTag
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -68,6 +70,10 @@ object ServerUpgradeManager {
 
     private val trackLock = Any()
     private val tracks = ConcurrentHashMap<String, HostTrack>()
+    // Application-scoped coroutine so navigating away from a child Activity or rotating
+    // never cancels an in-flight POST /api/server/upgrade or rolls back its track state.
+    private val appUpgradeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     fun expectedServerVersion(): String {
         val appVer = BuildConfig.VERSION_NAME.trim()
@@ -398,7 +404,7 @@ object ServerUpgradeManager {
 
     private fun launchUpgradeCall(
         app: AgyChatApp,
-        scope: CoroutineScope,
+        @Suppress("UNUSED_PARAMETER") scope: CoroutineScope,
         hostId: String,
         hostEpoch: Long,
         observedVer: String,
@@ -408,14 +414,12 @@ object ServerUpgradeManager {
         onStateChanged: () -> Unit,
         onFeedback: ((String) -> Unit)?
     ) {
-        scope.launch {
+        appUpgradeScope.launch {
             var stateUpdated = false
             try {
                 val tag = HostTag(hostId, hostEpoch)
                 val result = try {
-                    withContext(Dispatchers.IO) {
-                        app.api.triggerServerUpgrade(manual = manual, hostTag = tag)
-                    }
+                    app.api.triggerServerUpgrade(manual = manual, hostTag = tag)
                 } catch (t: Throwable) {
                     if (t is CancellationException ||
                         t is HostSwitchingException ||
@@ -500,10 +504,12 @@ object ServerUpgradeManager {
                     "Upgrade",
                     "triggerServerUpgrade host=$hostId manual=$manual status=${result.status} ok=${result.ok} err=${result.error}"
                 )
-                if (app.currentHostEpoch() == hostEpoch && app.getActiveHostId() == hostId) {
-                    onStateChanged()
-                    if (feedbackMsg != null) {
-                        onFeedback?.invoke(feedbackMsg)
+                mainHandler.post {
+                    if (app.currentHostEpoch() == hostEpoch && app.getActiveHostId() == hostId) {
+                        onStateChanged()
+                        if (feedbackMsg != null) {
+                            onFeedback?.invoke(feedbackMsg)
+                        }
                     }
                 }
             } finally {

@@ -99,6 +99,16 @@ class AgyChatApp : Application() {
     @Volatile
     private var lastHostSwitchAtMs: Long = 0L
 
+    @Volatile
+    private var missingPassportEpoch: Long = 0L
+
+    @Volatile
+    private var lastDirectorySyncAtMs: Long = 0L
+
+    private val directorySyncExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "relay-dir-sync").apply { isDaemon = true }
+    }
+
     private val pairSeq = AtomicLong(0L)
     private val hostSwitchListeners = CopyOnWriteArraySet<HostSwitchListener>()
 
@@ -207,17 +217,53 @@ class AgyChatApp : Application() {
         if (active != null && active.hasServerConfigured()) {
             startTunnelForHost(active, epoch, authKey = "")
         }
+        syncRelayDirectoryAsync(force = true)
         triggerRelayAutoRenew()
+    }
+
+    fun syncRelayDirectoryAsync(force: Boolean = false) {
+        if (!TsnetBridge.loaded) return
+        val now = System.currentTimeMillis()
+        if (!force && now - lastDirectorySyncAtMs < 10L * 60_000L) return
+        lastDirectorySyncAtMs = now
+        val stateDir = getRelayStateDir().absolutePath
+        directorySyncExecutor.execute {
+            val res = TsnetBridge.syncRelayDirectory(stateDir)
+            if (res.ok) {
+                DiagLogStore.log("Relay", "directory synced serial=${res.serial} issuers=${res.issuerCount} nodes=${res.nodeCount}")
+            } else {
+                lastDirectorySyncAtMs = 0L
+                DiagLogStore.log("Relay", "directory sync skipped/failed: ${res.error}")
+            }
+        }
+    }
+
+    /**
+     * Serialized official passport hot-update on tunnelExecutor with strict epoch/nodeId/officialURL checks.
+     * Prevents race leaks to self-hosted relays during host switch transitions and revives missing-passport hosts.
+     */
+    fun hotUpdateActiveRelayTokenAsync(sub: String, passport: String) {
+        if (sub.isBlank() || passport.isBlank() || !TsnetBridge.loaded) return
+        tunnelExecutor.execute {
+            val curEpoch = activeHostEpoch.get()
+            val active = getActiveHost() ?: return@execute
+            if (active.mode != ConnectionMode.RELAY || active.relaySub != sub) return@execute
+            val stateDir = getRelayStateDir().absolutePath
+            if (!RelayAccountStore.isOfficialRelayUrl(stateDir, active.relayUrl)) return@execute
+            if (missingPassportEpoch == curEpoch) {
+                missingPassportEpoch = 0L
+                startTunnelForHost(active, curEpoch, authKey = "")
+                return@execute
+            }
+            TsnetBridge.updateRelayToken(passport, active.relayNodeId, stateDir, curEpoch)
+        }
     }
 
     fun triggerRelayAutoRenew() {
         val stateDir = getRelayStateDir().absolutePath
         val seed = RelayAccountStore.getOrCreateRenewJitterSeed()
         RelayAccountStore.triggerBackgroundAutoRenewAsync(stateDir, seed) { updated ->
-            val active = getActiveHost()
-            if (active != null && active.mode == ConnectionMode.RELAY && active.relaySub == updated.sub) {
-                TsnetBridge.updateRelayToken(updated.passport)
-            }
+            hotUpdateActiveRelayTokenAsync(updated.sub, updated.passport)
         }
     }
 
@@ -359,6 +405,7 @@ class AgyChatApp : Application() {
                 appHandler.removeCallbacks(bgPauseRunnable)
                 if (prev == 0) {
                     DiagSyncAgent.setBackgroundPaused(false)
+                    syncRelayDirectoryAsync(force = false)
                     triggerRelayAutoRenew()
                 }
             }
@@ -700,13 +747,28 @@ class AgyChatApp : Application() {
             val effectivePairToken: String
 
             if (parsed.pairTicket.isNotBlank()) {
-                val ptMeta = TsnetBridge.parsePassport(parsed.pairTicket, stateDir, parsed.relayUrl, parsed.nodeId)
-                if (!ptMeta.ok || !ptMeta.isOfficial || ptMeta.scope != "pair_only" || ptMeta.expired || !ptMeta.bindNode.equals(parsed.nodeId, ignoreCase = true)) {
+                var ptMeta = TsnetBridge.parsePassport(parsed.pairTicket, stateDir, parsed.relayUrl, parsed.nodeId)
+                // Retry directory sync both when cache is absent AND when signature verification failed
+                // under a cached directory (seamlessly handles issuer hot-key rotation k1 -> k2).
+                if ((!ptMeta.trustEnforced && (ptMeta.ok || ptMeta.error.isBlank())) ||
+                    (ptMeta.trustEnforced && !ptMeta.sigVerified && ptMeta.isPassport)
+                ) {
+                    TsnetBridge.syncRelayDirectory(stateDir)
+                    ptMeta = TsnetBridge.parsePassport(parsed.pairTicket, stateDir, parsed.relayUrl, parsed.nodeId)
+                }
+                if (!ptMeta.ok || !ptMeta.isOfficial || !ptMeta.trustEnforced || !ptMeta.sigVerified ||
+                    ptMeta.scope != "pair_only" || ptMeta.expired || !ptMeta.bindNode.equals(parsed.nodeId, ignoreCase = true)
+                ) {
+                    val errMsg = when {
+                        !ptMeta.trustEnforced && ptMeta.ok -> "无法获取官方签名目录以验证配对票据，请检查网络连接后重试"
+                        ptMeta.trustEnforced && !ptMeta.sigVerified -> "官方配对票据签名校验未通过（可能已吊销或被篡改）"
+                        else -> "官方配对票据无效、已过期或中转地址不在官方目录中"
+                    }
                     if (pairSeq.get() == myPairSeq) {
                         isPairingInProgress = false
-                        lastPairError = "官方配对票据无效、已过期或中转地址不在官方目录中"
+                        lastPairError = errMsg
                     }
-                    onResult(RelayPairResult(ok = false, error = lastPairError), null, false)
+                    onResult(RelayPairResult(ok = false, error = errMsg), null, false)
                     return@execute
                 }
                 officialSub = ptMeta.sub
@@ -748,9 +810,21 @@ class AgyChatApp : Application() {
 
             if (officialSub.isNotBlank()) {
                 if (res.relayPassport.isNotBlank()) {
-                    val rpMeta = TsnetBridge.parsePassport(res.relayPassport, stateDir, parsed.relayUrl, "")
-                    if (!rpMeta.ok || !rpMeta.isOfficial || rpMeta.scope != "full" || rpMeta.expired || rpMeta.sub != officialSub) {
-                        val errMsg = "电脑端下发的中转通行证校验失败（账号或签名不匹配）"
+                    var rpMeta = TsnetBridge.parsePassport(res.relayPassport, stateDir, parsed.relayUrl, "")
+                    if ((!rpMeta.trustEnforced && (rpMeta.ok || rpMeta.error.isBlank())) ||
+                        (rpMeta.trustEnforced && !rpMeta.sigVerified && rpMeta.isPassport)
+                    ) {
+                        TsnetBridge.syncRelayDirectory(stateDir)
+                        rpMeta = TsnetBridge.parsePassport(res.relayPassport, stateDir, parsed.relayUrl, "")
+                    }
+                    if (!rpMeta.ok || !rpMeta.isOfficial || !rpMeta.trustEnforced || !rpMeta.sigVerified ||
+                        rpMeta.scope != "full" || rpMeta.expired || rpMeta.sub != officialSub
+                    ) {
+                        val errMsg = when {
+                            !rpMeta.trustEnforced && rpMeta.ok -> "无法获取官方目录校验电脑端下发的通行证，请检查网络后重试"
+                            rpMeta.trustEnforced && !rpMeta.sigVerified -> "电脑端下发的中转通行证签名校验未通过（可能已吊销或被篡改）"
+                            else -> "电脑端下发的中转通行证校验失败（账号或有效期不匹配）"
+                        }
                         if (pairSeq.get() == myPairSeq) lastPairError = errMsg
                         onResult(RelayPairResult(ok = false, error = errMsg), null, false)
                         return@execute
@@ -844,6 +918,20 @@ class AgyChatApp : Application() {
                 ConnectionMode.RELAY -> {
                     val stateDir = getRelayStateDir().absolutePath
                     val tok = HostStore.resolveEffectiveRelayToken(host, stateDir)
+                    if (host.relaySub.isNotBlank() && tok.isEmpty()) {
+                        // Official host has no usable local passport: stop tunnel and surface token_expired
+                        // instead of entering an infinite silent-404 reconnect loop.
+                        TsnetBridge.nativeStop()
+                        if (activeHostEpoch.get() == epoch) {
+                            proxyAuth = ProxyAuth()
+                            missingPassportEpoch = epoch
+                        }
+                        DiagLogStore.log("Relay", "missing local passport for official host=${host.name} sub=${host.relaySub} epoch=$epoch")
+                        return@execute
+                    }
+                    if (missingPassportEpoch == epoch) {
+                        missingPassportEpoch = 0L
+                    }
                     val port = TsnetBridge.nativeStartRelay(
                         stateDir,
                         host.relayUrl,
@@ -980,6 +1068,17 @@ class AgyChatApp : Application() {
         val modePref = getConnectionMode().prefValue
         if (!usesLocalTunnel()) {
             return TsnetStatus(epoch = curEpoch, mode = modePref, state = "stopped")
+        }
+        val active = getActiveHost()
+        if (active != null && active.mode == ConnectionMode.RELAY && missingPassportEpoch == curEpoch) {
+            return TsnetStatus(
+                epoch = curEpoch,
+                mode = "relay",
+                state = "token_expired",
+                relayUrl = active.relayUrl,
+                nodeId = active.relayNodeId,
+                lastError = "本地缺少官方账号（${active.relaySub}）的中转通行证，请点击下方按钮重新登录或兑换邀请码恢复连接"
+            )
         }
         val st = TsnetBridge.getStatus()
         if (st.epoch != curEpoch) {

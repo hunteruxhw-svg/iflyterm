@@ -948,7 +948,7 @@ class MainActivity : AppCompatActivity() {
                 val shortName = displayTitle.take(18)
                 val msg = if (confirmedPinned) "已置顶「$shortName」" else "已取消置顶「$shortName」"
                 Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
-                loadConversations(showErrors = false)
+                loadConversations(showErrors = false, force = true)
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
@@ -1016,7 +1016,7 @@ class MainActivity : AppCompatActivity() {
                 @Suppress("DEPRECATION")
                 packageManager.getPackageInfo(packageName, 0)
             }
-            val name = pi.versionName ?: "0.4.0"
+            val name = pi.versionName ?: BuildConfig.VERSION_NAME
             val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else {
                 @Suppress("DEPRECATION")
                 pi.versionCode.toLong()
@@ -1024,8 +1024,9 @@ class MainActivity : AppCompatActivity() {
             appVersionLabel = "v$name"
             appVersionFull = "iFlyTerm v$name (Build $code)"
         } catch (_: Throwable) {
-            appVersionLabel = "v0.4.0"
-            appVersionFull = "iFlyTerm v0.4.0"
+            val fallbackVer = BuildConfig.VERSION_NAME.ifBlank { "0.6.0" }
+            appVersionLabel = "v$fallbackVer"
+            appVersionFull = "iFlyTerm v$fallbackVer"
         }
     }
 
@@ -1415,8 +1416,8 @@ class MainActivity : AppCompatActivity() {
                         binding.tvAuthDesc.text = st.lastError.ifBlank {
                             "该手机证书已从该主机授权列表移除。请在电脑重新运行 iflyterm pair --relay 并扫码重新配对。"
                         }
+                        binding.btnOpenAuthUrl.visibility = View.GONE
                         binding.btnOpenAuthUrl.isEnabled = false
-                        binding.btnOpenAuthUrl.text = "浏览器一键登录"
                         binding.btnOpenAuthUrl.setOnClickListener(null)
                         binding.cardConnecting.visibility = View.GONE
                         false
@@ -1429,6 +1430,7 @@ class MainActivity : AppCompatActivity() {
                         binding.tvAuthDesc.text = st.lastError.ifBlank {
                             "当前账号的中转通行证已过期，点击下方按钮一键刷新、重新登录或兑换邀请码恢复连接。"
                         }
+                        binding.btnOpenAuthUrl.visibility = View.VISIBLE
                         binding.btnOpenAuthUrl.isEnabled = true
                         binding.btnOpenAuthUrl.text = "管理 / 刷新通行证"
                         binding.btnOpenAuthUrl.setOnClickListener {
@@ -1445,6 +1447,7 @@ class MainActivity : AppCompatActivity() {
                         binding.tvAuthDesc.text = st.lastError.ifBlank {
                             "该主机已从当前中转账号解绑。请在电脑端重新执行 iflyterm pair --relay 并扫码重新绑定。"
                         }
+                        binding.btnOpenAuthUrl.visibility = View.VISIBLE
                         binding.btnOpenAuthUrl.isEnabled = true
                         binding.btnOpenAuthUrl.text = "查看中转名额"
                         binding.btnOpenAuthUrl.setOnClickListener {
@@ -1532,6 +1535,7 @@ class MainActivity : AppCompatActivity() {
                         } else {
                             "正在获取 Tailscale 登录链接，也可以切回公网中转主机。"
                         }
+                        binding.btnOpenAuthUrl.visibility = View.VISIBLE
                         binding.btnOpenAuthUrl.isEnabled = st.authUrl.isNotBlank()
                         binding.btnOpenAuthUrl.text = "浏览器一键登录"
                         binding.btnOpenAuthUrl.setOnClickListener { openAuthInBrowser() }
@@ -1645,8 +1649,8 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun loadConversations(showErrors: Boolean) {
-        if (isFetchingConversations && !showErrors) return
+    private fun loadConversations(showErrors: Boolean, force: Boolean = false) {
+        if (isFetchingConversations && !showErrors && !force) return
         val app = AgyChatApp.instance
         val reqHostId = app.getActiveHostId()
         val reqEpoch = app.currentHostEpoch()
@@ -1655,7 +1659,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        if (showErrors) {
+        if (showErrors || force) {
             fetchJob?.cancel()
         }
         val myFetchSeq = ++fetchSeq
@@ -2135,6 +2139,9 @@ class MainActivity : AppCompatActivity() {
 
                 val hHealth = app.getServerHealth(h.id)
                 val upSt = ServerUpgradeManager.getHostStatus(h.id, hHealth)
+                val hasFrozen = hHealth != null && hHealth.frozenVersions.isNotEmpty()
+                val hasRollback = hHealth?.lastRollback != null
+                val hasWarning = upSt.kind == ServerUpgradeManager.StatusKind.WARNING_OUTDATED || hasFrozen || hasRollback
                 val amberColor = ContextCompat.getColor(this@MainActivity, R.color.status_amber)
                 val blueColor = ContextCompat.getColor(this@MainActivity, R.color.accent_blue)
 
@@ -2143,7 +2150,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 val tvName = TextView(this).apply {
                     val baseName = if (isCurrent) "● ${h.name}" else h.name
-                    if (upSt.kind == ServerUpgradeManager.StatusKind.WARNING_OUTDATED) {
+                    if (hasWarning) {
                         val sb = SpannableStringBuilder("$baseName ")
                         val s = sb.length
                         sb.append("⚠")
@@ -2186,12 +2193,30 @@ class MainActivity : AppCompatActivity() {
                         ellipsize = android.text.TextUtils.TruncateAt.END
                         setPadding(0, (2 * dp).toInt(), 0, 0)
                     })
+                } else if (hasFrozen) {
+                    infoCol.addView(TextView(this).apply {
+                        text = "⚠ 已冻结 ${hHealth!!.frozenVersions.size} 个升级版本，点击详情查看"
+                        textSize = 11f
+                        setTextColor(amberColor)
+                        maxLines = 1
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                        setPadding(0, (2 * dp).toInt(), 0, 0)
+                    })
+                } else if (hasRollback) {
+                    infoCol.addView(TextView(this).apply {
+                        text = "⚠ 上次升级已自动回退，点击详情查看"
+                        textSize = 11f
+                        setTextColor(amberColor)
+                        maxLines = 1
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                        setPadding(0, (2 * dp).toInt(), 0, 0)
+                    })
                 }
                 card.addView(infoCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
-                if (upSt.kind == ServerUpgradeManager.StatusKind.WARNING_OUTDATED) {
+                if (hasWarning) {
                     val btnUpgrade = TextView(this).apply {
-                        text = "升级"
+                        text = if (upSt.kind == ServerUpgradeManager.StatusKind.WARNING_OUTDATED) "升级" else "详情"
                         textSize = 12f
                         setTypeface(typeface, Typeface.BOLD)
                         setTextColor(amberColor)
@@ -2371,12 +2396,35 @@ class MainActivity : AppCompatActivity() {
                 }
             )
         }
+        val hasRollback = health?.lastRollback != null
+        val sheetTitle = when {
+            status.kind == ServerUpgradeManager.StatusKind.WARNING_OUTDATED -> "⚠ 服务端版本过低（${host.name}）"
+            hasFrozen -> "⚠ 升级版本已冻结（${host.name}）"
+            hasRollback -> "⚠ 上次升级已自动回退（${host.name}）"
+            else -> "服务端升级与版本状态（${host.name}）"
+        }
+        val sheetSubtitle = buildString {
+            if (status.detailMessage.isNotBlank()) {
+                append(status.detailMessage)
+            } else if (status.kind == ServerUpgradeManager.StatusKind.WARNING_OUTDATED) {
+                append("当前服务端 ${status.currentVersion}，建议升级至 ${status.expectedVersion} 及以上版本。")
+            } else {
+                append("当前服务端 ${status.currentVersion.ifBlank { health?.serverVersion.orEmpty().ifBlank { "未知" } }}")
+            }
+            if (hasFrozen) {
+                if (isNotEmpty()) append("\n")
+                append("已冻结版本：${health!!.frozenVersions.joinToString(", ")}")
+            }
+            health?.lastRollback?.let { rb ->
+                if (isNotEmpty()) append("\n")
+                val reasonPart = if (rb.reason.isNotBlank()) "（${rb.reason}）" else ""
+                append("最近回退：${rb.fromVersion} → ${rb.toVersion}$reasonPart")
+            }
+        }
         ThemeHelper.showActionSheet(
             context = this,
-            title = "⚠ 服务端版本过低（${host.name}）",
-            subtitle = status.detailMessage.ifBlank {
-                "当前服务端 ${status.currentVersion}，建议升级至 ${status.expectedVersion} 及以上版本。"
-            },
+            title = sheetTitle,
+            subtitle = sheetSubtitle,
             options = options
         )
     }

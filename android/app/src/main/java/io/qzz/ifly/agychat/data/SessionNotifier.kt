@@ -46,16 +46,25 @@ object SessionNotifier {
 
     private val recentNotified = ConcurrentHashMap<String, Long>()
 
+    private val activeChatLock = Any()
+
     fun setActiveChat(hostId: String, conversationId: String, wtPid: Long) {
-        activeHostId = hostId
-        activeConvId = conversationId
-        activeWtPid = wtPid
+        synchronized(activeChatLock) {
+            activeHostId = hostId
+            activeConvId = conversationId
+            activeWtPid = wtPid
+        }
     }
 
-    fun clearActiveChat() {
-        activeHostId = ""
-        activeConvId = ""
-        activeWtPid = 0L
+    fun clearActiveChat(hostId: String? = null, conversationId: String? = null, wtPid: Long? = null) {
+        synchronized(activeChatLock) {
+            if (hostId != null && activeHostId != hostId) return
+            if (conversationId != null && activeConvId != conversationId) return
+            if (wtPid != null && activeWtPid != wtPid) return
+            activeHostId = ""
+            activeConvId = ""
+            activeWtPid = 0L
+        }
     }
 
     fun onHostSwitched(newHostId: String, newEpoch: Long) {
@@ -182,10 +191,12 @@ object SessionNotifier {
         }
 
         // Suppress notification ONLY if user is actively viewing this exact (hostId, session).
-        val viewingSame = resolvedHostId == activeHostId && (
-            (conversationId.isNotBlank() && conversationId == activeConvId) ||
-                (wtPid > 0L && wtPid == activeWtPid)
-            )
+        val viewingSame = synchronized(activeChatLock) {
+            resolvedHostId == activeHostId && (
+                (conversationId.isNotBlank() && conversationId == activeConvId) ||
+                    (wtPid > 0L && wtPid == activeWtPid)
+                )
+        }
         if (viewingSame) return
 
         val dedupKey = "$resolvedHostId:$wtPid:$conversationId:$event"

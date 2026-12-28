@@ -91,6 +91,18 @@ data class PassportMetaResult(
     val exp: Long = 0L,
     val jti: String = "",
     val expired: Boolean = false,
+    val sigVerified: Boolean = false,
+    val trustEnforced: Boolean = false,
+    val error: String = ""
+)
+
+data class RelayDirectorySyncResult(
+    val ok: Boolean,
+    val status: Int = 0,
+    val serial: Long = 0L,
+    val expiresAt: Long = 0L,
+    val issuerCount: Int = 0,
+    val nodeCount: Int = 0,
     val error: String = ""
 )
 
@@ -148,7 +160,8 @@ object TsnetBridge {
         needPassport: Boolean
     ): ByteArray
 
-    external fun nativeUpdateRelayToken(relayToken: String)
+    external fun nativeUpdateRelayToken(relayToken: String, nodeId: String, stateDir: String, epoch: Long): Boolean
+    external fun nativeSyncRelayDirectoryBytes(stateDir: String, dirUrl: String): ByteArray
     external fun nativeRelayUnbindBytes(relayUrl: String, relayToken: String, nodeId: String): ByteArray
     external fun nativeRelayListBindingsBytes(relayUrl: String, relayToken: String): ByteArray
     external fun nativeSignedAuthPostBytes(authBaseUrl: String, path: String, bodyJson: String, passport: String): ByteArray
@@ -201,10 +214,28 @@ object TsnetBridge {
         }
     }
 
-    fun updateRelayToken(relayToken: String) {
-        if (loaded && relayToken.isNotBlank()) {
-            runCatching { nativeUpdateRelayToken(relayToken) }
-        }
+    fun updateRelayToken(relayToken: String, nodeId: String, stateDir: String, epoch: Long): Boolean {
+        if (!loaded || relayToken.isBlank() || nodeId.isBlank() || epoch <= 0L) return false
+        return runCatching {
+            nativeUpdateRelayToken(relayToken, nodeId, stateDir, epoch)
+        }.getOrDefault(false)
+    }
+
+    fun syncRelayDirectory(stateDir: String, dirUrl: String = ""): RelayDirectorySyncResult {
+        if (!loaded) return RelayDirectorySyncResult(ok = false, error = "libtsnetbridge.so 未加载")
+        if (stateDir.isBlank()) return RelayDirectorySyncResult(ok = false, error = "empty stateDir")
+        return runCatching {
+            val obj = JSONObject(String(nativeSyncRelayDirectoryBytes(stateDir, dirUrl), Charsets.UTF_8))
+            RelayDirectorySyncResult(
+                ok = obj.optBoolean("ok", false),
+                status = obj.optInt("status", 0),
+                serial = obj.optLong("serial", 0L),
+                expiresAt = obj.optLong("expires_at", 0L),
+                issuerCount = obj.optInt("issuer_count", 0),
+                nodeCount = obj.optInt("node_count", 0),
+                error = obj.optString("error", "")
+            )
+        }.getOrElse { RelayDirectorySyncResult(ok = false, error = it.message ?: "sync directory exception") }
     }
 
     fun unbindRelayHost(relayUrl: String, relayToken: String, nodeId: String): RelayUnbindResult {
@@ -225,7 +256,7 @@ object TsnetBridge {
         if (!loaded) return RelayBindingsResult(ok = false, error = "libtsnetbridge.so 未加载")
         return runCatching {
             val obj = JSONObject(String(nativeRelayListBindingsBytes(relayUrl, relayToken), Charsets.UTF_8))
-            val arr = obj.optJSONArray("bindings")
+            val arr = obj.optJSONArray("bindings") ?: obj.optJSONArray("nodes")
             val list = mutableListOf<RelayBindingEntry>()
             if (arr != null) {
                 for (i in 0 until arr.length()) {
@@ -284,6 +315,8 @@ object TsnetBridge {
                 exp = obj.optLong("exp", 0L),
                 jti = obj.optString("jti", ""),
                 expired = obj.optBoolean("expired", false),
+                sigVerified = obj.optBoolean("sig_verified", false),
+                trustEnforced = obj.optBoolean("trust_enforced", false),
                 error = obj.optString("error", "")
             )
         }.getOrElse { PassportMetaResult(ok = false, error = it.message ?: "parse passport exception") }
