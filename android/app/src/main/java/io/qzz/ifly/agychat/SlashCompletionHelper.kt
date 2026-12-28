@@ -235,8 +235,70 @@ object SlashCompletionHelper {
         return null
     }
 
+    fun effectiveProvider(tab: AgyTabSummary): String {
+        val raw = tab.provider.trim()
+        if (raw.isNotEmpty()) return raw
+        return if (tab.conversationId.contains(':')) {
+            tab.conversationId.substringBefore(':').trim()
+        } else {
+            ""
+        }
+    }
+
+    fun providerDisplayLabel(provider: String): String {
+        return when (provider.trim().lowercase(Locale.ROOT)) {
+            "agy", "antigravity" -> "AGY"
+            "claude" -> "Claude"
+            "codex" -> "Codex"
+            "pi" -> "Pi"
+            "" -> "Agent"
+            else -> provider.trim().uppercase(Locale.ROOT)
+        }
+    }
+
+    fun sessionStateLabel(runState: String): String {
+        return when (runState) {
+            "needs_review" -> "待审核"
+            "error" -> "出错"
+            "running" -> "运行中"
+            else -> "活跃"
+        }
+    }
+
     /**
-     * Resolves real-time "@" active-session mention suggestions for cross-session coordination.
+     * Returns all other active AI Agent tabs (AGY / Claude / Codex / Pi) eligible for "@" mention,
+     * sorted by urgency (needs_review -> error -> running -> idle) and PID.
+     */
+    fun eligibleMentionTabs(
+        currentConvId: String,
+        currentBoundPid: Long,
+        tabs: List<AgyTabSummary>
+    ): List<Pair<String, AgyTabSummary>> {
+        return tabs.mapNotNull { tab ->
+            if (!tab.hasAgy || tab.conversationId.isBlank()) return@mapNotNull null
+            if (currentConvId.isNotBlank() && tab.conversationId == currentConvId) return@mapNotNull null
+            if (currentBoundPid > 0L && tab.wtPid == currentBoundPid) return@mapNotNull null
+            val code = UiFormatHelper.shortSessionCode(tab.conversationId)
+            if (code.isEmpty()) return@mapNotNull null
+            code to tab
+        }.sortedWith(
+            compareBy<Pair<String, AgyTabSummary>>(
+                { (_, t) ->
+                    when (t.runState) {
+                        "needs_review" -> 0
+                        "error" -> 1
+                        "running" -> 2
+                        else -> 3
+                    }
+                },
+                { (_, t) -> t.wtPid }
+            )
+        )
+    }
+
+    /**
+     * Resolves real-time "@" active-session mention suggestions across all supported AI Agent CLIs
+     * (AGY / Claude / Codex / Pi) for cross-session coordination.
      */
     fun resolveSessionMentions(
         rawText: String,
@@ -247,19 +309,18 @@ object SlashCompletionHelper {
     ): SuggestionResult? {
         val token = extractMentionToken(rawText, cursorPos) ?: return null
         val q = token.query
-        val candidates = tabs.mapNotNull { tab ->
-            if (!tab.hasAgy || tab.conversationId.isBlank()) return@mapNotNull null
-            if (currentConvId.isNotBlank() && tab.conversationId == currentConvId) return@mapNotNull null
-            if (currentBoundPid > 0L && tab.wtPid == currentBoundPid) return@mapNotNull null
-            val code = UiFormatHelper.shortSessionCode(tab.conversationId)
-            if (code.isEmpty()) return@mapNotNull null
+        val candidates = eligibleMentionTabs(currentConvId, currentBoundPid, tabs).mapNotNull { (code, tab) ->
             val bareCode = code.removePrefix("#").lowercase(Locale.ROOT)
             val titleLower = tab.title.lowercase(Locale.ROOT)
             val cwdLower = tab.cwd.lowercase(Locale.ROOT)
+            val effProv = effectiveProvider(tab)
+            val provLower = effProv.lowercase(Locale.ROOT)
+            val provLabelLower = providerDisplayLabel(effProv).lowercase(Locale.ROOT)
             val matchTier = when {
                 q.isEmpty() -> 0
                 bareCode.startsWith(q) -> 0
                 bareCode.contains(q) -> 1
+                provLower.startsWith(q) || provLabelLower.startsWith(q) -> 1
                 titleLower.contains(q) -> 2
                 cwdLower.contains(q) -> 3
                 else -> return@mapNotNull null
@@ -277,16 +338,12 @@ object SlashCompletionHelper {
 
         if (candidates.isEmpty()) return null
         val rows = candidates.map { (_, code, tab) ->
-            val badge = when (tab.runState) {
-                "needs_review" -> "待审核"
-                "error" -> "出错"
-                "running" -> "运行中"
-                else -> "活跃"
-            }
+            val badge = sessionStateLabel(tab.runState)
+            val agentLabel = providerDisplayLabel(effectiveProvider(tab))
             val fallbackTitle = tab.cwd.substringAfterLast('\\').substringAfterLast('/').ifBlank { "PID ${tab.wtPid}" }
             val title = tab.title.ifBlank { fallbackTitle }
             val desc = buildString {
-                append("PID ${tab.wtPid}")
+                append("$agentLabel · PID ${tab.wtPid}")
                 if (tab.cwd.isNotBlank()) append(" · ${tab.cwd}")
             }
             SuggestionRow(
@@ -301,7 +358,7 @@ object SlashCompletionHelper {
             )
         }
         val header = if (q.isEmpty()) {
-            "@ 提及活跃会话 (${rows.size})"
+            "@ 提及活跃 Agent 会话 (${rows.size})"
         } else {
             "@ 匹配 \"$q\" (${rows.size})"
         }

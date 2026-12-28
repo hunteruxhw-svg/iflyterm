@@ -57,6 +57,7 @@ import io.qzz.ifly.agychat.data.AgyChatItem
 import io.qzz.ifly.agychat.data.AgyPendingQuestion
 import io.qzz.ifly.agychat.data.AgySessionEntry
 import io.qzz.ifly.agychat.data.AgySlashCommand
+import io.qzz.ifly.agychat.data.AgyTabSummary
 import io.qzz.ifly.agychat.data.ChatSessionStore
 import io.qzz.ifly.agychat.data.ChatSnapshot
 import io.qzz.ifly.agychat.data.DownloadTaskStore
@@ -126,6 +127,7 @@ class ChatActivity : AppCompatActivity() {
     private var slashCatalogJob: Job? = null
     private var mentionTabsFetchJob: Job? = null
     private var lastMentionTabsFetchMs: Long = 0L
+    private var pendingOpenMentionSheet: Boolean = false
     private var slashDismissedText: String = ""
     private var lastSlashRenderKey: String = ""
     private var monitorPulseAnim: ObjectAnimator? = null
@@ -344,6 +346,7 @@ class ChatActivity : AppCompatActivity() {
         binding.btnScrollBottom.setOnClickListener { scrollToBottom() }
         binding.btnAttachImage.setOnClickListener { openImagePicker() }
         binding.btnSlashCommands.setOnClickListener { showSlashCommandsSheet() }
+        binding.btnMentionSession.setOnClickListener { showMentionSessionSheet() }
         binding.btnSend.setOnClickListener { onPrimaryActionClicked() }
         binding.btnSteerSend.setOnClickListener { onSteerSendClicked() }
         binding.btnSend.setOnLongClickListener {
@@ -829,28 +832,38 @@ class ChatActivity : AppCompatActivity() {
         lastSlashRenderKey = ""
     }
 
-    private fun ensureMentionTabsFresh() {
+    private fun ensureMentionTabsFresh(force: Boolean = false) {
         val now = System.currentTimeMillis()
-        if (mentionTabsFetchJob?.isActive == true || now - lastMentionTabsFetchMs < 15_000L) {
+        if (mentionTabsFetchJob?.isActive == true) {
+            return
+        }
+        if (!force && now - lastMentionTabsFetchMs < 15_000L) {
             return
         }
         val app = AgyChatApp.instance
         if (app.getActiveHostId() != boundHostId || app.currentHostEpoch() != boundEpoch) return
-        lastMentionTabsFetchMs = now
         val reqTag = HostTag(boundHostId, boundEpoch)
         mentionTabsFetchJob = scope.launch {
+            var latestTabs: List<AgyTabSummary>? = null
             try {
                 val payload = withContext(Dispatchers.IO) {
                     app.api.fetchConversations(hostTag = reqTag)
                 }
                 if (isFinishing || isDestroyed || app.getActiveHostId() != boundHostId || app.currentHostEpoch() != boundEpoch) return@launch
+                lastMentionTabsFetchMs = System.currentTimeMillis()
                 ChatSessionStore.putCachedConversations(boundHostId, payload)
+                latestTabs = payload.tabs
                 lastSlashRenderKey = ""
                 updateSlashSuggestions()
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Throwable) {
-                // Keep any previously cached tabs cleanly on transient failure.
+                if (isFinishing || isDestroyed || app.getActiveHostId() != boundHostId || app.currentHostEpoch() != boundEpoch) return@launch
+                latestTabs = ChatSessionStore.getCachedConversations(boundHostId)?.tabs.orEmpty()
+            }
+            if (pendingOpenMentionSheet) {
+                pendingOpenMentionSheet = false
+                presentMentionSessionSheet(latestTabs ?: ChatSessionStore.getCachedConversations(boundHostId)?.tabs.orEmpty())
             }
         }
     }
@@ -1026,6 +1039,88 @@ class ChatActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    private fun showMentionSessionSheet() {
+        if (!isSlashActionAllowed()) return
+        val cached = ChatSessionStore.getCachedConversations(boundHostId)?.tabs
+        val now = System.currentTimeMillis()
+        if (cached != null && lastMentionTabsFetchMs > 0L && now - lastMentionTabsFetchMs < 5_000L && mentionTabsFetchJob?.isActive != true) {
+            presentMentionSessionSheet(cached)
+            return
+        }
+        pendingOpenMentionSheet = true
+        ensureMentionTabsFresh(force = true)
+    }
+
+    private fun presentMentionSessionSheet(tabs: List<AgyTabSummary>) {
+        if (!isActivityStarted || !isSlashActionAllowed()) return
+        val candidates = SlashCompletionHelper.eligibleMentionTabs(
+            currentConvId = conversationId,
+            currentBoundPid = boundPid,
+            tabs = tabs
+        )
+        if (candidates.isEmpty()) {
+            Toast.makeText(this, "当前没有其他活跃的 Agent 会话可 @", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val options = candidates.map { (code, tab) ->
+            val agentLabel = SlashCompletionHelper.providerDisplayLabel(SlashCompletionHelper.effectiveProvider(tab))
+            val statusLabel = SlashCompletionHelper.sessionStateLabel(tab.runState)
+            val fallbackTitle = tab.cwd.substringAfterLast('\\').substringAfterLast('/').ifBlank { "PID ${tab.wtPid}" }
+            val title = tab.title.ifBlank { fallbackTitle }
+            val sub = buildString {
+                append("$agentLabel · $statusLabel · PID ${tab.wtPid}")
+                if (tab.cwd.isNotBlank()) append(" · ${tab.cwd}")
+            }
+            ThemeHelper.SheetAction(
+                title = "@$code  $title",
+                subtitle = sub
+            ) {
+                insertMentionAtCursor(code)
+            }
+        }
+        ThemeHelper.showActionSheet(
+            context = this,
+            title = "@ 提及活跃 Agent 会话",
+            subtitle = "支持 AGY / Claude / Codex / Pi 等所有活跃会话",
+            options = options
+        )
+    }
+
+    private fun insertMentionAtCursor(code: String) {
+        if (!::binding.isInitialized || isFinishing || isDestroyed) return
+        val cur = binding.etMessage.text?.toString().orEmpty()
+        val selStart = binding.etMessage.selectionStart.takeIf { it >= 0 }?.coerceIn(0, cur.length) ?: cur.length
+        val selEnd = binding.etMessage.selectionEnd.takeIf { it >= 0 }?.coerceIn(0, cur.length) ?: selStart
+        var start = minOf(selStart, selEnd)
+        var end = maxOf(selStart, selEnd)
+        if (start == end) {
+            SlashCompletionHelper.extractMentionToken(cur, start)?.let { tok ->
+                start = tok.atIndex
+                end = tok.endIndex
+            }
+        }
+        val prev = cur.getOrNull(start - 1)
+        val needsLeadingSpace = prev != null && (
+            (prev in 'a'..'z') || (prev in 'A'..'Z') || (prev in '0'..'9') ||
+                prev == '_' || prev == '.' || prev == '-' || prev == '+' || prev == '@'
+            )
+        val nextChar = cur.getOrNull(end)
+        val hasTrailingSpace = nextChar?.isWhitespace() == true
+        val insertText = buildString {
+            if (needsLeadingSpace) append(' ')
+            append('@').append(code)
+            if (!hasTrailingSpace) append(' ')
+        }
+        val updated = cur.substring(0, start) + insertText + cur.substring(end)
+        val extraSkip = if (nextChar == ' ') 1 else 0
+        val newCursor = (start + insertText.length + extraSkip).coerceIn(0, updated.length)
+        slashDismissedText = ""
+        binding.etMessage.setText(updated)
+        binding.etMessage.setSelection(newCursor)
+        binding.etMessage.requestFocus()
+        hideSlashSuggestions()
     }
 
     private fun showSlashCommandsSheet() {
@@ -1541,6 +1636,7 @@ class ChatActivity : AppCompatActivity() {
             }
             ChatSessionStore.detach(warmSession, sessionListener)
         }
+        pendingOpenMentionSheet = false
         super.onStop()
     }
 
@@ -1551,6 +1647,7 @@ class ChatActivity : AppCompatActivity() {
             binding.btnScrollBottom.animate().cancel()
         }
         scrollBottomFabTargetAlpha = 0f
+        pendingOpenMentionSheet = false
         slashCatalogJob?.cancel()
         mentionTabsFetchJob?.cancel()
         AgyChatApp.instance.removeHostSwitchListener(hostSwitchListener)
@@ -2601,6 +2698,8 @@ class ChatActivity : AppCompatActivity() {
         binding.btnAttachImage.alpha = if (binding.btnAttachImage.isEnabled) 1f else 0.45f
         binding.btnSlashCommands.isEnabled = !isSending && boundPid > 0L
         binding.btnSlashCommands.alpha = if (binding.btnSlashCommands.isEnabled) 1f else 0.45f
+        binding.btnMentionSession.isEnabled = !isSending && boundPid > 0L
+        binding.btnMentionSession.alpha = if (binding.btnMentionSession.isEnabled) 1f else 0.45f
         binding.etMessage.isEnabled = !isSending
         renderPendingImagesPanel()
 

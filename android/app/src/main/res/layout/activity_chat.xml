@@ -622,6 +622,17 @@
                             android:padding="7dp"
                             android:scaleType="centerInside"
                             android:src="@drawable/ic_slash_cmd" />
+
+                        <ImageButton
+                            android:id="@+id/btnMentionSession"
+                            android:layout_width="38dp"
+                            android:layout_height="38dp"
+                            android:layout_marginStart="2dp"
+                            android:background="?attr/selectableItemBackgroundBorderless"
+                            android:contentDescription="提及活跃 Agent 会话"
+                            android:padding="7dp"
+                            android:scaleType="centerInside"
+                            android:src="@drawable/ic_mention_at" />
                     </LinearLayout>
                 </HorizontalScrollView>
 
