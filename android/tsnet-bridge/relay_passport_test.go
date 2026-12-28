@@ -64,6 +64,13 @@ func TestAndroidCrossPlatformPassportVectors(t *testing.T) {
 }
 
 func TestAndroidUnbindListBindingsAndSignedAuthPost(t *testing.T) {
+	// Verify production default rejects loopback targets for official passports.
+	if relayAllowPassportTarget("http://127.0.0.1:18445/v1", "") {
+		t.Fatalf("expected loopback passport target to be rejected by default")
+	}
+	relayAllowLoopbackForTest = true
+	defer func() { relayAllowLoopbackForTest = false }()
+
 	userSeed := bytes.Repeat([]byte{0x22}, ed25519.SeedSize)
 	fullTok := androidVecPassportCert + "." + base64.RawURLEncoding.EncodeToString(userSeed)
 

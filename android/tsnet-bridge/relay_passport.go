@@ -771,12 +771,21 @@ func relayIsOfficialURL(relayURL, stateDir string) bool {
 	return false
 }
 
+// relayAllowLoopbackForTest enables loopback targets for unit tests only; always false in production APK builds.
+var relayAllowLoopbackForTest bool
+
 func relayAllowPassportTarget(relayURL, stateDir string) bool {
 	if relayIsOfficialURL(relayURL, stateDir) {
 		return true
 	}
+	if !relayAllowLoopbackForTest {
+		return false
+	}
 	u, err := url.Parse(strings.TrimSpace(relayURL))
-	return err == nil && u.Host != "" && relayIsLoopbackHost(u.Hostname())
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return false
+	}
+	return relayIsLoopbackHost(u.Hostname())
 }
 
 // ============================================================================
@@ -935,10 +944,11 @@ func performSignedAuthPost(ctx context.Context, authBaseURL, endpointPath, bodyJ
 		return map[string]any{"ok": false, "status": 0, "error": "auth url must not contain custom path"}
 	}
 	scheme := strings.ToLower(baseU.Scheme)
-	if scheme != "https" && !(scheme == "http" && relayIsLoopbackHost(baseU.Hostname())) {
+	isAllowedLoopback := relayAllowLoopbackForTest && relayIsLoopbackHost(baseU.Hostname())
+	if scheme != "https" && !(scheme == "http" && isAllowedLoopback) {
 		return map[string]any{"ok": false, "status": 0, "error": "auth url must use https://"}
 	}
-	if !relayIsLoopbackHost(baseU.Hostname()) {
+	if !isAllowedLoopback {
 		defU, derr := url.Parse(relayDefaultAuthBaseURL)
 		if derr != nil || relayCanonicalHost(baseU.Host) != relayCanonicalHost(defU.Host) {
 			return map[string]any{"ok": false, "status": 0, "error": "refused: non-official auth host"}

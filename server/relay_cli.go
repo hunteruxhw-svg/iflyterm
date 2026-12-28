@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"runtime"
 	"strings"
@@ -81,7 +82,9 @@ func runInteractiveDeviceAuth(ctx context.Context, authURL string) (*DevicePollR
 
 	cleanCode := relayproto.SanitizeMetadata(start.UserCode, 32)
 	cleanURI := relayproto.SanitizeMetadata(start.VerificationURI, 256)
-	if !strings.HasPrefix(cleanURI, "https://") && !strings.HasPrefix(cleanURI, "http://127.0.0.1") && !strings.HasPrefix(cleanURI, "http://localhost") {
+	parsedURI, perr := url.Parse(cleanURI)
+	if perr != nil || parsedURI.Host == "" || parsedURI.User != nil ||
+		(parsedURI.Scheme != "https" && !(parsedURI.Scheme == "http" && isLoopbackHostname(parsedURI.Hostname()))) {
 		return nil, fmt.Errorf("服务端返回的授权链接不安全: %q", cleanURI)
 	}
 
