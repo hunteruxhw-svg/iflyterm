@@ -4729,8 +4729,21 @@ func registerAgyChatRoutes(
 			initLimit = 25
 		}
 
+		var lockedConvID string
 		resolveTarget := func() (string, uint32, string) {
-			return mgr.resolveBindingFast(convID, pidNum, getCachedTitle)
+			cid, bpid, hookRun := mgr.resolveBindingFast(convID, pidNum, getCachedTitle)
+			if convID == "" {
+				if isValidConvID(cid) {
+					lockedConvID = cid
+				} else if bpid > 0 {
+					// Live tab cleared (/clear) — drop previous lock so blank state propagates.
+					lockedConvID = ""
+				} else if lockedConvID != "" {
+					// Bound terminal exited after promotion — keep serving the canonical history read-only.
+					return lockedConvID, 0, ""
+				}
+			}
+			return cid, bpid, hookRun
 		}
 
 		ws, err := upgradeWebSocket(w, r)

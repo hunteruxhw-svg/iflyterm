@@ -211,6 +211,10 @@ object ChatSessionStore {
         var savedTopOffset: Int = 0
         var savedAtBottom: Boolean = true
 
+        var wsPageSize: Int = 25
+        var lastConnStatusText: String = ""
+        @Volatile
+        var handedOffTo: WarmSession? = null
         @Volatile
         var ws: WebSocket? = null
         @Volatile
@@ -421,6 +425,16 @@ object ChatSessionStore {
         ed.apply()
     }
 
+    fun findExisting(
+        conversationId: String,
+        hostId: String = AgyChatApp.instance.getActiveHostId()
+    ): WarmSession? {
+        if (conversationId.isBlank() || hostId.isBlank()) return null
+        return synchronized(sessionsLock) {
+            sessions[sessionKey(hostId, conversationId, 0L)]
+        }
+    }
+
     fun getOrCreate(
         conversationId: String,
         wtPid: Long,
@@ -619,20 +633,25 @@ object ChatSessionStore {
             } finally {
                 val finalList = latestServerList
                 mainHandler.post {
+                    val target = resolveActiveSession(session)
                     if (confirmed.isNotEmpty()) {
-                        session.pendingDeleteQueueIds.removeAll(confirmed.toSet())
-                        persistPendingDeletes(session)
+                        val confirmedSet = confirmed.toSet()
+                        session.pendingDeleteQueueIds.removeAll(confirmedSet)
+                        if (target !== session) {
+                            target.pendingDeleteQueueIds.removeAll(confirmedSet)
+                        }
+                        persistPendingDeletes(target)
                     }
                     if (finalList != null && app.getActiveHostId() == expectedHostId && app.currentHostEpoch() == expectedEpoch) {
-                        session.serverQueueSupported = true
-                        reconcileServerQueueLocked(session, finalList)
-                        session.listener?.onSessionUpdated(session, isIncremental = true)
+                        target.serverQueueSupported = true
+                        reconcileServerQueueLocked(target, finalList)
+                        target.listener?.onSessionUpdated(target, isIncremental = true)
                     }
                     session.flushingDeletes = false
-                    if (!hadTransientError && session.pendingDeleteQueueIds.isNotEmpty() &&
+                    if (!hadTransientError && target.pendingDeleteQueueIds.isNotEmpty() &&
                         app.getActiveHostId() == expectedHostId && app.currentHostEpoch() == expectedEpoch
                     ) {
-                        flushPendingDeletes(session)
+                        flushPendingDeletes(target)
                     }
                 }
             }
@@ -687,40 +706,42 @@ object ChatSessionStore {
                 }
                 val serverList = app.api.steerServerQueueItem(pid, convId, id, item.text, hostTag = tag)
                 mainHandler.post {
-                    session.pendingDeleteQueueIds.remove(id)
-                    persistPendingDeletes(session)
-                    if (session.optimisticPrompts.any { it.id == opt.id }) {
+                    val active = resolveActiveSession(session)
+                    active.pendingDeleteQueueIds.remove(id)
+                    persistPendingDeletes(active)
+                    if (active.optimisticPrompts.any { it.id == opt.id }) {
                         opt.status = "sent"
                         opt.sentAt = System.currentTimeMillis()
-                        session.optimisticReconcileRetries = 0
-                        scheduleOptimisticReconcile(session)
+                        active.optimisticReconcileRetries = 0
+                        scheduleOptimisticReconcile(active)
                     }
                     if (app.getActiveHostId() == expectedHostId && app.currentHostEpoch() == expectedEpoch) {
-                        reconcileServerQueueLocked(session, serverList)
+                        reconcileServerQueueLocked(active, serverList)
                     }
-                    session.listener?.onSessionUpdated(session, isIncremental = true)
+                    active.listener?.onSessionUpdated(active, isIncremental = true)
                     onSuccess?.invoke()
                 }
             } catch (t: Throwable) {
                 val msg = t.message ?: "引导发送失败"
                 val alreadyGone = msg.contains("HTTP 404")
                 mainHandler.post {
-                    session.pendingDeleteQueueIds.remove(id)
-                    persistPendingDeletes(session)
+                    val active = resolveActiveSession(session)
+                    active.pendingDeleteQueueIds.remove(id)
+                    persistPendingDeletes(active)
                     // Always remove the temporary optimistic bubble; on non-404 failure restore item back
                     // into the queue so there is a single source of truth with zero double-send risk.
-                    session.optimisticPrompts.remove(opt)
-                    if (session.optimisticRunning && session.runState == "running" &&
-                        session.optimisticPrompts.none { it.status == "sending" || it.status == "sent" }
+                    active.optimisticPrompts.remove(opt)
+                    if (active.optimisticRunning && active.runState == "running" &&
+                        active.optimisticPrompts.none { it.status == "sending" || it.status == "sent" }
                     ) {
-                        session.runState = "idle"
-                        session.optimisticRunning = false
+                        active.runState = "idle"
+                        active.optimisticRunning = false
                     }
-                    if (!alreadyGone && session.queuedPrompts.none { it.id == item.id }) {
-                        session.queuedPrompts.add(0, item)
-                        persistQueue(session)
+                    if (!alreadyGone && active.queuedPrompts.none { it.id == item.id }) {
+                        active.queuedPrompts.add(0, item)
+                        persistQueue(active)
                     }
-                    session.listener?.onSessionUpdated(session, isIncremental = true)
+                    active.listener?.onSessionUpdated(active, isIncremental = true)
                     if (!alreadyGone) {
                         onError?.invoke(msg)
                     }
@@ -778,25 +799,26 @@ object ChatSessionStore {
             } finally {
                 val finalList = latestServerList
                 mainHandler.post {
+                    val target = resolveActiveSession(session)
                     if (unsupportedServer) {
-                        session.serverQueueSupported = false
-                        maybeAutoDispatchQueue(session)
+                        target.serverQueueSupported = false
+                        maybeAutoDispatchQueue(target)
                     } else if (finalList != null && app.getActiveHostId() == expectedHostId && app.currentHostEpoch() == expectedEpoch) {
-                        session.serverQueueSupported = true
-                        reconcileServerQueueLocked(session, finalList)
-                        session.listener?.onSessionUpdated(session, isIncremental = true)
+                        target.serverQueueSupported = true
+                        reconcileServerQueueLocked(target, finalList)
+                        target.listener?.onSessionUpdated(target, isIncremental = true)
                     }
                     session.flushingUnsyncedQueue = false
                     if (!unsupportedServer && !hadTransientError &&
                         app.getActiveHostId() == expectedHostId && app.currentHostEpoch() == expectedEpoch &&
-                        session.queuedPrompts.any { !it.syncedToServer && !session.pendingDeleteQueueIds.contains(it.id) }
+                        target.queuedPrompts.any { !it.syncedToServer && !target.pendingDeleteQueueIds.contains(it.id) }
                     ) {
-                        flushUnsyncedQueue(session)
+                        flushUnsyncedQueue(target)
                     }
-                    if (session.pendingDeleteQueueIds.isNotEmpty() &&
+                    if (target.pendingDeleteQueueIds.isNotEmpty() &&
                         app.getActiveHostId() == expectedHostId && app.currentHostEpoch() == expectedEpoch
                     ) {
-                        flushPendingDeletes(session)
+                        flushPendingDeletes(target)
                     }
                 }
             }
@@ -868,26 +890,28 @@ object ChatSessionStore {
                     hostTag = tag
                 )
                 mainHandler.post {
-                    if (session.optimisticPrompts.none { it.id == opt.id }) return@post
+                    val active = resolveActiveSession(session)
+                    if (active.optimisticPrompts.none { it.id == opt.id }) return@post
                     opt.status = "sent"
                     opt.sentAt = System.currentTimeMillis()
-                    session.optimisticReconcileRetries = 0
-                    scheduleOptimisticReconcile(session)
-                    session.listener?.onSessionUpdated(session, isIncremental = true)
+                    active.optimisticReconcileRetries = 0
+                    scheduleOptimisticReconcile(active)
+                    active.listener?.onSessionUpdated(active, isIncremental = true)
                 }
             } catch (t: Throwable) {
                 val msg = t.message ?: "发送失败"
                 mainHandler.post {
-                    if (session.optimisticPrompts.none { it.id == opt.id }) return@post
+                    val active = resolveActiveSession(session)
+                    if (active.optimisticPrompts.none { it.id == opt.id }) return@post
                     opt.status = "failed"
                     opt.errorMsg = msg
-                    if (session.optimisticRunning && session.runState == "running" &&
-                        session.optimisticPrompts.none { it.status == "sending" || it.status == "sent" }
+                    if (active.optimisticRunning && active.runState == "running" &&
+                        active.optimisticPrompts.none { it.status == "sending" || it.status == "sent" }
                     ) {
-                        session.runState = "idle"
-                        session.optimisticRunning = false
+                        active.runState = "idle"
+                        active.optimisticRunning = false
                     }
-                    session.listener?.onSessionUpdated(session, isIncremental = true)
+                    active.listener?.onSessionUpdated(active, isIncremental = true)
                     onError?.invoke(msg)
                 }
             }
@@ -1097,7 +1121,19 @@ object ChatSessionStore {
         return toInsert.size
     }
 
+    private fun resolveActiveSession(session: WarmSession): WarmSession {
+        var cur = session
+        var hops = 0
+        while (hops < 4) {
+            val next = cur.handedOffTo ?: break
+            cur = next
+            hops++
+        }
+        return cur
+    }
+
     private fun scheduleChatReconnect(session: WarmSession, pageSize: Int, statusText: String) {
+        session.lastConnStatusText = statusText
         val app = AgyChatApp.instance
         if (session.listener == null || session.hostId != app.getActiveHostId()) return
         session.reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -1117,11 +1153,13 @@ object ChatSessionStore {
     private fun ensureConnected(session: WarmSession, pageSize: Int) {
         val app = AgyChatApp.instance
         if (session.ws != null || session.hostId != app.getActiveHostId()) return
+        session.wsPageSize = pageSize
         session.reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
         session.reconnectRunnable = null
 
         if (!session.initialized) {
-            session.listener?.onConnectionStatus("正在连接实时流...")
+            session.lastConnStatusText = "正在连接实时流..."
+            session.listener?.onConnectionStatus(session.lastConnStatusText)
         }
 
         val myGen = ++session.wsGeneration
@@ -1144,10 +1182,15 @@ object ChatSessionStore {
                         mainHandler.post {
                             if (session.wsGeneration != myGen || session.ws !== webSocket) return@post
                             session.wsConnected = true
+                            session.lastConnStatusText = ""
                             session.retryDelayMs = 2_000L
                             flushPendingDeletes(session)
                             flushUnsyncedQueue(session)
-                            session.listener?.onSessionUpdated(session, isIncremental = true)
+                            if (session.initialized) {
+                                session.listener?.onSessionUpdated(session, isIncremental = true)
+                            } else {
+                                session.listener?.onConnectionStatus("连接已建立，正在加载消息...")
+                            }
                         }
                     }
 
@@ -1173,7 +1216,8 @@ object ChatSessionStore {
                             if (session.wsGeneration != myGen || session.ws !== webSocket) return@post
                             session.ws = null
                             session.wsConnected = false
-                            scheduleChatReconnect(session, pageSize, "连接断开，重连中...")
+                            session.lastConnStatusText = "连接断开，重连中..."
+                            scheduleChatReconnect(session, pageSize, session.lastConnStatusText)
                         }
                     }
 
@@ -1184,8 +1228,9 @@ object ChatSessionStore {
                             if (session.wsGeneration != myGen || session.ws !== webSocket) return@post
                             session.ws = null
                             session.wsConnected = false
-                            if (reason != "idle" && reason != "host_switched") {
-                                scheduleChatReconnect(session, pageSize, "服务连接已重置，正在重连...")
+                            if (reason != "idle" && reason != "host_switched" && reason != "relock_conv") {
+                                session.lastConnStatusText = "服务连接已重置，正在重连..."
+                                scheduleChatReconnect(session, pageSize, session.lastConnStatusText)
                             }
                         }
                     }
@@ -1200,7 +1245,32 @@ object ChatSessionStore {
     }
 
     fun applySnapshot(session: WarmSession, snap: ChatSnapshot, fromReconcile: Boolean = false) {
+        // Terminal closed/exited (boundPid == 0) is NEVER a /clear reset!
+        // If this session already has a real conversationId and the server sends an unbound empty frame,
+        // transition cleanly to read-only history (boundPid = 0) instead of wiping the chat white.
+        if (session.conversationId.isNotBlank() &&
+            snap.conversationId.isBlank() &&
+            snap.boundPid == 0L
+        ) {
+            session.boundPid = 0L
+            session.runState = "idle"
+            session.pendingQuestion = null
+            session.optimisticRunning = false
+            cancelOptimisticReconcile(session)
+            for (opt in session.optimisticPrompts) {
+                if (opt.status == "sent") {
+                    opt.status = "unconfirmed"
+                    opt.errorMsg = "终端已退出，未确认收到"
+                }
+            }
+            SessionNotifier.syncStateFromWs(session.hostId, 0L, session.conversationId, "idle")
+            session.listener?.onSessionUpdated(session, isIncremental = true)
+            return
+        }
+
+        // Only a live terminal tab (boundPid > 0) reporting empty convID+items represents a /clear reset.
         val snapCleared = snap.type == "snapshot" &&
+            snap.boundPid > 0L &&
             snap.conversationId.isBlank() &&
             snap.items.isEmpty() &&
             snap.totalCount == 0
@@ -1228,35 +1298,71 @@ object ChatSessionStore {
 
         val promotedFromBlank = session.conversationId.isBlank() && snap.conversationId.isNotBlank()
         if (promotedFromBlank) {
-            var displaced: WarmSession? = null
+            var existingCanonical: WarmSession? = null
             synchronized(sessionsLock) {
                 val oldKey = session.key
                 val newKey = sessionKey(session.hostId, snap.conversationId, session.boundPid)
                 if (oldKey != newKey) {
-                    if (sessions[oldKey] === session) {
-                        sessions.remove(oldKey)
-                    }
                     val existing = sessions[newKey]
                     if (existing != null && existing !== session) {
-                        displaced = existing
+                        // Do NOT clobber an already-cached canonical WarmSession; hand off cleanly instead.
+                        if (sessions[oldKey] === session) {
+                            sessions.remove(oldKey)
+                        }
+                        existingCanonical = existing
+                    } else {
+                        if (sessions[oldKey] === session) {
+                            sessions.remove(oldKey)
+                        }
+                        session.key = newKey
+                        sessions[newKey] = session
                     }
-                    session.key = newKey
-                    sessions[newKey] = session
                 }
             }
-            displaced?.let { old ->
-                closeWsInternal(old)
-                if (old.queuedPrompts.isNotEmpty()) {
-                    val existingIds = session.queuedPrompts.map { it.id }.toHashSet()
-                    val toMerge = old.queuedPrompts.filter { existingIds.add(it.id) }
+            if (existingCanonical != null) {
+                val target = existingCanonical!!
+                session.handedOffTo = target
+                if (snap.boundPid > 0L) {
+                    target.boundPid = snap.boundPid
+                }
+                if (session.pendingDeleteQueueIds.isNotEmpty()) {
+                    target.pendingDeleteQueueIds.addAll(session.pendingDeleteQueueIds)
+                    session.pendingDeleteQueueIds.clear()
+                    persistPendingDeletes(target)
+                    persistPendingDeletes(session)
+                }
+                if (session.queuedPrompts.isNotEmpty()) {
+                    val existingIds = target.queuedPrompts.map { it.id }.toHashSet()
+                    val toMerge = session.queuedPrompts.filter { existingIds.add(it.id) }
                     if (toMerge.isNotEmpty()) {
-                        session.queuedPrompts.addAll(0, toMerge)
+                        target.queuedPrompts.addAll(toMerge)
+                        persistQueue(target)
                     }
+                    session.queuedPrompts.clear()
+                    persistQueue(session)
                 }
-                if (session.draftText.isEmpty() && old.draftText.isNotEmpty()) {
-                    session.draftText = old.draftText
+                if (target.draftText.isEmpty() && session.draftText.isNotEmpty()) {
+                    saveDraft(target, session.draftText)
+                    saveDraft(session, "")
                 }
+                if (session.optimisticPrompts.isNotEmpty()) {
+                    val existingOptIds = target.optimisticPrompts.map { it.id }.toHashSet()
+                    session.optimisticPrompts.filter { existingOptIds.add(it.id) }
+                        .forEach { target.optimisticPrompts.add(it) }
+                    session.optimisticPrompts.clear()
+                }
+                val listener = session.listener
+                val nextTitle = snap.title.ifBlank { target.title }
+                closeWsInternal(session)
+                if (listener != null) {
+                    session.pendingReplacement = null
+                    listener.onConversationReplaced(snap.conversationId, nextTitle, snap)
+                } else {
+                    session.pendingReplacement = PendingReplacement(snap.conversationId, nextTitle, snap)
+                }
+                return
             }
+
             session.conversationId = snap.conversationId
             if (session.queuedPrompts.isEmpty()) {
                 val persisted = loadQueuedFor(snap.conversationId, session.boundPid, session.hostId)
@@ -1267,7 +1373,9 @@ object ChatSessionStore {
         } else if (snap.conversationId.isNotBlank()) {
             session.conversationId = snap.conversationId
         }
-        if (snap.boundPid > 0) {
+        val needsRelockWs = promotedFromBlank && session.ws != null
+        // Always accept authoritative boundPid including 0 (terminal closed -> read-only history).
+        if (snap.boundPid >= 0L) {
             session.boundPid = snap.boundPid
         }
         if (snap.title.isNotBlank()) {
@@ -1309,14 +1417,45 @@ object ChatSessionStore {
             session.contextStats = null
             session.expandedToolIds.clear()
             session.expandedThinkingIds.clear()
-            session.optimisticPrompts.clear()
+            // Intentionally preserve optimisticPrompts here: snapCleared on a non-blank conversation
+            // already took the switchedToDifferentConv branch above, so reaching here means a brand-new
+            // blank tab received an initial/late empty snapshot before the transcript appeared on disk.
         } else if (snap.context != null && (snap.context.contextUsed > 0 || snap.context.totalSteps > 0)) {
             session.contextStats = snap.context
         }
         session.runningTasksCount = snap.runningTasksCount
 
         val incremental: Boolean
-        if (!session.initialized || (snap.type == "snapshot" && !fromReconcile) || promotedFromBlank || snapCleared) {
+        val canMergeReconnectSnapshot = session.initialized &&
+            snap.type == "snapshot" &&
+            !fromReconcile &&
+            !promotedFromBlank &&
+            !snapCleared &&
+            session.items.isNotEmpty() &&
+            snap.items.isNotEmpty()
+        if (canMergeReconnectSnapshot) {
+            // Preserve older paginated items ONLY when snap overlaps existing items (no offline gap).
+            val firstSnapSeq = snap.items.first().seq
+            val lastLocalSeq = session.items.last().seq
+            val preservedOlder = if (firstSnapSeq <= lastLocalSeq) {
+                session.items.filter { it.seq < firstSnapSeq }
+            } else {
+                emptyList()
+            }
+            if (preservedOlder.isNotEmpty()) {
+                val merged = ArrayList<AgyChatItem>(preservedOlder.size + snap.items.size)
+                merged.addAll(preservedOlder)
+                merged.addAll(snap.items)
+                session.items.clear()
+                session.items.addAll(merged)
+                incremental = true
+            } else {
+                session.items.clear()
+                session.items.addAll(snap.items)
+                session.hasMore = snap.hasMore
+                incremental = false
+            }
+        } else if (!session.initialized || (snap.type == "snapshot" && !fromReconcile) || promotedFromBlank || snapCleared) {
             session.items.clear()
             session.items.addAll(snap.items)
             session.hasMore = snap.hasMore
@@ -1339,6 +1478,19 @@ object ChatSessionStore {
                 session.hasMore = false
             }
             incremental = true
+        }
+
+        // Re-lock WebSocket onto the newly assigned conversation_id AFTER boundPid & initialized
+        // are updated, so reconnect uses authoritative state and never flashes a loading warning.
+        if (needsRelockWs && session.ws != null) {
+            val oldWs = session.ws
+            session.wsGeneration++
+            session.ws = null
+            session.wsConnected = false
+            runCatching { oldWs?.close(1000, "relock_conv") }
+            if (session.listener != null) {
+                ensureConnected(session, session.wsPageSize)
+            }
         }
 
         if (session.optimisticPrompts.isNotEmpty()) {

@@ -177,6 +177,9 @@ class ChatActivity : AppCompatActivity() {
             if (isFinishing || isDestroyed) return
             if (!firstLoadDone) {
                 binding.tvChatSubtitle.text = text
+                binding.tvChatSubtitle.setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.status_amber))
+            } else {
+                updateModeBars()
             }
         }
 
@@ -1304,10 +1307,18 @@ class ChatActivity : AppCompatActivity() {
                     val snap = withContext(Dispatchers.IO) {
                         app.api.fetchChat(targetConv, targetPid, limit = pageSize, hostTag = reqTag)
                     }
-                    if (!isFinishing && !isDestroyed && warmSession === targetSession && app.currentHostEpoch() == boundEpoch) {
+                    if (!isFinishing && !isDestroyed && warmSession === targetSession &&
+                        !targetSession.initialized && app.currentHostEpoch() == boundEpoch
+                    ) {
                         ChatSessionStore.applySnapshot(targetSession, snap)
                     }
-                } catch (_: Throwable) {
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    if (!isFinishing && !isDestroyed && warmSession === targetSession && !warmSession.initialized) {
+                        binding.tvChatSubtitle.text = "加载失败（${t.message?.take(36) ?: "网络异常"}），等待重连..."
+                        binding.tvChatSubtitle.setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.status_amber))
+                    }
                 }
             }
         } else {
@@ -1369,11 +1380,16 @@ class ChatActivity : AppCompatActivity() {
         if (binding.barChatSearch.visibility == View.VISIBLE) {
             closeChatSearch()
         }
-        ChatSessionStore.saveDraft(warmSession, binding.etMessage.text.toString())
+        if (warmSession.handedOffTo == null) {
+            ChatSessionStore.saveDraft(warmSession, binding.etMessage.text.toString())
+        }
         ChatSessionStore.releaseTabBinding(warmSession, sessionListener)
 
         conversationId = newConvId
         rootConversationId = newConvId
+        if (initialSnapshot != null && initialSnapshot.boundPid > 0L) {
+            boundPid = initialSnapshot.boundPid
+        }
         rootBoundPid = boundPid
         activeSessionKind = "main"
         activeSideTitle = ""
@@ -1430,13 +1446,18 @@ class ChatActivity : AppCompatActivity() {
                         AgyChatApp.instance.api.fetchChat(targetConv, targetPid, limit = pageSize, hostTag = reqTag)
                     }
                     if (!isFinishing && !isDestroyed && warmSession === nextSession &&
+                        !nextSession.initialized &&
                         AgyChatApp.instance.currentHostEpoch() == boundEpoch
                     ) {
                         ChatSessionStore.applySnapshot(nextSession, snap)
                     }
                 } catch (e: CancellationException) {
                     throw e
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
+                    if (!isFinishing && !isDestroyed && warmSession === nextSession && !warmSession.initialized) {
+                        binding.tvChatSubtitle.text = "加载失败（${t.message?.take(36) ?: "网络异常"}），等待重连..."
+                        binding.tvChatSubtitle.setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.status_amber))
+                    }
                 }
             }
         }
@@ -1790,9 +1811,10 @@ class ChatActivity : AppCompatActivity() {
             ensureSlashCatalogLoaded(forceRefresh = false)
         }
         if (activeSessionKind == "main") {
-            if (warmSession.boundPid > 0) {
+            if (warmSession.boundPid != boundPid) {
                 boundPid = warmSession.boundPid
                 rootBoundPid = boundPid
+                SessionNotifier.setActiveChat(boundHostId, conversationId, boundPid)
             }
             if (warmSession.title.isNotBlank()) {
                 rootTitle = warmSession.title
@@ -2310,10 +2332,17 @@ class ChatActivity : AppCompatActivity() {
             activeSideTitle = ""
             conversationId = rootConversationId.ifBlank { entry.conversationId }
             rootConversationId = conversationId
-            boundPid = rootBoundPid
             displayTitle = entry.title.ifBlank { rootTitle }.ifBlank { "主会话" }
             rootTitle = displayTitle
-            nextSession = ChatSessionStore.getOrCreate(conversationId, boundPid, displayTitle, hostId = boundHostId)
+            val existingMain = ChatSessionStore.findExisting(conversationId, boundHostId)
+            val effectiveMainPid = if (existingMain != null && existingMain.initialized) {
+                existingMain.boundPid
+            } else {
+                rootBoundPid
+            }
+            boundPid = effectiveMainPid
+            rootBoundPid = effectiveMainPid
+            nextSession = ChatSessionStore.getOrCreate(conversationId, effectiveMainPid, displayTitle, hostId = boundHostId)
         } else {
             activeSessionKind = entry.kind.ifBlank { "subagent" }
             val prefix = if (activeSessionKind == "btw") "/btw" else "子Agent"
@@ -2353,6 +2382,10 @@ class ChatActivity : AppCompatActivity() {
         adapter.replaceAll(emptyList(), emptyList(), hasMore = false, typing = false)
 
         ChatSessionStore.attach(nextSession, pageSize, sessionListener)
+        if (warmSession !== nextSession) {
+            // attach() synchronously consumed a pendingReplacement and already switched sessions.
+            return
+        }
         if (nextSession.initialized) {
             syncFromWarmSession(isIncremental = false, restoringFromCache = true)
         } else {
@@ -2367,13 +2400,18 @@ class ChatActivity : AppCompatActivity() {
                         AgyChatApp.instance.api.fetchChat(targetConv, targetPid, limit = pageSize, hostTag = reqTag)
                     }
                     if (!isFinishing && !isDestroyed && warmSession === nextSession &&
+                        !nextSession.initialized &&
                         AgyChatApp.instance.currentHostEpoch() == boundEpoch
                     ) {
                         ChatSessionStore.applySnapshot(nextSession, snap)
                     }
                 } catch (e: CancellationException) {
                     throw e
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
+                    if (!isFinishing && !isDestroyed && warmSession === nextSession && !warmSession.initialized) {
+                        binding.tvChatSubtitle.text = "加载失败（${t.message?.take(36) ?: "网络异常"}），等待重连..."
+                        binding.tvChatSubtitle.setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.status_amber))
+                    }
                 }
             }
         }
@@ -2401,10 +2439,12 @@ class ChatActivity : AppCompatActivity() {
             warmSession.runningTasksCount,
             warmSession.runningSubagentsCount
         )
+        val wsDisconnected = !warmSession.wsConnected && warmSession.lastConnStatusText.isNotBlank()
         val hasRunningSubagents = !isSide && warmSession.runningSubagentsCount > 0
         val hasRunningTasks = !isSide && warmSession.runningTasksCount > 0
         val hasActiveBackground = hasRunningSubagents || hasRunningTasks
         val baseStatus = when {
+            wsDisconnected -> "⚠ ${warmSession.lastConnStatusText}"
             isSide && activeSessionKind == "btw" -> "/btw 旁路"
             isSide && runState == "running" -> "● 子 Agent 运行中"
             isSide -> "子 Agent"
@@ -2420,7 +2460,9 @@ class ChatActivity : AppCompatActivity() {
             runState == "running" -> "● 思考/执行中"
             else -> "在线"
         }
-        binding.tvChatSubtitle.text = if (telemetry.isNotBlank()) {
+        binding.tvChatSubtitle.text = if (wsDisconnected) {
+            baseStatus
+        } else if (telemetry.isNotBlank()) {
             "$baseStatus · $telemetry"
         } else {
             when {
@@ -2439,7 +2481,11 @@ class ChatActivity : AppCompatActivity() {
         binding.tvChatSubtitle.setTextColor(
             ContextCompat.getColor(
                 this,
-                if ((online || isSide || hasActiveBackground) && (runState == "running" || hasActiveBackground)) R.color.accent_blue else R.color.text_secondary
+                when {
+                    wsDisconnected -> R.color.status_amber
+                    (online || isSide || hasActiveBackground) && (runState == "running" || hasActiveBackground) -> R.color.accent_blue
+                    else -> R.color.text_secondary
+                }
             )
         )
         updateMonitorIndicator(warmSession.runningTasksCount, warmSession.runningSubagentsCount)
