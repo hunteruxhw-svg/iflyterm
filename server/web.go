@@ -1108,6 +1108,19 @@ func runWebServer(args []string) (exitCode int) {
 		return 1
 	}
 
+	if agyMgr != nil && agyMgr.authPrompts != nil {
+		var listenPorts []uint16
+		for _, ln := range listeners {
+			if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok && tcpAddr.Port > 0 && tcpAddr.Port < 65536 {
+				listenPorts = append(listenPorts, uint16(tcpAddr.Port))
+			}
+		}
+		if port > 0 && port < 65536 {
+			listenPorts = append(listenPorts, uint16(port))
+		}
+		agyMgr.authPrompts.SetListenPorts(listenPorts)
+	}
+
 	// Write PID/URL info for status and seamless upgrade restart.
 	myPID := os.Getpid()
 	webInfo := map[string]any{

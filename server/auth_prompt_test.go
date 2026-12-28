@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -511,5 +512,237 @@ func TestDiscoverLocalWebPortChecksLivePID(t *testing.T) {
 	}
 	if got := discoverLocalWebPortFromDir(dir); got != 17681 {
 		t.Fatalf("expected 17681 for live PID in web.json, got %d", got)
+	}
+}
+
+func TestOAuthURLSpoofingAndShellPromptSuppression(t *testing.T) {
+	// P1-1: Backslash/userinfo URL spoofing must never produce an oauth_handoff prompt.
+	spoofCases := [][]string{
+		{
+			"Open browser:",
+			`https://evil.com\@accounts.google.com/o/oauth2/auth?redirect_uri=http%3A%2F%2Flocalhost%3A8976%2Fcallback&state=s1`,
+			"Waiting for callback...",
+		},
+		{
+			"Open browser:",
+			`https://user:pass@accounts.google.com/o/oauth2/auth?redirect_uri=http%3A%2F%2Flocalhost%3A8976%2Fcallback&state=s2`,
+			"Waiting for callback...",
+		},
+		{
+			"Open browser:",
+			`https://@accounts.google.com/o/oauth2/auth?redirect_uri=http%3A%2F%2Flocalhost%3A8976%2Fcallback&state=s3`,
+			"Waiting for callback...",
+		},
+		{
+			"! First copy your one-time code: A1B2-C3D4",
+			`Press Enter to open https://evil.com\@github.com/login/device in your browser...`,
+		},
+	}
+	for idx, lines := range spoofCases {
+		if got := parseTerminalAuthPrompt(lines, len(lines)-1, 120, "unknown", "node"); got != nil {
+			t.Fatalf("spoof case %d must be rejected, got %+v", idx, got)
+		}
+	}
+
+	// P2-2: Once terminal returns to an interactive shell prompt, scrollback OAuth URL must NOT re-trigger.
+	afterOAuth := []string{
+		"Opening https://dash.cloudflare.com/oauth2/auth?redirect_uri=http%3A%2F%2Flocalhost%3A8976%2Foauth%2Fcallback&state=done",
+		"Successfully logged in.",
+		`PS D:\workspace>`,
+	}
+	if got := parseTerminalAuthPrompt(afterOAuth, 2, 120, "enabled", "pwsh"); got != nil {
+		t.Fatalf("shell prompt after OAuth must suppress scrollback OAuth URL, got %+v", got)
+	}
+
+	// P2-2: Canceled OAuth prompt is suppressed for the same signature, while a new state still opens.
+	now := time.Unix(1700001000, 0)
+	mgr := newAuthPromptManager(nil)
+	mgr.nowFn = func() time.Time { return now }
+	oauth1 := PendingAuthPrompt{
+		Kind:         "oauth_handoff",
+		Title:        "Login",
+		AuthorizeURL: "https://dash.cloudflare.com/oauth2/auth?state=s1",
+		CallbackHost: "localhost",
+		CallbackPort: 8976,
+		CallbackPath: "/oauth/callback",
+	}
+	opened := mgr.OpenBrokerEvent(9201, oauth1)
+	if opened == nil {
+		t.Fatal("expected initial oauth prompt to open")
+	}
+	if !mgr.Cancel(opened.PromptID, 9201, false, nil) {
+		t.Fatal("expected cancel to succeed")
+	}
+	if reopen := mgr.OpenBrokerEvent(9201, oauth1); reopen != nil {
+		t.Fatalf("canceled oauth signature must be suppressed, got %+v", reopen)
+	}
+	oauth2 := oauth1
+	oauth2.AuthorizeURL = "https://dash.cloudflare.com/oauth2/auth?state=s2"
+	if reopenNew := mgr.OpenBrokerEvent(9201, oauth2); reopenNew == nil {
+		t.Fatal("new oauth signature must not be suppressed")
+	}
+}
+
+func TestAuthPromptWatcherGenRace(t *testing.T) {
+	inSnap := make(chan struct{})
+	releaseSnap := make(chan struct{})
+	w := newAuthPromptWatcher(
+		9301,
+		func() ([]string, int, int) {
+			close(inSnap)
+			<-releaseSnap
+			return []string{"deploy@host's password:"}, 0, 80
+		},
+		func() string { return "disabled" },
+		func() string { return "ssh" },
+	)
+	w.portFn = func() int { return 0 }
+	w.tokenFn = func() string { return "" }
+	defer w.Close()
+
+	doneScan := make(chan struct{})
+	go func() {
+		defer close(doneScan)
+		w.scanNow()
+	}()
+	<-inSnap
+	// User input arrives while scanNow() is still executing snapFn/fgProcFn.
+	w.OnInput()
+	close(releaseSnap)
+	<-doneScan
+
+	if w.HasActivePrompt() {
+		t.Fatal("stale scanNow() result after OnInput() must be discarded by generation guard")
+	}
+}
+
+func TestPtySecretMultiFieldCancelRace(t *testing.T) {
+	mgr := newAuthPromptManager(nil)
+	p := mgr.OpenBrokerEvent(9401, PendingAuthPrompt{
+		Kind:       "pty_secret",
+		Title:      "Login",
+		SourceHint: "Username:",
+		Fields: []PendingAuthField{
+			{Key: "username", Label: "用户名", Kind: "text", Required: true},
+			{Key: "password", Label: "密码", Kind: "password", Required: true},
+		},
+		EchoState: "disabled",
+	})
+	if p == nil {
+		t.Fatal("expected multi-field prompt to open")
+	}
+	firstWritten := make(chan struct{})
+	var mu sync.Mutex
+	var writes [][]byte
+	writer := func(pid uint32, b []byte, confirm bool) error {
+		mu.Lock()
+		cp := make([]byte, len(b))
+		copy(cp, b)
+		writes = append(writes, cp)
+		n := len(writes)
+		mu.Unlock()
+		if n == 1 {
+			close(firstWritten)
+		}
+		return nil
+	}
+
+	statusCh := make(chan int, 1)
+	go func() {
+		st, _ := mgr.Submit(p.PromptID, 9401, false, false, map[string]string{
+			"username": "alice",
+			"password": "super-secret-password",
+		}, writer)
+		statusCh <- st
+	}()
+
+	<-firstWritten
+	if !mgr.Cancel(p.PromptID, 9401, false, nil) {
+		t.Fatal("expected Cancel to succeed during inter-field wait")
+	}
+	st := <-statusCh
+	if st != http.StatusGone {
+		t.Fatalf("expected 410 Gone when canceled mid-submit, got %d", st)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(writes) != 1 || string(writes[0]) != "alice\r" {
+		t.Fatalf("second password field must NEVER be written after Cancel, got writes=%q", writes)
+	}
+}
+
+func TestForwardOAuthCallbackHostAndListenPorts(t *testing.T) {
+	var gotHost string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHost = r.Host
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	_, portStr, err := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	portNum, _ := strconv.Atoi(portStr)
+	cbPort := uint16(portNum)
+
+	mgr := newAuthPromptManager(nil)
+	p := mgr.OpenBrokerEvent(9501, PendingAuthPrompt{
+		Kind:         "oauth_handoff",
+		Title:        "Local Callback",
+		AuthorizeURL: "https://accounts.google.com/o/oauth2/auth",
+		CallbackHost: "127.0.0.1",
+		CallbackPort: cbPort,
+		CallbackPath: "/cb",
+	})
+
+	// P2-1: In-memory listenPorts must block forwarding even when selfWebPort=0 and forbiddenPorts=nil (Relay mode).
+	mgr.SetListenPorts([]uint16{cbPort})
+	if st, _, ferr := mgr.ForwardOAuthCallback(p.PromptID, 9501, "http://127.0.0.1:"+portStr+"/cb?code=1", 0, nil); st != http.StatusForbidden || ferr == nil {
+		t.Fatalf("expected 403 when target port is in manager listenPorts, got st=%d err=%v", st, ferr)
+	}
+
+	// P2-6: Clear listenPorts and verify 127.0.0.1 Host header is preserved verbatim.
+	mgr.SetListenPorts([]uint16{7681})
+	st, _, ferr := mgr.ForwardOAuthCallback(p.PromptID, 9501, "http://127.0.0.1:"+portStr+"/cb?code=1", 0, nil)
+	if st != http.StatusOK || ferr != nil {
+		t.Fatalf("expected 200 forwarding 127.0.0.1 callback, got st=%d err=%v", st, ferr)
+	}
+	if gotHost != "127.0.0.1:"+portStr {
+		t.Fatalf("expected Host header 127.0.0.1:%s, got %q", portStr, gotHost)
+	}
+}
+
+func TestIsSafePrivateAskpassDir(t *testing.T) {
+	tmp := t.TempDir()
+	privDir := filepath.Join(tmp, "priv")
+	if err := os.Mkdir(privDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if !isSafePrivateAskpassDir(privDir) {
+		t.Fatalf("expected 0700 directory %q to pass validation", privDir)
+	}
+	regFile := filepath.Join(tmp, "not-a-dir")
+	if err := os.WriteFile(regFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if isSafePrivateAskpassDir(regFile) {
+		t.Fatal("regular file must fail private askpass dir validation")
+	}
+	if runtime.GOOS != "windows" {
+		worldDir := filepath.Join(tmp, "world")
+		if err := os.Mkdir(worldDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chmod(worldDir, 0o755)
+		if isSafePrivateAskpassDir(worldDir) {
+			t.Fatal("group/other accessible directory must fail Unix private askpass dir validation")
+		}
+		linkDir := filepath.Join(tmp, "link")
+		if err := os.Symlink(privDir, linkDir); err == nil {
+			if isSafePrivateAskpassDir(linkDir) {
+				t.Fatal("symlink must fail Unix private askpass dir validation")
+			}
+		}
 	}
 }

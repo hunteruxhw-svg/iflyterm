@@ -23,11 +23,13 @@ import (
 )
 
 const (
-	authPromptDefaultTTL   = 180 * time.Second
-	authMobileActiveWindow = 45 * time.Second
-	authPromptDebounce     = 350 * time.Millisecond
-	authEventPostTimeout   = 350 * time.Millisecond
-	authOAuthForwardCap    = 16 * 1024
+	authPromptDefaultTTL    = 180 * time.Second
+	authMobileActiveWindow  = 45 * time.Second
+	authPromptDebounce      = 350 * time.Millisecond
+	authEventPostTimeout    = 350 * time.Millisecond
+	authOAuthForwardCap     = 16 * 1024
+	authOAuthSuppressTTL    = 60 * time.Second
+	authCancelSuppressTTL   = 15 * time.Second
 )
 
 // PendingAuthField describes one structured input row inside a secure mobile auth form.
@@ -52,6 +54,7 @@ type PendingAuthPrompt struct {
 	Fields       []PendingAuthField `json:"fields,omitempty"`
 	AuthorizeURL string             `json:"authorize_url,omitempty"`
 	DeviceCode   string             `json:"device_code,omitempty"`
+	CallbackHost string             `json:"callback_host,omitempty"`
 	CallbackPort uint16             `json:"callback_port,omitempty"`
 	CallbackPath string             `json:"callback_path,omitempty"`
 	EchoState    string             `json:"echo_state"` // "disabled" | "enabled" | "unknown"
@@ -69,8 +72,19 @@ type activeAuthEntry struct {
 	sig         string
 	askpassCh   chan askpassReply // unbuffered, non-nil only for kind == "askpass"
 	askpassDone chan struct{}     // closed by OpenAskpass when exiting
+	cancelCh    chan struct{}     // closed under manager mu when entry is canceled/consumed
 	submitting  bool
 	consumed    bool
+}
+
+func (e *activeAuthEntry) closeCancelLocked() {
+	if e != nil && e.cancelCh != nil {
+		select {
+		case <-e.cancelCh:
+		default:
+			close(e.cancelCh)
+		}
+	}
 }
 
 // authPromptManager tracks ephemeral in-memory authentication prompts per terminal tab.
@@ -79,6 +93,8 @@ type authPromptManager struct {
 	mu               sync.Mutex
 	byWT             map[uint32]*activeAuthEntry
 	byID             map[string]*activeAuthEntry
+	suppressed       map[uint32]map[string]int64 // wtPID -> sig -> expireAtMs
+	listenPorts      map[uint16]bool
 	lastMobileSeenAt time.Time
 	onChange         func()
 	nowFn            func() time.Time
@@ -86,11 +102,69 @@ type authPromptManager struct {
 
 func newAuthPromptManager(onChange func()) *authPromptManager {
 	return &authPromptManager{
-		byWT:     make(map[uint32]*activeAuthEntry),
-		byID:     make(map[string]*activeAuthEntry),
-		onChange: onChange,
-		nowFn:    time.Now,
+		byWT:        make(map[uint32]*activeAuthEntry),
+		byID:        make(map[string]*activeAuthEntry),
+		suppressed:  make(map[uint32]map[string]int64),
+		listenPorts: make(map[uint16]bool),
+		onChange:    onChange,
+		nowFn:       time.Now,
 	}
+}
+
+// SetListenPorts records the web server's actual listening TCP ports in memory so
+// OAuth callback forwarding cannot SSRF back into the daemon even over Relay without web.json.
+func (m *authPromptManager) SetListenPorts(ports []uint16) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.listenPorts = make(map[uint16]bool, len(ports))
+	for _, p := range ports {
+		if p != 0 {
+			m.listenPorts[p] = true
+		}
+	}
+}
+
+func (m *authPromptManager) isListenPort(port uint16) bool {
+	if port == 0 {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.listenPorts[port]
+}
+
+func (m *authPromptManager) suppressSigLocked(wtPID uint32, sig string, ttl time.Duration, nowMs int64) {
+	if wtPID == 0 || sig == "" || ttl <= 0 {
+		return
+	}
+	if m.suppressed == nil {
+		m.suppressed = make(map[uint32]map[string]int64)
+	}
+	perWT := m.suppressed[wtPID]
+	if perWT == nil {
+		perWT = make(map[string]int64)
+		m.suppressed[wtPID] = perWT
+	}
+	perWT[sig] = nowMs + ttl.Milliseconds()
+}
+
+func (m *authPromptManager) isSuppressedLocked(wtPID uint32, sig string, nowMs int64) bool {
+	perWT := m.suppressed[wtPID]
+	if len(perWT) == 0 {
+		return false
+	}
+	exp, ok := perWT[sig]
+	if !ok {
+		return false
+	}
+	if nowMs >= exp {
+		delete(perWT, sig)
+		if len(perWT) == 0 {
+			delete(m.suppressed, wtPID)
+		}
+		return false
+	}
+	return true
 }
 
 func (m *authPromptManager) now() time.Time {
@@ -137,12 +211,24 @@ func (m *authPromptManager) pruneExpiredLocked(nowMs int64) bool {
 	changed := false
 	for id, e := range m.byID {
 		if e.consumed || (e.prompt.ExpiresAtMs > 0 && nowMs >= e.prompt.ExpiresAtMs) {
+			e.consumed = true
+			e.closeCancelLocked()
 			delete(m.byID, id)
 			if cur, ok := m.byWT[e.prompt.WTPID]; ok && cur == e {
 				delete(m.byWT, e.prompt.WTPID)
 			}
 			e.signalAskpassCancel()
 			changed = true
+		}
+	}
+	for pid, perWT := range m.suppressed {
+		for sig, exp := range perWT {
+			if nowMs >= exp {
+				delete(perWT, sig)
+			}
+		}
+		if len(perWT) == 0 {
+			delete(m.suppressed, pid)
 		}
 	}
 	return changed
@@ -203,6 +289,10 @@ func (m *authPromptManager) OpenBrokerEvent(wtPID uint32, p PendingAuthPrompt) *
 
 	m.mu.Lock()
 	m.pruneExpiredLocked(nowMs)
+	if m.isSuppressedLocked(wtPID, sig, nowMs) {
+		m.mu.Unlock()
+		return nil
+	}
 	if existing := m.byWT[wtPID]; existing != nil && !existing.consumed {
 		if existing.prompt.Kind == "askpass" {
 			cp := cloneAuthPrompt(existing.prompt)
@@ -215,14 +305,17 @@ func (m *authPromptManager) OpenBrokerEvent(wtPID uint32, p PendingAuthPrompt) *
 			m.mu.Unlock()
 			return cp
 		}
+		existing.consumed = true
+		existing.closeCancelLocked()
 		delete(m.byID, existing.prompt.PromptID)
 	}
 	p.PromptID = newAuthPromptID()
 	p.CreatedAtMs = nowMs
 	p.ExpiresAtMs = now.Add(authPromptDefaultTTL).UnixMilli()
 	entry := &activeAuthEntry{
-		prompt: p,
-		sig:    sig,
+		prompt:   p,
+		sig:      sig,
+		cancelCh: make(chan struct{}),
 	}
 	m.byWT[wtPID] = entry
 	m.byID[p.PromptID] = entry
@@ -244,6 +337,8 @@ func (m *authPromptManager) ClearBrokerEvent(wtPID uint32) bool {
 		m.mu.Unlock()
 		return false
 	}
+	existing.consumed = true
+	existing.closeCancelLocked()
 	delete(m.byWT, wtPID)
 	delete(m.byID, existing.prompt.PromptID)
 	m.mu.Unlock()
@@ -269,6 +364,8 @@ func (m *authPromptManager) OpenAskpass(ctx context.Context, wtPID uint32, promp
 		}
 	}
 	if prev := m.byWT[wtPID]; prev != nil {
+		prev.consumed = true
+		prev.closeCancelLocked()
 		delete(m.byID, prev.prompt.PromptID)
 		prev.signalAskpassCancel()
 	}
@@ -568,9 +665,20 @@ func (m *authPromptManager) Submit(
 		return http.StatusInternalServerError, errors.New("pty writer unavailable")
 	}
 	entry.submitting = true
+	cancelCh := entry.cancelCh
 	m.mu.Unlock()
 
 	for i, ln := range lines {
+		// Re-check consumed before each field write so concurrent Cancel never lets a later
+		// password field be written into a shell that already received Ctrl+C.
+		m.mu.Lock()
+		if entry.consumed {
+			entry.submitting = false
+			m.mu.Unlock()
+			return http.StatusGone, errAuthPromptNotFound
+		}
+		m.mu.Unlock()
+
 		// Enforce live echo check at the broker for secret-bearing submissions; non-secret fields
 		// (e.g. yes/no host-key confirmation or username) pass confirmEchoOn=true.
 		stepConfirm := confirmEchoOn || !hasSecretField
@@ -588,19 +696,37 @@ func (m *authPromptManager) Submit(
 			return http.StatusBadGateway, err
 		}
 		if i+1 < len(lines) {
-			time.Sleep(180 * time.Millisecond)
+			timer := time.NewTimer(180 * time.Millisecond)
+			if cancelCh != nil {
+				select {
+				case <-timer.C:
+				case <-cancelCh:
+					timer.Stop()
+					m.mu.Lock()
+					entry.submitting = false
+					m.mu.Unlock()
+					return http.StatusGone, errAuthPromptNotFound
+				}
+			} else {
+				<-timer.C
+			}
 		}
 	}
 
 	m.mu.Lock()
+	wasConsumed := entry.consumed
 	entry.submitting = false
 	entry.consumed = true
+	entry.closeCancelLocked()
 	delete(m.byID, promptID)
 	if cur := m.byWT[wtPID]; cur == entry {
 		delete(m.byWT, wtPID)
 	}
 	m.mu.Unlock()
 	m.notifyChange()
+	if wasConsumed {
+		return http.StatusGone, errAuthPromptNotFound
+	}
 	return http.StatusOK, nil
 }
 
@@ -623,6 +749,12 @@ func (m *authPromptManager) Cancel(promptID string, wtPID uint32, sendCtrlC bool
 		return false
 	}
 	entry.consumed = true
+	entry.closeCancelLocked()
+	if entry.prompt.Kind == "oauth_handoff" {
+		m.suppressSigLocked(entry.prompt.WTPID, entry.sig, authOAuthSuppressTTL, nowMs)
+	} else if entry.prompt.Kind == "pty_secret" {
+		m.suppressSigLocked(entry.prompt.WTPID, entry.sig, authCancelSuppressTTL, nowMs)
+	}
 	delete(m.byID, entry.prompt.PromptID)
 	if cur := m.byWT[entry.prompt.WTPID]; cur == entry {
 		delete(m.byWT, entry.prompt.WTPID)
@@ -664,6 +796,43 @@ func isSafeOAuthCallbackPath(u *url.URL) (string, bool) {
 	return rawPath, true
 }
 
+func hasForbiddenURLCharsOrAuthorityAt(rawURL string) bool {
+	if rawURL == "" || strings.Contains(rawURL, "\\") {
+		return true
+	}
+	for _, r := range rawURL {
+		if r <= 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	schemeSep := strings.Index(rawURL, "://")
+	if schemeSep < 0 {
+		return true
+	}
+	rest := rawURL[schemeSep+3:]
+	if idx := strings.IndexAny(rest, "/?#"); idx >= 0 {
+		rest = rest[:idx]
+	}
+	if rest == "" || strings.Contains(rest, "@") {
+		return true
+	}
+	return false
+}
+
+func parseSafeOAuthAuthorizeURL(rawURL string) (*url.URL, bool) {
+	if hasForbiddenURLCharsOrAuthorityAt(rawURL) {
+		return nil, false
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") {
+		return nil, false
+	}
+	if u.User != nil || u.Opaque != "" || strings.TrimSpace(u.Hostname()) == "" {
+		return nil, false
+	}
+	return u, true
+}
+
 // ForwardOAuthCallback validates and forwards a localhost OAuth callback URL once to the
 // exact (CallbackPort, CallbackPath) extracted from the terminal's original OAuth prompt.
 func (m *authPromptManager) ForwardOAuthCallback(
@@ -677,6 +846,9 @@ func (m *authPromptManager) ForwardOAuthCallback(
 	rawCallbackURL = strings.TrimSpace(rawCallbackURL)
 	if promptID == "" || wtPID == 0 || rawCallbackURL == "" {
 		return http.StatusBadRequest, "", errors.New("missing prompt_id, wt_pid, or callback_url")
+	}
+	if hasForbiddenURLCharsOrAuthorityAt(rawCallbackURL) {
+		return http.StatusBadRequest, "", errors.New("invalid callback_url")
 	}
 	u, err := url.Parse(rawCallbackURL)
 	if err != nil {
@@ -701,7 +873,7 @@ func (m *authPromptManager) ForwardOAuthCallback(
 	if !pathOK {
 		return http.StatusBadRequest, "", errors.New("invalid callback_url path")
 	}
-	if selfWebPort != 0 && cbPort == selfWebPort {
+	if (selfWebPort != 0 && cbPort == selfWebPort) || m.isListenPort(cbPort) {
 		return http.StatusForbidden, "", errors.New("refused to forward callback to iflyterm web port")
 	}
 	if forbiddenPorts[cbPort] {
@@ -732,8 +904,14 @@ func (m *authPromptManager) ForwardOAuthCallback(
 		m.mu.Unlock()
 		return http.StatusForbidden, "", errors.New("callback path mismatch")
 	}
+	forwardHost := hostLower
+	if forwardHost == "" {
+		forwardHost = strings.ToLower(entry.prompt.CallbackHost)
+	}
 	// Atomically consume before dialing so one-time OAuth code can never be replayed.
 	entry.consumed = true
+	entry.closeCancelLocked()
+	m.suppressSigLocked(wtPID, entry.sig, authOAuthSuppressTTL, nowMs)
 	delete(m.byID, promptID)
 	if cur := m.byWT[wtPID]; cur == entry {
 		delete(m.byWT, wtPID)
@@ -741,14 +919,14 @@ func (m *authPromptManager) ForwardOAuthCallback(
 	m.mu.Unlock()
 	m.notifyChange()
 
-	statusCode, summary, fwdErr := doLocalhostOAuthForward(cbPort, rawPath, u.RawQuery)
+	statusCode, summary, fwdErr := doLocalhostOAuthForward(forwardHost, cbPort, rawPath, u.RawQuery)
 	if fwdErr != nil {
 		return http.StatusBadGateway, "", fwdErr
 	}
 	return statusCode, summary, nil
 }
 
-func doLocalhostOAuthForward(port uint16, path, rawQuery string) (int, string, error) {
+func doLocalhostOAuthForward(callbackHost string, port uint16, path, rawQuery string) (int, string, error) {
 	tr := &http.Transport{
 		Proxy:             nil,
 		DisableKeepAlives: true,
@@ -761,6 +939,11 @@ func doLocalhostOAuthForward(port uint16, path, rawQuery string) (int, string, e
 			return http.ErrUseLastResponse
 		},
 	}
+	headerHost := strings.ToLower(strings.TrimSpace(callbackHost))
+	if headerHost != "localhost" && headerHost != "127.0.0.1" && headerHost != "::1" {
+		headerHost = "localhost"
+	}
+	reqHostHeader := net.JoinHostPort(headerHost, strconv.Itoa(int(port)))
 	buildReq := func(addrHost string) (*http.Request, error) {
 		target := fmt.Sprintf("http://%s:%d%s", addrHost, port, path)
 		if rawQuery != "" {
@@ -770,22 +953,26 @@ func doLocalhostOAuthForward(port uint16, path, rawQuery string) (int, string, e
 		if err != nil {
 			return nil, err
 		}
-		req.Host = fmt.Sprintf("localhost:%d", port)
+		req.Host = reqHostHeader
 		return req, nil
 	}
 
-	req4, err := buildReq("127.0.0.1")
+	firstAddr, secondAddr := "127.0.0.1", "[::1]"
+	if headerHost == "::1" {
+		firstAddr, secondAddr = "[::1]", "127.0.0.1"
+	}
+	req1, err := buildReq(firstAddr)
 	if err != nil {
 		return 0, "", errors.New("failed to build loopback callback request")
 	}
-	resp, err := client.Do(req4)
+	resp, err := client.Do(req1)
 	if err != nil {
 		var opErr *net.OpError
 		if errors.As(err, &opErr) && opErr.Op == "dial" {
-			// Node.js (e.g. wrangler) may bind [::1] only on some Windows/Linux setups.
-			req6, r6err := buildReq("[::1]")
-			if r6err == nil {
-				resp, err = client.Do(req6)
+			// Node.js (e.g. wrangler) may bind only IPv4 or only IPv6 loopback on some setups.
+			req2, r2err := buildReq(secondAddr)
+			if r2err == nil {
+				resp, err = client.Do(req2)
 			}
 		}
 	}
@@ -853,12 +1040,9 @@ func parseTerminalAuthPrompt(lines []string, cursorRow, cols int, echoState, fgP
 		cursorRow = len(lines) - 1
 	}
 
-	// 1. Check for OAuth handoff (wrangler / gh / az / gcloud / feishu-login) in the last 24 lines.
-	if oauth := detectOAuthHandoffPrompt(lines, cursorRow, cols, fgProc); oauth != nil {
-		return oauth
-	}
-
-	// 2. Inspect cursor line (or immediately preceding non-empty line if cursor moved to blank next line).
+	// 1. Inspect cursor line first; if the terminal has already returned to an interactive shell
+	// prompt (e.g. after OAuth finished or `cat` printed old logs containing OAuth URLs), bail out
+	// immediately instead of re-triggering stale OAuth handoff prompts from scrollback.
 	promptLine := strings.TrimSpace(lines[cursorRow])
 	if promptLine == "" && cursorRow > 0 {
 		prev := strings.TrimSpace(lines[cursorRow-1])
@@ -866,7 +1050,16 @@ func parseTerminalAuthPrompt(lines []string, cursorRow, cols int, echoState, fgP
 			promptLine = prev
 		}
 	}
-	if promptLine == "" || authShellPromptRe.MatchString(promptLine) {
+	if promptLine != "" && authShellPromptRe.MatchString(promptLine) {
+		return nil
+	}
+
+	// 2. Check for OAuth handoff (wrangler / gh / az / gcloud / feishu-login) in the last 24 lines.
+	if oauth := detectOAuthHandoffPrompt(lines, cursorRow, cols, fgProc); oauth != nil {
+		return oauth
+	}
+
+	if promptLine == "" {
 		return nil
 	}
 
@@ -1002,7 +1195,8 @@ func joinWrappedTerminalLines(lines []string, cols int) string {
 		if idx := strings.LastIndexAny(lastSeg, " \t"); idx >= 0 {
 			lastSeg = lastSeg[idx+1:]
 		}
-		if strings.HasPrefix(lastSeg, "https://") && len([]rune(trimmedRight)) >= cols-4 {
+		trimmedSeg := strings.TrimLeft(lastSeg, "\"'(<[")
+		if strings.HasPrefix(trimmedSeg, "https://") && len([]rune(trimmedRight)) >= cols-4 {
 			inURL = true
 		} else if inURL && len([]rune(trimmedRight)) >= cols-4 && !strings.Contains(trimmed, " ") {
 			inURL = true
@@ -1032,16 +1226,16 @@ func detectOAuthHandoffPrompt(lines []string, cursorRow, cols int, fgProc string
 	// 1. Localhost OAuth callback (e.g. wrangler login / gcloud / feishu-login).
 	for i := len(urls) - 1; i >= 0; i-- {
 		rawURL := strings.TrimRight(urls[i], ".,;)")
-		parsed, err := url.Parse(rawURL)
-		if err != nil {
+		parsed, ok := parseSafeOAuthAuthorizeURL(rawURL)
+		if !ok {
 			continue
 		}
 		redir := parsed.Query().Get("redirect_uri")
-		if redir == "" {
+		if redir == "" || hasForbiddenURLCharsOrAuthorityAt(redir) {
 			continue
 		}
 		ru, rerr := url.Parse(redir)
-		if rerr != nil || !strings.EqualFold(ru.Scheme, "http") {
+		if rerr != nil || !strings.EqualFold(ru.Scheme, "http") || ru.User != nil {
 			continue
 		}
 		rHost := strings.ToLower(ru.Hostname())
@@ -1074,13 +1268,14 @@ func detectOAuthHandoffPrompt(lines []string, cursorRow, cols int, fgProc string
 			SourceHint:   fmt.Sprintf("授权页：%s · 本地回调端口 %d", parsed.Hostname(), portNum),
 			ProcessName:  fgProc,
 			AuthorizeURL: rawURL,
+			CallbackHost: rHost,
 			CallbackPort: uint16(portNum),
 			CallbackPath: cbPath,
 			Fields: []PendingAuthField{{
 				Key:         "callback_url",
 				Label:       "回调地址",
 				Kind:        "callback_url",
-				Placeholder: fmt.Sprintf("授权后粘贴 http://localhost:%d%s?...", portNum, cbPath),
+				Placeholder: fmt.Sprintf("授权后粘贴 http://%s%s?...", net.JoinHostPort(rHost, strconv.Itoa(portNum)), cbPath),
 				Required:    true,
 			}},
 			EchoState: "unknown",
@@ -1090,19 +1285,25 @@ func detectOAuthHandoffPrompt(lines []string, cursorRow, cols int, fgProc string
 	// 2. Device Code login (e.g. gh auth login / az login / iflyterm relay login).
 	if authDeviceContextRe.MatchString(joined) {
 		if m := authDeviceCodeRe.FindStringSubmatch(joined); len(m) == 2 {
-			authURL := strings.TrimRight(urls[len(urls)-1], ".,;)")
-			// Avoid hijacking iFlyTerm's own relay authorize URL which already has dedicated QR handling.
-			if strings.Contains(strings.ToLower(authURL), "auth.ifly.qzz.io") {
-				return nil
-			}
-			return &PendingAuthPrompt{
-				Kind:         "oauth_handoff",
-				Title:        "远程设备码授权登录",
-				SourceHint:   fmt.Sprintf("打开授权页并输入设备码 %s", m[1]),
-				ProcessName:  fgProc,
-				AuthorizeURL: authURL,
-				DeviceCode:   m[1],
-				EchoState:    "unknown",
+			for i := len(urls) - 1; i >= 0; i-- {
+				authURL := strings.TrimRight(urls[i], ".,;)")
+				parsed, ok := parseSafeOAuthAuthorizeURL(authURL)
+				if !ok {
+					continue
+				}
+				// Avoid hijacking iFlyTerm's own relay authorize URL which already has dedicated QR handling.
+				if strings.EqualFold(parsed.Hostname(), "auth.ifly.qzz.io") {
+					return nil
+				}
+				return &PendingAuthPrompt{
+					Kind:         "oauth_handoff",
+					Title:        "远程设备码授权登录",
+					SourceHint:   fmt.Sprintf("打开授权页并输入设备码 %s", m[1]),
+					ProcessName:  fgProc,
+					AuthorizeURL: authURL,
+					DeviceCode:   m[1],
+					EchoState:    "unknown",
+				}
 			}
 		}
 	}
@@ -1127,6 +1328,7 @@ type authPromptWatcher struct {
 
 	mu           sync.Mutex
 	closed       bool
+	gen          uint64
 	timer        *time.Timer
 	lastSentSig  string
 	hasActiveEvt bool
@@ -1231,7 +1433,16 @@ func (w *authPromptWatcher) OnOutput() {
 
 func (w *authPromptWatcher) OnInput() {
 	w.mu.Lock()
-	if w.closed || !w.hasActiveEvt {
+	if w.closed {
+		w.mu.Unlock()
+		return
+	}
+	// Always bump generation so any in-flight scanNow() captured before this input is discarded.
+	w.gen++
+	if w.timer != nil {
+		w.timer.Stop()
+	}
+	if !w.hasActiveEvt {
 		w.mu.Unlock()
 		return
 	}
@@ -1247,6 +1458,7 @@ func (w *authPromptWatcher) scanNow() {
 		w.mu.Unlock()
 		return
 	}
+	myGen := w.gen
 	w.mu.Unlock()
 
 	if w.snapFn == nil {
@@ -1264,7 +1476,7 @@ func (w *authPromptWatcher) scanNow() {
 	detected := parseTerminalAuthPrompt(lines, curRow, cols, echoState, fgProc)
 
 	w.mu.Lock()
-	if w.closed {
+	if w.closed || w.gen != myGen {
 		w.mu.Unlock()
 		return
 	}
@@ -1367,6 +1579,8 @@ func readLocalHookToken() string {
 	return strings.TrimSpace(string(raw))
 }
 
+var askpassBinMu sync.Mutex
+
 // ensureAskpassBinaryPath provisions a single-file, space-free executable path for SSH_ASKPASS /
 // GIT_ASKPASS using symlink (Unix) or same-volume hardlink / copy fallback (Windows).
 func ensureAskpassBinaryPath() string {
@@ -1378,6 +1592,9 @@ func ensureAskpassBinaryPath() string {
 	if err != nil || strings.TrimSpace(exePath) == "" {
 		return ""
 	}
+	askpassBinMu.Lock()
+	defer askpassBinMu.Unlock()
+
 	binDir := filepath.Join(stateRootDir(), "bin")
 	if runtime.GOOS != "windows" {
 		// On macOS stateRootDir() lives under "Application Support" (contains spaces), which breaks
@@ -1388,7 +1605,17 @@ func ensureAskpassBinaryPath() string {
 			binDir = filepath.Join(os.TempDir(), fmt.Sprintf("iflyterm-bin-%d", os.Getuid()))
 		}
 	}
+	if _, lerr := os.Lstat(binDir); lerr == nil {
+		if !isSafePrivateAskpassDir(binDir) {
+			return ""
+		}
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		return ""
+	}
 	if err := os.MkdirAll(binDir, 0700); err != nil {
+		return ""
+	}
+	if !isSafePrivateAskpassDir(binDir) {
 		return ""
 	}
 	name := "iflyterm-askpass"
@@ -1413,9 +1640,16 @@ func ensureAskpassBinaryPath() string {
 		return target
 	}
 	// Windows: prefer zero-overhead NTFS hardlink; fall back to unique temp-file atomic copy.
+	// If target is currently locked by a running iflyterm-askpass.exe, reuse the existing file.
+	reuseExistingTarget := func() string {
+		if st, serr := os.Stat(target); serr == nil && !st.IsDir() {
+			return target
+		}
+		return ""
+	}
 	srcInfo, err := os.Stat(exePath)
 	if err != nil {
-		return ""
+		return reuseExistingTarget()
 	}
 	if dstInfo, derr := os.Stat(target); derr == nil {
 		if os.SameFile(srcInfo, dstInfo) || (dstInfo.Size() == srcInfo.Size() && dstInfo.ModTime().Equal(srcInfo.ModTime())) {
@@ -1428,24 +1662,24 @@ func ensureAskpassBinaryPath() string {
 	}
 	srcF, err := os.Open(exePath)
 	if err != nil {
-		return ""
+		return reuseExistingTarget()
 	}
 	defer srcF.Close()
 	dstF, err := os.CreateTemp(binDir, "iflyterm-askpass-*.tmp")
 	if err != nil {
-		return ""
+		return reuseExistingTarget()
 	}
 	tmp := dstF.Name()
 	_, cerr := io.Copy(dstF, srcF)
 	_ = dstF.Close()
 	if cerr != nil {
 		_ = os.Remove(tmp)
-		return ""
+		return reuseExistingTarget()
 	}
 	_ = os.Chtimes(tmp, srcInfo.ModTime(), srcInfo.ModTime())
 	if err := os.Rename(tmp, target); err != nil {
 		_ = os.Remove(tmp)
-		return ""
+		return reuseExistingTarget()
 	}
 	return target
 }

@@ -487,8 +487,18 @@ func (s *agyQueueStore) snapshotKeys() []string {
 	return keys
 }
 
+func (m *agyManager) hasPendingLaunch(wtPID uint32) bool {
+	if m == nil || wtPID == 0 {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.pendingLaunch[wtPID] != nil
+}
+
 // DrainOnce scans all non-empty server queues and dispatches the next prompt for any
-// idle bound session (with no pending ask_question), even when all mobile clients are offline.
+// idle bound session (with no pending ask_question, pending CLI launch, or active auth prompt),
+// even when all mobile clients are offline.
 func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) string) int {
 	keys := s.snapshotKeys()
 	if len(keys) == 0 {
@@ -501,6 +511,14 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 		rawConv, rawPID := parseQueueSessionKey(key)
 		cid, bpid, hookRun := mgr.resolveBindingFast(rawConv, int(rawPID), getCachedTitle)
 		if bpid == 0 {
+			continue
+		}
+		if mgr.hasPendingLaunch(bpid) {
+			// Wait until async CLI startup (e.g. `claude --resume`) finishes before injecting queued prompts.
+			continue
+		}
+		if mgr.authPrompts != nil && mgr.authPrompts.GetForWT(bpid) != nil {
+			// Never inject queued chat prompts into a terminal waiting on a password/OTP/host-key/OAuth prompt.
 			continue
 		}
 		if rawPID > 0 && isValidConvID(cid) {
@@ -560,6 +578,12 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 		}
 		// Blank tab / not-yet-written transcript: also respect queueDispatchGrace to avoid double-sending.
 		if !hasTranscript && !tr.at.IsZero() && now.Sub(tr.at) < queueDispatchGrace {
+			continue
+		}
+
+		// Re-verify launch and auth prompt gates right before popping so a prompt opened
+		// while parsing the transcript cannot be clobbered by a queued chat message.
+		if mgr.hasPendingLaunch(bpid) || (mgr.authPrompts != nil && mgr.authPrompts.GetForWT(bpid) != nil) {
 			continue
 		}
 
@@ -809,6 +833,14 @@ func registerAgyQueueRoutes(mux *http.ServeMux, mgr *agyManager, queues *agyQueu
 					http.Error(w, werr.Error(), http.StatusConflict)
 					return
 				}
+				if err := mgr.waitPendingLaunch(r.Context(), bpid); err != nil {
+					http.Error(w, "session launch interrupted", http.StatusRequestTimeout)
+					return
+				}
+				if mgr.authPrompts != nil && mgr.authPrompts.GetForWT(bpid) != nil {
+					http.Error(w, "当前终端正在等待安全认证输入，请先完成或取消认证卡片", http.StatusConflict)
+					return
+				}
 				handle := queues.BeginDirectSend(cid, bpid)
 				totalItems := 0
 				deliveredOrUncertain := false
@@ -827,6 +859,13 @@ func registerAgyQueueRoutes(mux *http.ServeMux, mgr *agyManager, queues *agyQueu
 				}
 				if promptText == "" {
 					http.Error(w, "队列中未找到该条目", http.StatusNotFound)
+					return
+				}
+				if mgr.authPrompts != nil && mgr.authPrompts.GetForWT(bpid) != nil {
+					if found {
+						queues.ReinsertFront(cid, bpid, removed)
+					}
+					http.Error(w, "当前终端正在等待安全认证输入，请先完成或取消认证卡片", http.StatusConflict)
 					return
 				}
 				if isValidConvID(cid) {

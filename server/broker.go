@@ -13,8 +13,9 @@ import (
 )
 
 type brokerFrame struct {
-	typ  byte
-	data []byte
+	typ     byte
+	data    []byte
+	flushed chan struct{}
 }
 
 type remoteClient struct {
@@ -516,7 +517,11 @@ func (b *sessionBroker) handleConn(conn net.Conn) {
 			case <-client.done:
 				return
 			case fr := <-client.send:
-				if err := writeFrame(conn, fr.typ, fr.data); err != nil {
+				err := writeFrame(conn, fr.typ, fr.data)
+				if fr.flushed != nil {
+					close(fr.flushed)
+				}
+				if err != nil {
 					client.close()
 					return
 				}
@@ -586,7 +591,19 @@ func (b *sessionBroker) handleConn(conn net.Conn) {
 			b.ptyWriteMu.Unlock()
 			clear(mpay)
 			if werr != nil {
-				sendSecretResp("write_error")
+				flushed := make(chan struct{})
+				timer := time.NewTimer(500 * time.Millisecond)
+				select {
+				case client.send <- brokerFrame{typ: msgSecretResp, data: []byte("write_error"), flushed: flushed}:
+					select {
+					case <-flushed:
+					case <-client.done:
+					case <-timer.C:
+					}
+				case <-client.done:
+				case <-timer.C:
+				}
+				timer.Stop()
 				return
 			}
 			b.TouchActivity()

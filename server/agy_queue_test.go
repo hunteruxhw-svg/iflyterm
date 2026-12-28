@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -170,5 +173,102 @@ func TestAgyQueueDrainAutoDispatchAndRestoreOnFailure(t *testing.T) {
 	}
 	if !foundSan {
 		t.Fatalf("expected q-san in queue: %+v", listSan)
+	}
+}
+
+func TestAgyQueueBlockedByPendingLaunchAndAuthPrompt(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("LOCALAPPDATA", tmp)
+	t.Setenv("IFLYTERM_STATE_DIR", filepath.Join(tmp, "state"))
+
+	origSend := queueSendPromptFn
+	t.Cleanup(func() { queueSendPromptFn = origSend })
+
+	mgr := newAgyManager()
+	convID := "22222222-3333-4444-5555-666666666666"
+	livePID := uint32(os.Getpid())
+	startedAt := time.Now().UTC().Truncate(time.Second)
+	if err := os.MkdirAll(sessionsDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sfBytes, err := json.Marshal(SessionFile{PID: livePID, StartedAt: startedAt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessionsDir(), "live-gate.json"), sfBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mgr.setBinding(agyBinding{
+		WTPID:            livePID,
+		ConversationID:   convID,
+		SessionStartedAt: startedAt,
+		Source:           "manual",
+		UpdatedAt:        time.Now(),
+	})
+
+	store := newAgyQueueStore(filepath.Join(tmp, "queues-gate.json"))
+	if _, _, err := store.Enqueue(convID, livePID, "should wait for gates", "q-gate"); err != nil {
+		t.Fatal(err)
+	}
+
+	var sent []string
+	queueSendPromptFn = func(wtPID uint32, text string, steer bool) error {
+		sent = append(sent, text)
+		return nil
+	}
+
+	// 1. Active pendingLaunch barrier must block auto-drain.
+	launchDone := make(chan struct{})
+	mgr.mu.Lock()
+	mgr.pendingLaunch[livePID] = launchDone
+	mgr.mu.Unlock()
+	if n := store.DrainOnce(mgr, func(uint32) string { return "" }); n != 0 {
+		t.Fatalf("expected 0 dispatched while pendingLaunch is active, got %d", n)
+	}
+	mgr.mu.Lock()
+	delete(mgr.pendingLaunch, livePID)
+	mgr.mu.Unlock()
+	close(launchDone)
+
+	// 2. Active authPrompt must block BOTH auto-drain and HTTP steer_now (without losing queued item).
+	ap := mgr.authPrompts.OpenBrokerEvent(livePID, PendingAuthPrompt{
+		Kind:       "pty_secret",
+		Title:      "Password",
+		SourceHint: "Password:",
+		Fields:     []PendingAuthField{{Key: "password", Label: "密码", Kind: "password", Required: true}},
+		EchoState:  "disabled",
+	})
+	if ap == nil {
+		t.Fatal("expected auth prompt to open")
+	}
+	if n := store.DrainOnce(mgr, func(uint32) string { return "" }); n != 0 {
+		t.Fatalf("expected 0 dispatched while authPrompt is active, got %d", n)
+	}
+
+	mux := http.NewServeMux()
+	registerAgyQueueRoutes(mux, mgr, store, func(http.ResponseWriter, *http.Request) bool { return true }, func(uint32) string { return "" })
+	steerBody, _ := json.Marshal(map[string]any{
+		"pid":             livePID,
+		"conversation_id": convID,
+		"id":              "q-gate",
+		"steer_now":       true,
+	})
+	req := httptest.NewRequest(http.MethodPut, "/api/agy/queue", bytes.NewReader(steerBody))
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict on steer_now during active authPrompt, got %d %s", rec.Code, rec.Body.String())
+	}
+	if list := store.List(convID, livePID); len(list) != 1 || list[0].ID != "q-gate" {
+		t.Fatalf("queued item must remain intact when steer_now is blocked by authPrompt, got %+v", list)
+	}
+
+	// 3. Clearing authPrompt allows auto-drain to proceed cleanly.
+	mgr.authPrompts.ClearBrokerEvent(livePID)
+	if n := store.DrainOnce(mgr, func(uint32) string { return "" }); n != 1 {
+		t.Fatalf("expected 1 dispatched once authPrompt cleared, got %d", n)
+	}
+	if len(sent) != 1 || sent[0] != "should wait for gates" {
+		t.Fatalf("unexpected dispatched prompts: %+v", sent)
 	}
 }

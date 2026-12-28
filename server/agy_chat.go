@@ -3480,13 +3480,14 @@ func (m *agyManager) listLiveTabsOnly(getCachedTitle func(uint32) string) []AgyT
 		var agyPID uint32
 		if hasBind && !b.Cleared && isValidConvID(b.ConversationID) &&
 			sameSessionStart(b.SessionStartedAt, ls.Info.StartedAt) &&
-			!isSubagentTranscript(b.ConversationID) {
+			!isSubagentTranscript(b.ConversationID) &&
+			(b.AgentPID == 0 || isProcessAlive(b.AgentPID)) {
 			convID = b.ConversationID
 			prov = b.Provider
 			bindSrc = b.Source
-			agyPID = b.AgyPID
+			agyPID = b.AgentPID
 			if agyPID == 0 {
-				agyPID = b.AgentPID
+				agyPID = b.AgyPID
 			}
 			hasAgy = true
 			if b.RunState != "" {
@@ -5148,7 +5149,9 @@ func registerAgyChatRoutes(
 			http.Error(w, "GET only", http.StatusMethodNotAllowed)
 			return
 		}
-		mgr.authPrompts.TouchMobileActivity()
+		if isRemoteOrMobileClient(r) {
+			mgr.authPrompts.TouchMobileActivity()
+		}
 		pidVal, err := strconv.ParseUint(strings.TrimSpace(r.URL.Query().Get("pid")), 10, 32)
 		if err != nil || pidVal == 0 {
 			http.Error(w, "invalid pid", http.StatusBadRequest)
@@ -5171,7 +5174,9 @@ func registerAgyChatRoutes(
 			http.Error(w, "POST only", http.StatusMethodNotAllowed)
 			return
 		}
-		mgr.authPrompts.TouchMobileActivity()
+		if isRemoteOrMobileClient(r) {
+			mgr.authPrompts.TouchMobileActivity()
+		}
 		r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
 		var req struct {
 			PromptID      string            `json:"prompt_id"`
@@ -5221,7 +5226,9 @@ func registerAgyChatRoutes(
 			http.Error(w, "POST only", http.StatusMethodNotAllowed)
 			return
 		}
-		mgr.authPrompts.TouchMobileActivity()
+		if isRemoteOrMobileClient(r) {
+			mgr.authPrompts.TouchMobileActivity()
+		}
 		r.Body = http.MaxBytesReader(w, r.Body, 4*1024)
 		var req struct {
 			PromptID  string `json:"prompt_id"`
@@ -5247,7 +5254,9 @@ func registerAgyChatRoutes(
 			http.Error(w, "POST only", http.StatusMethodNotAllowed)
 			return
 		}
-		mgr.authPrompts.TouchMobileActivity()
+		if isRemoteOrMobileClient(r) {
+			mgr.authPrompts.TouchMobileActivity()
+		}
 		r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
 		var req struct {
 			PromptID    string `json:"prompt_id"`
@@ -5875,7 +5884,11 @@ func registerAgyChatRoutes(
 		mgr.markTabFresh(info.PID, info.StartedAt, inferLaunchProvider(launchCmd))
 		// Avoid spawning a redundant nested shell (e.g. running `pwsh` inside a fresh pwsh tab)
 		// and inject CLI launch commands asynchronously so the HTTP response returns immediately.
-		if !isRedundantShellLaunch(req.Command, req.Args, info.Shell) {
+		effectiveCmd := strings.TrimSpace(req.Command)
+		if effectiveCmd == "" {
+			effectiveCmd = launchCmd
+		}
+		if !isRedundantShellLaunch(effectiveCmd, req.Args, info.Shell) {
 			mgr.startLaunchCommandAsync(rootCtx, info.PID, launchCmd)
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -5984,6 +5997,7 @@ func registerAgyChatRoutes(
 			return cid, bpid, hookRun
 		}
 
+		isRemoteClient := isRemoteOrMobileClient(r)
 		ws, err := upgradeWebSocket(w, r)
 		if err != nil {
 			return
@@ -6093,16 +6107,20 @@ func registerAgyChatRoutes(
 		var lastQueueRev uint64
 		var lastDraftAt int64
 		var lastDraftLen int
-		var lastAuthPromptID string
+		var lastAuthPromptSig string
 		var sentInitial bool
 		var lastTotalCount int
 
+		authPromptSig := func(p *PendingAuthPrompt) string {
+			if p == nil {
+				return ""
+			}
+			return p.PromptID + ":" + p.EchoState
+		}
+
 		sendEmptySnapshot := func(cid, prov string, bpid uint32, curDraft ServerSessionDraft, pendingAuth *PendingAuthPrompt) bool {
 			qRev := queues.Revision()
-			authID := ""
-			if pendingAuth != nil {
-				authID = pendingAuth.PromptID
-			}
+			authSig := authPromptSig(pendingAuth)
 			lastSig = ""
 			lastSentConvID = cid
 			lastSentEmpty = true
@@ -6112,7 +6130,7 @@ func registerAgyChatRoutes(
 			lastQueueRev = qRev
 			lastDraftAt = curDraft.UpdatedAt
 			lastDraftLen = len(curDraft.Text)
-			lastAuthPromptID = authID
+			lastAuthPromptSig = authSig
 			lastTotalCount = 0
 			sentInitial = true
 			payload, _ := json.Marshal(map[string]any{
@@ -6135,16 +6153,15 @@ func registerAgyChatRoutes(
 		}
 
 		pushUpdate := func(force bool) bool {
-			mgr.authPrompts.TouchMobileActivity()
+			if isRemoteClient {
+				mgr.authPrompts.TouchMobileActivity()
+			}
 			cid, bpid, hookRun := resolveTarget()
 			qRev := queues.Revision()
 			curDraft := drafts.Get(cid, bpid)
 			pendingAuth := mgr.authPrompts.GetForWT(bpid)
-			authID := ""
-			if pendingAuth != nil {
-				authID = pendingAuth.PromptID
-			}
-			draftChanged := curDraft.UpdatedAt != lastDraftAt || len(curDraft.Text) != lastDraftLen || authID != lastAuthPromptID
+			authSig := authPromptSig(pendingAuth)
+			draftChanged := curDraft.UpdatedAt != lastDraftAt || len(curDraft.Text) != lastDraftLen || authSig != lastAuthPromptSig
 			if !isValidConvID(cid) {
 				if force || !sentInitial || !lastSentEmpty || lastSentConvID != "" || bpid != lastSentBound || qRev != lastQueueRev || draftChanged {
 					return sendEmptySnapshot("", "", bpid, curDraft, pendingAuth)
@@ -6182,7 +6199,7 @@ func registerAgyChatRoutes(
 				}
 			}
 			ctxStats, _, runningTasks, runningSubagents := telemetry.getActivitySummary(cid)
-			sig := fmt.Sprintf("%s:%d:%d:%d:%s:%s:%d:%d:%d:%d:%d:%s", cid, fi.Size(), fi.ModTime().UnixNano(), fullSigSize, titleHint, customTitle, qRev, curDraft.UpdatedAt, len(curDraft.Text), runningTasks, runningSubagents, authID)
+			sig := fmt.Sprintf("%s:%d:%d:%d:%s:%s:%d:%d:%d:%d:%d:%s", cid, fi.Size(), fi.ModTime().UnixNano(), fullSigSize, titleHint, customTitle, qRev, curDraft.UpdatedAt, len(curDraft.Text), runningTasks, runningSubagents, authSig)
 			mayHaveTimedOut := lastSentRun == "running" && time.Since(fi.ModTime()) > runningThinkingIdleCutoff
 			if !force && !convSwitched && !mayHaveTimedOut && sig == lastSig && bpid == lastSentBound && (hookRun == "" || hookRun == lastSentRun) {
 				return true
@@ -6225,13 +6242,13 @@ func registerAgyChatRoutes(
 			_, _ = h.Write(rawQueue)
 			_, _ = h.Write(rawDraft)
 			sum := h.Sum(nil)
-			curHash := fmt.Sprintf("%s|%d|%s|%d|%s|%d|%d|%s|%x", cid, bpid, runState, len(parsed.items), chatTitle, runningTasks, runningSubagents, authID, sum)
+			curHash := fmt.Sprintf("%s|%d|%s|%d|%s|%d|%d|%s|%x", cid, bpid, runState, len(parsed.items), chatTitle, runningTasks, runningSubagents, authSig, sum)
 			if !force && !convSwitched && sentInitial && curHash == lastTailHash && runState == lastSentRun && bpid == lastSentBound {
 				lastSig = sig
 				lastQueueRev = qRev
 				lastDraftAt = curDraft.UpdatedAt
 				lastDraftLen = len(curDraft.Text)
-				lastAuthPromptID = authID
+				lastAuthPromptSig = authSig
 				return true
 			}
 			lastSig = sig
@@ -6243,7 +6260,7 @@ func registerAgyChatRoutes(
 			lastQueueRev = qRev
 			lastDraftAt = curDraft.UpdatedAt
 			lastDraftLen = len(curDraft.Text)
-			lastAuthPromptID = authID
+			lastAuthPromptSig = authSig
 			lastTotalCount = len(parsed.items)
 			sentInitial = true
 
