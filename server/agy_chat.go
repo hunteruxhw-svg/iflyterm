@@ -5413,6 +5413,7 @@ func registerAgyChatRoutes(
 	mux.HandleFunc("/api/agy/pin", func(w http.ResponseWriter, r *http.Request) {
 		handleAgyPinHTTP(w, r, checkAuth, mgr, pins, getCachedTitle)
 	})
+	registerAgySearchRoute(mux, checkAuth, mgr, getCachedTitle)
 
 	// Fetch chat messages for a conversation with backward pagination (before_seq + limit).
 	mux.HandleFunc("/api/agy/chat", func(w http.ResponseWriter, r *http.Request) {
@@ -5422,6 +5423,7 @@ func registerAgyChatRoutes(
 		convID := strings.TrimSpace(r.URL.Query().Get("conversation_id"))
 		pidNum, _ := strconv.Atoi(r.URL.Query().Get("pid"))
 		beforeSeq, _ := strconv.Atoi(r.URL.Query().Get("before_seq"))
+		includeSeq, _ := strconv.Atoi(r.URL.Query().Get("include_seq"))
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 		if limit <= 0 || limit > 200 {
 			limit = 25
@@ -5483,7 +5485,7 @@ func registerAgyChatRoutes(
 		liveTitle := mgr.liveTitle(boundPID, getCachedTitle)
 		ctxStats, _, runningTasks, runningSubagents := telemetry.getActivitySummary(convID)
 		runState := promoteRunStateForActivity(resolveEffectiveRunState(parsed.runState, hookRunState, liveTitle), runningTasks, runningSubagents)
-		pageItems, hasMore := sliceChatItems(parsed.items, beforeSeq, limit)
+		pageItems, hasMore := sliceChatItemsWithIncludeSeq(parsed.items, beforeSeq, includeSeq, limit)
 		respType := "snapshot"
 		if beforeSeq > 0 {
 			respType = "page"
