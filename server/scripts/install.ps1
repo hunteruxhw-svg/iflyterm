@@ -1161,7 +1161,7 @@ try {
     Write-Host "  后台服务管理（已无窗口静默运行，关掉当前终端也不会停服务）：" -ForegroundColor Cyan
     Write-Host "    查看状态：      iflyterm web-daemon status" -ForegroundColor Gray
     Write-Host "    停止/关闭服务： iflyterm web-daemon stop" -ForegroundColor Gray
-    Write-Host "    重新启动服务：  Start-ScheduledTask -TaskName '$taskName'" -ForegroundColor Gray
+    Write-Host "    重新启动服务：  iflyterm web-daemon stop; Start-ScheduledTask -TaskName '$taskName'" -ForegroundColor Gray
     Write-Host "    禁用开机自启：  Disable-ScheduledTask -TaskName '$taskName'" -ForegroundColor Gray
     Write-Host "    一键无痕卸载：  & `"$InstallDir\scripts\uninstall.ps1`"" -ForegroundColor Gray
     Write-Host "    彻底清除数据：  & `"$InstallDir\scripts\uninstall.ps1`" -PurgeState" -ForegroundColor Gray

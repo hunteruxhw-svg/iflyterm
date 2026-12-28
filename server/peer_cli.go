@@ -360,18 +360,20 @@ func closePeerReqHTTP(baseURL, token, reqID string, timeout time.Duration) (*Pee
 func resolveSelfIdentity(tabs []AgyTabSummary, envWTPID uint32, envConvID string) (uint32, string) {
 	selfPID := envWTPID
 	selfConv := strings.TrimSpace(envConvID)
-	if selfPID == 0 && selfConv != "" {
+	if selfPID != 0 {
+		// Trust the daemon's authoritative WTPID -> ConversationID binding over inherited
+		// environment variables (e.g. child Claude terminal or post-/clear sessions).
+		for _, t := range tabs {
+			if t.WTPID == selfPID {
+				return selfPID, strings.TrimSpace(t.ConversationID)
+			}
+		}
+		return selfPID, selfConv
+	}
+	if selfConv != "" {
 		for _, t := range tabs {
 			if strings.EqualFold(strings.TrimSpace(t.ConversationID), selfConv) {
 				selfPID = t.WTPID
-				break
-			}
-		}
-	}
-	if selfConv == "" && selfPID != 0 {
-		for _, t := range tabs {
-			if t.WTPID == selfPID && strings.TrimSpace(t.ConversationID) != "" {
-				selfConv = strings.TrimSpace(t.ConversationID)
 				break
 			}
 		}
@@ -586,7 +588,11 @@ positional:
 		}
 		break
 	}
-	if !opts.UseStdin {
+	if opts.UseStdin {
+		if len(rest) > 0 {
+			return opts, errors.New("--stdin 不能与位置消息参数同时使用")
+		}
+	} else {
 		if len(rest) == 0 {
 			return opts, errors.New("缺少消息内容（或请使用 --stdin 从标准输入读取）")
 		}
@@ -621,6 +627,35 @@ func runPeerCLI(args []string) int {
 	if sub == "-h" || sub == "--help" || sub == "help" {
 		printPeerUsage()
 		return 0
+	}
+	// Handle subcommand --help offline BEFORE probing web.json / daemon connectivity.
+	switch sub {
+	case "list", "ls", "status":
+		for _, a := range args[1:] {
+			if a == "-h" || a == "--help" {
+				printPeerUsage()
+				return 0
+			}
+		}
+	case "send":
+		if opts, _ := parsePeerSendArgs(args[1:]); opts.ShowHelp {
+			printPeerUsage()
+			return 0
+		}
+	case "req":
+		if len(args) > 1 {
+			rsub := strings.ToLower(strings.TrimSpace(args[1]))
+			if rsub == "-h" || rsub == "--help" || rsub == "help" {
+				printPeerUsage()
+				return 0
+			}
+			for _, a := range args[2:] {
+				if a == "-h" || a == "--help" {
+					printPeerUsage()
+					return 0
+				}
+			}
+		}
 	}
 
 	webInfo, ok := discoverLocalWebInfo()

@@ -359,3 +359,115 @@ func TestHookDynamicContextInjectionAndDedup(t *testing.T) {
 		t.Fatalf("expected notice to re-emit after peer rejoined, got %q", b4.String())
 	}
 }
+
+func TestAuthEndpointsRespectRemoteMobileGate(t *testing.T) {
+	t.Setenv("IFLYTERM_STATE_DIR", t.TempDir())
+	mux := http.NewServeMux()
+	mgr := registerAgyChatRoutes(t.Context(), mux, func(w http.ResponseWriter, r *http.Request) bool { return true }, func(uint32) string { return "" })
+
+	// Local loopback polling /api/agy/auth/pending must NOT activate HasActiveMobile() (prevents hijacking local askpass).
+	reqLocal := httptest.NewRequest(http.MethodGet, "/api/agy/auth/pending?pid=1234", nil)
+	reqLocal.RemoteAddr = "127.0.0.1:54321"
+	recLocal := httptest.NewRecorder()
+	mux.ServeHTTP(recLocal, reqLocal)
+	if recLocal.Code != http.StatusOK {
+		t.Fatalf("expected 200 on local auth/pending, got %d", recLocal.Code)
+	}
+	if mgr.authPrompts.HasActiveMobile() {
+		t.Fatal("loopback request to /api/agy/auth/pending must NOT touch mobile activity")
+	}
+
+	// Remote/mobile polling /api/agy/auth/pending MUST activate HasActiveMobile().
+	reqRemote := httptest.NewRequest(http.MethodGet, "/api/agy/auth/pending?pid=1234", nil)
+	reqRemote.RemoteAddr = "100.64.0.12:54321"
+	recRemote := httptest.NewRecorder()
+	mux.ServeHTTP(recRemote, reqRemote)
+	if recRemote.Code != http.StatusOK {
+		t.Fatalf("expected 200 on remote auth/pending, got %d", recRemote.Code)
+	}
+	if !mgr.authPrompts.HasActiveMobile() {
+		t.Fatal("remote request to /api/agy/auth/pending must touch mobile activity")
+	}
+}
+
+func TestMergeHooksJSONNullBOMAndReadErrorSafety(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. JSON `null` with UTF-8 BOM must not panic and must produce a valid object.
+	agyPath := filepath.Join(tmp, "hooks.json")
+	if err := os.WriteFile(agyPath, append([]byte{0xEF, 0xBB, 0xBF}, []byte("null\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := mergeAgyHooksJSON(agyPath, "iflyterm hook notify --cli agy --event ", true); err != nil {
+		t.Fatalf("mergeAgyHooksJSON failed on BOM+null: %v", err)
+	}
+	rawAgy, err := os.ReadFile(agyPath)
+	if err != nil || !strings.Contains(string(rawAgy), `"iflyterm"`) {
+		t.Fatalf("expected iflyterm entry after mergeAgyHooksJSON, err=%v raw=%q", err, string(rawAgy))
+	}
+
+	claudePath := filepath.Join(tmp, "settings.json")
+	if err := os.WriteFile(claudePath, append([]byte{0xEF, 0xBB, 0xBF}, []byte("null")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := mergeHooksJSON(claudePath, "iflyterm hook notify --cli claude --event ", true); err != nil {
+		t.Fatalf("mergeHooksJSON failed on BOM+null: %v", err)
+	}
+	rawClaude, err := os.ReadFile(claudePath)
+	if err != nil || !strings.Contains(string(rawClaude), `"SessionStart"`) {
+		t.Fatalf("expected SessionStart hook after mergeHooksJSON, err=%v raw=%q", err, string(rawClaude))
+	}
+
+	// 2. Non-ErrNotExist read error (e.g. directory path) must fail instead of overwriting with empty map.
+	dirPath := filepath.Join(tmp, "cannot-read-dir")
+	if err := os.Mkdir(dirPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := mergeAgyHooksJSON(dirPath, "iflyterm ", true); err == nil {
+		t.Fatal("mergeAgyHooksJSON must return error when ReadFile fails with non-ErrNotExist")
+	}
+	if err := mergeHooksJSON(dirPath, "iflyterm ", true); err == nil {
+		t.Fatal("mergeHooksJSON must return error when ReadFile fails with non-ErrNotExist")
+	}
+}
+
+func TestResolveSelfIdentityPrefersServerTabAndPeerCLIFlags(t *testing.T) {
+	const inheritedConv = "aaaa1111-1111-4111-8111-aaaaaaaaaaaa"
+	const serverConv = "claude:bbbb2222-2222-4222-8222-bbbbbbbbbbbb"
+	tabs := []AgyTabSummary{
+		{WTPID: 1001, HasAgy: true, ConversationID: inheritedConv},
+		{WTPID: 1002, HasAgy: true, ConversationID: serverConv},
+		{WTPID: 1003, HasAgy: false, ConversationID: ""},
+	}
+
+	// Child Claude tab inheriting parent ANTIGRAVITY_CONVERSATION_ID must resolve to server binding.
+	pid, conv := resolveSelfIdentity(tabs, 1002, inheritedConv)
+	if pid != 1002 || conv != serverConv {
+		t.Fatalf("expected server binding (1002, %q), got (%d, %q)", serverConv, pid, conv)
+	}
+
+	// Cleared tab must NOT fall back to stale inherited env conv ID.
+	pidCleared, convCleared := resolveSelfIdentity(tabs, 1003, inheritedConv)
+	if pidCleared != 1003 || convCleared != "" {
+		t.Fatalf("expected cleared tab (1003, empty), got (%d, %q)", pidCleared, convCleared)
+	}
+
+	// --stdin combined with positional message args must be rejected.
+	if _, err := parsePeerSendArgs([]string{"--stdin", "1001", "extra-msg"}); err == nil {
+		t.Fatal("expected error when --stdin is combined with positional message args")
+	}
+
+	// Subcommand --help must work offline without a running daemon.
+	t.Setenv("IFLYTERM_STATE_DIR", t.TempDir())
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	for _, argv := range [][]string{
+		{"list", "--help"},
+		{"status", "--help"},
+		{"send", "--help"},
+		{"req", "--help"},
+	} {
+		if code := runPeerCLI(argv); code != 0 {
+			t.Fatalf("expected offline %v to exit 0, got %d", argv, code)
+		}
+	}
+}

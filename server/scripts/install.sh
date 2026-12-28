@@ -1039,15 +1039,15 @@ EOF
     echo "    查看状态：      iflyterm web-daemon status"
     if [[ "${OS}" == "Darwin" ]]; then
       echo "    停止/关闭服务： launchctl bootout gui/\$(id -u)/io.qzz.ifly.term"
-      echo "    重新启动服务：  launchctl bootstrap gui/\$(id -u) \"\$HOME/Library/LaunchAgents/io.qzz.ifly.term.plist\""
+      echo "    重新启动服务：  launchctl kickstart -k gui/\$(id -u)/io.qzz.ifly.term"
     elif [[ "${OS}" == "Linux" ]] && command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
       echo "    停止/关闭服务： systemctl --user stop iflyterm.service"
-      echo "    重新启动服务：  systemctl --user start iflyterm.service"
+      echo "    重新启动服务：  systemctl --user restart iflyterm.service"
       echo "    禁用开机自启：  systemctl --user disable iflyterm.service"
     else
       local restart_cmd="${LAST_DAEMON_RESTART_CMD:-iflyterm web-daemon start --port ${PORT}}"
       echo "    停止/关闭服务： iflyterm web-daemon stop"
-      echo "    重新启动服务：  ${restart_cmd}"
+      echo "    重新启动服务：  iflyterm web-daemon stop && ${restart_cmd}"
     fi
   else
     echo "  后台服务管理（本次已通过 --no-service 跳过自动注册）："

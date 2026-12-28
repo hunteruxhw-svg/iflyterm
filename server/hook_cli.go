@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -616,9 +617,20 @@ func isOurHookCommand(cmd string) bool {
 // use flat handler arrays, PreToolUse uses matcher+hooks groups).
 func mergeAgyHooksJSON(hooksPath, cmdPrefix string, install bool) error {
 	root := make(map[string]any)
-	if raw, err := os.ReadFile(hooksPath); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
-		if err := json.Unmarshal(raw, &root); err != nil {
-			return fmt.Errorf("解析现有 Antigravity hooks.json 失败: %w", err)
+	raw, err := os.ReadFile(hooksPath)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("读取现有 Antigravity hooks.json 失败: %w", err)
+		}
+	} else {
+		raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+		if len(bytes.TrimSpace(raw)) > 0 {
+			if err := json.Unmarshal(raw, &root); err != nil {
+				return fmt.Errorf("解析现有 Antigravity hooks.json 失败: %w", err)
+			}
+			if root == nil {
+				root = make(map[string]any)
+			}
 		}
 	}
 	if install {
@@ -658,9 +670,20 @@ func mergeAgyHooksJSON(hooksPath, cmdPrefix string, install bool) error {
 // using the {"hooks": {"Event": [{"matcher": "", "hooks": [...]}]}} structure.
 func mergeHooksJSON(hooksPath, cmdPrefix string, install bool) error {
 	root := make(map[string]any)
-	if raw, err := os.ReadFile(hooksPath); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
-		if err := json.Unmarshal(raw, &root); err != nil {
-			return fmt.Errorf("解析现有 hooks.json 失败: %w", err)
+	raw, err := os.ReadFile(hooksPath)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("读取现有 hooks.json 失败: %w", err)
+		}
+	} else {
+		raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+		if len(bytes.TrimSpace(raw)) > 0 {
+			if err := json.Unmarshal(raw, &root); err != nil {
+				return fmt.Errorf("解析现有 hooks.json 失败: %w", err)
+			}
+			if root == nil {
+				root = make(map[string]any)
+			}
 		}
 	}
 	hooksMap, ok := root["hooks"].(map[string]any)
@@ -673,6 +696,18 @@ func mergeHooksJSON(hooksPath, cmdPrefix string, install bool) error {
 	}
 
 	events := []string{"SessionStart", "UserPromptSubmit", "PreToolUse", "Stop"}
+	if !install {
+		seen := make(map[string]bool, len(events)+len(hooksMap))
+		for _, ev := range events {
+			seen[ev] = true
+		}
+		for ev := range hooksMap {
+			if !seen[ev] {
+				events = append(events, ev)
+				seen[ev] = true
+			}
+		}
+	}
 	for _, ev := range events {
 		var list []any
 		if rawList, ok := hooksMap[ev].([]any); ok {
