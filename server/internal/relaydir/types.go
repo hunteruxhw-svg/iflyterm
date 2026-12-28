@@ -27,7 +27,7 @@ const (
 
 	MaxDirectoryRawSize    = 64 * 1024
 	MaxDirectoryNodes      = 32
-	MaxDirectoryLifetime   = 90 * 24 * time.Hour
+	MaxDirectoryLifetime   = 180 * 24 * time.Hour
 	MaxRevocationsRawSize  = 1024 * 1024
 	MaxRevocationsEntries  = 8000
 	MaxRevocationsLifetime = 24 * time.Hour

@@ -484,8 +484,8 @@ func relayVerifyDirectory(raw []byte, roots map[string]ed25519.PublicKey, prevSe
 	if payload.Version != 1 || payload.Serial == 0 || payload.IssuedAt <= 0 || payload.IssuedAt > nowSec+relayClockSkewSec || payload.ExpiresAt <= payload.IssuedAt {
 		return nil, errors.New("directory version or time window invalid")
 	}
-	if payload.ExpiresAt-payload.IssuedAt > 90*86400 {
-		return nil, errors.New("directory lifetime exceeds 90d")
+	if payload.ExpiresAt-payload.IssuedAt > 180*86400 {
+		return nil, errors.New("directory lifetime exceeds 180d")
 	}
 	if !allowExpired && nowSec >= payload.ExpiresAt {
 		return nil, errors.New("directory expired")
