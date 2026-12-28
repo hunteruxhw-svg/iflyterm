@@ -666,6 +666,8 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 
 		if isResetConversationCommand(head.Text) {
 			mgr.markTabCleared(bpid)
+		} else if mgr.teams != nil && isValidConvID(cid) {
+			mgr.teams.IngestPromptSignals(cid, "", head.Text, mgr.activeTabsSnapshotForTeam(), time.Now())
 		}
 		s.mu.Lock()
 		s.dispatch[key] = queueDispatchTracker{
@@ -844,6 +846,8 @@ func registerAgyQueueRoutes(mux *http.ServeMux, mgr *agyManager, queues *agyQueu
 				}
 				if isResetConversationCommand(promptText) {
 					mgr.markTabCleared(bpid)
+				} else if mgr.teams != nil && isValidConvID(cid) {
+					mgr.teams.IngestPromptSignals(cid, "", promptText, mgr.activeTabsSnapshotForTeam(), time.Now())
 				}
 				mgr.notify()
 				_ = json.NewEncoder(w).Encode(map[string]any{

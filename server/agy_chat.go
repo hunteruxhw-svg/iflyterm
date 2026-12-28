@@ -77,10 +77,14 @@ type AgyTabSummary struct {
 	ConversationID string `json:"conversation_id,omitempty"`
 	BindSource     string `json:"bind_source,omitempty"` // "hook" | "manual" | "cmdline" | "auto"
 	RunState       string `json:"run_state"`             // "idle" | "running"
-	Preview        string `json:"preview,omitempty"`
-	UpdatedAt      string `json:"updated_at,omitempty"`
-	DraftText      string `json:"draft_text,omitempty"`
-	DraftUpdatedAt int64  `json:"draft_updated_at,omitempty"`
+	Preview        string           `json:"preview,omitempty"`
+	UpdatedAt      string           `json:"updated_at,omitempty"`
+	LastActiveAt   int64            `json:"last_active_at,omitempty"`
+	Pinned         bool             `json:"pinned,omitempty"`
+	PinnedAt       int64            `json:"pinned_at,omitempty"`
+	Team           *SessionTeamInfo `json:"team,omitempty"`
+	DraftText      string           `json:"draft_text,omitempty"`
+	DraftUpdatedAt int64            `json:"draft_updated_at,omitempty"`
 }
 
 // AgyConversationSummary describes a conversation found across Agy / Claude / Codex / pi.
@@ -90,6 +94,9 @@ type AgyConversationSummary struct {
 	Title          string `json:"title"`
 	Preview        string `json:"preview,omitempty"`
 	UpdatedAt      string `json:"updated_at"`
+	LastActiveAt   int64  `json:"last_active_at,omitempty"`
+	Pinned         bool   `json:"pinned,omitempty"`
+	PinnedAt       int64  `json:"pinned_at,omitempty"`
 	MessageCount   int    `json:"message_count"`
 	BoundPID       uint32 `json:"bound_pid,omitempty"`
 	RunState       string `json:"run_state"` // "idle" | "running"
@@ -137,6 +144,7 @@ type agyManager struct {
 	mu              sync.RWMutex
 	persistMu       sync.Mutex
 	telemetry       *telemetryStore
+	teams           *agyTeamTracker
 	bindingsByWT    map[uint32]agyBinding // wt_pid -> binding
 	liveTitleByWT   map[uint32]string     // wt_pid -> latest live OSC title
 	liveTitleAtByWT map[uint32]time.Time  // wt_pid -> timestamp of liveTitleByWT entry
@@ -154,6 +162,7 @@ type agyManager struct {
 
 func newAgyManager() *agyManager {
 	m := &agyManager{
+		teams:           newAgyTeamTracker(),
 		bindingsByWT:    make(map[uint32]agyBinding),
 		liveTitleByWT:   make(map[uint32]string),
 		liveTitleAtByWT: make(map[uint32]time.Time),
@@ -1514,7 +1523,11 @@ func (m *agyManager) updateHookState(wtPID, agyPID uint32, convID, event string)
 						}
 					}
 				}
+				senderCID := prev.ConversationID
 				m.mu.Unlock()
+				if otherStillOwns && m.teams != nil && isValidConvID(senderCID) && isValidConvID(convID) && senderCID != convID {
+					m.teams.RecordStrongEdge(senderCID, convID, now)
+				}
 				if updatedPeer {
 					m.notify()
 				}
@@ -2927,6 +2940,7 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 
 	m.mu.Lock()
 	pruned := false
+	var prunedPIDs []uint32
 	for pid, b := range m.bindingsByWT {
 		if startAt, alive := liveStartByPID[pid]; alive {
 			if !sameSessionStart(b.SessionStartedAt, startAt) {
@@ -2934,15 +2948,18 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 				delete(m.bindingsByWT, pid)
 				delete(m.lastFreshScanAt, pid)
 				delete(m.lastInputAt, pid)
+				prunedPIDs = append(prunedPIDs, pid)
 				pruned = true
 			}
 		} else if b.Cleared || deadPIDs[pid] || time.Since(b.UpdatedAt) > 24*time.Hour {
 			delete(m.bindingsByWT, pid)
 			delete(m.lastFreshScanAt, pid)
 			delete(m.lastInputAt, pid)
+			prunedPIDs = append(prunedPIDs, pid)
 			pruned = true
 		}
 	}
+	onClearFn := m.onTabCleared
 	savedBindings := make(map[uint32]agyBinding, len(m.bindingsByWT))
 	for k, v := range m.bindingsByWT {
 		savedBindings[k] = v
@@ -2957,6 +2974,11 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 		}
 	}
 	m.mu.Unlock()
+	if onClearFn != nil {
+		for _, pid := range prunedPIDs {
+			onClearFn(pid)
+		}
+	}
 	if pruned {
 		m.persistBindings()
 	}
@@ -3335,21 +3357,42 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 		}
 	}
 
-	// Apply custom/auto-refreshed titles to conversations and active tabs (after RunState title inspection).
+	// Snapshot custom titles and recent user input timestamps for accurate activity sorting.
 	m.mu.RLock()
 	titleOverrides := make(map[string]string, len(m.customTitles))
 	for k, v := range m.customTitles {
 		titleOverrides[k] = v
 	}
+	inputSnapshot := make(map[uint32]time.Time, len(m.lastInputAt))
+	for k, v := range m.lastInputAt {
+		inputSnapshot[k] = v
+	}
 	m.mu.RUnlock()
+
+	parseISOToMs := func(raw string) int64 {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			return 0
+		}
+		if ts, err := time.Parse(time.RFC3339Nano, s); err == nil {
+			return ts.UnixMilli()
+		}
+		if ts, err := time.Parse(time.RFC3339, s); err == nil {
+			return ts.UnixMilli()
+		}
+		return 0
+	}
+
 	for i := range convs {
 		if ct := titleOverrides[convs[i].ConversationID]; ct != "" {
 			convs[i].Title = ct
 		}
+		convs[i].LastActiveAt = parseISOToMs(convs[i].UpdatedAt)
 	}
 
-	// Cross-populate title/preview/bound_pid between tabs and conversations.
+	// Cross-populate title/preview/bound_pid and compute last_active_at between tabs and conversations.
 	for i := range tabs {
+		var convMs int64
 		if cid := tabs[i].ConversationID; cid != "" {
 			if c, ok := convByID[cid]; ok {
 				c.BoundPID = tabs[i].WTPID
@@ -3362,6 +3405,7 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 				c.RunState = eff
 				tabs[i].Preview = c.Preview
 				tabs[i].UpdatedAt = c.UpdatedAt
+				convMs = c.LastActiveAt
 				if ct := titleOverrides[cid]; ct != "" {
 					tabs[i].Title = ct
 				} else if isGenericShellTitle(tabs[i].Title) {
@@ -3371,9 +3415,70 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 				tabs[i].Title = ct
 			}
 		}
+		var inputMs int64
+		if tIn, ok := inputSnapshot[tabs[i].WTPID]; ok && !tIn.IsZero() {
+			inputMs = tIn.UnixMilli()
+		}
+		var startMs int64
+		if i < len(tabStartByIdx) && !tabStartByIdx[i].IsZero() {
+			startMs = tabStartByIdx[i].UnixMilli()
+		}
+		var clearedMs int64
+		if b, ok := savedBindings[tabs[i].WTPID]; ok && b.Cleared && !b.ClearedAt.IsZero() {
+			clearedMs = b.ClearedAt.UnixMilli()
+		}
+		bestMs := convMs
+		if inputMs > bestMs {
+			bestMs = inputMs
+		}
+		if tabs[i].ConversationID == "" {
+			if clearedMs > bestMs {
+				bestMs = clearedMs
+			}
+			if startMs > bestMs {
+				bestMs = startMs
+			}
+		} else if bestMs == 0 {
+			bestMs = startMs
+		}
+		tabs[i].LastActiveAt = bestMs
 	}
 
 	return tabs, convs
+}
+
+func (m *agyManager) activeTabsSnapshotForTeam() []AgyTabSummary {
+	type cand struct {
+		tab       AgyTabSummary
+		knownLive bool
+	}
+	m.mu.RLock()
+	cands := make([]cand, 0, len(m.bindingsByWT))
+	for pid, b := range m.bindingsByWT {
+		if b.Cleared || !isValidConvID(b.ConversationID) {
+			continue
+		}
+		_, knownLive := m.liveTitleByWT[pid]
+		cands = append(cands, cand{
+			tab: AgyTabSummary{
+				WTPID:          pid,
+				HasAgy:         true,
+				Provider:       b.Provider,
+				ConversationID: b.ConversationID,
+			},
+			knownLive: knownLive,
+		})
+	}
+	m.mu.RUnlock()
+
+	out := make([]AgyTabSummary, 0, len(cands))
+	for _, c := range cands {
+		if !c.knownLive && !isProcessAlive(c.tab.WTPID) {
+			continue
+		}
+		out = append(out, c.tab)
+	}
+	return out
 }
 
 var errWriteTargetConflict = errors.New("write target conflict")
@@ -4112,8 +4217,10 @@ func registerAgyChatRoutes(
 	diag := newDiagHub()
 	queues := newAgyQueueStore("")
 	drafts := newAgyDraftStore("")
+	pins := newAgyPinStore("")
 	mgr.setOnTabCleared(func(wtPID uint32) {
 		drafts.ClearByPID(wtPID)
+		pins.ClearByPID(wtPID)
 	})
 	hookToken := loadOrCreateHookToken()
 	diag.registerRoutes(mux, checkAuth)
@@ -4407,6 +4514,28 @@ func registerAgyChatRoutes(
 			return
 		}
 		tabs, convs := mgr.listConversationsAndTabs(getCachedTitle)
+		if mgr.teams != nil {
+			nowTeam := time.Now()
+			mgr.teams.HydrateColdActiveTabs(tabs, func(cid string) []AgyChatItem {
+				if parsed, err := mgr.getParsedTranscript(cid); err == nil {
+					return parsed.items
+				}
+				return nil
+			}, nowTeam)
+			teamByConv := mgr.teams.ComputeTeams(tabs, nowTeam)
+			for i := range tabs {
+				if ti := teamByConv[tabs[i].ConversationID]; ti != nil {
+					tabs[i].Team = ti
+				}
+			}
+		}
+		livePIDs := make(map[uint32]bool, len(tabs))
+		for i := range tabs {
+			if tabs[i].WTPID > 0 {
+				livePIDs[tabs[i].WTPID] = true
+			}
+		}
+		pins.PruneDeadPIDs(livePIDs)
 		for i := range tabs {
 			d := drafts.Get(tabs[i].ConversationID, tabs[i].WTPID)
 			if d.Text != "" {
@@ -4414,6 +4543,10 @@ func registerAgyChatRoutes(
 			}
 			if d.UpdatedAt > 0 {
 				tabs[i].DraftUpdatedAt = d.UpdatedAt
+			}
+			if p, pat := pins.Get(tabs[i].ConversationID, tabs[i].WTPID); p {
+				tabs[i].Pinned = true
+				tabs[i].PinnedAt = pat
 			}
 		}
 		for i := range convs {
@@ -4424,7 +4557,13 @@ func registerAgyChatRoutes(
 			if d.UpdatedAt > 0 {
 				convs[i].DraftUpdatedAt = d.UpdatedAt
 			}
+			if p, pat := pins.Get(convs[i].ConversationID, convs[i].BoundPID); p {
+				convs[i].Pinned = true
+				convs[i].PinnedAt = pat
+			}
 		}
+		sortAgyTabs(tabs)
+		sortAgyConversations(convs)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		resp := map[string]any{
@@ -4464,6 +4603,11 @@ func registerAgyChatRoutes(
 	// Trigger a safe detached self-upgrade of the desktop server (e.g. requested by Android client).
 	mux.HandleFunc("/api/server/upgrade", func(w http.ResponseWriter, r *http.Request) {
 		handleServerUpgradeHTTP(w, r, checkAuth)
+	})
+
+	// Pin or unpin a conversation/tab on the host PC.
+	mux.HandleFunc("/api/agy/pin", func(w http.ResponseWriter, r *http.Request) {
+		handleAgyPinHTTP(w, r, checkAuth, mgr, pins, getCachedTitle)
 	})
 
 	// Fetch chat messages for a conversation with backward pagination (before_seq + limit).
@@ -4622,11 +4766,12 @@ func registerAgyChatRoutes(
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 1024*1024)
 		var req struct {
-			PID            uint32 `json:"pid"`
-			ConversationID string `json:"conversation_id"`
-			Text           string `json:"text"`
-			Control        string `json:"control"`
-			Mode           string `json:"mode"` // "" | "steer"
+			PID                  uint32 `json:"pid"`
+			ConversationID       string `json:"conversation_id"`
+			SourceConversationID string `json:"source_conversation_id"`
+			Text                 string `json:"text"`
+			Control              string `json:"control"`
+			Mode                 string `json:"mode"` // "" | "steer"
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "invalid json", http.StatusBadRequest)
@@ -4636,6 +4781,10 @@ func registerAgyChatRoutes(
 		if werr != nil {
 			http.Error(w, werr.Error(), http.StatusConflict)
 			return
+		}
+		explicitSrc := strings.TrimSpace(req.SourceConversationID)
+		if explicitSrc == "" {
+			explicitSrc = strings.TrimSpace(r.Header.Get("X-Source-Conv-Id"))
 		}
 
 		var err error
@@ -4668,6 +4817,9 @@ func registerAgyChatRoutes(
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
+		}
+		if req.Control == "" && req.Text != "" && mgr.teams != nil && isValidConvID(targetCID) {
+			mgr.teams.IngestPromptSignals(targetCID, explicitSrc, req.Text, mgr.activeTabsSnapshotForTeam(), time.Now())
 		}
 		mgr.notify()
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -4960,6 +5112,8 @@ func registerAgyChatRoutes(
 							deliveredOrUncertain = serr == nil || errors.Is(serr, ErrBrokerAckTimeout)
 							if serr == nil && isResetConversationCommand(req.text) {
 								mgr.markTabCleared(bpid)
+							} else if serr == nil && mgr.teams != nil && isValidConvID(targetCID) {
+								mgr.teams.IngestPromptSignals(targetCID, "", req.text, mgr.activeTabsSnapshotForTeam(), time.Now())
 							}
 						}()
 					}
