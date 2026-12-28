@@ -1,6 +1,6 @@
 # iFlyTerm 公网中转密钥体系、离线双根治理与部署运维手册
 
-> 本文档面向项目维护者与自建运维人员，系统说明 iFlyTerm 公网中转（`auth.ifly.qzz.io` + `relay.ifly.qzz.io`）的**离线双根信任链**、**热密钥轮换与应急止损**、以及**首次部署与日常运维操作**。文档中不包含任何私钥或个人敏感凭据。
+> 本文档面向项目维护者与自建运维人员，系统说明 iFlyTerm 公网中转（`auth.ifly.qzz.io` + `relay-term.ifly.qzz.io:18445`）的**离线双根信任链**、**热密钥轮换与应急止损**、以及**首次部署与日常运维操作**。文档中不包含任何私钥或个人敏感凭据。
 
 ---
 
@@ -28,7 +28,7 @@ iFlyTerm 采用「**离线双根信任锚 + 在线双热密钥隔离**」架构�
 
 | 场景 | 触发时机 | 操作说明 |
 |---|---|---|
-| **① 首次初始化发布** | 刚部署完 `auth.ifly.qzz.io` | 使用 `primary` 签发 `serial = 1` 的 `directory.json`，包含初始 `k1`、`r1` 公钥与默认节点 `wss://relay.ifly.qzz.io/v1`，上传至 `/admin/directory`。 |
+| **① 首次初始化发布** | 刚部署完 `auth.ifly.qzz.io` | 使用 `primary` 签发 `serial = 1` 的 `directory.json`，包含初始 `k1`、`r1` 公钥与默认节点 `wss://relay-term.ifly.qzz.io:18445/v1`，上传至 `/admin/directory`。 |
 | **② 90 天目录例行续签** | `directory.json` 有效期上限 90 天；剩余 `< 14 天` 时看板与状态告警 | 保持节点与公钥不变，将 `--serial` 加 1，使用 `primary` 重新离线签发一份 90 天有效的新 `directory.json` 并发布。 |
 | **③ 新增 / 扩容 / 下线中转节点** | 新增第二/三个区域节点（如新加坡/日本/欧洲），或将旧节点切换为 `draining` / `disabled` | 修改 `--node` 列表并令 `--serial` 加 1，用 `primary` 签发发布。PC 与 Android 端会在目录同步后自动识别新官方节点（含官方域隔离校验）。 |
 | **④ 在线热私钥 `k1` / `r1` 轮换或疑似泄露** | 定期轮换，或怀疑 Cloudflare Worker 中的 `k1` / `r1` 私钥泄露 | 1) 生成新热密钥 `k2`（或 `r2`）并更新 Worker Secret 与 `ISSUER_KID` / `REVOCATION_KID`；<br>2) 使用 `primary` 签发 `serial + 1` 的新目录：在 `issuer_pubkeys` / `revocation_pubkeys` 中加入新公钥，并将泄露的旧 `k1` / `r1` 加入 `--revoked-kid`；<br>3) 发布后，全网 Relay 同步目录即秒级清退所有由旧 `kid` 签发的活跃连接。 |
@@ -61,7 +61,7 @@ node scripts/sign-directory.mjs \
   --ttl-days 90 \
   --issuer-pub "k1=<ISSUER_K1_PUB_B64U>" \
   --revocation-pub "r1=<REVOCATION_R1_PUB_B64U>" \
-  --node "main|官方默认节点|global|wss://relay.ifly.qzz.io/v1|active|100|true" \
+  --node "main|官方默认节点|cn|wss://relay-term.ifly.qzz.io:18445/v1|active|100|true" \
   --node "sg|新加坡加速节点|ap-southeast|wss://relay-sg.ifly.qzz.io/v1|active|100|true" \
   --out /tmp/directory-v2.json
 ```
@@ -77,7 +77,7 @@ node scripts/sign-directory.mjs \
   --issuer-pub "k2=<NEW_ISSUER_K2_PUB_B64U>" \
   --revocation-pub "r1=<REVOCATION_R1_PUB_B64U>" \
   --revoked-kid k1 \
-  --node "main|官方默认节点|global|wss://relay.ifly.qzz.io/v1|active|100|true" \
+  --node "main|官方默认节点|cn|wss://relay-term.ifly.qzz.io:18445/v1|active|100|true" \
   --out /tmp/directory-v3.json
 ```
 
