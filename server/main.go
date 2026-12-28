@@ -20,6 +20,11 @@ func main() {
 		printUsage()
 		os.Exit(0)
 	}
+	// Ultra-fast path for CLI lifecycle hooks: bypass startup guard and update re-exec checks
+	// so every hook invocation completes in ~15ms with zero state-file contention.
+	if os.Args[1] == "hook" && len(os.Args) >= 3 && strings.EqualFold(os.Args[2], "notify") {
+		os.Exit(runHookNotify(os.Args[3:]))
+	}
 	guardDecision := evaluateStartupGuard(os.Args)
 	maybeApplyStagedUpdateAndReexec(os.Args)
 	switch os.Args[1] {
@@ -75,7 +80,7 @@ func printUsage() {
   iflyterm pair --relay [--relay-url wss://...] [--wait]                  生成零信任 E2EE 公网中转一次性配对链接
   iflyterm devices list|revoke <id>                                       查看或吊销已配对手机设备
   iflyterm relay status|config                                            查看或配置公网中转服务端
-  iflyterm hook install|uninstall [--port 7681]                           安装或移除 CLI 生命周期 Hook
+  iflyterm hook install|uninstall|notify [--port 7681]                    安装、移除或触发 CLI 生命周期 Hook
   iflyterm upgrade [--check] [--stage-only] [--force] [--no-restart]      检查并升级服务端到最新正式版本
   iflyterm rollback [--no-restart] [--no-freeze]                          回退到升级前自动备份的上一个稳定版本
   iflyterm version | --version | -v                                       查看当前服务端版本与待切换更新

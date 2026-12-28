@@ -272,69 +272,26 @@ if (-not $DryRun) {
 }
 
 # ----------------------------------------------------------------------------
-# 4. 可选安装 Antigravity Hook（实时上报会话绑定与状态）
+# 4. 可选安装 AI CLI Hook（实时上报 Antigravity / Claude Code 会话绑定与状态）
 # ----------------------------------------------------------------------------
-Write-Step "4/5 配置 Antigravity 会话状态 Hook"
+Write-Step "4/5 配置 AI CLI 会话状态 Hook"
 $agyDir = Join-Path $env:USERPROFILE '.gemini\antigravity-cli'
-if ($SkipHook -or -not (Test-Path $agyDir)) {
-    Write-Warn "未检测到 Antigravity CLI 目录或已跳过 Hook 安装。"
+$claudeDir = Join-Path $env:USERPROFILE '.claude'
+if ($SkipHook -or (-not (Test-Path $agyDir) -and -not (Test-Path $claudeDir))) {
+    Write-Warn "未检测到 Antigravity CLI 或 Claude Code 目录，或已跳过 Hook 安装。"
 } else {
-    $hookScript = Join-Path $InstallDir 'agy-wt-bridge.ps1'
     $hooksJson = Join-Path $agyDir 'hooks.json'
-    $manifest.hook_script = $hookScript
-    $manifest.hooks_json = $hooksJson
-
-    $hookCode = @"
-param([string]`$Event = 'PreToolUse')
-`$ErrorActionPreference = 'SilentlyContinue'
-`$convId = `$env:ANTIGRAVITY_CONVERSATION_ID
-if (-not `$convId) { exit 0 }
-`$tokFile = Join-Path `$env:LOCALAPPDATA 'wt-mirror\hook-token'
-`$hookTok = if (Test-Path `$tokFile) { (Get-Content `$tokFile -Raw).Trim() } else { '' }
-`$payload = @{ wt_pid = 0; agy_pid = `$PID; conversation_id = `$convId; event = `$Event } | ConvertTo-Json -Compress
-try {
-    `$req = [System.Net.HttpWebRequest]::Create('http://127.0.0.1:$Port/api/agy/hook')
-    `$req.Method = 'POST'; `$req.ContentType = 'application/json'
-    if (`$hookTok) { `$req.Headers.Add('X-Hook-Token', `$hookTok) }
-    `$req.Timeout = 500; `$req.ReadWriteTimeout = 500; `$req.Proxy = `$null
-    `$bytes = [System.Text.Encoding]::UTF8.GetBytes(`$payload)
-    `$req.ContentLength = `$bytes.Length
-    `$s = `$req.GetRequestStream(); `$s.Write(`$bytes, 0, `$bytes.Length); `$s.Close()
-    `$r = `$req.GetResponse(); `$r.Close()
-} catch {}
-exit 0
-"@
+    $manifest.hook_script = ''
+    $manifest.hooks_json = if (Test-Path $agyDir) { $hooksJson } else { '' }
     if (-not $DryRun) {
-        Set-Content -Path $hookScript -Value $hookCode -Encoding UTF8
-        $hooksObj = if (Test-Path $hooksJson) {
-            (Get-Content $hooksJson -Raw -Encoding UTF8) | ConvertFrom-Json
+        & $installedExe hook install --port $Port
+        if ($LASTEXITCODE -eq 0) {
+            Write-Ok "已通过原生子命令安装高速会话状态 Hook（port=$Port）"
         } else {
-            [PSCustomObject]@{ hooks = [PSCustomObject]@{} }
+            Write-Warn "Hook 安装未完全成功，可稍后手动运行: `"$installedExe`" hook install --port $Port"
         }
-        if (-not $hooksObj.PSObject.Properties['hooks']) {
-            $hooksObj | Add-Member -NotePropertyName 'hooks' -NotePropertyValue ([PSCustomObject]@{})
-        }
-        foreach ($ev in @('SessionStart', 'PreToolUse', 'Stop')) {
-            $cmdLine = "pwsh -NoProfile -NonInteractive -File `"$hookScript`" -Event $ev"
-            $entry = [PSCustomObject]@{
-                matcher = ''
-                hooks   = @([PSCustomObject]@{ type = 'command'; command = $cmdLine; timeout = 3 })
-            }
-            $existing = if ($hooksObj.hooks.PSObject.Properties[$ev]) { @($hooksObj.hooks.$ev) } else { @() }
-            $already = $existing | Where-Object { ($_.hooks | Where-Object { $_.command -match 'agy-wt-bridge\.ps1' }) }
-            if (-not $already) {
-                $newList = @($existing) + $entry
-                if ($hooksObj.hooks.PSObject.Properties[$ev]) {
-                    $hooksObj.hooks.$ev = $newList
-                } else {
-                    $hooksObj.hooks | Add-Member -NotePropertyName $ev -NotePropertyValue $newList
-                }
-            }
-        }
-        ($hooksObj | ConvertTo-Json -Depth 15) | Set-Content -Path $hooksJson -Encoding UTF8
-        Write-Ok "已安装 Hook 脚本并合并至 $hooksJson"
     } else {
-        Write-Ok "[DryRun] 将写入 $hookScript 并合并至 $hooksJson"
+        Write-Ok "[DryRun] 将执行 `"$installedExe`" hook install --port $Port"
     }
 }
 

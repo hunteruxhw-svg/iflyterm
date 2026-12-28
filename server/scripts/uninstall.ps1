@@ -115,25 +115,51 @@ if ($wtSettings) {
     }
 }
 
-# 3. Remove injected Antigravity hook entries
-Write-Step "3/4 清理 Antigravity Hook 条目"
+# 3. Remove injected AI CLI hook entries (Antigravity + Claude Code)
+Write-Step "3/4 清理 AI CLI Hook 条目"
+$uninstallExeCandidates = @(
+    (Join-Path $InstallDir 'iflyterm.exe'),
+    (Join-Path $InstallDir 'tailterm.exe'),
+    (Join-Path $InstallDir 'wt-mirror.exe')
+)
+$hookUninstalledByCli = $false
+if (-not $DryRun) {
+    foreach ($candExe in $uninstallExeCandidates) {
+        if (Test-Path $candExe) {
+            try {
+                & $candExe hook uninstall | Out-Null
+                if ($LASTEXITCODE -eq 0) {
+                    $hookUninstalledByCli = $true
+                    Write-Ok "已通过原生子命令清理 AI CLI Hook 配置"
+                    break
+                }
+            } catch {}
+        }
+    }
+}
 $geminiRoot = [System.IO.Path]::GetFullPath((Join-Path $env:USERPROFILE '.gemini')).TrimEnd('\') + '\'
 $manifestHooksPath = if ($manifest -and $manifest.hooks_json) {
     try { [System.IO.Path]::GetFullPath([string]$manifest.hooks_json) } catch { '' }
 } else { '' }
-$hooksJson = if ($manifestHooksPath -and $manifestHooksPath.StartsWith($geminiRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+$agyHooksJson = if ($manifestHooksPath -and $manifestHooksPath.StartsWith($geminiRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
     $manifestHooksPath
 } else {
     Join-Path $env:USERPROFILE '.gemini\antigravity-cli\hooks.json'
 }
-if (Test-Path $hooksJson) {
+$hookFiles = @(
+    $agyHooksJson,
+    (Join-Path $env:USERPROFILE '.claude\settings.json')
+) | Select-Object -Unique
+$ourHookPattern = '(?i)(?:agy-wt-bridge\.ps1|iflyterm-hook\.sh|hook\s+notify\b.*(?:iflyterm|wt-mirror|tailterm|--port\s+\d+.*--event|--event\s+\S+.*--port))'
+foreach ($hooksJson in $hookFiles) {
+    if (-not (Test-Path $hooksJson)) { continue }
     try {
         $hooksObj = (Get-Content $hooksJson -Raw -Encoding UTF8) | ConvertFrom-Json
         $hookChanged = $false
         if ($hooksObj.PSObject.Properties['hooks']) {
             foreach ($prop in @($hooksObj.hooks.PSObject.Properties)) {
                 $kept = @($prop.Value | Where-Object {
-                    -not ($_.hooks | Where-Object { $_.command -match 'agy-wt-bridge\.ps1' })
+                    -not ($_.hooks | Where-Object { $_.command -match $ourHookPattern })
                 })
                 if ($kept.Count -ne @($prop.Value).Count) {
                     $hooksObj.hooks.($prop.Name) = $kept
@@ -146,11 +172,11 @@ if (Test-Path $hooksJson) {
                 ($hooksObj | ConvertTo-Json -Depth 15) | Set-Content -Path $hooksJson -Encoding UTF8
             }
             Write-Ok "已从 $hooksJson 移除 iFlyTerm Hook（保留了其它已有 Hook）"
-        } else {
-            Write-Ok "未在 hooks.json 中发现残留条目"
+        } elseif (-not $hookUninstalledByCli) {
+            Write-Ok "未在 $hooksJson 中发现残留条目"
         }
     } catch {
-        Write-Warn "清理 hooks.json 失败：$($_.Exception.Message)"
+        Write-Warn "清理 $hooksJson 失败：$($_.Exception.Message)"
     }
 }
 

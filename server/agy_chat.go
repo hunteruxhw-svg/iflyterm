@@ -1406,8 +1406,11 @@ func (m *agyManager) updateHookState(wtPID, agyPID uint32, convID, event string)
 		}
 		agentPID = foundAgent
 	}
+	evLower := strings.ToLower(strings.TrimSpace(event))
+	isSessionStart := evLower == "sessionstart" || evLower == "session_start"
+	isStopEvent := evLower == "stop" || evLower == "idle"
 	runState := ""
-	switch strings.ToLower(strings.TrimSpace(event)) {
+	switch evLower {
 	case "pretooluse", "userpromptsubmit", "running":
 		runState = "running"
 	case "stop", "idle":
@@ -1419,13 +1422,58 @@ func (m *agyManager) updateHookState(wtPID, agyPID uint32, convID, event string)
 	}
 	if wtPID != 0 && isValidConvID(convID) {
 		now := time.Now()
-		liveStart := lookupLiveSessionStart(wtPID)
+		liveStartByPID := make(map[uint32]time.Time)
+		for _, sf := range loadLiveSessionFiles() {
+			liveStartByPID[sf.PID] = sf.StartedAt
+		}
+		liveStart := liveStartByPID[wtPID]
 		var agentStart time.Time
 		if agentPID != 0 {
 			agentStart = queryProcessStartTime(agentPID)
 		}
 		prov, _ := splitConvID(convID)
 		confirmedMain := isConfirmedMainAgyTranscript(convID)
+
+		// Detect whether another currently-live terminal tab already owns convID (outside m.mu.Lock
+		// so process liveness and start-time checks never hold the manager lock).
+		type otherOwnerCandidate struct {
+			wtPID          uint32
+			agentPID       uint32
+			agentStartedAt time.Time
+		}
+		var otherCandidates []otherOwnerCandidate
+		if prov == providerAgy && !isSessionStart {
+			m.mu.RLock()
+			for pid, existing := range m.bindingsByWT {
+				if pid != wtPID && !existing.Cleared && existing.ConversationID == convID {
+					if oStart, alive := liveStartByPID[pid]; alive && sameSessionStart(existing.SessionStartedAt, oStart) {
+						otherCandidates = append(otherCandidates, otherOwnerCandidate{
+							wtPID:          pid,
+							agentPID:       existing.AgentPID,
+							agentStartedAt: existing.AgentStartedAt,
+						})
+					}
+				}
+			}
+			m.mu.RUnlock()
+		}
+		aliveOtherOwners := make(map[uint32]bool, len(otherCandidates))
+		for _, c := range otherCandidates {
+			if c.agentPID == 0 {
+				aliveOtherOwners[c.wtPID] = true
+				continue
+			}
+			if !isProcessAlive(c.agentPID) {
+				continue
+			}
+			if !c.agentStartedAt.IsZero() {
+				if st := queryProcessStartTime(c.agentPID); !st.IsZero() && !sameSessionStart(c.agentStartedAt, st) {
+					continue
+				}
+			}
+			aliveOtherOwners[c.wtPID] = true
+		}
+
 		m.mu.Lock()
 		prev, hasPrev := m.bindingsByWT[wtPID]
 		sameSession := hasPrev && sameSessionStart(prev.SessionStartedAt, liveStart)
@@ -1436,6 +1484,42 @@ func (m *agyManager) updateHookState(wtPID, agyPID uint32, convID, event string)
 			prov == providerAgy && !confirmedMain {
 			m.mu.Unlock()
 			return
+		}
+		// Guard against cross-conversation peer hooks (e.g. Antigravity send_message waking a peer
+		// conversation under the sender's agy.exe process tree): never let a non-SessionStart hook
+		// hijack an already-bound live tab onto a conversation owned by another live tab, and never
+		// let a trailing Stop/idle hook switch an already-bound live tab to a different conversation.
+		if prov == providerAgy && !isSessionStart && sameSession && !prev.Cleared &&
+			isValidConvID(prev.ConversationID) && prev.ConversationID != convID {
+			otherStillOwns := false
+			for opid := range aliveOtherOwners {
+				if ob, ok := m.bindingsByWT[opid]; ok && !ob.Cleared && ob.ConversationID == convID {
+					if oStart, alive := liveStartByPID[opid]; alive && sameSessionStart(ob.SessionStartedAt, oStart) {
+						otherStillOwns = true
+						break
+					}
+				}
+			}
+			if isStopEvent || otherStillOwns {
+				updatedPeer := false
+				if runState != "" {
+					for pid, existing := range m.bindingsByWT {
+						if pid != wtPID && !existing.Cleared && existing.ConversationID == convID {
+							if oStart, alive := liveStartByPID[pid]; alive && sameSessionStart(existing.SessionStartedAt, oStart) {
+								existing.RunState = runState
+								existing.UpdatedAt = now
+								m.bindingsByWT[pid] = existing
+								updatedPeer = true
+							}
+						}
+					}
+				}
+				m.mu.Unlock()
+				if updatedPeer {
+					m.notify()
+				}
+				return
+			}
 		}
 		// Ignore a delayed Stop/idle hook from the old conversation right after /clear (atomic under write lock).
 		if sameSession && prev.Cleared && prev.PrevConvID != "" && convID == prev.PrevConvID &&

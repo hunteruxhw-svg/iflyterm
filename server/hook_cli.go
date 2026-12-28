@@ -1,23 +1,37 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 )
 
-// runHookCLI installs or removes Antigravity CLI lifecycle hooks using pure Go JSON
-// merging (no jq dependency required on macOS/Linux).
+const maxHookStdinBytes = 256 * 1024
+
+var (
+	hookConvIDFallbackRe    = regexp.MustCompile(`"conversation_id"\s*:\s*"([^"\\]+)"`)
+	hookSessionIDFallbackRe = regexp.MustCompile(`"session_id"\s*:\s*"([^"\\]+)"`)
+)
+
+// runHookCLI installs, removes, or triggers Antigravity / Claude CLI lifecycle hooks.
 func runHookCLI(args []string) int {
 	if len(args) == 0 {
-		fmt.Println("用法: iflyterm hook install|uninstall [--port 7681]")
+		fmt.Println("用法: iflyterm hook install|uninstall|notify [--port 7681] [--event PreToolUse]")
 		return 1
 	}
 	sub := strings.ToLower(strings.TrimSpace(args[0]))
+	if sub == "notify" {
+		return runHookNotify(args[1:])
+	}
 	port := 7681
 	for i := 1; i < len(args); i++ {
 		if (args[i] == "--port" || args[i] == "-p") && i+1 < len(args) {
@@ -38,15 +52,26 @@ func runHookCLI(args []string) int {
 	claudeDir := filepath.Join(home, ".claude")
 	claudeSettingsPath := filepath.Join(claudeDir, "settings.json")
 
-	var scriptPath, cmdTemplate string
+	exePath, exeErr := os.Executable()
+	if exeErr != nil || strings.TrimSpace(exePath) == "" {
+		exePath = "iflyterm"
+	}
+	var legacyScriptPaths []string
 	if runtime.GOOS == "windows" {
-		scriptPath = filepath.Join(stateRootDir(), "agy-wt-bridge.ps1")
-		cmdTemplate = fmt.Sprintf(`pwsh -NoProfile -NonInteractive -File "%s" -Event `, scriptPath)
+		legacyScriptPaths = append(legacyScriptPaths, filepath.Join(stateRootDir(), "agy-wt-bridge.ps1"))
+		if exeErr == nil && strings.TrimSpace(exePath) != "" {
+			legacyScriptPaths = append(legacyScriptPaths, filepath.Join(filepath.Dir(exePath), "agy-wt-bridge.ps1"))
+		}
 	} else {
-		binDir := filepath.Join(home, ".local", "bin")
-		_ = os.MkdirAll(binDir, 0755)
-		scriptPath = filepath.Join(binDir, "iflyterm-hook.sh")
-		cmdTemplate = fmt.Sprintf(`sh "%s" `, scriptPath)
+		legacyScriptPaths = append(legacyScriptPaths, filepath.Join(home, ".local", "bin", "iflyterm-hook.sh"))
+	}
+	// Use the native Go subcommand directly (~15ms cold start vs 1.5-2.5s for pwsh.exe)
+	// so hooks never time out under load and never expose hook-token in process argv.
+	var cmdTemplate string
+	if runtime.GOOS == "windows" {
+		cmdTemplate = fmt.Sprintf(`"%s" hook notify --port %d --event `, exePath, port)
+	} else {
+		cmdTemplate = fmt.Sprintf("'%s' hook notify --port %d --event ", escapePOSIXSingleQuote(exePath), port)
 	}
 
 	type hookTarget struct {
@@ -71,16 +96,15 @@ func runHookCLI(args []string) int {
 			fmt.Printf("未检测到 Antigravity CLI (%s) 或 Claude Code (%s) 目录，跳过 Hook 安装。\n", agyDir, claudeDir)
 			return 0
 		}
-		if err := writeHookBridgeScript(scriptPath, port); err != nil {
-			fmt.Fprintf(os.Stderr, "写入 Hook 脚本失败: %v\n", err)
-			return 1
-		}
 		for _, t := range active {
 			if err := mergeHooksJSON(t.file, cmdTemplate, true); err != nil {
 				fmt.Fprintf(os.Stderr, "更新 %s (%s) 失败: %v\n", t.name, t.file, err)
 				return 1
 			}
 			fmt.Printf("已为 %s 安装 Hook: %s\n", t.name, t.file)
+		}
+		for _, lp := range legacyScriptPaths {
+			_ = os.Remove(lp)
 		}
 		return 0
 
@@ -93,7 +117,9 @@ func runHookCLI(args []string) int {
 				}
 			}
 		}
-		_ = os.Remove(scriptPath)
+		for _, lp := range legacyScriptPaths {
+			_ = os.Remove(lp)
+		}
 		fmt.Println("已移除 iFlyTerm CLI Hook 配置。")
 		return 0
 
@@ -103,92 +129,155 @@ func runHookCLI(args []string) int {
 	}
 }
 
-func escapePowerShellSingleQuote(s string) string {
-	return strings.ReplaceAll(s, "'", "''")
+// runHookNotify reports the current CLI conversation lifecycle event to the local daemon
+// in a single fast native Go process (~15ms), always exiting 0 so it never blocks the CLI.
+func runHookNotify(args []string) int {
+	port := 7681
+	event := "PreToolUse"
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--port", "-p":
+			if i+1 < len(args) {
+				if p, err := strconv.Atoi(args[i+1]); err == nil && p > 0 && p < 65536 {
+					port = p
+				}
+				i++
+			}
+		case "--event", "-e":
+			if i+1 < len(args) {
+				if ev := strings.TrimSpace(args[i+1]); ev != "" {
+					event = ev
+				}
+				i++
+			}
+		default:
+			if !strings.HasPrefix(args[i], "-") && event == "PreToolUse" {
+				if ev := strings.TrimSpace(args[i]); ev != "" {
+					event = ev
+				}
+			}
+		}
+	}
+
+	convID := extractHookConvID(os.Getenv("ANTIGRAVITY_CONVERSATION_ID"), os.Stdin)
+	if !isValidConvID(convID) {
+		return 0
+	}
+
+	tokPath := filepath.Join(stateRootDir(), "hook-token")
+	hookTok := ""
+	if raw, err := os.ReadFile(tokPath); err == nil {
+		hookTok = strings.TrimSpace(string(raw))
+	}
+
+	_ = postHookNotification(
+		fmt.Sprintf("http://127.0.0.1:%d/api/agy/hook", port),
+		hookTok,
+		uint32(os.Getpid()),
+		convID,
+		event,
+	)
+	return 0
+}
+
+func extractHookConvID(envConvID string, stdin *os.File) string {
+	if s := strings.TrimSpace(envConvID); s != "" {
+		return s
+	}
+	if stdin == nil {
+		return ""
+	}
+	fi, err := stdin.Stat()
+	if err != nil || (fi.Mode()&os.ModeCharDevice) != 0 {
+		return ""
+	}
+	dataCh := make(chan []byte, 1)
+	go func() {
+		buf, _ := io.ReadAll(io.LimitReader(stdin, maxHookStdinBytes))
+		dataCh <- buf
+	}()
+	var raw []byte
+	select {
+	case raw = <-dataCh:
+	case <-time.After(200 * time.Millisecond):
+		return ""
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return ""
+	}
+	var payload struct {
+		SessionID      string `json:"session_id"`
+		ConversationID string `json:"conversation_id"`
+	}
+	if err := json.Unmarshal(raw, &payload); err == nil {
+		if cid := strings.TrimSpace(payload.ConversationID); cid != "" {
+			return cid
+		}
+		if sid := strings.TrimSpace(payload.SessionID); sid != "" {
+			return "claude:" + sid
+		}
+		return ""
+	}
+	// Fallback for massive PreToolUse payloads truncated at maxHookStdinBytes:
+	// session_id / conversation_id appear near the start of Claude Code JSON stdin.
+	if m := hookConvIDFallbackRe.FindSubmatch(raw); len(m) == 2 {
+		if cid := strings.TrimSpace(string(m[1])); cid != "" {
+			return cid
+		}
+	}
+	if m := hookSessionIDFallbackRe.FindSubmatch(raw); len(m) == 2 {
+		if sid := strings.TrimSpace(string(m[1])); sid != "" {
+			return "claude:" + sid
+		}
+	}
+	return ""
+}
+
+func postHookNotification(endpoint, hookTok string, agyPID uint32, convID, event string) error {
+	body, err := json.Marshal(map[string]any{
+		"wt_pid":          0,
+		"agy_pid":         agyPID,
+		"conversation_id": convID,
+		"event":           event,
+	})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if hookTok != "" {
+		req.Header.Set("X-Hook-Token", hookTok)
+	}
+	client := &http.Client{
+		Timeout: 800 * time.Millisecond,
+		Transport: &http.Transport{
+			Proxy: nil,
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+	_ = resp.Body.Close()
+	return nil
 }
 
 func escapePOSIXSingleQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
-func writeHookBridgeScript(scriptPath string, port int) error {
-	tokPath := filepath.Join(stateRootDir(), "hook-token")
-	if runtime.GOOS == "windows" {
-		body := fmt.Sprintf(`param([string]$Event = 'PreToolUse')
-$ErrorActionPreference = 'SilentlyContinue'
-$convId = $env:ANTIGRAVITY_CONVERSATION_ID
-if (-not $convId -and [Console]::IsInputRedirected) {
-    try {
-        $rawIn = [Console]::In.ReadToEnd()
-        if ($rawIn) {
-            $parsed = $rawIn | ConvertFrom-Json
-            if ($parsed.session_id) { $convId = "claude:$($parsed.session_id)" }
-        }
-    } catch {}
-}
-if (-not $convId) { exit 0 }
-$tokFile = '%s'
-$hookTok = if (Test-Path $tokFile) { (Get-Content $tokFile -Raw).Trim() } else { '' }
-$payload = @{ wt_pid = 0; agy_pid = $PID; conversation_id = $convId; event = $Event } | ConvertTo-Json -Compress
-try {
-    $req = [System.Net.HttpWebRequest]::Create('http://127.0.0.1:%d/api/agy/hook')
-    $req.Method = 'POST'; $req.ContentType = 'application/json'
-    if ($hookTok) { $req.Headers.Add('X-Hook-Token', $hookTok) }
-    $req.Timeout = 500; $req.ReadWriteTimeout = 500; $req.Proxy = $null
-    $bytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
-    $req.ContentLength = $bytes.Length
-    $s = $req.GetRequestStream(); $s.Write($bytes, 0, $bytes.Length); $s.Close()
-    $resp = $req.GetResponse(); $resp.Close()
-} catch {}
-exit 0
-`, escapePowerShellSingleQuote(tokPath), port)
-		return atomicWriteFile(scriptPath, []byte(body))
-	}
-
-	body := fmt.Sprintf(`#!/bin/sh
-# iFlyTerm CLI -> local daemon lifecycle hook (synchronous short timeout, zero proxy hijack,
-# token passed via stdin curl --config to avoid exposing secrets in process cmdline).
-EVENT="${1:-PreToolUse}"
-CONV_ID="${ANTIGRAVITY_CONVERSATION_ID:-}"
-if [ -z "$CONV_ID" ] && [ ! -t 0 ]; then
-  STDIN_JSON="$(dd bs=8192 count=1 2>/dev/null || true)"
-  SID="$(printf '%%s' "$STDIN_JSON" | sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9_-]\{6,96\}\)".*/\1/p' | head -n 1)"
-  [ -n "$SID" ] && CONV_ID="claude:${SID}"
-fi
-[ -z "$CONV_ID" ] && exit 0
-case "$CONV_ID" in
-  *[!A-Za-z0-9_:-]*) exit 0 ;;
-esac
-case "$EVENT" in
-  *[!A-Za-z0-9_-]*) exit 0 ;;
-esac
-TOK_FILE=%s
-HOOK_TOK=""
-[ -r "$TOK_FILE" ] && HOOK_TOK="$(tr -d '\r\n"' < "$TOK_FILE")"
-PAYLOAD="{\"wt_pid\":0,\"agy_pid\":${PPID},\"conversation_id\":\"${CONV_ID}\",\"event\":\"${EVENT}\"}"
-if [ -n "$HOOK_TOK" ]; then
-  printf 'header = "X-Hook-Token: %%s"\n' "$HOOK_TOK" | curl -sS --max-time 0.5 --connect-timeout 0.3 --noproxy '*' \
-    --config - \
-    -X POST "http://127.0.0.1:%d/api/agy/hook" \
-    -H "Content-Type: application/json" \
-    --data "$PAYLOAD" >/dev/null 2>&1 || true
-else
-  curl -sS --max-time 0.5 --connect-timeout 0.3 --noproxy '*' \
-    -X POST "http://127.0.0.1:%d/api/agy/hook" \
-    -H "Content-Type: application/json" \
-    --data "$PAYLOAD" >/dev/null 2>&1 || true
-fi
-exit 0
-`, escapePOSIXSingleQuote(tokPath), port, port)
-	if err := atomicWriteFile(scriptPath, []byte(body)); err != nil {
-		return err
-	}
-	return os.Chmod(scriptPath, 0700)
+	return strings.ReplaceAll(s, "'", `'\''`)
 }
 
 func isOurHookCommand(cmd string) bool {
 	l := strings.ToLower(cmd)
-	return strings.Contains(l, "iflyterm-hook.sh") || strings.Contains(l, "agy-wt-bridge.ps1")
+	if strings.Contains(l, "iflyterm-hook.sh") || strings.Contains(l, "agy-wt-bridge.ps1") {
+		return true
+	}
+	return strings.Contains(l, "hook notify") &&
+		(strings.Contains(l, "iflyterm") || strings.Contains(l, "wt-mirror") || strings.Contains(l, "tailterm") ||
+			(strings.Contains(l, "--port") && strings.Contains(l, "--event")))
 }
 
 func mergeHooksJSON(hooksPath, cmdPrefix string, install bool) error {

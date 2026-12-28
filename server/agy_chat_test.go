@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1272,5 +1274,314 @@ func TestQueueAckTimeoutAndDirectSendExclusion(t *testing.T) {
 	_ = store.DrainOnce(mgr, nil)
 	if rem := store.List(convID, selfPID); len(rem) != 1 || rem[0].ID != "id-2" {
 		t.Fatalf("expected pre-write error to preserve item id-2 in queue, got %+v", rem)
+	}
+}
+
+func TestUpdateHookStatePreventsCrossConversationPeerHijack(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("IFLYTERM_STATE_DIR", "")
+	t.Setenv("WT_MIRROR_STATE_DIR", "")
+	t.Setenv("LOCALAPPDATA", tmp)
+	t.Setenv("XDG_STATE_HOME", tmp)
+	t.Setenv("USERPROFILE", tmp)
+	t.Setenv("HOME", tmp)
+
+	convA := "11111111-1111-4111-8111-111111111111"
+	convB := "22222222-2222-4222-8222-222222222222"
+	convC := "33333333-3333-4333-8333-333333333333"
+	for _, cid := range []string{convA, convB, convC} {
+		tp := agyTranscriptPath(cid)
+		if err := os.MkdirAll(filepath.Dir(tp), 0700); err != nil {
+			t.Fatal(err)
+		}
+		line := `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-28T03:00:00Z","content":"hello"}` + "\n"
+		if err := os.WriteFile(tp, []byte(line), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	selfPID := uint32(os.Getpid())
+	parentPID := uint32(os.Getppid())
+	if parentPID == 0 || parentPID == selfPID || !isProcessAlive(parentPID) {
+		t.Fatalf("expected live parent PID distinct from selfPID (self=%d parent=%d)", selfPID, parentPID)
+	}
+	wtA := selfPID
+	wtB := parentPID
+	now := time.Now()
+	spA, err := writeSessionFile(SessionFile{PID: wtA, Addr: "127.0.0.1:1", Token: "a", Title: "tabA", StartedAt: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(spA)
+	spB, err := writeSessionFile(SessionFile{PID: wtB, Addr: "127.0.0.1:2", Token: "b", Title: "tabB", StartedAt: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(spB)
+
+	mgr := newAgyManager()
+	mgr.setBinding(agyBinding{
+		WTPID:            wtA,
+		AgentPID:         selfPID,
+		SessionStartedAt: now,
+		Provider:         providerAgy,
+		ConversationID:   convA,
+		Source:           "hook",
+		RunState:         "running",
+		UpdatedAt:        now,
+	})
+	mgr.setBinding(agyBinding{
+		WTPID:            wtB,
+		AgentPID:         selfPID,
+		SessionStartedAt: now,
+		Provider:         providerAgy,
+		ConversationID:   convB,
+		Source:           "auto",
+		RunState:         "running",
+		UpdatedAt:        now,
+	})
+
+	// 1. Peer Stop hook for convB arriving under wtA must NOT hijack wtA or clear wtB;
+	// instead it forwards runState="idle" to wtB.
+	mgr.updateHookState(wtA, 0, convB, "Stop")
+	mgr.mu.RLock()
+	bA := mgr.bindingsByWT[wtA]
+	bB := mgr.bindingsByWT[wtB]
+	mgr.mu.RUnlock()
+	if bA.ConversationID != convA || bA.Cleared {
+		t.Fatalf("expected wtA to remain bound to convA, got %+v", bA)
+	}
+	if bB.ConversationID != convB || bB.Cleared || bB.RunState != "idle" {
+		t.Fatalf("expected wtB to keep convB with forwarded idle state, got %+v", bB)
+	}
+
+	// 2. Peer PreToolUse hook for convB arriving under wtA while wtB is live must NOT hijack wtA or clear wtB.
+	mgr.updateHookState(wtA, 0, convB, "PreToolUse")
+	mgr.mu.RLock()
+	bA = mgr.bindingsByWT[wtA]
+	bB = mgr.bindingsByWT[wtB]
+	mgr.mu.RUnlock()
+	if bA.ConversationID != convA || bA.Cleared {
+		t.Fatalf("expected wtA to remain bound to convA on peer PreToolUse, got %+v", bA)
+	}
+	if bB.ConversationID != convB || bB.Cleared || bB.RunState != "running" {
+		t.Fatalf("expected wtB to keep convB with forwarded running state, got %+v", bB)
+	}
+
+	// 3. Stray Stop hook for an unbound convC arriving under already-bound wtA must NOT switch wtA.
+	mgr.updateHookState(wtA, 0, convC, "Stop")
+	mgr.mu.RLock()
+	bA = mgr.bindingsByWT[wtA]
+	mgr.mu.RUnlock()
+	if bA.ConversationID != convA || bA.Cleared {
+		t.Fatalf("expected stray Stop hook not to overwrite wtA binding, got %+v", bA)
+	}
+
+	// 4. If wtB's agent process exited (dead AgentPID), PreToolUse on wtA for convB MUST allow takeover.
+	mgr.setBinding(agyBinding{
+		WTPID:            wtB,
+		AgentPID:         999999,
+		SessionStartedAt: now,
+		Provider:         providerAgy,
+		ConversationID:   convB,
+		Source:           "auto",
+		RunState:         "idle",
+		UpdatedAt:        now,
+	})
+	mgr.updateHookState(wtA, 0, convB, "PreToolUse")
+	mgr.mu.RLock()
+	bA = mgr.bindingsByWT[wtA]
+	mgr.mu.RUnlock()
+	if bA.ConversationID != convB || bA.Cleared {
+		t.Fatalf("expected PreToolUse takeover when other owner agent exited, got %+v", bA)
+	}
+
+	// 5. Explicit SessionStart (e.g. user ran /resume convA in wtA while wtB owns convA) MUST still switch wtA cleanly.
+	mgr.setBinding(agyBinding{
+		WTPID:            wtB,
+		AgentPID:         selfPID,
+		SessionStartedAt: now,
+		Provider:         providerAgy,
+		ConversationID:   convA,
+		Source:           "hook",
+		RunState:         "idle",
+		UpdatedAt:        now,
+	})
+	mgr.updateHookState(wtA, 0, convA, "SessionStart")
+	mgr.mu.RLock()
+	bA = mgr.bindingsByWT[wtA]
+	mgr.mu.RUnlock()
+	if bA.ConversationID != convA || bA.Cleared {
+		t.Fatalf("expected SessionStart to switch wtA to convA, got %+v", bA)
+	}
+
+	// 6. After /clear on wtA, PreToolUse for convC MUST bind wtA cleanly.
+	mgr.markTabCleared(wtA)
+	mgr.updateHookState(wtA, 0, convC, "PreToolUse")
+	mgr.mu.RLock()
+	bA = mgr.bindingsByWT[wtA]
+	mgr.mu.RUnlock()
+	if bA.ConversationID != convC || bA.Cleared {
+		t.Fatalf("expected cleared wtA to bind convC on PreToolUse, got %+v", bA)
+	}
+
+	// 7. Claude Code sessions (provider != agy) are NOT blocked by the providerAgy peer guard.
+	claudeA := "claude:aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa"
+	claudeB := "claude:bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb"
+	mgr.setBinding(agyBinding{
+		WTPID:            wtA,
+		AgentPID:         selfPID,
+		SessionStartedAt: now,
+		Provider:         providerClaude,
+		ConversationID:   claudeA,
+		Source:           "hook",
+		RunState:         "running",
+		UpdatedAt:        now,
+	})
+	mgr.setBinding(agyBinding{
+		WTPID:            wtB,
+		AgentPID:         selfPID,
+		SessionStartedAt: now,
+		Provider:         providerClaude,
+		ConversationID:   claudeB,
+		Source:           "hook",
+		RunState:         "idle",
+		UpdatedAt:        now,
+	})
+	mgr.updateHookState(wtA, 0, claudeB, "PreToolUse")
+	mgr.mu.RLock()
+	bA = mgr.bindingsByWT[wtA]
+	mgr.mu.RUnlock()
+	if bA.ConversationID != claudeB || bA.Cleared {
+		t.Fatalf("expected Claude PreToolUse not to be blocked by agy peer guard, got %+v", bA)
+	}
+}
+
+func TestHookNotifyExtractsConvAndPostsLoopback(t *testing.T) {
+	if got := extractHookConvID("  aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa \n", nil); got != "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa" {
+		t.Fatalf("unexpected env convID: %q", got)
+	}
+
+	// Small valid Claude JSON stdin.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w.WriteString(`{"session_id":"claude-sess-99"}`)
+	_ = w.Close()
+	gotStdin := extractHookConvID("", r)
+	_ = r.Close()
+	if gotStdin != "claude:claude-sess-99" {
+		t.Fatalf("expected claude stdin convID, got %q", gotStdin)
+	}
+
+	// Large (>8KB) valid Claude PreToolUse JSON stdin.
+	rLarge, wLarge, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_, _ = wLarge.WriteString(`{"session_id":"claude-large-12k","tool_input":{"content":"` + strings.Repeat("x", 12*1024) + `"}}`)
+		_ = wLarge.Close()
+	}()
+	gotLarge := extractHookConvID("", rLarge)
+	_ = rLarge.Close()
+	if gotLarge != "claude:claude-large-12k" {
+		t.Fatalf("expected >8KB claude stdin convID, got %q", gotLarge)
+	}
+
+	// Massive (>maxHookStdinBytes) truncated Claude PreToolUse JSON stdin via regex fallback.
+	rTrunc, wTrunc, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_, _ = wTrunc.WriteString(`{"session_id":"claude-trunc-300k","tool_input":{"content":"` + strings.Repeat("y", maxHookStdinBytes+8192) + `"}}`)
+		_ = wTrunc.Close()
+	}()
+	gotTrunc := extractHookConvID("", rTrunc)
+	_ = rTrunc.Close()
+	if gotTrunc != "claude:claude-trunc-300k" {
+		t.Fatalf("expected truncated >256KB claude stdin convID fallback, got %q", gotTrunc)
+	}
+
+	var gotTok string
+	var gotPayload struct {
+		WTPID          uint32 `json:"wt_pid"`
+		AgyPID         uint32 `json:"agy_pid"`
+		ConversationID string `json:"conversation_id"`
+		Event          string `json:"event"`
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		gotTok = req.Header.Get("X-Hook-Token")
+		_ = json.NewDecoder(req.Body).Decode(&gotPayload)
+		rw.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	if err := postHookNotification(srv.URL, "secret-hook-tok", 4242, "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa", "Stop"); err != nil {
+		t.Fatalf("postHookNotification failed: %v", err)
+	}
+	if gotTok != "secret-hook-tok" || gotPayload.AgyPID != 4242 || gotPayload.Event != "Stop" || gotPayload.ConversationID != "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa" {
+		t.Fatalf("unexpected hook post: tok=%q payload=%+v", gotTok, gotPayload)
+	}
+
+	if !isOurHookCommand(`"C:\bin\iflyterm.exe" hook notify --port 7681 --event Stop`) {
+		t.Fatal("expected native hook notify command to be recognized")
+	}
+	if !isOurHookCommand(`'/opt/my tool/bin' hook notify --port 7681 --event Stop`) {
+		t.Fatal("expected renamed binary hook notify command with --port and --event to be recognized")
+	}
+	if !isOurHookCommand(`pwsh -File "agy-wt-bridge.ps1" -Event Stop`) {
+		t.Fatal("expected legacy ps1 hook command to be recognized")
+	}
+	if isOurHookCommand(`powershell -File "peon.ps1"`) || isOurHookCommand(`other hook notify --port 9000`) {
+		t.Fatal("unrelated hook command must NOT match isOurHookCommand")
+	}
+
+	// Verify mergeHooksJSON migrates legacy hooks -> native hook notify, preserves third-party hooks,
+	// and cleanly removes our hooks on uninstall.
+	hooksFile := filepath.Join(t.TempDir(), "hooks.json")
+	legacyJSON := `{
+  "hooks": {
+    "Stop": [
+      {"matcher": "", "hooks": [{"type": "command", "command": "pwsh -File agy-wt-bridge.ps1 -Event Stop"}]},
+      {"matcher": "", "hooks": [{"type": "command", "command": "echo keep-me"}]}
+    ],
+    "PreToolUse": [
+      {"matcher": "", "hooks": [{"type": "command", "command": "/home/demo/.local/bin/iflyterm-hook.sh PreToolUse"}]}
+    ]
+  }
+}`
+	if err := os.WriteFile(hooksFile, []byte(legacyJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := mergeHooksJSON(hooksFile, `"/usr/local/bin/iflyterm" hook notify --port 7681 --event `, true); err != nil {
+		t.Fatalf("mergeHooksJSON install failed: %v", err)
+	}
+	rawAfterInstall, err := os.ReadFile(hooksFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sAfterInstall := string(rawAfterInstall)
+	if strings.Contains(sAfterInstall, "agy-wt-bridge.ps1") || strings.Contains(sAfterInstall, "iflyterm-hook.sh") {
+		t.Fatalf("expected legacy hooks to be replaced, got:\n%s", sAfterInstall)
+	}
+	if !strings.Contains(sAfterInstall, "echo keep-me") || !strings.Contains(sAfterInstall, "hook notify --port 7681 --event Stop") {
+		t.Fatalf("expected third-party hook preserved and native hook installed, got:\n%s", sAfterInstall)
+	}
+	if err := mergeHooksJSON(hooksFile, "", false); err != nil {
+		t.Fatalf("mergeHooksJSON uninstall failed: %v", err)
+	}
+	rawAfterUninstall, err := os.ReadFile(hooksFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sAfterUninstall := string(rawAfterUninstall)
+	if strings.Contains(sAfterUninstall, "hook notify") {
+		t.Fatalf("expected native hooks removed on uninstall, got:\n%s", sAfterUninstall)
+	}
+	if !strings.Contains(sAfterUninstall, "echo keep-me") {
+		t.Fatalf("expected third-party hook preserved after uninstall, got:\n%s", sAfterUninstall)
 	}
 }
