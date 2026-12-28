@@ -731,8 +731,8 @@ class MainActivity : AppCompatActivity() {
             if (team != null && team.memberCount >= 2) {
                 add(
                     ThemeHelper.SheetAction(
-                        title = "⚡ 查看开黑小队（${team.memberCount} 人）",
-                        subtitle = "快速切换到本小队的协作队友会话"
+                        title = "⚡ 查看协同组（${team.memberCount} 会话）",
+                        subtitle = "快速切换到本组的协同会话"
                     ) {
                         showHomeTeamSquadSheet(tab)
                     }
@@ -790,7 +790,7 @@ class MainActivity : AppCompatActivity() {
             val peerTitle = peerTab.title.ifBlank { "PID ${peerTab.wtPid}" }
             val provLabel = SlashCompletionHelper.providerDisplayLabel(SlashCompletionHelper.effectiveProvider(peerTab))
             val stateLabel = SlashCompletionHelper.sessionStateLabel(peerTab.runState)
-            val relLabel = if (team.directPeers.contains(peerCode)) "直接协作" else "同队成员"
+            val relLabel = if (team.directPeers.contains(peerCode)) "直接协作" else "同组会话"
             ThemeHelper.SheetAction(
                 title = "$peerCode · $peerTitle",
                 subtitle = "$provLabel · $stateLabel · $relLabel · 点击直达对话"
@@ -807,13 +807,13 @@ class MainActivity : AppCompatActivity() {
             }
         }
         if (options.isEmpty()) {
-            Toast.makeText(this, "当前小队暂无其他在线队友会话", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "当前协同组暂无其他在线会话", Toast.LENGTH_SHORT).show()
             return
         }
         ThemeHelper.showActionSheet(
             context = this,
-            title = "⚡ 开黑小队（${team.memberCount} 人）",
-            subtitle = "独立协作分组，互不干扰其他并行队伍",
+            title = "⚡ 协同组（${team.memberCount} 会话）",
+            subtitle = "独立协同分组，互不干扰其他并行会话组",
             options = options
         )
     }
@@ -1962,7 +1962,7 @@ class MainActivity : AppCompatActivity() {
                 t.preview.lowercase(Locale.ROOT).contains(q) ||
                 t.provider.lowercase(Locale.ROOT).contains(q) ||
                 t.cwd.lowercase(Locale.ROOT).contains(q) ||
-                (t.team != null && (q == "开黑" || t.team.peers.any { it.lowercase(Locale.ROOT).contains(q) })) ||
+                (t.team != null && (q == "协同" || q == "协作" || q == "team" || t.team.peers.any { it.lowercase(Locale.ROOT).contains(q) })) ||
                 (code.isNotEmpty() && (code.contains(q) || (qBare.isNotEmpty() && code.removePrefix("#").contains(qBare)))))
         }.sortedWith(tabComparator)
         if (chatTabs.isNotEmpty()) {

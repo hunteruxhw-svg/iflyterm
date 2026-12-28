@@ -181,7 +181,7 @@ object UiFormatHelper {
         return true
     }
 
-    // 8 distinct Light/Dark-readable accent hues for isolated teamwork ("开黑") squads.
+    // 8 distinct Light/Dark-readable accent hues for isolated multi-session collaboration groups.
     private val TEAM_COLORS_LIGHT = intArrayOf(
         Color.parseColor("#047857"), // Emerald
         Color.parseColor("#4338CA"), // Indigo
@@ -213,15 +213,15 @@ object UiFormatHelper {
     fun formatTeamCompactLabel(team: SessionTeamInfo, verbose: Boolean = false): String {
         val displayPeers = if (team.directPeers.isNotEmpty()) team.directPeers else team.peers
         if (displayPeers.isEmpty()) {
-            return if (verbose) "⚡ 开黑中 (${team.memberCount}人) ▾" else "⚡ 开黑 ${team.memberCount}人"
+            return if (verbose) "⚡ 协同中 (${team.memberCount}) ▾" else "⚡ 协同 ${team.memberCount}"
         }
         val first = displayPeers.first()
         val extraCount = maxOf(team.memberCount - 2, displayPeers.size - 1).coerceAtLeast(0)
         return if (verbose) {
             if (extraCount > 0) {
-                "⚡ 开黑 ${team.memberCount}人 · $first +$extraCount ▾"
+                "⚡ 协同 ${team.memberCount} · $first +$extraCount ▾"
             } else {
-                "⚡ 与 $first 开黑 ▾"
+                "⚡ 与 $first 协同 ▾"
             }
         } else {
             if (extraCount > 0) {

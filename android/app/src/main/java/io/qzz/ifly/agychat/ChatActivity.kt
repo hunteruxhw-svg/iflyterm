@@ -3124,7 +3124,7 @@ class ChatActivity : AppCompatActivity() {
                         it.team?.teamId == team.teamId &&
                         UiFormatHelper.shortSessionCode(it.conversationId).equals(peerCode, ignoreCase = true)
                 }
-                val relLabel = if (team.directPeers.contains(peerCode)) "直接协作" else "同队成员"
+                val relLabel = if (team.directPeers.contains(peerCode)) "直接协作" else "同组会话"
                 if (peerTab != null) {
                     val peerTitle = peerTab.title.ifBlank { "PID ${peerTab.wtPid}" }
                     val provLabel = SlashCompletionHelper.providerDisplayLabel(SlashCompletionHelper.effectiveProvider(peerTab))
@@ -3151,7 +3151,7 @@ class ChatActivity : AppCompatActivity() {
                     add(
                         ThemeHelper.SheetAction(
                             title = "在输入框插入 @$peerCode",
-                            subtitle = "快速提及该队友（$relLabel）"
+                            subtitle = "快速提及该协同会话（$relLabel）"
                         ) {
                             insertMentionAtCursor(peerCode)
                         }
@@ -3160,12 +3160,12 @@ class ChatActivity : AppCompatActivity() {
             }
         }
         if (options.isEmpty()) {
-            Toast.makeText(this, "当前小队暂无其他在线队友会话", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "当前协同组暂无其他在线会话", Toast.LENGTH_SHORT).show()
             return
         }
         ThemeHelper.showActionSheet(
             context = this,
-            title = "⚡ 当前开黑小队（${team.memberCount} 人）",
+            title = "⚡ 当前协同组（${team.memberCount} 会话）",
             subtitle = "仅包含与本会话存在协作关系的活跃会话",
             options = options
         )
