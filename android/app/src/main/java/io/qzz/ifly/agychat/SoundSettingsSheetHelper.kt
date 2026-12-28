@@ -571,9 +571,9 @@ object SoundSettingsSheetHelper {
             )
         )
 
-        val etSearch = ThemeHelper.createStyledEditText(activity, "搜索语音包（如 peon / glados / sc / zh…）")
+        val (searchBox, etSearch) = ThemeHelper.createClearableSearchBox(activity, "搜索语音包（如 peon / glados / sc / zh…）")
         root.addView(
-            etSearch,
+            searchBox,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = (8 * dp).toInt()
             }

@@ -306,11 +306,17 @@ class MainActivity : AppCompatActivity() {
         binding.btnAddMenu.setOnClickListener { showAddPopoverMenu(it) }
         binding.btnMainMore.setOnClickListener { showMainMoreMenu() }
 
+        binding.btnSearchClear.setOnClickListener {
+            binding.etSearch.setText("")
+            binding.etSearch.requestFocus()
+        }
         binding.etSearch.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(s: Editable?) {
-                searchQuery = s?.toString().orEmpty().trim()
+                val raw = s?.toString().orEmpty()
+                binding.btnSearchClear.visibility = if (raw.isEmpty()) View.GONE else View.VISIBLE
+                searchQuery = raw.trim()
                 latestPayload?.let { renderPayload(it) }
             }
         })

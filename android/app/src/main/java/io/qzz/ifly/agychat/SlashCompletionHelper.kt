@@ -649,9 +649,9 @@ object SlashCompletionHelper {
         }
         root.addView(ThemeHelper.createSheetHeader(activity, "斜杠指令与 Skill", sub))
 
-        val etFilter = ThemeHelper.createStyledEditText(activity, "搜索指令名、Skill 或中文关键字…")
+        val (filterBox, etFilter) = ThemeHelper.createClearableSearchBox(activity, "搜索指令名、Skill 或中文关键字…")
         root.addView(
-            etFilter,
+            filterBox,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = (10 * dp).toInt()
             }

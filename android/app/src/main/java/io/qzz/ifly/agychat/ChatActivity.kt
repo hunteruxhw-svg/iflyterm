@@ -408,6 +408,10 @@ class ChatActivity : AppCompatActivity() {
             hideSlashSuggestions()
         }
         binding.btnChatSearchClose.setOnClickListener { closeChatSearch() }
+        binding.btnChatSearchClear.setOnClickListener {
+            binding.etChatSearch.setText("")
+            binding.etChatSearch.requestFocus()
+        }
         binding.btnChatSearchPrev.setOnClickListener { stepChatSearch(-1) }
         binding.btnChatSearchNext.setOnClickListener { stepChatSearch(1) }
         binding.etChatSearch.setOnEditorActionListener { _, actionId, _ ->
@@ -428,7 +432,14 @@ class ChatActivity : AppCompatActivity() {
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(s: Editable?) {
                 val query = s?.toString().orEmpty()
+                binding.btnChatSearchClear.visibility = if (query.isEmpty()) View.GONE else View.VISIBLE
                 chatSearchJob?.cancel()
+                if (query.isEmpty()) {
+                    if (!isFinishing && !isDestroyed && binding.barChatSearch.visibility == View.VISIBLE) {
+                        updateChatSearchMatches("", jumpToLatest = false)
+                    }
+                    return
+                }
                 chatSearchJob = scope.launch {
                     delay(120L)
                     if (!isFinishing && !isDestroyed && binding.barChatSearch.visibility == View.VISIBLE) {
@@ -595,16 +606,19 @@ class ChatActivity : AppCompatActivity() {
 
     private fun openChatSearch() {
         binding.barChatSearch.visibility = View.VISIBLE
+        val curQuery = binding.etChatSearch.text?.toString().orEmpty()
+        binding.btnChatSearchClear.visibility = if (curQuery.isEmpty()) View.GONE else View.VISIBLE
         binding.etChatSearch.requestFocus()
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
         imm?.showSoftInput(binding.etChatSearch, InputMethodManager.SHOW_IMPLICIT)
-        updateChatSearchMatches(binding.etChatSearch.text?.toString().orEmpty(), jumpToLatest = false)
+        updateChatSearchMatches(curQuery, jumpToLatest = false)
     }
 
     private fun closeChatSearch() {
         chatSearchJob?.cancel()
         binding.barChatSearch.visibility = View.GONE
         binding.etChatSearch.setText("")
+        binding.btnChatSearchClear.visibility = View.GONE
         chatSearchMatches = emptyList()
         chatSearchIndex = -1
         binding.tvChatSearchCount.text = "0/0"

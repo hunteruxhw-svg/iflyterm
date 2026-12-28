@@ -7,12 +7,16 @@ import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import android.widget.ImageButton
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatDelegate
@@ -159,6 +163,66 @@ object ThemeHelper {
             setBackgroundResource(R.drawable.bg_input_field)
             setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
         }
+    }
+
+    /**
+     * Styled single-line search input box with an automatic right-side 1-tap clear button.
+     */
+    fun createClearableSearchBox(
+        context: Context,
+        hintText: String,
+        initialValue: String = ""
+    ): Pair<LinearLayout, EditText> {
+        val dp = context.resources.displayMetrics.density
+        val container = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundResource(R.drawable.bg_input_field)
+            setPadding((10 * dp).toInt(), 0, (4 * dp).toInt(), 0)
+        }
+        val et = EditText(context).apply {
+            hint = hintText
+            setText(initialValue)
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            textSize = 13.5f
+            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+            setHintTextColor(ContextCompat.getColor(context, R.color.text_muted))
+            background = null
+            setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_search, 0, 0, 0)
+            compoundDrawablePadding = (7 * dp).toInt()
+            setPadding((2 * dp).toInt(), (9 * dp).toInt(), (4 * dp).toInt(), (9 * dp).toInt())
+        }
+        val outVal = android.util.TypedValue()
+        val hasRipple = context.theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, outVal, true) && outVal.resourceId != 0
+        val btnClear = ImageButton(context).apply {
+            setImageResource(R.drawable.ic_clear_search)
+            if (hasRipple) {
+                setBackgroundResource(outVal.resourceId)
+            } else {
+                background = null
+            }
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            contentDescription = "清空搜索"
+            val pad = (7 * dp).toInt()
+            setPadding(pad, pad, pad, pad)
+            visibility = if (initialValue.isEmpty()) View.GONE else View.VISIBLE
+            setOnClickListener {
+                et.setText("")
+                et.requestFocus()
+            }
+        }
+        et.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                btnClear.visibility = if (s.isNullOrEmpty()) View.GONE else View.VISIBLE
+            }
+        })
+        container.addView(et, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val btnSize = (36 * dp).toInt()
+        container.addView(btnClear, LinearLayout.LayoutParams(btnSize, btnSize))
+        return container to et
     }
 
     fun createFieldLabel(context: Context, text: String): TextView {
