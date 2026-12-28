@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"wt-mirror/internal/relaydir"
@@ -112,6 +113,8 @@ type RelayBindingsResp struct {
 	Tier     string             `json:"tier"`
 	MaxHosts int                `json:"max_hosts"`
 	Bindings []RelayBindingItem `json:"bindings"`
+	// LegacyNodes keeps backward compatibility with older relays returning "nodes".
+	LegacyNodes []RelayBindingItem `json:"nodes,omitempty"`
 }
 
 type RelayUnbindResp struct {
@@ -375,6 +378,9 @@ func relayManagementHTTPClient(outerTLS *tls.Config) *http.Client {
 }
 
 func RelayListBindings(ctx context.Context, relayURL, token string, outerTLS *tls.Config) (*RelayBindingsResp, error) {
+	if err := allowPassportForRelayURL(relayURL, token); err != nil {
+		return nil, err
+	}
 	httpURL, urlPath, canonHost, err := buildRelayHTTPURL(relayURL, relayproto.PathBindings)
 	if err != nil {
 		return nil, err
@@ -404,10 +410,17 @@ func RelayListBindings(ctx context.Context, relayURL, token string, outerTLS *tl
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, err
 	}
+	if len(out.Bindings) == 0 && len(out.LegacyNodes) > 0 {
+		out.Bindings = out.LegacyNodes
+	}
+	out.LegacyNodes = nil
 	return &out, nil
 }
 
 func RelayUnbindHost(ctx context.Context, relayURL, token, nodeID string, outerTLS *tls.Config) (*RelayUnbindResp, error) {
+	if err := allowPassportForRelayURL(relayURL, token); err != nil {
+		return nil, err
+	}
 	nodeID = strings.ToLower(strings.TrimSpace(nodeID))
 	if !relayproto.IsLowerHex(nodeID, 32) {
 		return nil, errors.New("invalid node_id")
@@ -450,6 +463,95 @@ func RelayUnbindHost(ctx context.Context, relayURL, token, nodeID string, outerT
 
 func relayDirectoryCachePath() string {
 	return filepath.Join(stateRootDir(), "directory.cache.json")
+}
+
+// allowLoopbackPassportForTest may ONLY be toggled inside unit tests using local httptest relay servers.
+var allowLoopbackPassportForTest bool
+
+func isLoopbackRelayURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	return isLoopbackHostname(u.Hostname())
+}
+
+// allowPassportForRelayURL enforces domain isolation so official ift1 passports
+// are never signed or sent toward third-party / self-hosted relay servers.
+func allowPassportForRelayURL(relayURL, token string) error {
+	if !relayproto.IsPassportToken(token) {
+		return nil
+	}
+	effURL := strings.TrimSpace(relayURL)
+	if effURL == "" {
+		effURL = relaydir.DefaultOfficialRelayURL
+	}
+	if IsOfficialRelayURL(effURL) {
+		return nil
+	}
+	if allowLoopbackPassportForTest && isLoopbackRelayURL(effURL) {
+		return nil
+	}
+	return errors.New("官方中转通行证（ift1）仅允许用于官方中转节点；切换至自建中转时请清除或替换为自建令牌")
+}
+
+var pcDirSyncMu sync.Mutex
+
+// SyncDirectory fetches /v1/directory.json from the auth server, verifies it against
+// embedded dual-root keys with anti-rollback protection, and atomically caches it at 0600.
+func (c *RelayAuthClient) SyncDirectory(ctx context.Context) (*relaydir.VerifiedDirectory, error) {
+	u, err := validateAuthBaseURL(c.BaseURL)
+	if err != nil {
+		return nil, err
+	}
+	roots := relaydir.BuiltinRoots()
+	if len(roots.Keys) == 0 {
+		return nil, errors.New("no embedded directory root keys")
+	}
+	dirURL := strings.TrimRight(u.String(), "/") + "/v1/directory.json"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dirURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("fetch directory failed: HTTP %d", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, relaydir.MaxDirectoryRawSize+1))
+	if err != nil {
+		return nil, err
+	}
+
+	pcDirSyncMu.Lock()
+	defer pcDirSyncMu.Unlock()
+
+	now := time.Now()
+	if c.NowFn != nil {
+		now = c.NowFn()
+	}
+	cachePath := relayDirectoryCachePath()
+	var prevSerial uint64
+	var prevPayloadRaw []byte
+	if oldRaw, rerr := os.ReadFile(cachePath); rerr == nil && len(oldRaw) > 0 {
+		if oldVD, verr := relaydir.VerifyDirectory(oldRaw, roots, 0, nil, now, true); verr == nil {
+			prevSerial = oldVD.Payload.Serial
+			prevPayloadRaw = oldVD.PayloadRaw
+		}
+	}
+	vd, err := relaydir.VerifyDirectory(raw, roots, prevSerial, prevPayloadRaw, now, false)
+	if err != nil {
+		return nil, err
+	}
+	_ = os.MkdirAll(filepath.Dir(cachePath), 0o700)
+	if werr := atomicWriteFile(cachePath, raw); werr != nil {
+		return vd, werr
+	}
+	return vd, nil
 }
 
 // IsOfficialRelayURL returns true if relayURL is a valid public wss:// URL matching

@@ -8,12 +8,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -509,8 +511,18 @@ func NewRelayServer(cfg ServerConfig) *RelayServer {
 	}
 	bStore, err := NewLocalFileBindingStore(bindingsPath, cfg.MaxFreeUsers, cfg.BindingTTL)
 	if err != nil {
-		cfg.Logger.Printf("[WARN] load bindings store failed (%s): %v; starting with empty store", bindingsPath, err)
-		bStore, _ = NewLocalFileBindingStore("", cfg.MaxFreeUsers, cfg.BindingTTL)
+		cfg.Logger.Printf("[WARN] load bindings store failed (%s): %v; backing up corrupt file and recreating store", bindingsPath, err)
+		if bindingsPath != "" {
+			backupPath := fmt.Sprintf("%s.corrupt-%d", bindingsPath, now.Unix())
+			if rerr := os.Rename(bindingsPath, backupPath); rerr != nil && !os.IsNotExist(rerr) {
+				cfg.Logger.Printf("[WARN] failed to backup corrupt bindings file %s -> %s: %v", bindingsPath, backupPath, rerr)
+			}
+			bStore, err = NewLocalFileBindingStore(bindingsPath, cfg.MaxFreeUsers, cfg.BindingTTL)
+		}
+		if err != nil || bStore == nil {
+			cfg.Logger.Printf("[WARN] recreate bindings store failed (%s): %v; falling back to empty in-memory store", bindingsPath, err)
+			bStore, _ = NewLocalFileBindingStore("", cfg.MaxFreeUsers, cfg.BindingTTL)
+		}
 	}
 
 	s := &RelayServer{
@@ -1564,6 +1576,12 @@ func (s *RelayServer) handlePCControl(w http.ResponseWriter, r *http.Request, he
 	var scheduleFlush bool
 
 	s.stateMu.Lock()
+	if s.isCallerRevokedLocked(&caller) {
+		s.stateMu.Unlock()
+		connCancel()
+		sendCtrlAndClose(ws, relayproto.ControlMsg{Type: "error", Code: "revoked"}, websocket.StatusPolicyViolation, "revoked")
+		return
+	}
 	existing, hasExisting := s.nodes[headerNodeID]
 
 	// 1. Capacity & Free-pool / IP admission checks (BEFORE mutating existing state).
@@ -1844,6 +1862,11 @@ func (s *RelayServer) handleMobileConnect(w http.ResponseWriter, r *http.Request
 
 	// Strict ownership check order to eliminate cross-account online presence Oracle!
 	s.stateMu.Lock()
+	if s.isCallerRevokedLocked(&caller) {
+		s.stateMu.Unlock()
+		sendCtrlAndClose(ws, relayproto.ControlMsg{Type: "error", Code: "revoked"}, websocket.StatusPolicyViolation, "revoked")
+		return
+	}
 	if caller.Tier == relayproto.TierFree {
 		// 1. Check user's own binding table FIRST (before touching global s.nodes!).
 		if !s.bindings.HasNode(caller.Sub, nodeID, now) {
@@ -2034,10 +2057,21 @@ func (s *RelayServer) handlePCData(w http.ResponseWriter, r *http.Request, heade
 	now := s.nowFn()
 	// Atomically verify ownership, live node & free binding, and transition pending -> activeBridge inside stateMu.
 	s.stateMu.Lock()
+	if s.isCallerRevokedLocked(&caller) {
+		s.stateMu.Unlock()
+		_ = ws.Close(websocket.StatusPolicyViolation, "revoked")
+		return
+	}
 	ps := s.pending[sessionID]
 	if ps == nil || ps.claimed || ps.done || ps.nodeID != headerNodeID {
 		s.stateMu.Unlock()
 		_ = ws.Close(websocket.StatusPolicyViolation, "invalid_session")
+		return
+	}
+	if s.trust != nil && ps.mobileJTI != "" && (s.trust.IsKidRevoked(ps.mobileKid) || s.trust.IsRevoked(ps.ownerSub, ps.mobileJTI, ps.mobileIAT)) {
+		s.expirePendingLocked(ps)
+		s.stateMu.Unlock()
+		_ = ws.Close(websocket.StatusPolicyViolation, "revoked")
 		return
 	}
 	if !s.cfg.AllowAnonymous && !s.sameOwner(caller.Sub, ps.ownerSub) {
@@ -2185,6 +2219,16 @@ func (s *RelayServer) kickNodeLocked(nodeID, expectedSub string) (*pcControlNode
 	}
 	bridges := s.detachSessionsForNodeLocked(nodeID, expectedSub)
 	return kickedNode, bridges
+}
+
+func (s *RelayServer) isCallerRevokedLocked(caller *authIdentity) bool {
+	if s.trust == nil || caller == nil {
+		return false
+	}
+	if caller.Tier == relayproto.TierVIP && caller.JTI == "" {
+		return false
+	}
+	return s.trust.IsKidRevoked(caller.Kid) || s.trust.IsRevoked(caller.Sub, caller.JTI, caller.CertIAT)
 }
 
 // kickRevoked disconnects all online control nodes, pending slots, and active bridges
@@ -2371,7 +2415,7 @@ func (s *RelayServer) handleListBindings(w http.ResponseWriter, caller authIdent
 		"sub":       caller.Sub,
 		"tier":      caller.Tier,
 		"max_hosts": caller.MaxHosts,
-		"nodes":     items,
+		"bindings":  items,
 	})
 }
 

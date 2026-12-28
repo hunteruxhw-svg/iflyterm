@@ -210,6 +210,10 @@ func (as *RelayAdminServer) handleReload(w http.ResponseWriter, r *http.Request)
 	if cfg.Enabled && strings.TrimSpace(cfg.RelayURL) == "" {
 		cfg.RelayURL = relaydir.DefaultOfficialRelayURL
 	}
+	if err := allowPassportForRelayURL(cfg.RelayURL, cfg.RelayToken); err != nil {
+		writeAdminJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
 	if err := saveRelayConfig(cfg); err != nil {
 		writeAdminJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
@@ -283,6 +287,10 @@ func (as *RelayAdminServer) handlePairStart(w http.ResponseWriter, r *http.Reque
 	}
 	if _, _, uerr := relayproto.BuildRelayWSURL(cfg.RelayURL, relayproto.PathPC, ""); uerr != nil {
 		writeAdminJSON(w, http.StatusBadRequest, map[string]any{"error": uerr.Error()})
+		return
+	}
+	if err := allowPassportForRelayURL(cfg.RelayURL, cfg.RelayToken); err != nil {
+		writeAdminJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
 	if changed {

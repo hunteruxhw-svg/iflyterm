@@ -6,6 +6,8 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -164,19 +166,29 @@ func TestFree3HostQuotaTombstoneRebindAndActiveKick(t *testing.T) {
 		t.Fatalf("expected 4th PC rejected with 4009 host_limit_reached, got ws=%v msg=%+v close=%v", ws4, errMsg4, close4)
 	}
 
-	// GET /v1/bindings lists 3 hosts with host_label
+	// GET /v1/bindings lists 3 hosts with host_label under "bindings" key (matching PC & Android clients)
 	respB := doSignedHTTP(t, ts.URL, "relay.ifly.qzz.io", http.MethodGet, relayproto.PathBindings, mobTok, relayproto.ZeroNodeID)
 	if respB.StatusCode != http.StatusOK {
 		t.Fatalf("GET /v1/bindings status=%d", respB.StatusCode)
 	}
+	rawBindings, _ := io.ReadAll(respB.Body)
+	respB.Body.Close()
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(rawBindings, &rawMap); err != nil {
+		t.Fatalf("decode raw bindings map: %v", err)
+	}
+	if _, hasLegacyNodes := rawMap["nodes"]; hasLegacyNodes {
+		t.Fatalf("GET /v1/bindings must use 'bindings' key, not 'nodes': %s", string(rawBindings))
+	}
 	var bindResp struct {
 		OK       bool              `json:"ok"`
 		MaxHosts int               `json:"max_hosts"`
-		Nodes    []bindingItemResp `json:"nodes"`
+		Bindings []bindingItemResp `json:"bindings"`
 	}
-	_ = json.NewDecoder(respB.Body).Decode(&bindResp)
-	respB.Body.Close()
-	if !bindResp.OK || bindResp.MaxHosts != 3 || len(bindResp.Nodes) != 3 {
+	if err := json.Unmarshal(rawBindings, &bindResp); err != nil {
+		t.Fatalf("decode bindings response: %v", err)
+	}
+	if !bindResp.OK || bindResp.MaxHosts != 3 || len(bindResp.Bindings) != 3 {
 		t.Fatalf("unexpected bindings response: %+v", bindResp)
 	}
 
@@ -572,4 +584,105 @@ func TestReviewFixesNonceLeakRevokedKidAndPartialReload(t *testing.T) {
 		t.Fatal("expected revState signed by newly revoked r1 to be invalidated")
 	}
 }
+
+func TestCorruptBindingsBackupAndMidChallengeRevocationTOCTOU(t *testing.T) {
+	dir := t.TempDir()
+	corruptPath := filepath.Join(dir, "bindings.json")
+	if err := os.WriteFile(corruptPath, []byte("{corrupt json!!!"), 0o600); err != nil {
+		t.Fatalf("write corrupt bindings.json: %v", err)
+	}
+
+	issuerPriv := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x61}, 32))
+	revPriv := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x62}, 32))
+	issuerPub := issuerPriv.Public().(ed25519.PublicKey)
+	revPub := revPriv.Public().(ed25519.PublicKey)
+	now := time.Now().Unix()
+
+	srv := NewRelayServer(ServerConfig{
+		PublicHost:        "relay.ifly.qzz.io",
+		StateDir:          dir,
+		Logger:            log.New(io.Discard, "", 0),
+		IssuerPubKeys:     map[string]ed25519.PublicKey{"k1": issuerPub},
+		RevocationPubKeys: map[string]ed25519.PublicKey{"r1": revPub},
+		RevocationsURL:    "https://auth.ifly.qzz.io/v1/revocations.json",
+	})
+	defer srv.FlushState()
+
+	// Verify corrupt bindings.json was backed up and store still retains bindingsPath.
+	matches, _ := filepath.Glob(filepath.Join(dir, "bindings.json.corrupt-*"))
+	if len(matches) != 1 {
+		t.Fatalf("expected 1 corrupt backup file, got %v", matches)
+	}
+	if srv.bindings == nil || srv.bindings.filePath != corruptPath {
+		t.Fatalf("expected binding store to retain filePath=%s, got %+v", corruptPath, srv.bindings)
+	}
+
+	// Setup trust & test TOCTOU revocation during /v1/pc challenge window.
+	rev0, _ := relaydir.SignRevocations(revPriv, "r1", relaydir.RevocationsPayload{
+		Version: 1, Serial: 1, IssuedAt: now, ExpiresAt: now + 3600,
+	})
+	if err := srv.Trust().ApplyRevocationsBytes(rev0); err != nil {
+		t.Fatalf("ApplyRevocationsBytes v1: %v", err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	pcTok := makeTestPassport(t, issuerPriv, "gh:999001", relayproto.TierFree, relayproto.ScopeFull, "", "aabbccdd00000001", 3, now-60, now+3600)
+	id, err := relayproto.GenerateIdentity("pc-toctou")
+	if err != nil {
+		t.Fatalf("GenerateIdentity: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ws, _, err := dialSignedWS(ctx, ts.URL, relayproto.PathPC, "", pcTok, id.NodeID, "", "relay.ifly.qzz.io")
+	if err != nil {
+		t.Fatalf("dial /v1/pc: %v", err)
+	}
+	defer ws.CloseNow()
+
+	// Read challenge, THEN revoke JTI BEFORE sending register response!
+	_, chalRaw, err := ws.Read(ctx)
+	if err != nil {
+		t.Fatalf("read challenge: %v", err)
+	}
+	var chal relayproto.ControlMsg
+	_ = json.Unmarshal(chalRaw, &chal)
+
+	rev1, _ := relaydir.SignRevocations(revPriv, "r1", relaydir.RevocationsPayload{
+		Version: 1, Serial: 2, IssuedAt: now, ExpiresAt: now + 3600,
+		RevokedJTIs: []string{"aabbccdd00000001"},
+	})
+	if err := srv.Trust().ApplyRevocationsBytes(rev1); err != nil {
+		t.Fatalf("ApplyRevocationsBytes v2: %v", err)
+	}
+
+	regMsg := relayproto.BuildRegSignMessageV2("relay.ifly.qzz.io", id.NodeID, chal.Nonce, chal.ServerTS, false)
+	regSig := ed25519.Sign(id.PrivateKey, regMsg)
+	regBytes, _ := json.Marshal(relayproto.ControlMsg{
+		Type:      "register",
+		RegVer:    2,
+		NodeID:    id.NodeID,
+		PubKey:    base64.StdEncoding.EncodeToString(id.PublicKey),
+		HostLabel: "PC-TOCTOU",
+		Sig:       base64.StdEncoding.EncodeToString(regSig),
+	})
+	_ = ws.Write(ctx, websocket.MessageText, regBytes)
+
+	_, respRaw, rerr := ws.Read(ctx)
+	if rerr == nil {
+		var resp relayproto.ControlMsg
+		_ = json.Unmarshal(respRaw, &resp)
+		if resp.Code != "revoked" {
+			t.Fatalf("expected revoked error frame after mid-challenge revocation, got %s", string(respRaw))
+		}
+	}
+	srv.stateMu.Lock()
+	_, stillRegistered := srv.nodes[id.NodeID]
+	srv.stateMu.Unlock()
+	if stillRegistered {
+		t.Fatal("revoked PC must NOT be admitted into s.nodes after mid-challenge revocation")
+	}
+}
+
 

@@ -178,7 +178,7 @@ func (e *RelayConnectError) Error() string {
 
 func isTerminalRelayCode(code string) bool {
 	switch code {
-	case "host_limit_reached", "unbound", "token_expired":
+	case "host_limit_reached", "unbound", "token_expired", "invalid_relay_url":
 		return true
 	default:
 		return false
@@ -240,8 +240,10 @@ type RelayManager struct {
 	maxPerDev       int
 	maxPairCon      int
 
-	// authMu guards BOTH device whitelist AND activeSessions + pairing state (prevents revoke TOCTOU).
+	// authMu guards BOTH device whitelist AND activeSessions + pairing + stopped state (prevents revoke/stop TOCTOU).
 	authMu         sync.Mutex
+	stopped        bool
+	sessionEpoch   uint64
 	devices        map[string]*AuthorizedDevice // keyed by DeviceFP
 	activeSessions map[string]map[*activeRelaySession]struct{}
 	activeTotal    int
@@ -259,6 +261,7 @@ type RelayManager struct {
 	smoothRefreshFlag     bool
 	pendingControlRefresh bool
 	autoRenewBackoffUntil time.Time
+	lastDirSyncAt         time.Time
 	connected             bool
 	lastError             string
 	lastErrorCode         string
@@ -411,6 +414,10 @@ func (m *RelayManager) StartOrReloadWithRebind(cfg RelayConfig, rebindOnce bool)
 	if !cfg.Enabled || nextURL == "" {
 		m.signalAttemptDoneLocked()
 		m.runMu.Unlock()
+		m.authMu.Lock()
+		m.stopped = true
+		m.sessionEpoch++
+		m.authMu.Unlock()
 		m.closeAllActiveSessions()
 		return
 	}
@@ -424,6 +431,12 @@ func (m *RelayManager) StartOrReloadWithRebind(cfg RelayConfig, rebindOnce bool)
 	}
 	m.runMu.Unlock()
 
+	m.authMu.Lock()
+	m.stopped = false
+	if needCloseSessions {
+		m.sessionEpoch++
+	}
+	m.authMu.Unlock()
 	if needCloseSessions {
 		m.closeAllActiveSessions()
 	}
@@ -504,6 +517,10 @@ func (m *RelayManager) Stop() {
 	}
 	m.connected = false
 	m.runMu.Unlock()
+
+	m.authMu.Lock()
+	m.stopped = true
+	m.authMu.Unlock()
 
 	m.closeAllActiveSessions()
 	_ = m.chanLn.Close()
@@ -604,6 +621,9 @@ func (m *RelayManager) StartPairing(ttl time.Duration) (PairStartResult, error) 
 	q.Set("fp", m.id.SPKIFP)
 	q.Set("code", code)
 	if relayproto.IsPassportToken(cfg.RelayToken) {
+		if err := allowPassportForRelayURL(cfg.RelayURL, cfg.RelayToken); err != nil {
+			return PairStartResult{}, err
+		}
 		ptCtx, ptCancel := context.WithTimeout(context.Background(), 6*time.Second)
 		ptResp, pterr := m.authClient(cfg).RequestPairTicket(ptCtx, cfg.RelayToken, m.id.NodeID)
 		ptCancel()
@@ -777,7 +797,11 @@ func (m *RelayManager) controlLoop(ctx context.Context, rebindOnce bool) {
 			if err != nil {
 				m.lastError = relayproto.RedactSecrets(err.Error())
 			}
-			m.regCh = make(chan struct{})
+			select {
+			case <-m.regCh:
+				m.regCh = make(chan struct{})
+			default:
+			}
 		}
 		m.runMu.Unlock()
 
@@ -817,6 +841,7 @@ func (m *RelayManager) autoRenewLoop(ctx context.Context) {
 		return
 	case <-firstTimer.C:
 	}
+	m.trySyncDirectoryOnce(ctx)
 	m.tryAutoRenewOnce(ctx)
 
 	tk := time.NewTicker(30 * time.Minute)
@@ -826,8 +851,28 @@ func (m *RelayManager) autoRenewLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-tk.C:
+			m.trySyncDirectoryOnce(ctx)
 			m.tryAutoRenewOnce(ctx)
 		}
+	}
+}
+
+func (m *RelayManager) trySyncDirectoryOnce(ctx context.Context) {
+	now := m.now()
+	m.runMu.Lock()
+	cfg := m.cfg
+	lastSync := m.lastDirSyncAt
+	m.runMu.Unlock()
+	if !lastSync.IsZero() && now.Sub(lastSync) < 6*time.Hour {
+		return
+	}
+	syncCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	_, err := m.authClient(cfg).SyncDirectory(syncCtx)
+	cancel()
+	if err == nil {
+		m.runMu.Lock()
+		m.lastDirSyncAt = now
+		m.runMu.Unlock()
 	}
 }
 
@@ -944,6 +989,9 @@ func (m *RelayManager) runControlOnce(ctx context.Context, rebindOnce bool) (con
 
 	var connJTI string
 	if relayproto.IsPassportToken(cfg.RelayToken) {
+		if err := allowPassportForRelayURL(cfg.RelayURL, cfg.RelayToken); err != nil {
+			return false, false, false, &RelayConnectError{Code: "invalid_relay_url", Message: err.Error()}
+		}
 		fp, perr := relayproto.ParseFullPassport(cfg.RelayToken)
 		if perr != nil {
 			return false, false, false, &RelayConnectError{Code: "token_expired", Message: "本地通行证格式损坏，请重新登录"}
@@ -1157,8 +1205,8 @@ func (m *RelayManager) runControlOnce(ctx context.Context, rebindOnce bool) (con
 			woke := wokeFlag
 			wokeMu.Unlock()
 			if ctx.Err() != nil {
-				// Graceful close
-				_ = ws.Close(websocket.StatusNormalClosure, "shutdown")
+				// Avoid blocking shutdown waiting for peer close frame on flaky links.
+				_ = ws.CloseNow()
 				return true, false, false, ctx.Err()
 			}
 			// Check smooth control-plane refresh triggered after background auto-renew
@@ -1245,6 +1293,12 @@ func mapCloseStatusToConnectErr(status websocket.StatusCode, lastErr *relayproto
 }
 
 func (m *RelayManager) handleIncomingSession(parentCtx context.Context, cfg RelayConfig, sessionID string, releaseDialSem func()) {
+	if err := allowPassportForRelayURL(cfg.RelayURL, cfg.RelayToken); err != nil {
+		return
+	}
+	m.authMu.Lock()
+	expectedEpoch := m.sessionEpoch
+	m.authMu.Unlock()
 	wsURL, urlPath, err := relayproto.BuildRelayWSURL(cfg.RelayURL, relayproto.PathData, "session="+sessionID)
 	if err != nil {
 		return
@@ -1348,7 +1402,7 @@ func (m *RelayManager) handleIncomingSession(parentCtx context.Context, cfg Rela
 		return
 	}
 	if alpn == relayproto.ALPNMux {
-		m.handleMuxConn(tlsConn, ws, connCancel, peerFP, peerDevID)
+		m.handleMuxConn(tlsConn, ws, connCancel, peerFP, peerDevID, expectedEpoch)
 		return
 	}
 	connCancel()
@@ -1481,7 +1535,7 @@ func (m *RelayManager) handlePairConn(parentCtx context.Context, tlsConn *tls.Co
 	m.runMu.Lock()
 	curCfg := m.cfg
 	m.runMu.Unlock()
-	if req.NeedPassport && relayproto.IsPassportToken(curCfg.RelayToken) {
+	if req.NeedPassport && relayproto.IsPassportToken(curCfg.RelayToken) && allowPassportForRelayURL(curCfg.RelayURL, curCfg.RelayToken) == nil {
 		delCtx, delCancel := context.WithTimeout(parentCtx, 6*time.Second)
 		delResp, derr := m.authClient(curCfg).DelegateMobile(delCtx, curCfg.RelayToken)
 		delCancel()
@@ -1563,7 +1617,7 @@ func (m *RelayManager) handlePairConn(parentCtx context.Context, tlsConn *tls.Co
 	})
 }
 
-func (m *RelayManager) handleMuxConn(tlsConn *tls.Conn, ws *websocket.Conn, cancel context.CancelFunc, deviceFP, deviceID string) {
+func (m *RelayManager) handleMuxConn(tlsConn *tls.Conn, ws *websocket.Conn, cancel context.CancelFunc, deviceFP, deviceID string, expectedEpoch uint64) {
 	sess, err := yamux.Server(tlsConn, relayproto.DefaultYamuxConfig())
 	if err != nil {
 		cancel()
@@ -1582,9 +1636,14 @@ func (m *RelayManager) handleMuxConn(tlsConn *tls.Conn, ws *websocket.Conn, canc
 		createdAt: time.Now(),
 	}
 
-	// Atomic post-handshake re-check + registration under authMu (eliminates revoke TOCTOU!).
+	// Atomic post-handshake re-check + registration under authMu (eliminates revoke & stop TOCTOU!).
 	var evicted []*activeRelaySession
 	m.authMu.Lock()
+	if m.stopped || m.sessionEpoch != expectedEpoch {
+		m.authMu.Unlock()
+		as.closeAll()
+		return
+	}
 	dev := m.isAuthorizedLocked(deviceFP)
 	if dev == nil {
 		m.authMu.Unlock()

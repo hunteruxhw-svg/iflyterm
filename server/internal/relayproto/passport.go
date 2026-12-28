@@ -40,8 +40,8 @@ var (
 
 	reRedactPassport = regexp.MustCompile(`(?i)ift1(?:\.|%2e)[A-Za-z0-9_-]+(?:\.|%2e)[A-Za-z0-9_-]+(?:(?:\.|%2e)[A-Za-z0-9_-]+)?`)
 	reRedactCertHdr  = regexp.MustCompile(`(?i)(X-TT-Cert\s*:\s*)[^\s\r\n]+`)
-	reRedactQuerySec = regexp.MustCompile(`(?i)((?:[?&]|^)(?:pt|rt|code|exchange|local_token)=)[^&\s\r\n]+`)
-	reRedactJSONSec  = regexp.MustCompile(`(?i)("(?:device_code|access_token|code_verifier|relay_token|relay_passport|token)"\s*:\s*")[^"]+(")`)
+	reRedactQuerySec = regexp.MustCompile(`(?i)((?:[?&]|^)(?:pt|rt|code|exchange|passport|pair_ticket|transfer_code|local_token)=)[^&\s\r\n]+`)
+	reRedactJSONSec  = regexp.MustCompile(`(?i)("(?:device_code|access_token|code_verifier|relay_token|relay_passport|passport|pair_ticket|transfer_code|exchange|token)"\s*:\s*")[^"]+(")`)
 	reRedactCodes    = regexp.MustCompile(`(?i)\b(?:IFT|TR)-[0-9A-Za-z-]{8,}\b`)
 )
 

@@ -23,6 +23,8 @@ import (
 
 func TestPCOpenAccessPairTicketDelegateMobileAndAutoRenew(t *testing.T) {
 	t.Setenv("IFLYTERM_STATE_DIR", t.TempDir())
+	allowLoopbackPassportForTest = true
+	defer func() { allowLoopbackPassportForTest = false }()
 
 	issuerSeed := bytes.Repeat([]byte{0x51}, ed25519.SeedSize)
 	issuerPriv := ed25519.NewKeyFromSeed(issuerSeed)
@@ -367,4 +369,78 @@ func TestPCOpenAccessPairTicketDelegateMobileAndAutoRenew(t *testing.T) {
 	pcCtrlMu.Lock()
 	_ = pcCtrlWS
 	pcCtrlMu.Unlock()
+}
+
+func TestAllowPassportForRelayURLAndBindingsContract(t *testing.T) {
+	t.Setenv("IFLYTERM_STATE_DIR", t.TempDir())
+
+	issuerPriv := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x62}, ed25519.SeedSize))
+	now := time.Now().UTC()
+	tok, _, err := relayproto.IssuePassport(issuerPriv, relayproto.PassportPayload{
+		V:        1,
+		Kid:      "k1",
+		JTI:      "5555555555555555",
+		Sub:      "gh:778899",
+		Tier:     relayproto.TierFree,
+		Scope:    relayproto.ScopeFull,
+		MaxHosts: 3,
+		IAT:      now.Unix(),
+		EXP:      now.Add(24 * time.Hour).Unix(),
+	}, nil)
+	if err != nil {
+		t.Fatalf("IssuePassport failed: %v", err)
+	}
+
+	// Official URL allowed; third-party URL blocked; static token allowed on third-party URL.
+	if err := allowPassportForRelayURL("wss://relay.ifly.qzz.io/v1", tok); err != nil {
+		t.Fatalf("official URL should allow ift1 passport: %v", err)
+	}
+	if err := allowPassportForRelayURL("wss://evil.example.com/v1", tok); err == nil {
+		t.Fatalf("third-party URL must reject ift1 passport")
+	}
+	if err := allowPassportForRelayURL("wss://custom.example.com/v1", "static-secret-token"); err != nil {
+		t.Fatalf("static token should be allowed for custom relay: %v", err)
+	}
+
+	// Verify RelayListBindings blocks non-official relay without even dialing.
+	if _, err := RelayListBindings(context.Background(), "wss://evil.example.com/v1", tok, nil); err == nil {
+		t.Fatalf("RelayListBindings must reject ift1 passport toward non-official relay")
+	}
+	if _, err := RelayUnbindHost(context.Background(), "wss://evil.example.com/v1", tok, strings.Repeat("a", 32), nil); err == nil {
+		t.Fatalf("RelayUnbindHost must reject ift1 passport toward non-official relay")
+	}
+
+	// Contract test: RelayListBindings decodes "bindings" key matching RelayServer /v1/bindings output.
+	allowLoopbackPassportForTest = true
+	defer func() { allowLoopbackPassportForTest = false }()
+	var gotPath string
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":        true,
+			"sub":       "gh:778899",
+			"tier":      "free",
+			"max_hosts": 3,
+			"bindings": []map[string]any{
+				{
+					"node_id":    strings.Repeat("b", 32),
+					"host_label": "Workstation-1",
+					"online":     true,
+					"bound_at":   1735190000,
+					"last_seen":  1735190100,
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	wsURL := "wss" + strings.TrimPrefix(ts.URL, "https")
+	resp, err := RelayListBindings(context.Background(), wsURL, tok, &tls.Config{InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatalf("RelayListBindings failed: %v", err)
+	}
+	if gotPath != relayproto.PathBindings || !resp.OK || resp.MaxHosts != 3 || len(resp.Bindings) != 1 || resp.Bindings[0].HostLabel != "Workstation-1" {
+		t.Fatalf("unexpected RelayListBindings response: path=%s resp=%+v", gotPath, resp)
+	}
 }

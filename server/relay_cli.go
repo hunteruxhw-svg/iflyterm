@@ -468,6 +468,10 @@ func runDevicesCLI(args []string) int {
 }
 
 func applyRelayConfigUpdate(cfg RelayConfig, rebind bool) int {
+	if err := allowPassportForRelayURL(cfg.RelayURL, cfg.RelayToken); err != nil {
+		fmt.Fprintf(os.Stderr, "配置被拒绝: %v\n", err)
+		return 1
+	}
 	if _, alive := readLiveAdminInfo(); alive {
 		req := map[string]any{
 			"enabled":  cfg.Enabled,
@@ -675,6 +679,15 @@ func runRelayCLI(args []string) int {
 		} else if cfg.RelayURL == "" || (relayproto.IsPassportToken(newTok) && !IsOfficialRelayURL(cfg.RelayURL)) {
 			cfg.RelayURL = relaydir.DefaultOfficialRelayURL
 		}
+		if err := allowPassportForRelayURL(cfg.RelayURL, cfg.RelayToken); err != nil {
+			fmt.Fprintf(os.Stderr, "配置被拒绝: %v\n", err)
+			return 1
+		}
+		if relayproto.IsPassportToken(newTok) {
+			dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, _ = newRelayAuthClient(effAuth, nil).SyncDirectory(dctx)
+			dcancel()
+		}
 		return applyRelayConfigUpdate(cfg, true)
 
 	case "hosts":
@@ -868,6 +881,10 @@ func runRelayCLI(args []string) int {
 		}
 		if authURL != "" {
 			cfg.AuthURL = authURL
+		}
+		if err := allowPassportForRelayURL(cfg.RelayURL, cfg.RelayToken); err != nil {
+			fmt.Fprintf(os.Stderr, "配置被拒绝: %v\n", err)
+			return 1
 		}
 		return applyRelayConfigUpdate(cfg, false)
 
