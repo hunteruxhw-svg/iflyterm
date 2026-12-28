@@ -229,11 +229,24 @@ func TestAndroidUnbindListBindingsAndSignedAuthPost(t *testing.T) {
 
 func TestAndroidRedactSecretsJSONAndHeaders(t *testing.T) {
 	// Test redaction directly using the same regex/logic without pulling cgo bridge.go in non-cgo unit tests
-	sample := `{"relay_token":"super_secret_tok","access_token":"gho_1234567890","code_verifier":"verif_abc=xyz","passport":"secret_pass_1","pair_ticket":"secret_pt_2","transfer_code":"secret_tc_3","exchange":"secret_ex_4"} X-TT-Cert: ` + androidVecPassportCert + ` ift1.aaa.bbb.ccc`
+	sample := `{"relay_token":"super_secret_tok","access_token":"gho_1234567890","code_verifier":"verif_abc=xyz","passport":"secret_pass_1","pair_ticket":"secret_pt_2","transfer_code":"secret_tc_3","exchange":"secret_ex_4","passphrase":"correct horse battery staple","password":"my spaced secret!","callback_url":"http://localhost:8976/oauth/callback?code=oauth_code_99&state=st_77","otp":"482910","pin":"9042","api_key":"sk_live_abc123","pat":"ghp_pat_secret","token":"bare_tok_xyz","id_token":"jwt_id_11","refresh_token":"rt_secret_22","verification_code":"vc_5566","auth_code":"ac_7788"} client_secret=cs_pref_1 db_password="db pass two" auth_token=at_pref_3 ssh_passphrase="ssh key phrase" cf_api_key=cf_key_4 git_pat=gp_pref_5 user_pin=6789 encoded=https://example.com/auth%3Fcode%3Denc%2Bcode%2F1%3D%26state%3Denc_st_2 X-TT-Cert: ` + androidVecPassportCert + ` ift1.aaa.bbb.ccc path=/safe/dir my_path=/safe/sub pinned=true re_pinned=true`
 	got := redactSampleForTest(sample)
-	for _, needle := range []string{"super_secret_tok", "gho_1234567890", "verif_abc", "aaa.bbb", "secret_pass_1", "secret_pt_2", "secret_tc_3", "secret_ex_4"} {
+	for _, needle := range []string{
+		"super_secret_tok", "gho_1234567890", "verif_abc", "aaa.bbb",
+		"secret_pass_1", "secret_pt_2", "secret_tc_3", "secret_ex_4",
+		"correct", "horse", "battery", "staple", "spaced", "secret!",
+		"oauth_code_99", "st_77", "482910", "9042", "sk_live_abc123",
+		"ghp_pat_secret", "bare_tok_xyz", "jwt_id_11", "rt_secret_22",
+		"vc_5566", "ac_7788", "cs_pref_1", "db pass", "at_pref_3",
+		"ssh key", "cf_key_4", "gp_pref_5", "6789", "enc%2Bcode%2F1", "enc_st_2",
+	} {
 		if bytes.Contains([]byte(got), []byte(needle)) {
 			t.Fatalf("redaction leaked %q: %s", needle, got)
+		}
+	}
+	for _, keep := range []string{"path=/safe/dir", "my_path=/safe/sub", "pinned=true", "re_pinned=true"} {
+		if !bytes.Contains([]byte(got), []byte(keep)) {
+			t.Fatalf("redaction over-redacted non-secret %q: %s", keep, got)
 		}
 	}
 }
