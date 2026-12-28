@@ -20,7 +20,7 @@
 4. **未面向多中转节点预留扩展**：将来新增国内/海外/社区中转节点时，若采用各节点独立维护静态令牌文件或中心数据库，运维与同步成本极高。
 
 ### 1.2 核心设计目标
-1. **保持零信任 E2EE 安全边界绝不降级**：发证中心（`auth.ifly.qzz.io`）与中转节点（`relay.ifly.qzz.io`）只负责中转准入鉴权与密文转发，**永不接触** PC/手机的 E2EE 私钥、指纹或任何明文业务数据。
+1. **保持零信任 E2EE 安全边界绝不降级**：发证中心（`auth.ifly.qzz.io`）与中转节点（`relay-term.ifly.qzz.io:18445`）只负责中转准入鉴权与密文转发，**永不接触** PC/手机的 E2EE 私钥、指纹或任何明文业务数据。
 2. **双渠道独立发证：GitHub Star 自助领取 + 管理员批量邀请码（如 30/50 个）**：
    - 公开渠道：用户通过 GitHub App OAuth（最小只读 `Starring: Read-only`）验证已 Star `kegechen/iflyterm`，免费领取绑定不可变 GitHub 数字 ID（`sub=gh:<id>`）的独立无状态 Ed25519 通行证；
    - 邀请渠道：管理员可在受 Cloudflare Access 保护的面板一键批量生成 1~100 个 80-bit 一次性邀请码（可配批次备注、`free`/`vip` 等级、`max_hosts`、有效期），受邀用户**无需 GitHub 账号、无需点 Star** 即可兑换独立通行证（`sub=inv:<id>`），并支持同 `sub` 续期与跨第 2/3 台电脑无缝转移；
@@ -30,7 +30,7 @@
    - Relay 服务端按 `sub` 强校验绑定主机数上限（免费默认 3 台，带可读 `host_label`）；
    - 手机 App 删除主机时调用 `POST /v1/unbind` 释放云端名额、毫秒级踢断在线控制面与全部活跃数据桥接，并写入「解绑墓碑」防离线旧电脑开机自动抢回名额；辅以 30 天不活跃自动回收兜底。
 4. **一条命令丝滑上手 + 多节点平滑演进**：
-   - 客户端内置默认官方中转 `wss://relay.ifly.qzz.io/v1` 与发证/目录中心 `https://auth.ifly.qzz.io`，同时完整保留 `--relay-url` 给自建用户完全独立运行；
+   - 客户端内置默认官方中转 `wss://relay-term.ifly.qzz.io:18445/v1` 与发证/目录中心 `https://auth.ifly.qzz.io`，同时完整保留 `--relay-url` 给自建用户完全独立运行；
    - 复用 `remote-assist-tool` 的「离线双根公钥 → 签名多节点目录与热密钥信任包」架构，天然适配多节点横向扩容。
 
 ---
@@ -41,7 +41,7 @@
 
 | 组件 | 域名 / 地址 | 部署位置 | 职责 |
 |---|---|---|---|
-| **默认官方中转节点** | `wss://relay.ifly.qzz.io/v1` | 公网 VPS（`iflyterm-relay`） | 双模边缘验签、VIP/Free 双池与 Nonce 隔离、3 主机绑定与墓碑、主动解绑踢断、1:1 E2EE 密文桥接 |
+| **默认官方中转节点** | `wss://relay-term.ifly.qzz.io:18445/v1` | 公网 VPS（`iflyterm-relay`） | 双模边缘验签、VIP/Free 双池与 Nonce 隔离、3 主机绑定与墓碑、主动解绑踢断、1:1 E2EE 密文桥接 |
 | **未来扩展中转节点** | `wss://relay-<region>.ifly.qzz.io/v1` | 多地 VPS / 社区节点 | 同上，共享同一离线根信任包，实现 `ift1` 通行证跨节点通用 |
 | **发证与目录中心** | `https://auth.ifly.qzz.io` | Cloudflare Worker（`proxy-worker/iflyterm-auth`） | GitHub App OAuth + Star 校验、批量邀请码生成/兑换/续期、设备级委派签发、独立密钥签名吊销列表、离线根签名多节点目录与信任包、Cloudflare Access 管理面 |
 
@@ -65,7 +65,7 @@ flowchart TB
     end
 
     subgraph Relays["官方中转集群 (当前 1 节点，支持多节点扩展)"]
-        R1["relay.ifly.qzz.io (iflyterm-relay)<br/>双 Nonce 表 + VIP 预留池 + activeBridges + bindings.json"]
+        R1["relay-term.ifly.qzz.io:18445 (iflyterm-relay)<br/>双 Nonce 表 + VIP 预留池 + activeBridges + bindings.json"]
         R2["relay-hk.ifly.qzz.io (未来扩展节点)"]
     end
 
@@ -448,11 +448,11 @@ Relay 抽象 `BindingStore` 接口（当前单节点为 `LocalFileBindingStore`�
   - 新电脑运行 `iflyterm relay login --transfer` 调 **`POST /v1/auth/transfer/redeem`**（单 IP 3 次/分、连续 5 次封 15 分 + 全局失败熔断；`transactionSync` 原子消费前**实时复检 `!users[sub].banned`、`!issued_certs[parent_jti].revoked`、`created_at > sub_revoked_before[sub]` 与 `parent_exp > now + 600`**，封死 5 分钟在途转移码绕过吊销），现场签发同 `sub` 新独立 `(jti_pc2, seed_pc2)`，**严格继承 `new_cert.exp = parent_exp`**（绝不放大有效期）。
 
 #### 4) 无私钥泄露配对闭环：`pair-ticket` + 按需 `delegate-mobile`
-- **路径判定规则（按 PC 当前凭证类型，而非域名）**：当 PC 当前配置的凭证为 **`ift1` 通行证**时，一律走下述 `pt` + 按需 `delegate-mobile` 路径；当 PC 配置为 **Mode 1 静态令牌**（无论是连官方 `wss://relay.ifly.qzz.io/v1` 还是自建 Relay）时，保持原有 `rt=<static_token>` 路径，不调用 `auth.ifly.qzz.io`。
+- **路径判定规则（按 PC 当前凭证类型，而非域名）**：当 PC 当前配置的凭证为 **`ift1` 通行证**时，一律走下述 `pt` + 按需 `delegate-mobile` 路径；当 PC 配置为 **Mode 1 静态令牌**（无论是连官方 `wss://relay-term.ifly.qzz.io:18445/v1` 还是自建 Relay）时，保持原有 `rt=<static_token>` 路径，不调用 `auth.ifly.qzz.io`。
 1. **配对前申请 5 分钟入场票据**：PC 持 `ift1` 运行 `iflyterm pair --relay` 时，经 `canonical_auth_v1` 调 `POST /v1/auth/pair-ticket`（带 `node_id`，单 `sub` 每小时 ≤ 15 次），获取 5 分钟有效、`scope: "pair_only"`、`bind_node: <node_id>` 的票据 `pt`；
 2. **零长期私钥配对链接**：`iflyterm://pair?v=1&mode=relay&relay=...&node=...&fp=...&code=...&pt=<5min_pair_only>&name=<pc_name>`（5 分钟自动作废，有效期内也仅限该 PC 的 `purpose=pair`）；
 3. **两阶段提交 + 官方域隔离 + 按需内层 mTLS 交付**：
-   - **官方凭证域隔离铁律**：客户端（Android & PC）**仅当目标 `relayUrl` 命中经离线根验签的官方目录节点（`official == true`，或冷启动默认 `wss://relay.ifly.qzz.io/v1`）**时，才允许携带 `passports.json` 官方通行证或写入 `HostProfile.relaySub`；非官方自建地址一律只走 `rt=`/`secret.json`，绝不向第三方 Relay 发送官方 `X-TT-Cert`；
+   - **官方凭证域隔离铁律**：客户端（Android & PC）**仅当目标 `relayUrl` 命中经离线根验签的官方目录节点（`official == true`，或冷启动默认 `wss://relay-term.ifly.qzz.io:18445/v1`）**时，才允许携带 `passports.json` 官方通行证或写入 `HostProfile.relaySub`；非官方自建地址一律只走 `rt=`/`secret.json`，绝不向第三方 Relay 发送官方 `X-TT-Cert`；
    - **Android 预检 `pt`**：在解析 `pt.sub` 决定 `need_passport` 之前，Android 必须先校验目标 `relayUrl` 属于官方节点，并用离线根信任包强验 `pt` 的 `issuer_sig`、`scope == "pair_only"`、`bind_node == node` 与 `now < pt.exp`；验证通过后再查 `passports.json.accounts[pt.sub]` 是否已有剩余 > 14 天的有效证，有则置 `PairReq.need_passport = false` 跳过委派；
    - **PC 端 `handlePairConn` 读写死线分离与两阶段提交**：
      - 严格使用独立 `SetReadDeadline` / `SetWriteDeadline`（不再使用现网 `relay_client.go:940` 的 `SetDeadline`）；读 `PairReq` 设 5s 读死线；
@@ -478,7 +478,7 @@ Relay 抽象 `BindingStore` 接口（当前单节点为 `LocalFileBindingStore`�
 - **双离线根公钥（内置在 Relay、PC 与 Android `tsnet-bridge` 二进制中）**：`primary` + `backup` 两把 Ed25519 公钥（私钥离线冷存，绝不入库）。
 - **信封格式**（总大小 ≤ 64 KiB，域前缀 `"iflyterm-directory-v1\x00"`）：
   `{ "kind": "directory", "signer": "primary", "payload": "<base64url raw JSON>", "sig": "<base64url 64B>" }`
-- **Payload 结构**（节点 ≤ 32 个，`expires_at - issued_at <= 90天`）：
+- **Payload 结构**（节点 ≤ 32 个，`expires_at - issued_at <= 180天`）：
   ```json
   {
     "version": 1,
@@ -491,17 +491,17 @@ Relay 抽象 `BindingStore` 接口（当前单节点为 `LocalFileBindingStore`�
     "revocation_pubkeys": { "r1": "<base64url 32B>" },
     "revoked_kids": [],
     "nodes": [
-      { "id": "main", "name": "官方默认节点", "region": "global", "url": "wss://relay.ifly.qzz.io/v1", "status": "active", "weight": 100, "official": true }
+      { "id": "main", "name": "官方默认节点", "region": "global", "url": "wss://relay-term.ifly.qzz.io:18445/v1", "status": "active", "weight": 100, "official": true }
     ]
   }
   ```
 - **密钥治理与一期边界**：热密钥 `k1`/`r1` 疑似泄露时，离线根签发 `serial+1` 将其纳入 `revoked_kids` 并启用 `k2`/`r2`（Relay 同步即清退）；v1 阶段官方节点 ≤ 3 个，有意不引入 `StatusKey`，若 `primary` 泄露则启用 `backup` 根并随小版本更新内置吊销。
 
 ### 6.2 防回滚校验、冷启动兜底与节点生命周期
-1. **三端防回滚缓存**：Relay（`/var/lib/iflyterm-relay/directory.cache.json`）、PC（`<stateRootDir>/directory.cache.json`）与 Android（`noBackupFilesDir/relay-state/directory.cache.json`）均保存完整签名信封，加载/更新强制校验：`signer ∈ {"primary","backup"}`、验签通过、`version==1`、`issued_at <= now+300s`、`now < expires_at`、`expires_at - issued_at <= 90天`、`new.serial > cur.serial || bytes.Equal(newPayloadRaw, curPayloadRaw)`。
+1. **三端防回滚缓存**：Relay（`/var/lib/iflyterm-relay/directory.cache.json`）、PC（`<stateRootDir>/directory.cache.json`）与 Android（`noBackupFilesDir/relay-state/directory.cache.json`）均保存完整签名信封，加载/更新强制校验：`signer ∈ {"primary","backup"}`、验签通过、`version==1`、`issued_at <= now+300s`、`now < expires_at`、`expires_at - issued_at <= 180天`、`new.serial > cur.serial || bytes.Equal(newPayloadRaw, curPayloadRaw)`。
 2. **冷启动防循环依赖与误杀兜底**：
    - **Relay 冷启动**：同时支持 `--issuer-pubkey-file` 与 **`--revocation-pubkey-file`**（均支持 `SIGHUP` 热重载），消除无 `directory.cache.json` 时无法验签 `revocations.cache.json` 的循环依赖；启动时先加载本地缓存，无有效吊销缓存时**同步执行一次 5s 超时首拉**，失败则后台快速指数重试（`5s → 15s → 30s → 5min`），未拿到有效吊销表前免费池 Fail-Closed、Mode 1 静态 VIP 正常放行，`install-relay.sh` 部署验收步骤校验首拉成功；
-   - **PC / Android 冷启动**：已有 `relay-config.json` / 本地缓存时直接工作，不因 `auth.ifly.qzz.io` 短暂不可达阻塞启动；无目录缓存时安全回退内置默认地址 `wss://relay.ifly.qzz.io/v1`（及内置种子热公钥，仅用于验签且可被更高 `serial` 目录覆盖）；目录距过期 `< 14天` 时在状态与看板发出续签预警，超期后仍允许已配置连接运行但停止采信该目录新增节点。
+   - **PC / Android 冷启动**：已有 `relay-config.json` / 本地缓存时直接工作，不因 `auth.ifly.qzz.io` 短暂不可达阻塞启动；无目录缓存时安全回退内置默认地址 `wss://relay-term.ifly.qzz.io:18445/v1`（及内置种子热公钥，仅用于验签且可被更高 `serial` 目录覆盖）；目录距过期 `< 14天` 时在状态与看板发出续签预警，超期后仍允许已配置连接运行但停止采信该目录新增节点。
 3. **`nodes[].url` 强校验**：必须 `wss://`、无 userinfo/query/fragment、路径仅空或 `/v1`、禁回环/RFC1918 私有/链路本地 IP 字面量。
 4. **节点状态**：`active`（参与新配对选优）、`draining`（存量保持并在 `relay status` 提示迁移）、`disabled`（拒新连，提示 `iflyterm pair --relay` 迁往健康节点）。显式传 `--relay-url` 的自建用户完全绕过官方目录与 Auth。
 
@@ -553,7 +553,7 @@ Relay 抽象 `BindingStore` 接口（当前单节点为 `LocalFileBindingStore`�
 
 | 威胁场景 | 攻击者能力 | 防护机制 |
 |---|---|---|
-| **T1: 业务密文窃听/篡改** | 攻破 `auth.ifly.qzz.io` 或 `relay.ifly.qzz.io` | 零信任 E2EE 边界零变化：内层 TLS 1.3 双向 SPKI 钉扎 mTLS（禁用 Tickets），Auth 与 Relay 均无明文可见性也无法伪造 PC/手机身份。 |
+| **T1: 业务密文窃听/篡改** | 攻破 `auth.ifly.qzz.io` 或 `relay-term.ifly.qzz.io:18445` | 零信任 E2EE 边界零变化：内层 TLS 1.3 双向 SPKI 钉扎 mTLS（禁用 Tickets），Auth 与 Relay 均无明文可见性也无法伪造 PC/手机身份。 |
 | **T2: 免费用户刷满 Nonce 表打垮 VIP** | 持合法免费 `ift1` 高频发唯一 Nonce 请求 | `vipNonces`（2,000）与 `freeNonces`（10,000）物理隔离；单免费 `sub` 限 60 条活跃 Nonce + 独立令牌桶，超限静默拒绝不罚源 IP。 |
 | **T3: GitHub OAuth Login CSRF / 手机深链劫持** | 诱导点击恶意授权链接或同机恶意 App 劫持 `iflyterm://auth` | 网页流强制 `Origin`/`Sec-Fetch-Site`/CSRF + `__Host-ift_oauth_bind` 强绑定 `state` + `CSP frame-ancestors 'none'`；手机深链强制 PKCE (`code_challenge`/`code_verifier`) + 进程内存一次性 `mobile_nonce`。 |
 | **T4: 聊天记录泄露配对链接或 `pt` 提权** | 获取已发出的 `iflyterm://pair?...` 并试图拿 `pt` 换长期证 | 配对链接仅含 5 分钟 `scope=pair_only` + 绑定单 `node_id` 的 `pt`；Auth 全部委派接口强制 `scope=="full"` + `canonical_auth_v1` + `auth_nonces`，彻底封死提权。 |
@@ -579,6 +579,6 @@ Relay 抽象 `BindingStore` 接口（当前单节点为 `LocalFileBindingStore`�
 - 验收：`node --test` 全量单测 + Node ↔ Go 跨语言 Ed25519/PKCS#8/JWK 互验签测试向量 100% 通过。
 
 ### 阶段三：PC 端、Android 端与安装脚本全链路打通
-- PC 端：内置默认 `wss://relay.ifly.qzz.io/v1` + `https://auth.ifly.qzz.io` + 离线双根公钥；`pair --relay` 自动领证 / `--invite` / `pair-ticket` / 两阶段按需 `delegate-mobile`；`relay login / hosts / unbind / transfer`；`StartOrReloadWithRebind` 与终态快速唤醒；`server/scripts/install.sh --pair` / `install.ps1 -Pair` / `uninstall.sh` 升级；
+- PC 端：内置默认 `wss://relay-term.ifly.qzz.io:18445/v1` + `https://auth.ifly.qzz.io` + 离线双根公钥；`pair --relay` 自动领证 / `--invite` / `pair-ticket` / 两阶段按需 `delegate-mobile`；`relay login / hosts / unbind / transfer`；`StartOrReloadWithRebind` 与终态快速唤醒；`server/scripts/install.sh --pair` / `install.ps1 -Pair` / `uninstall.sh` 升级；
 - Android 端：`tsnet-bridge` 镜像实现离线根信任包 + v2 Ed25519 签名 + `nativeRelayUnbind` / `nativeRelayListBindings` + `PairReq.need_passport` / 15s 读死线（同步更新 `.github/workflows/release.yml` 显式单测文件列表，并用跨端固定测试向量校验 Worker / Server / Android 三端一致）；多账号 `passports.json` + `HostProfile.relaySub`（含旧主机覆写配对时清理旧 `secret.json` 并保留既有状态清理调用）+ `AndroidManifest` `host="auth"` PKCE 深链 + `QrScanActivity` 扫码秒批 + 后台错峰自动续期 + 删除联动主动解绑 + 「中转名额管理」+ 全链路脱敏；
 - 验收：Go E2E 集成测试 + `rbuild` 远端构建 Android APK + 真机全流程闭环验收。

@@ -21,8 +21,8 @@ It lets you seamlessly continue **Antigravity (`agy`) / Claude Code (`claude`) /
   - HTTP `Range` + `If-Range` resumable background downloads in Download Manager with timestamps, completion tips, and optional voice cues.
 - **Built-in Raw Terminal View**:
   - Switch any session into a live xterm.js WebView directly inside the Android app with smooth mobile scrolling, IME-aware layout settling, auto-fading scroll-to-bottom FAB (both Chat and Terminal), and quick keys (`Alt+M` / `Ctrl+C` / `Esc` / arrows).
-- **3 Flexible Transport Modes (No Hard Tailscale Dependency)**:
-  1. **Zero-Trust E2EE Public Relay (Recommended, No VPN Required)**: Works over standard HTTPS/WSS (`443` or custom port). The relay is an untrusted dumb pipe; PC and phone authenticate directly via **TLS 1.3 mutual SPKI-pinned Ed25519 mTLS (Session Tickets disabled) + yamux multiplexing**, paired once via a 128-bit channel-bound pairing URI and revocable in milliseconds (`devices revoke`).
+- **3 Flexible Transport Modes (No Hard Tailscale or VPS Dependency)**:
+  1. **Zero-Config Official Public E2EE Relay (Recommended, No VPS/VPN Required)**: Built-in official public relay (`wss://relay-term.ifly.qzz.io:18445/v1`) with signed offline dual-root multi-node directory (`https://auth.ifly.qzz.io`). Unlock a free **3-host quota** via GitHub Star or invite code — weekly silent background renewal, App QR approval for 2nd/3rd PCs, and one-tap active host unbind from mobile or CLI. The relay remains an untrusted dumb pipe: PC and phone authenticate end-to-end via **TLS 1.3 mutual SPKI-pinned Ed25519 mTLS (Session Tickets disabled) + yamux multiplexing**, paired once via a 128-bit channel-bound URI and revocable in milliseconds (`devices revoke`). Full `--relay-url` self-hosting remains supported.
   2. **Direct Mode**: Connect directly over LAN (`http://192.168.x.x:7681`), Tailscale (`http://100.x.y.z:7681`), or your own HTTPS reverse proxy (`https://term.example.com`). Public internet cleartext HTTP is strictly blocked.
   3. **Embedded Tailscale (`tsnet`, Optional)**: Built directly into the Android app via `libtsnetbridge.so` — no need to keep the system Tailscale VPN app running, and completely optional if you use Relay or LAN.
 
@@ -35,7 +35,8 @@ iflyterm/
 ├── server/                     # Go cross-platform daemon (iflyterm) + Zero-Trust Relay (iflyterm-relay)
 │   ├── cmd/tailterm-relay/     # Stateless single-binary public E2EE relay source (Linux / Windows)
 │   ├── cmd/sign-release/       # Ed25519 release manifest signer (SHA256SUMS.txt.sig)
-│   ├── internal/relayproto/    # Shared E2EE mTLS, HMAC edge auth, and yamux framing protocol
+│   ├── internal/relayproto/    # Shared E2EE mTLS, HMAC/Ed25519 passport edge auth, and yamux framing
+│   ├── internal/relaydir/      # Offline dual-root signed multi-node relay directory & revocations verifier
 │   ├── deploy/relay/           # systemd unit & one-click Linux relay installer
 │   └── scripts/                # Windows (install.ps1) & macOS/Linux (install.sh) installers
 ├── android/                    # Native Android client (Kotlin) + Go JNI bridge (tsnet-bridge)
@@ -44,6 +45,8 @@ iflyterm/
 ├── docs/
 │   ├── USER_GUIDE.md           # Chinese quick-start & feature guide
 │   ├── relay-e2ee-design.md    # Zero-Trust E2EE Relay architecture & threat model
+│   ├── relay-open-access-design.md # Public open-access relay passport, quota & multi-node directory spec
+│   ├── relay-keys-and-ops.md   # Offline dual-root key governance & relay operations runbook
 │   └── cross-platform-multi-host-design.md # Multi-host & cross-platform daemon design
 └── .github/workflows/
     └── release.yml             # CI/CD: tests, native .so cross-compile, signed Release APK & Ed25519 manifest
@@ -58,16 +61,23 @@ iflyterm/
 **Windows**: Download `iFlyTerm-server-*-windows-amd64.zip` from [GitHub Releases](../../releases), extract it, and run in PowerShell:
 
 ```powershell
-# Default: Bearer token authentication enabled (no Tailscale required)
+# One-step install & start official public E2EE relay pairing (recommended)
+.\scripts\install.ps1 -Pair
+
+# Or install first, then pair anytime
 .\scripts\install.ps1
 
-# Optional: disable token auth on trusted loopback/private LAN only
+# Optional: disable local Bearer token auth on trusted loopback/private LAN only
 .\scripts\install.ps1 -NoAuth
 ```
 
 **macOS / Linux**: Download `iFlyTerm-server-*-{darwin,linux}-{arm64,amd64}.tar.gz`, extract it, and run:
 
 ```bash
+# One-step install & start official public E2EE relay pairing (recommended)
+./scripts/install.sh --pair
+
+# Or install first, then pair anytime
 ./scripts/install.sh
 ```
 
@@ -101,7 +111,37 @@ go test ./...
 go build -trimpath -ldflags "-s -w" -o iflyterm.exe .
 ```
 
-### 2. Self-Host the Zero-Trust Relay (Optional, Linux / Windows VPS)
+### 2. Connect via Zero-Trust E2EE Relay
+
+#### Option A: Official Public E2EE Relay (Default, Zero VPS Setup)
+
+Run on your PC (or pass `-Pair` / `--pair` during installation):
+
+```powershell
+# Start official public E2EE relay pairing (auto-prompts first-time GitHub Star / invite code login)
+iflyterm pair --relay --wait
+
+# Or redeem an invite code directly
+iflyterm pair --relay --invite <INVITE_CODE> --wait
+```
+
+1. **First PC**: Open the displayed `https://auth.ifly.qzz.io/authorize` URL, sign in with GitHub and star `kegechen/iflyterm` (or enter an invite code) to claim your personal Ed25519 passport (**3 bound hosts free**, auto-renewed silently in the background every week).
+2. **Pair phone**: Scan the printed QR code / paste the `iflyterm://pair` URI in the Android app and verify the 64-hex PC SPKI fingerprint (`pc_fp`).
+3. **2nd / 3rd PC**: Run `iflyterm pair --relay --wait` and approve directly by scanning the login QR with your already-signed-in Android app — no browser needed.
+4. **Manage bound hosts & devices anytime**:
+
+```powershell
+# View / unbind bound relay host slots (also available in Android App -> 中转名额管理)
+iflyterm relay hosts
+iflyterm relay unbind <node_id|self>
+iflyterm relay transfer          # Generate a 5-min transfer code for another PC
+
+# List / revoke authorized phones in milliseconds
+iflyterm devices list
+iflyterm devices revoke <device_id>
+```
+
+#### Option B: Self-Host the Zero-Trust Relay (Optional, Unlimited Hosts)
 
 Build `iflyterm-relay` (or download from GitHub Releases):
 
@@ -110,7 +150,7 @@ cd server
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o iflyterm-relay ./cmd/tailterm-relay
 ```
 
-Deploy on Debian/Ubuntu with systemd hardening (`GOMEMLIMIT=96MiB`, `MemoryMax=160M`):
+Deploy on Debian/Ubuntu with systemd hardening (`GOMEMLIMIT=128MiB`, `MemoryMax=192M`):
 
 ```bash
 sudo bash server/deploy/relay/install-relay.sh \
@@ -120,15 +160,11 @@ sudo bash server/deploy/relay/install-relay.sh \
   --tls-key /etc/iflyterm-relay/certs/privkey.pem
 ```
 
-Pair your PC with your Android phone:
+Pair your PC against your self-hosted relay:
 
 ```powershell
-# Start one-time 5-minute E2EE pairing window on PC
+# Start one-time 5-minute E2EE pairing window against your own relay
 iflyterm pair --relay --relay-url wss://relay.example.com/v1 --relay-token-file C:\path\to\relay.token --wait
-
-# List / revoke authorized phones anytime
-iflyterm devices list
-iflyterm devices revoke <device_id>
 ```
 
 ### 3. Android App (`android/`)
@@ -176,7 +212,7 @@ git push origin v0.6.0
 
 ## Security & Privacy Notes
 
-- **Zero-Trust Relay**: All payloads between PC and Android are end-to-end encrypted with TLS 1.3 mutual Ed25519 certificate pinning (`pc_fp` / `device_fp`) and channel-bound pairing proofs. See [`docs/relay-e2ee-design.md`](docs/relay-e2ee-design.md) for the complete protocol & threat model.
+- **Zero-Trust Relay & Offline Dual-Root Directory**: All payloads between PC and Android are end-to-end encrypted with TLS 1.3 mutual Ed25519 certificate pinning (`pc_fp` / `device_fp`) and channel-bound pairing proofs. Official public relay passports (`ift1`) are strictly domain-isolated to offline dual-root signed official nodes and never sent to third-party `--relay-url` endpoints. See [`docs/relay-e2ee-design.md`](docs/relay-e2ee-design.md), [`docs/relay-open-access-design.md`](docs/relay-open-access-design.md), and [`docs/relay-keys-and-ops.md`](docs/relay-keys-and-ops.md) for the complete protocol, threat model, and key governance.
 - **Verified Self-Updates**: The desktop server enforces Fail-Closed **Ed25519 signature verification (`SHA256SUMS.txt.sig`)** plus `SHA256SUMS.txt` checksum validation before staging or installing updates; the Android updater enforces HTTPS anti-downgrade redirects, `SHA256SUMS.txt` verification, and Android official APK signing key continuity.
 - **File Download Hardening**: `/api/agy/file` rejects UNC/SMB paths, Win32 device paths, NTFS Alternate Data Streams, symlinks resolving to credential directories, and sensitive directories/extensions (`%LOCALAPPDATA%\wt-mirror`, `~/.ssh`, `~/.aws`, `~/.kube`, `.env`, `.key`, `.pem`, `.jks`, etc.). You may optionally restrict downloads to specific directories via `IFLYTERM_ALLOWED_FILE_ROOTS`.
 - **DNS Rebinding & CSRF Defense**: `--no-auth` mode strictly enforces a Host allowlist (loopback, RFC1918, Tailscale CGNAT, `*.ts.net`, or explicit `IFLYTERM_ALLOWED_HOSTS`). Local CLI hooks require a generated `X-Hook-Token` and direct loopback origin.

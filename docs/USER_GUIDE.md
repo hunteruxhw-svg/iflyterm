@@ -3,7 +3,7 @@
 **iFlyTerm** 是一个开源的移动端 AI 对话与终端伴侣，让你在手机上以原生对话体验，随时查看和继续电脑上正在运行的 **Antigravity (`agy`) / Claude Code (`claude`) / Codex (`codex`) / pi (`pi`)** 以及任意桌面终端会话，完全不改变你原有的电脑开发工作流。
 
 - **开源仓库**：https://github.com/kegechen/iflyterm
-- **产品官网**：https://kegechen.github.io/iflyterm/
+- **产品官网**：https://term.ifly.qzz.io（Cloudflare 加速） / https://kegechen.github.io/iflyterm/
 - **最新版本下载**：https://github.com/kegechen/iflyterm/releases/latest
   - **Windows 电脑端**：`iFlyTerm-server-v*-windows-amd64.zip`
   - **macOS / Linux 电脑端**：`iFlyTerm-server-v*-{darwin,linux}-{arm64,amd64}.tar.gz`
@@ -13,22 +13,26 @@
 
 ## 一、三步快速开始
 
-### 第 1 步：电脑安装服务端（无需预先安装 Tailscale）
+### 第 1 步：电脑安装服务端（免自建服务器、无需 Tailscale）
 
 1. 从 Release 页面下载 `iFlyTerm-server-v*-windows-amd64.zip` 并解压到任意目录；
-2. 在解压目录打开 PowerShell，运行一键安装脚本：
+2. 在解压目录打开 PowerShell，运行一键安装并启动配对脚本：
 
 ```powershell
+# 一键安装并立即进入官方公网加密中转配对向导（推荐）
+.\scripts\install.ps1 -Pair
+
+# 或先安装，稍后再运行 iflyterm pair --relay --wait
 .\scripts\install.ps1
 ```
 
 脚本会自动完成：
-- 安装 `iflyterm.exe` 并注册用户级开机自启后台服务 `iFlyTerm-Web`（不占用前台窗口）；
+- 安装 `iflyterm.exe` 并加入用户 `PATH`、注册用户级开机自启后台服务 `iFlyTerm-Web`（不占用前台窗口）；
 - 自动备份 Windows Terminal 的 `settings.json`，并将默认终端 Profile 配置为透明镜像包壳。
 
-> **macOS / Linux 用户**：下载对应的 `.tar.gz` 解压后运行 `./scripts/install.sh`，脚本会自动安装 `iflyterm` 并注册 `launchd` / `systemd --user` 后台服务。
+> **macOS / Linux 用户**：下载对应的 `.tar.gz` 解压后运行 `./scripts/install.sh --pair`（或 `./scripts/install.sh`），脚本会自动安装 `iflyterm`、配置 `PATH` 并注册 `launchd` / `systemd --user` 后台服务。
 
-> **提示**：安装完成后，请**新开一个终端标签页**（或重启一次 Windows Terminal），新开的终端会话即可实时同步到手机。安装与配对流程不再强依赖 Tailscale，中转和局域网直连均可开箱即用。
+> **提示**：安装完成后，请**新开一个终端标签页**（或重启一次 Windows Terminal），新开的终端会话即可实时同步到手机。安装与配对流程不再强依赖 Tailscale 或自建服务器，官方公网加密中转与局域网直连均可开箱即用。
 
 ---
 
@@ -36,21 +40,44 @@
 
 iFlyTerm 支持 **3 种连接方式**，每台电脑可独立选用：
 
-| 连接方式 | 适用场景 | 是否需要公网服务器 | 是否需要 Tailscale |
+| 连接方式 | 适用场景 | 是否需要自建服务器 | 是否需要 Tailscale |
 | --- | --- | --- | --- |
-| **1. 自建公网加密中转 (E2EE，推荐)** | 跨网高速稳定、低延迟 | 需要一台 VPS | **不需要** |
+| **1. 官方公网加密中转 (E2EE，默认推荐)** | 跨网开箱即用、零运维，免费绑定 3 台主机 | **不需要**（也支持自建） | **不需要** |
 | **2. 局域网 / 反代直连** | 手机与电脑在同一 Wi-Fi / 内网，或自有 HTTPS 反代 | 不需要 | **不需要** |
 | **3. 内置 Tailscale SDK（可选）** | 已有 Tailscale 私网，跨网免自建服务器 | 不需要 | 电脑需登录，手机 App 已内置免开 VPN |
 
-#### 方式 A：自建零信任公网中转（E2EE 端到端加密，推荐）
+#### 方式 A：官方公网加密中转（E2EE 端到端加密，默认推荐）
 
-1. 在公网 Linux / Windows 服务器部署 Release 中附带的 `iflyterm-relay`（详见仓库 [docs/relay-e2ee-design.md](https://github.com/kegechen/iflyterm/blob/main/docs/relay-e2ee-design.md)）；
-2. 电脑端配置中转地址后运行：
+无需自己买 VPS 或部署中继服务器，内置官方零信任公网中转节点：
+
+1. **电脑端启动配对**（安装时已加 `-Pair` / `--pair` 可跳过此步）：
    ```powershell
    iflyterm pair --relay --wait
    ```
-   终端会输出一次性配对链接（`iflyterm://pair?...`，含 64 位电脑证书 SHA-256 指纹）；
-3. 手机端点击首页右上角 `+` →「**主机管理与切换**」粘贴配对链接（或扫描对应的配对二维码），核对指纹一致后确认，双方即建立 **TLS 1.3 双向证书钉扎（mTLS）端到端加密隧道**，中转服务器无法解密任何终端与对话内容。
+   > 如果你有邀请码，也可直接运行：`iflyterm pair --relay --invite <邀请码> --wait`。
+2. **首次领取个人通行证（仅首次需要）**：
+   - 终端会展示设备授权链接（`https://auth.ifly.qzz.io/authorize`）与一次性授权码；
+   - **新用户**：在浏览器打开链接，登录 GitHub 并给 `kegechen/iflyterm` 点 Star（或输入邀请码），即可免费领取个人专属通行证（支持免费绑定 **3 台主机**）；
+   - **已有账号（第 2 / 3 台电脑）**：直接用已登录的手机 App「扫一扫」批准即可秒领，免开浏览器。
+3. **手机扫码完成 E2EE 配对**：
+   - 通行证就绪后，终端自动输出一次性配对链接（`iflyterm://pair?...`，含 64 位电脑证书 SHA-256 指纹）；
+   - 手机端点击首页右上角 `+` →「**扫码添加主机**」或「**主机管理与切换**」粘贴链接，核对指纹一致后确认，双方即建立 **TLS 1.3 双向证书钉扎（mTLS）端到端加密隧道**，中转服务器无法解密任何终端与对话内容。
+4. **名额管理与自动续期**：
+   - 通行证每周会在后台随机错峰自动续期，正常使用无需手动重新登录；
+   - 随时可在手机 App「**中转名额管理**」或电脑端查看/解绑旧主机释放名额：
+     ```powershell
+     iflyterm relay hosts               # 查看当前账号已绑定的主机与在线状态
+     iflyterm relay unbind <node_id>    # 主动解绑指定主机（或 unbind self 解绑本机）
+     iflyterm relay transfer            # 生成 5 分钟转移码供另一台电脑快速登录
+     ```
+
+#### 方式 A-2：自建零信任公网中转（可选，不限主机数）
+
+如果你希望使用自己的公网 VPS（无主机数配额限制），可部署 Release 中附带的 `iflyterm-relay`（详见 [docs/relay-e2ee-design.md](https://github.com/kegechen/iflyterm/blob/main/docs/relay-e2ee-design.md)），然后指定 `--relay-url` 配对：
+
+```powershell
+iflyterm pair --relay --relay-url wss://<你的中转域名>/v1 --relay-token-file <令牌文件路径> --wait
+```
 
 #### 方式 B：局域网 / 反代直连（最快上手）
 
@@ -125,3 +152,10 @@ iflyterm devices revoke <device-id>
 # 如需连同本地密钥、授权设备列表和配置一并清除：
 .\scripts\uninstall.ps1 -PurgeState
 ```
+
+**Q4：官方中转 3 台主机名额满了，或者在手机端踢掉旧主机后想重新绑定怎么办？**
+- **释放名额**：在手机 App「主机管理与切换 → 中转名额管理」中点击解绑旧主机（即使旧电脑已重装系统或离线也能立即释放名额），或在任意电脑执行 `iflyterm relay hosts` 与 `iflyterm relay unbind <node_id>`；
+- **重新绑定**：被解绑的主机再次需要接入时，只需在该电脑上运行一次 `iflyterm pair --relay --wait`，系统会自动重新占用名额并开启配对，手机扫码确认即可。
+
+**Q5：官方中转通行证会过期吗？需要定期手动登录吗？**
+普通使用完全无需人工干预。单张通行证有效期为 90 天，电脑端与手机端会每周在后台按随机抖动时间自动向 `https://auth.ifly.qzz.io` 静默续期；若电脑长期关机超过 90 天，下次执行 `iflyterm relay refresh` 或重新登录即可恢复。
