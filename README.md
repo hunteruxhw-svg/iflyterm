@@ -13,6 +13,9 @@ It lets you seamlessly continue **Antigravity (`agy`) / Claude Code (`claude`) /
 - **Chat-First Mobile Experience**:
   - Multi-CLI native conversation view (`agy`, `claude`, `codex`, `pi`) with Markdown rendering, collapsible Thinking blocks, two-level folded tool-call cards, per-block copyable code cards, scrollable/card/fullscreen Markdown tables, message timestamps, and downloadable file cards with file sizes.
   - **Real-Time `/` Slash & `@` Mention Completion**: Dynamic slash command & argument completion (including skills and interactive TUI handoff such as `/resume`), plus 4-character session short codes (`#xxxx`) and an `@` quick-mention button across all connected Agent CLIs.
+  - **Session Pinning, Active Sort & Teamwork Squads**: Pin active or historical conversations (`agy-pins.json`), sort smoothly by pinned + latest activity, and see color-coded **Squad** badges for collaborating sessions with one-tap teammate switching and `@#xxxx` insertion.
+  - **Clipboard & Keyboard Image Paste**: Paste screenshots or copied images directly into the chat input box (via system Paste, IME clipboard bar, or drag-and-drop) without saving to the gallery first, plus one-tap clear buttons across all search bars.
+  - **Proactive Remote Server Upgrade**: Android tracks each connected host's server version, triggers safe detached self-upgrades via `POST /api/server/upgrade` (reusing Ed25519 verification and LKG rollback), and shows subtle amber status cues with retry or CLI copy actions when manual intervention is needed.
   - **PC-Persisted Per-Session Drafts**: Draft messages are saved per conversation/tab on the host server (`agy-drafts.json`) and synced automatically across session switches and app restarts.
   - **Streamlined Home & History Archiving**: Clean top bar with unified network/signal indicator and `+` menu, plus right-swipe archiving to mark history sessions done and fold them into **More History** without backfilling older records.
   - **Voice & State Notifications**: Unified running state for subagents and background tasks with animated monitor pulse, local notifications (`Completed` / `Needs Review` / `Error` / `Download Complete`), and audio feedback using either host hook packs or Android standalone on-demand OpenPeon voice packs.
@@ -204,8 +207,8 @@ Add these 5 repository secrets under **Settings → Secrets and variables → Ac
 Then trigger a release by tagging a version:
 
 ```bash
-git tag v0.6.0
-git push origin v0.6.0
+git tag v0.7.0
+git push origin v0.7.0
 ```
 
 ---
