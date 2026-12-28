@@ -48,6 +48,7 @@ import io.qzz.ifly.agychat.data.DiagSyncAgent
 import io.qzz.ifly.agychat.data.DuplicateHostMatch
 import io.qzz.ifly.agychat.data.HostProfile
 import io.qzz.ifly.agychat.data.HostStore
+import io.qzz.ifly.agychat.data.RelayAccountStore
 import io.qzz.ifly.agychat.data.ServerHealthInfo
 import io.qzz.ifly.agychat.data.ServerUpgradeManager
 import io.qzz.ifly.agychat.data.SessionNotifier
@@ -143,11 +144,17 @@ class MainActivity : AppCompatActivity() {
     private val qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
         val raw = result.contents?.trim().orEmpty()
         if (raw.isEmpty()) return@registerForActivityResult
+        // Support scanning a new PC's https://auth.ifly.qzz.io/authorize?code=XXXX-YYYY QR for 1-tap approval.
+        val authUserCode = RelayAccountStore.parseAuthorizeQrCode(raw)
+        if (authUserCode != null) {
+            RelayAccountHelper.handleAuthorizeQrCode(this, authUserCode)
+            return@registerForActivityResult
+        }
         val parsed = AgyChatApp.instance.parsePairUri(raw)
         if (parsed == null) {
             Toast.makeText(
                 this,
-                "未识别到有效的 iFlyTerm 配对二维码（请在电脑运行 iflyterm pair --relay）",
+                "未识别到有效的 iFlyTerm 配对或授权二维码（请在电脑运行 iflyterm pair --relay）",
                 Toast.LENGTH_LONG
             ).show()
             return@registerForActivityResult
@@ -531,7 +538,17 @@ class MainActivity : AppCompatActivity() {
     private fun handlePairIntent(intent: Intent?) {
         val raw = intent?.dataString?.trim().orEmpty()
         if (raw.isEmpty()) return
+        val uri = intent?.data
         intent?.data = null
+
+        if (uri != null &&
+            "iflyterm".equals(uri.scheme, ignoreCase = true) &&
+            "auth".equals(uri.host, ignoreCase = true)
+        ) {
+            RelayAccountHelper.handleAuthDeepLink(this, uri) { refreshStatusUi() }
+            return
+        }
+
         if (raw == lastConsumedPairUri) return
         lastConsumedPairUri = raw
 
@@ -621,39 +638,41 @@ class MainActivity : AppCompatActivity() {
     private fun executeConfirmedPair(parsed: AgyChatApp.ParsedPair, overwriteHostId: String? = null) {
         val app = AgyChatApp.instance
         if (parsed.mode == ConnectionMode.RELAY && parsed.pairCode.isNotEmpty()) {
-            Toast.makeText(this, "正在后台与电脑进行端到端公钥配对...", Toast.LENGTH_SHORT).show()
-            refreshStatusUi()
-            app.pairAndStartRelayAsync(parsed, overwriteHostId) { res, savedHost, autoSwitched ->
-                runOnUiThread {
-                    if (isFinishing || isDestroyed) return@runOnUiThread
-                    if (res.ok && savedHost != null) {
-                        updateHostHeaderUi()
-                        if (autoSwitched) {
+            RelayAccountHelper.confirmCrossAccountPairIfNeeded(this, parsed) {
+                Toast.makeText(this, "正在后台与电脑进行端到端公钥配对...", Toast.LENGTH_SHORT).show()
+                refreshStatusUi()
+                app.pairAndStartRelayAsync(parsed, overwriteHostId) { res, savedHost, autoSwitched ->
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        if (res.ok && savedHost != null) {
+                            updateHostHeaderUi()
+                            if (autoSwitched) {
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "E2EE 配对成功并已切换至：${savedHost.name}",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            } else {
+                                ThemeHelper.showConfirmSheet(
+                                    context = this@MainActivity,
+                                    title = "新主机配对成功",
+                                    message = "已添加主机「${savedHost.name}」。是否立即切换到该主机？",
+                                    positiveText = "立即切换",
+                                    negativeText = "留在当前",
+                                    onPositive = {
+                                        app.switchActiveHost(savedHost.id)
+                                    }
+                                )
+                            }
+                        } else {
                             Toast.makeText(
                                 this@MainActivity,
-                                "E2EE 配对成功并已切换至：${savedHost.name}",
+                                "配对失败：${res.error.ifBlank { "未知错误" }}",
                                 Toast.LENGTH_LONG
                             ).show()
-                        } else {
-                            ThemeHelper.showConfirmSheet(
-                                context = this@MainActivity,
-                                title = "新主机配对成功",
-                                message = "已添加主机「${savedHost.name}」。是否立即切换到该主机？",
-                                positiveText = "立即切换",
-                                negativeText = "留在当前",
-                                onPositive = {
-                                    app.switchActiveHost(savedHost.id)
-                                }
-                            )
                         }
-                    } else {
-                        Toast.makeText(
-                            this@MainActivity,
-                            "配对失败：${res.error.ifBlank { "未知错误" }}",
-                            Toast.LENGTH_LONG
-                        ).show()
+                        refreshStatusUi()
                     }
-                    refreshStatusUi()
                 }
             }
             return
@@ -1066,8 +1085,9 @@ class MainActivity : AppCompatActivity() {
         val items = listOf(
             PopItem(R.drawable.ic_chat_new, "新建对话") { showNewChatDialog() },
             PopItem(R.drawable.ic_terminal, "打开实时终端") { openRawTerminal() },
-            PopItem(R.drawable.ic_qr_scan, "扫码添加主机") { launchQrScanner() },
-            PopItem(R.drawable.ic_host_pc, "主机管理与切换") { showHostManagerSheet() }
+            PopItem(R.drawable.ic_qr_scan, "扫码添加/批准主机") { launchQrScanner() },
+            PopItem(R.drawable.ic_host_pc, "主机管理与切换") { showHostManagerSheet() },
+            PopItem(R.drawable.ic_host_pc, "官方中转名额管理") { RelayAccountHelper.showRelayQuotaManagementDialog(this) }
         )
 
         val popup = PopupWindow(
@@ -1187,6 +1207,8 @@ class MainActivity : AppCompatActivity() {
             st.state == "pc_offline" -> "主机离线（等待电脑上线）"
             st.state == "needs_login" -> "需要完成 Tailscale 授权登录"
             st.state == "revoked" -> "当前设备证书已被电脑吊销"
+            st.state == "token_expired" -> "官方中转通行证已过期（点击名额管理一键续期）"
+            st.state == "not_bound" || st.state == "unbound" -> "主机未绑定到当前中转账号，请在电脑重新配对"
             st.state == "error" -> "网络波动，正在自动重连..."
             else -> "正在建立加密通道..."
         }
@@ -1394,6 +1416,40 @@ class MainActivity : AppCompatActivity() {
                             "该手机证书已从该主机授权列表移除。请在电脑重新运行 iflyterm pair --relay 并扫码重新配对。"
                         }
                         binding.btnOpenAuthUrl.isEnabled = false
+                        binding.btnOpenAuthUrl.text = "浏览器一键登录"
+                        binding.btnOpenAuthUrl.setOnClickListener(null)
+                        binding.cardConnecting.visibility = View.GONE
+                        false
+                    }
+                    "token_expired" -> {
+                        setNetworkSignal(NetworkSignalState.ERROR, "", "通行证已过期")
+                        DiagLogStore.recordFailureSnapshot(this, "relay_token_expired")
+                        binding.cardAuthBanner.visibility = View.VISIBLE
+                        binding.tvAuthTitle.text = "官方中转通行证已过期"
+                        binding.tvAuthDesc.text = st.lastError.ifBlank {
+                            "当前账号的中转通行证已过期，点击下方按钮一键刷新、重新登录或兑换邀请码恢复连接。"
+                        }
+                        binding.btnOpenAuthUrl.isEnabled = true
+                        binding.btnOpenAuthUrl.text = "管理 / 刷新通行证"
+                        binding.btnOpenAuthUrl.setOnClickListener {
+                            RelayAccountHelper.showRelayQuotaManagementDialog(this)
+                        }
+                        binding.cardConnecting.visibility = View.GONE
+                        false
+                    }
+                    "not_bound", "unbound" -> {
+                        setNetworkSignal(NetworkSignalState.ERROR, "", "主机已解绑")
+                        DiagLogStore.recordFailureSnapshot(this, "relay_host_${st.state}")
+                        binding.cardAuthBanner.visibility = View.VISIBLE
+                        binding.tvAuthTitle.text = "主机「$pcLabel」未绑定"
+                        binding.tvAuthDesc.text = st.lastError.ifBlank {
+                            "该主机已从当前中转账号解绑。请在电脑端重新执行 iflyterm pair --relay 并扫码重新绑定。"
+                        }
+                        binding.btnOpenAuthUrl.isEnabled = true
+                        binding.btnOpenAuthUrl.text = "查看中转名额"
+                        binding.btnOpenAuthUrl.setOnClickListener {
+                            RelayAccountHelper.showRelayQuotaManagementDialog(this)
+                        }
                         binding.cardConnecting.visibility = View.GONE
                         false
                     }
@@ -1477,6 +1533,8 @@ class MainActivity : AppCompatActivity() {
                             "正在获取 Tailscale 登录链接，也可以切回公网中转主机。"
                         }
                         binding.btnOpenAuthUrl.isEnabled = st.authUrl.isNotBlank()
+                        binding.btnOpenAuthUrl.text = "浏览器一键登录"
+                        binding.btnOpenAuthUrl.setOnClickListener { openAuthInBrowser() }
                         binding.cardConnecting.visibility = View.GONE
                         binding.tvEmptyHint.visibility = View.GONE
                         false
@@ -2168,19 +2226,11 @@ class MainActivity : AppCompatActivity() {
                     isClickable = true
                     isFocusable = true
                     setOnClickListener {
-                        ThemeHelper.showConfirmSheet(
-                            context = this@MainActivity,
-                            title = "删除主机「${h.name}」？",
-                            message = "将清除该主机的连接配置与私有访问令牌（不影响其他主机与电脑端本地文件）。",
-                            positiveText = "删除",
-                            isDangerous = true,
-                            onPositive = {
-                                sheet.dismiss()
-                                app.deleteHostAsync(h.id)
-                                updateHostHeaderUi()
-                                Toast.makeText(this@MainActivity, "已删除主机：${h.name}", Toast.LENGTH_SHORT).show()
-                            }
-                        )
+                        RelayAccountHelper.confirmDeleteHostWithUnbind(this@MainActivity, h) {
+                            sheet.dismiss()
+                            updateHostHeaderUi()
+                            refreshStatusUi()
+                        }
                     }
                 }
                 card.addView(btnEdit)
@@ -3059,6 +3109,16 @@ class MainActivity : AppCompatActivity() {
                     HostStore.defaultNameFor(selectedMode, "", relayNode, targetAddr, targetHost, directUrl)
                 }
 
+                val preservedRelaySub = if (
+                    selectedMode == ConnectionMode.RELAY &&
+                    relayTokInput.isEmpty() &&
+                    !editingHost?.relaySub.isNullOrBlank() &&
+                    io.qzz.ifly.agychat.data.RelayAccountStore.isOfficialRelayUrl(
+                        app.getRelayStateDir().absolutePath,
+                        relayUrl
+                    )
+                ) editingHost!!.relaySub else ""
+
                 val profile = (editingHost ?: HostProfile(
                     id = HostStore.newHostId(),
                     name = resolvedName,
@@ -3069,6 +3129,7 @@ class MainActivity : AppCompatActivity() {
                     relayUrl = relayUrl,
                     relayNodeId = relayNode,
                     relayPcFp = relayFp,
+                    relaySub = preservedRelaySub,
                     tsTargetAddr = targetAddr,
                     tsTargetHost = targetHost,
                     directUrl = directUrl,
