@@ -2804,8 +2804,6 @@ class MainActivity : AppCompatActivity() {
                         }
                         if (app.currentHostEpoch() != reqTag.epoch) return@launch
                         Toast.makeText(this@MainActivity, "已创建终端标签 PID=$pid", Toast.LENGTH_SHORT).show()
-                        delay(1200)
-                        if (app.currentHostEpoch() != reqTag.epoch) return@launch
                         loadConversations(showErrors = false)
                         val lowCmd = cmd.lowercase(Locale.US)
                         val isPlainShell = lowCmd in setOf(

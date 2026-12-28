@@ -53,6 +53,8 @@ class TerminalActivity : AppCompatActivity() {
         const val EXTRA_TITLE = "title"
         private const val PREF_SHORTCUT_BAR_VISIBLE = "term_shortcut_bar_visible"
         private const val MAX_PASTE_CHARS = 65536
+        @Volatile
+        private var lastLoadedOriginKey: String = ""
     }
 
     private lateinit var binding: ActivityTerminalBinding
@@ -66,6 +68,7 @@ class TerminalActivity : AppCompatActivity() {
     private var lastAppliedBottom = 0
     private var imeAnimationRunning = false
     private var webViewDestroyed = false
+    private var hasPausedOnce = false
     private var globalLayoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
     private val imeSettledRunnable = Runnable { notifyWebImeSettled() }
 
@@ -120,11 +123,14 @@ class TerminalActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        AgyChatApp.instance.pokeNetworkAsync()
+        if (hasPausedOnce) {
+            AgyChatApp.instance.pokeNetworkAsync()
+        }
         binding.webViewTerminal.onResume()
     }
 
     override fun onPause() {
+        hasPausedOnce = true
         binding.webViewTerminal.onPause()
         super.onPause()
     }
@@ -218,7 +224,7 @@ class TerminalActivity : AppCompatActivity() {
             allowFileAccessFromFileURLs = false
             @Suppress("DEPRECATION")
             allowUniversalAccessFromFileURLs = false
-            cacheMode = WebSettings.LOAD_NO_CACHE
+            cacheMode = WebSettings.LOAD_DEFAULT
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             setSupportZoom(false)
             builtInZoomControls = false
@@ -346,10 +352,15 @@ class TerminalActivity : AppCompatActivity() {
         }
         binding.tvTermSubtitle.text = "正在加载实时终端..."
 
-        // Strictly clear previous host's WebView cache, storage, and cookies BEFORE setting new cookie & loading.
-        binding.webViewTerminal.clearCache(true)
-        binding.webViewTerminal.clearHistory()
-        runCatching { WebStorage.getInstance().deleteAllData() }
+        val tokenTag = if (isLocalProxy) tok.hashCode() else 0
+        val originKey = "$boundHostId::$boundEpoch::$base::$tokenTag"
+        val needResetStorage = lastLoadedOriginKey != originKey
+        if (needResetStorage) {
+            // Strictly clear previous host/tunnel's WebView cache, storage, and cookies BEFORE setting new cookie & loading.
+            binding.webViewTerminal.clearCache(true)
+            binding.webViewTerminal.clearHistory()
+            runCatching { WebStorage.getInstance().deleteAllData() }
+        }
 
         val loadAction = {
             if (!isFinishing && !isDestroyed && app.getActiveHostId() == boundHostId && app.currentHostEpoch() == boundEpoch) {
@@ -358,17 +369,24 @@ class TerminalActivity : AppCompatActivity() {
                         val cm = CookieManager.getInstance()
                         cm.setAcceptCookie(true)
                         cm.setCookie(base, "tt_local_token=$tok; Path=/; HttpOnly; SameSite=Strict")
-                        cm.flush()
+                        if (needResetStorage) {
+                            cm.flush()
+                        }
                     }
                 }
+                lastLoadedOriginKey = originKey
                 binding.webViewTerminal.loadUrl(url)
             }
         }
 
-        val cm = runCatching { CookieManager.getInstance() }.getOrNull()
-        if (cm != null) {
-            cm.removeAllCookies {
-                runOnUiThread { loadAction() }
+        if (needResetStorage) {
+            val cm = runCatching { CookieManager.getInstance() }.getOrNull()
+            if (cm != null) {
+                cm.removeAllCookies {
+                    runOnUiThread { loadAction() }
+                }
+            } else {
+                loadAction()
             }
         } else {
             loadAction()

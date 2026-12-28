@@ -63,15 +63,17 @@ type SessionInfo struct {
 	StartedAt        time.Time       `json:"started_at"`
 	LastActivity     time.Time       `json:"last_activity"`
 	AutoRetryCapable bool            `json:"auto_retry_capable,omitempty"`
+	SnapLimitCapable bool            `json:"snap_limit_capable,omitempty"`
 	AutoRetry        *AutoRetryState `json:"auto_retry,omitempty"`
 }
 
 type authRequest struct {
-	Token    string `json:"token"`
-	ReadOnly bool   `json:"readonly"`
-	NoSnap   bool   `json:"nosnap,omitempty"`
-	NoOut    bool   `json:"no_out,omitempty"`
-	Client   string `json:"client"`
+	Token        string `json:"token"`
+	ReadOnly     bool   `json:"readonly"`
+	NoSnap       bool   `json:"nosnap,omitempty"`
+	NoOut        bool   `json:"no_out,omitempty"`
+	MaxSnapBytes int    `json:"max_snap_bytes,omitempty"`
+	Client       string `json:"client"`
 }
 
 func randomHexToken(nBytes int) string {
@@ -251,7 +253,81 @@ func (r *vtRingBuffer) Write(p []byte) {
 	r.totalWritten += uint64(len(p))
 }
 
+func alignTrimmedVTStart(data []byte) []byte {
+	if len(data) == 0 {
+		return data
+	}
+	// Avoid slicing mid-UTF-8 or mid-escape sequence (e.g. broken OSC 8 / CSI).
+	limit := len(data)
+	if limit > 512 {
+		limit = 512
+	}
+	if nl := bytes.IndexByte(data[:limit], '\n'); nl >= 0 && nl+1 < len(data) {
+		return data[nl+1:]
+	}
+	// In full-screen TUIs (which redraw with cursor-positioning CSI rather than '\n'),
+	// skip any partial escape sequence tail before the first ESC boundary within 256 bytes.
+	if data[0] != 0x1b {
+		escLimit := len(data)
+		if escLimit > 256 {
+			escLimit = 256
+		}
+		if esc := bytes.IndexByte(data[:escLimit], 0x1b); esc > 0 {
+			return data[esc:]
+		}
+	}
+	for len(data) > 0 && (data[0]&0xC0) == 0x80 {
+		data = data[1:]
+	}
+	return data
+}
+
+func detectFinalAltScreen(raw []byte) bool {
+	enterPos := bytes.LastIndex(raw, seqAltEnter1)
+	if idx := bytes.LastIndex(raw, seqAltEnter2); idx > enterPos {
+		enterPos = idx
+	}
+	if enterPos < 0 {
+		return false
+	}
+	exitPos := bytes.LastIndex(raw, seqAltExit1)
+	if idx := bytes.LastIndex(raw, seqAltExit2); idx > exitPos {
+		exitPos = idx
+	}
+	if idx := bytes.LastIndex(raw, seqRIS); idx > exitPos {
+		exitPos = idx
+	}
+	return enterPos > exitPos
+}
+
+// trimVTSnapshotTail caps an arbitrary VT snapshot stream to roughly maxBytes from the tail
+// while preserving clean line/UTF-8 boundaries, SGR/OSC8 resets, and active alt-screen state.
+func trimVTSnapshotTail(raw []byte, maxBytes int) []byte {
+	if maxBytes <= 0 || len(raw) <= maxBytes {
+		return raw
+	}
+	inAlt := detectFinalAltScreen(raw)
+	data := alignTrimmedVTStart(raw[len(raw)-maxBytes:])
+	resetPrefix := []byte("\x1b[0m\x1b]8;;\x1b\\")
+	needAlt := inAlt && !bytes.HasPrefix(data, seqAltEnter1) && !bytes.HasPrefix(data, seqAltEnter2)
+	extra := len(resetPrefix)
+	if needAlt {
+		extra += len(seqAltEnter1)
+	}
+	out := make([]byte, 0, extra+len(data))
+	out = append(out, resetPrefix...)
+	if needAlt {
+		out = append(out, seqAltEnter1...)
+	}
+	out = append(out, data...)
+	return out
+}
+
 func (r *vtRingBuffer) Snapshot() []byte {
+	return r.SnapshotLimit(0)
+}
+
+func (r *vtRingBuffer) SnapshotLimit(maxBytes int) []byte {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -269,19 +345,12 @@ func (r *vtRingBuffer) Snapshot() []byte {
 		trimmed = true
 	}
 	data := r.buf[sliceStart:]
+	if maxBytes > 0 && len(data) > maxBytes {
+		data = data[len(data)-maxBytes:]
+		trimmed = true
+	}
 	if trimmed && len(data) > 0 {
-		// Avoid slicing mid-UTF-8 or mid-escape sequence (e.g. broken OSC 8 / CSI).
-		limit := len(data)
-		if limit > 512 {
-			limit = 512
-		}
-		if nl := bytes.IndexByte(data[:limit], '\n'); nl >= 0 && nl+1 < len(data) {
-			data = data[nl+1:]
-		} else {
-			for len(data) > 0 && (data[0]&0xC0) == 0x80 {
-				data = data[1:]
-			}
-		}
+		data = alignTrimmedVTStart(data)
 	}
 
 	// Always reset SGR and close any dangling OSC 8 hyperlink before replaying snapshot.

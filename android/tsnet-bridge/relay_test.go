@@ -135,3 +135,62 @@ func TestLocalAuthMiddlewareAndCookieStripping(t *testing.T) {
 		t.Fatalf("2nd WebView load with cookie must still 302-strip local_token: code=%d loc=%q", rec6.Code, rec6.Header().Get("Location"))
 	}
 }
+
+func TestLocalAuthMiddlewareStaticAssetCachePolicy(t *testing.T) {
+	tok := "0123456789abcdef0123456789abcdef"
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/assets/xterm/xterm.js":
+			w.Header().Set("Cache-Control", "public, max-age=86400")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("// xterm"))
+		case "/assets/xterm/xterm.css":
+			// Simulate proxy error (502) on an otherwise cacheable static asset path.
+			http.Error(w, "relay proxy error", http.StatusBadGateway)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	})
+	mw := newLocalAuthMiddleware(18999, tok, upstream)
+
+	// 1. Whitelisted xterm asset returning 200 preserves upstream Cache-Control without no-store.
+	reqOK := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18999/assets/xterm/xterm.js", nil)
+	reqOK.Header.Set("Cookie", localProxyCookieName+"="+tok)
+	recOK := httptest.NewRecorder()
+	mw.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 for xterm.js, got %d", recOK.Code)
+	}
+	if cc := recOK.Header().Get("Cache-Control"); cc != "public, max-age=86400" {
+		t.Fatalf("expected upstream Cache-Control preserved, got %q", cc)
+	}
+
+	// 2. Whitelisted xterm asset returning 502 MUST force Cache-Control: no-store.
+	reqErr := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18999/assets/xterm/xterm.css", nil)
+	reqErr.Header.Set("Cookie", localProxyCookieName+"="+tok)
+	recErr := httptest.NewRecorder()
+	mw.ServeHTTP(recErr, reqErr)
+	if recErr.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 for failing asset, got %d", recErr.Code)
+	}
+	if cc := recErr.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("expected no-store on 502 static asset error, got %q", cc)
+	}
+
+	// 3. Path traversal under /assets/xterm/.. MUST force Cache-Control: no-store.
+	reqTrav := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18999/assets/xterm/../../api/sessions", nil)
+	reqTrav.Header.Set("Cookie", localProxyCookieName+"="+tok)
+	recTrav := httptest.NewRecorder()
+	mw.ServeHTTP(recTrav, reqTrav)
+	if cc := recTrav.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("expected no-store on traversal path, got %q", cc)
+	}
+
+	// 4. Unauthorized request to whitelisted asset MUST return 401 with no-store.
+	reqUnauth := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18999/assets/xterm/xterm.js", nil)
+	recUnauth := httptest.NewRecorder()
+	mw.ServeHTTP(recUnauth, reqUnauth)
+	if recUnauth.Code != http.StatusUnauthorized || recUnauth.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("expected 401 + no-store for unauth asset, got code=%d cc=%q", recUnauth.Code, recUnauth.Header().Get("Cache-Control"))
+	}
+}

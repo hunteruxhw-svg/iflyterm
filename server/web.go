@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/subtle"
 	"embed"
@@ -701,6 +702,16 @@ func runWebServer(args []string) (exitCode int) {
 		pidNum, _ := strconv.Atoi(r.URL.Query().Get("pid"))
 		readOnly := r.URL.Query().Get("readonly") == "1"
 		noSnap := r.URL.Query().Get("nosnap") == "1"
+		snapKB, _ := strconv.Atoi(r.URL.Query().Get("snap_kb"))
+		maxSnapBytes := 0
+		if snapKB > 0 {
+			if snapKB < 16 {
+				snapKB = 16
+			} else if snapKB > 8192 {
+				snapKB = 8192
+			}
+			maxSnapBytes = snapKB * 1024
+		}
 
 		sessions := listLiveSessions()
 		var chosen *liveSession
@@ -733,21 +744,24 @@ func runWebServer(args []string) (exitCode int) {
 		defer bconn.Close()
 
 		authPayload, _ := json.Marshal(authRequest{
-			Token:    chosen.File.Token,
-			ReadOnly: readOnly,
-			NoSnap:   noSnap,
-			Client:   "web",
+			Token:        chosen.File.Token,
+			ReadOnly:     readOnly,
+			NoSnap:       noSnap,
+			MaxSnapBytes: maxSnapBytes,
+			Client:       "web",
 		})
 		if err := writeFrame(bconn, msgAuth, authPayload); err != nil {
 			return
 		}
-		ftyp, fpay, err := readFrame(bconn)
+		bbr := bufio.NewReaderSize(bconn, 64*1024)
+		ftyp, fpay, err := readFrame(bbr)
 		if err != nil || ftyp != msgAuthOK {
 			return
 		}
 		var authInfo SessionInfo
 		_ = json.Unmarshal(fpay, &authInfo)
 		brokerRetryCapable := authInfo.AutoRetryCapable
+		brokerSnapLimitCapable := authInfo.SnapLimitCapable
 		_ = ws.WriteFrame(wsOpText, append([]byte(`{"type":"info","data":`), append(fpay, '}')...))
 
 		sendRetryStateWS := func(st AutoRetryState) {
@@ -824,28 +838,112 @@ func runWebServer(args []string) (exitCode int) {
 			var osc oscStateTracker
 			var linkSan webLinkSanitizer
 			lastTitle := ""
+
+			emitTitle := func() {
+				if curTitle, _ := osc.State(); curTitle != "" && curTitle != lastTitle {
+					lastTitle = curTitle
+					setCachedTitle(chosen.Info.PID, curTitle)
+					msg, _ := json.Marshal(map[string]any{
+						"type":  "title",
+						"pid":   chosen.Info.PID,
+						"title": curTitle,
+					})
+					_ = ws.WriteFrame(wsOpText, msg)
+				}
+			}
+
+			writeSanitizedOut := func(raw []byte) error {
+				clean := linkSan.Filter(raw)
+				if len(clean) == 0 {
+					return nil
+				}
+				const wsChunk = 64 * 1024
+				for off := 0; off < len(clean); off += wsChunk {
+					end := off + wsChunk
+					if end > len(clean) {
+						end = len(clean)
+					}
+					if err := ws.WriteFrame(wsOpBinary, clean[off:end]); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+
+			// When a client requests a bounded snapshot (e.g. mobile snap_kb=256) from an
+			// already-running legacy broker that ignores MaxSnapBytes, collect the initial
+			// snapshot up to a ping/pong barrier and tail-trim it before sending over WS.
+			// New brokers (SnapLimitCapable) already cap snapshots at source and skip this entirely.
+			if !noSnap && maxSnapBytes > 0 && !brokerSnapLimitCapable {
+				const snapBarrier = "snap_end"
+				const maxCollectBytes = 9 * 1024 * 1024
+				var snapBuf []byte
+				var pendingRetry []byte
+				if err := sendBroker(msgPing, []byte(snapBarrier)); err == nil {
+					for {
+						// Only apply the short barrier deadline at clean frame boundaries via Peek(1)
+						// so a timeout can NEVER desync the TCP frame stream mid-frame.
+						_ = bconn.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
+						if _, perr := bbr.Peek(1); perr != nil {
+							if ne, ok := perr.(net.Error); ok && ne.Timeout() {
+								break
+							}
+							return
+						}
+						_ = bconn.SetReadDeadline(time.Now().Add(3 * time.Second))
+						t, p, err := readFrame(bbr)
+						if err != nil {
+							return
+						}
+						switch t {
+						case msgPong:
+							if string(p) == snapBarrier {
+								goto snapDone
+							}
+						case msgOut:
+							if len(p) > 0 {
+								osc.Feed(p)
+								snapBuf = append(snapBuf, p...)
+								if len(snapBuf) >= maxCollectBytes {
+									goto snapDone
+								}
+							}
+						case msgRetryState:
+							if len(p) > 0 {
+								pendingRetry = p
+							}
+						}
+					}
+				snapDone:
+					_ = bconn.SetReadDeadline(time.Time{})
+				}
+				emitTitle()
+				if len(snapBuf) > 0 {
+					if len(snapBuf) > maxSnapBytes+64 {
+						snapBuf = trimVTSnapshotTail(snapBuf, maxSnapBytes)
+					}
+					if err := writeSanitizedOut(snapBuf); err != nil {
+						return
+					}
+				}
+				if len(pendingRetry) > 0 {
+					var st AutoRetryState
+					if json.Unmarshal(pendingRetry, &st) == nil {
+						sendRetryStateWS(st)
+					}
+				}
+			}
+
 			for {
-				t, p, err := readFrame(bconn)
+				t, p, err := readFrame(bbr)
 				if err != nil {
 					return
 				}
 				if t == msgOut && len(p) > 0 {
 					osc.Feed(p)
-					if curTitle, _ := osc.State(); curTitle != "" && curTitle != lastTitle {
-						lastTitle = curTitle
-						setCachedTitle(chosen.Info.PID, curTitle)
-						msg, _ := json.Marshal(map[string]any{
-							"type":  "title",
-							"pid":   chosen.Info.PID,
-							"title": curTitle,
-						})
-						_ = ws.WriteFrame(wsOpText, msg)
-					}
-					clean := linkSan.Filter(p)
-					if len(clean) > 0 {
-						if err := ws.WriteFrame(wsOpBinary, clean); err != nil {
-							return
-						}
+					emitTitle()
+					if err := writeSanitizedOut(p); err != nil {
+						return
 					}
 				} else if t == msgRetryState && len(p) > 0 {
 					var st AutoRetryState
@@ -1732,6 +1830,7 @@ function getOrCreatePane(pid) {
     reconnectAttempt: 0,
     missedPolls: 0,
     hasLoaded: false,
+    everLoaded: false,
     followBottom: true,
     isResizing: false,
     isAutoScrolling: false,
@@ -2173,18 +2272,16 @@ window.addEventListener('focus', () => {
 });
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) {
-    for (const p of tabPanes.values()) {
-      if (!p.ws || p.ws.readyState === WebSocket.CLOSED) {
-        connectPane(p, p.hasLoaded);
-      }
+    const p = activePane();
+    if (p && (!p.ws || p.ws.readyState === WebSocket.CLOSED)) {
+      connectPane(p, p.hasLoaded);
     }
   }
 });
 window.addEventListener('online', () => {
-  for (const p of tabPanes.values()) {
-    if (!p.ws || p.ws.readyState === WebSocket.CLOSED) {
-      connectPane(p, p.hasLoaded);
-    }
+  const p = activePane();
+  if (p && (!p.ws || p.ws.readyState === WebSocket.CLOSED)) {
+    connectPane(p, p.hasLoaded);
   }
 });
 statusEl.onclick = () => {
@@ -2195,10 +2292,9 @@ statusEl.onclick = () => {
 // Client-side WebSocket heartbeat check every 25s (catches half-open mobile links).
 setInterval(() => {
   if (!document.hidden) {
-    for (const p of tabPanes.values()) {
-      if (!p.ws || p.ws.readyState === WebSocket.CLOSED) {
-        connectPane(p, p.hasLoaded);
-      }
+    const p = activePane();
+    if (p && (!p.ws || p.ws.readyState === WebSocket.CLOSED)) {
+      connectPane(p, p.hasLoaded);
     }
   }
 }, 25000);
@@ -2431,7 +2527,18 @@ function switchTab(pid) {
     if (prevPane.stopTouchMomentum) prevPane.stopTouchMomentum();
     if (prevPane.ws && prevPane.ws.readyState === WebSocket.OPEN) {
       // Release resize lock on the tab we are leaving so office WT restores it immediately.
-      prevPane.ws.send(JSON.stringify({ type: 'restore_size' }));
+      try { prevPane.ws.send(JSON.stringify({ type: 'restore_size' })); } catch {}
+    }
+    // On mobile/embedded connections (often over cellular/relay), keep only the active tab's WS
+    // alive so background tabs never consume bandwidth or stall switching.
+    if (isMobile) {
+      if (prevPane.reconnectTimer) { clearTimeout(prevPane.reconnectTimer); prevPane.reconnectTimer = null; }
+      if (prevPane.ws) {
+        const oldWs = prevPane.ws;
+        prevPane.ws = null;
+        try { oldWs.onclose = null; oldWs.close(); } catch {}
+      }
+      prevPane.hasLoaded = false;
     }
   }
   currentPid = pid;
@@ -2485,12 +2592,17 @@ function connectPane(pane, keepScrollback = false) {
   if (!keepScrollback) {
     pane.term.reset();
     pane.reconnectAttempt = 0;
+    pane.followBottom = true;
+    pane.stickBottomUntil = Date.now() + 900;
+    pane.lastCols = 0;
+    pane.lastRows = 0;
   }
   setPaneStatus(pane, keepScrollback ? '重连中...' : '连接中...', 'warn');
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const snapParam = keepScrollback ? '&nosnap=1' : ('&snap_kb=' + (isMobile ? '256' : '1536'));
   const url = proto + '//' + location.host + '/ws?pid=' + encodeURIComponent(pane.pid)
     + '&readonly=' + (readOnly ? '1' : '0')
-    + (keepScrollback ? '&nosnap=1' : '');
+    + snapParam;
   const sock = new WebSocket(url);
   sock.binaryType = 'arraybuffer';
   pane.ws = sock;
@@ -2499,6 +2611,7 @@ function connectPane(pane, keepScrollback = false) {
     if (pane.ws !== sock) return;
     pane.reconnectAttempt = 0;
     pane.hasLoaded = true;
+    pane.everLoaded = true;
     setPaneStatus(pane, readOnly ? '● 只读中' : '● 已连接', readOnly ? 'warn' : 'ok');
     if (String(currentPid) === pane.pid) {
       applyResize(true);
@@ -2557,7 +2670,9 @@ function connectPane(pane, keepScrollback = false) {
         }
       } catch {}
       if (tabPanes.has(pane.pid) && (!pane.ws || pane.ws.readyState === WebSocket.CLOSED)) {
-        scheduleReconnect(pane);
+        if (!isMobile || String(currentPid) === pane.pid) {
+          scheduleReconnect(pane);
+        }
       }
     }, 250);
   };
@@ -2628,15 +2743,12 @@ async function refreshSessions(autoConnect = false, selectPid = null) {
       if (s.title && s.title.toLowerCase() !== (s.shell || '').toLowerCase()) {
         liveTitles[s.pid] = s.title;
       }
+      const existingPane = tabPanes.get(spid);
+      const hasOpenWs = !!(existingPane && existingPane.ws && existingPane.ws.readyState === WebSocket.OPEN);
       if (s.auto_retry && s.auto_retry.status && s.auto_retry.status !== 'idle') {
-        if (!retryStates[spid]) retryStates[spid] = s.auto_retry;
-      } else if (!tabPanes.has(spid)) {
+        if (!hasOpenWs || !retryStates[spid]) retryStates[spid] = s.auto_retry;
+      } else if (!hasOpenWs) {
         delete retryStates[spid];
-      }
-      // Pre-connect panes in background so all tabs accumulate full 10,000-line scrollback immediately!
-      if (!tabPanes.has(spid)) {
-        const p = getOrCreatePane(spid);
-        connectPane(p, false);
       }
     }
     let activeNeighbor = null;
@@ -2645,7 +2757,8 @@ async function refreshSessions(autoConnect = false, selectPid = null) {
         pane.missedPolls = 0;
       } else {
         pane.missedPolls++;
-        if (pane.missedPolls >= 2 && (!pane.ws || pane.ws.readyState !== WebSocket.OPEN)) {
+        const missingInitial = !pane.everLoaded && (!pane.ws || pane.ws.readyState !== WebSocket.OPEN);
+        if ((pane.missedPolls >= 2 || missingInitial) && (!pane.ws || pane.ws.readyState !== WebSocket.OPEN)) {
           if (String(currentPid) === pid) {
             activeNeighbor = pickNeighborPid(pid, latest);
             currentPid = null;
@@ -2866,7 +2979,12 @@ imeInput.addEventListener('keydown', e => {
   }
 });
 
-refreshSessions(true, initialPidParam || null);
+if (initialPidParam) {
+  switchTab(initialPidParam);
+  refreshSessions(false, null);
+} else {
+  refreshSessions(true, null);
+}
 setInterval(() => refreshSessions(false), 5000);
 </script>
 </body>

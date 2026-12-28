@@ -57,6 +57,90 @@ func TestVTRingBufferAltScreen(t *testing.T) {
 	}
 }
 
+func TestVTRingBufferSnapshotLimitAndTrimTail(t *testing.T) {
+	r := newVTRingBuffer(256 * 1024)
+	r.Write([]byte("boot\r\n"))
+	r.Write(seqAltEnter1)
+	for i := 0; i < 400; i++ {
+		r.Write([]byte("line-content-中文输出-0123456789\r\n"))
+	}
+	full := r.Snapshot()
+	limited := r.SnapshotLimit(2048)
+	if len(limited) >= len(full) {
+		t.Fatalf("expected SnapshotLimit(2048) < full (%d vs %d)", len(limited), len(full))
+	}
+	if len(limited) > 2048+64 {
+		t.Fatalf("SnapshotLimit exceeded budget: %d", len(limited))
+	}
+	if !bytes.HasPrefix(limited, []byte("\x1b[0m\x1b]8;;\x1b\\\x1b[?1049h")) {
+		t.Fatalf("expected reset + alt-screen prefix, got: %q", limited[:32])
+	}
+	if !bytes.Contains(limited, []byte("line-content-中文输出-0123456789")) {
+		t.Fatalf("expected tail content preserved")
+	}
+
+	// Verify trimVTSnapshotTail mirrors alt-screen & normal-screen behavior for legacy brokers.
+	trimmedAlt := trimVTSnapshotTail(full, 1024)
+	if len(trimmedAlt) > 1024+64 {
+		t.Fatalf("trimVTSnapshotTail exceeded budget: %d", len(trimmedAlt))
+	}
+	if !bytes.HasPrefix(trimmedAlt, []byte("\x1b[0m\x1b]8;;\x1b\\\x1b[?1049h")) {
+		t.Fatalf("expected alt-screen prefix after tail trim, got: %q", trimmedAlt[:32])
+	}
+
+	r.Write(seqAltExit1)
+	r.Write([]byte("normal-tail-line\r\n"))
+	normalFull := r.Snapshot()
+	trimmedNormal := trimVTSnapshotTail(normalFull, 1024)
+	if bytes.HasPrefix(trimmedNormal, []byte("\x1b[0m\x1b]8;;\x1b\\\x1b[?1049h")) {
+		t.Fatalf("did not expect alt-screen prefix after exiting alt-screen")
+	}
+	if !bytes.Contains(trimmedNormal, []byte("normal-tail-line")) {
+		t.Fatalf("expected normal tail line preserved")
+	}
+
+	// Verify alignTrimmedVTStart skips partial CSI/OSC tail when no newline exists within 512 bytes.
+	partialCSI := append([]byte("38;2;255;0;0mgarbled\x1b[1;1Hclean-tui-cell"), bytes.Repeat([]byte("X"), 600)...)
+	aligned := alignTrimmedVTStart(partialCSI)
+	if !bytes.HasPrefix(aligned, []byte("\x1b[1;1Hclean-tui-cell")) {
+		t.Fatalf("expected alignTrimmedVTStart to advance to ESC boundary, got: %q", aligned[:32])
+	}
+
+	// Verify UTF-8 continuation bytes without newline or ESC are skipped cleanly.
+	midUTF8 := append([]byte{0x80, 0xA0}, []byte("中文安全边界")...)
+	alignedUTF8 := alignTrimmedVTStart(midUTF8)
+	if string(alignedUTF8) != "中文安全边界" {
+		t.Fatalf("expected clean UTF-8 boundary, got: %q", alignedUTF8)
+	}
+}
+
+func TestIsRedundantShellLaunch(t *testing.T) {
+	if !isRedundantShellLaunch("pwsh", "", "pwsh.exe") {
+		t.Fatalf("expected pwsh inside pwsh.exe to be redundant")
+	}
+	if !isRedundantShellLaunch("pwsh.exe", "", `D:\Program Files\PowerShell\7\pwsh.exe`) {
+		t.Fatalf("expected pwsh.exe inside full path pwsh.exe to be redundant")
+	}
+	if !isRedundantShellLaunch("zsh", "", "/bin/zsh") {
+		t.Fatalf("expected zsh inside /bin/zsh to be redundant")
+	}
+	if isRedundantShellLaunch(`C:\custom\pwsh.exe`, "", `D:\Program Files\PowerShell\7\pwsh.exe`) {
+		t.Fatalf("explicit different path to same shell name must not be treated as redundant")
+	}
+	if !isRedundantShellLaunch(`D:\Program Files\PowerShell\7\pwsh.exe`, "", `D:\Program Files\PowerShell\7\pwsh.exe`) {
+		t.Fatalf("exact matching explicit shell path should be redundant")
+	}
+	if isRedundantShellLaunch("pwsh", "-NoProfile", "pwsh.exe") {
+		t.Fatalf("command with args must not be treated as redundant")
+	}
+	if isRedundantShellLaunch("cmd", "", "pwsh.exe") {
+		t.Fatalf("different shell cmd inside pwsh.exe must not be redundant")
+	}
+	if isRedundantShellLaunch("agxy", "", "pwsh.exe") {
+		t.Fatalf("CLI agxy inside pwsh.exe must not be redundant")
+	}
+}
+
 func TestOSCStateTracker(t *testing.T) {
 	var tr oscStateTracker
 	// Feed split across chunks: OSC 0 with BEL, OSC 2 with ST, OSC 9;9 CWD.

@@ -272,6 +272,57 @@ func TestBrokerLargeSnapshotChunked(t *testing.T) {
 	}
 }
 
+func TestBrokerMaxSnapBytesCap(t *testing.T) {
+	pty := &fakeBrokerPTY{cols: 120, rows: 30}
+	b := newTestBroker(t, pty)
+
+	b.ring.Write(seqAltEnter1)
+	b.ring.Write(bytes.Repeat([]byte("hello-terminal-line\r\n"), 4000)) // ~84 KiB
+
+	conn, err := net.DialTimeout("tcp", b.ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	const limitBytes = 8 * 1024
+	authBytes, _ := json.Marshal(authRequest{
+		Token:        b.token,
+		ReadOnly:     true,
+		NoSnap:       false,
+		MaxSnapBytes: limitBytes,
+		Client:       "test-mobile-viewer",
+	})
+	if err := writeFrame(conn, msgAuth, authBytes); err != nil {
+		t.Fatalf("write auth: %v", err)
+	}
+	if ft, _, err := readFrame(conn); err != nil || ft != msgAuthOK {
+		t.Fatalf("expected msgAuthOK, got typ=%d err=%v", ft, err)
+	}
+	if err := writeFrame(conn, msgPing, []byte("snap_end")); err != nil {
+		t.Fatalf("write ping: %v", err)
+	}
+	var got []byte
+	for {
+		typ, data, err := readFrame(conn)
+		if err != nil {
+			t.Fatalf("readFrame failed: %v", err)
+		}
+		if typ == msgOut {
+			got = append(got, data...)
+		} else if typ == msgPong {
+			break
+		}
+	}
+	if len(got) == 0 || len(got) > limitBytes+64 {
+		t.Fatalf("expected capped snapshot <= %d bytes, got %d", limitBytes+64, len(got))
+	}
+	if !bytes.HasPrefix(got, []byte("\x1b[0m\x1b]8;;\x1b\\\x1b[?1049h")) {
+		t.Fatalf("expected reset+alt-screen prefix in capped broker snapshot")
+	}
+}
+
 func TestSplitUTF8ChunksAndPostPasteDelay(t *testing.T) {
 	// Mix ASCII, 3-byte CJK, and 4-byte emoji across multiple 1024-byte chunk boundaries.
 	unit := "中文测试行🚀abcdef1234567890\n"

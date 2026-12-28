@@ -427,16 +427,64 @@ func atomicWriteFile0600(path string, data []byte) error {
 	return nil
 }
 
+func isCacheableXtermAssetRequest(r *http.Request) bool {
+	if r.Method != http.MethodGet || r.URL.RawQuery != "" || r.URL.RawPath != "" {
+		return false
+	}
+	switch r.URL.Path {
+	case "/assets/xterm/xterm.js", "/assets/xterm/addon-fit.js", "/assets/xterm/xterm.css":
+		return true
+	default:
+		return false
+	}
+}
+
+type staticAssetCacheGuardWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (w *staticAssetCacheGuardWriter) WriteHeader(statusCode int) {
+	if !w.wroteHeader {
+		w.wroteHeader = true
+		if statusCode != http.StatusOK && statusCode != http.StatusNotModified {
+			w.Header().Set("Cache-Control", "no-store")
+		}
+	}
+	w.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (w *staticAssetCacheGuardWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *staticAssetCacheGuardWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *staticAssetCacheGuardWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 func newLocalAuthMiddleware(proxyPort int, localToken string, next http.Handler) http.Handler {
 	expectedOriginHost := fmt.Sprintf("127.0.0.1:%d", proxyPort)
 	tokBytes := []byte(localToken)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
+		isStaticAsset := isCacheableXtermAssetRequest(r)
+		if !isStaticAsset {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		w.Header().Set("Referrer-Policy", "no-referrer")
 
 		// Step 0: Reject DNS Rebinding via unexpected Host header.
 		if !strings.EqualFold(strings.TrimSpace(r.Host), expectedOriginHost) {
+			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("Connection", "close")
 			http.Error(w, "Forbidden: invalid Host", http.StatusForbidden)
 			return
@@ -446,6 +494,7 @@ func newLocalAuthMiddleware(proxyPort int, localToken string, next http.Handler)
 		if orig := strings.TrimSpace(r.Header.Get("Origin")); orig != "" {
 			u, err := url.Parse(orig)
 			if err != nil || !strings.EqualFold(u.Scheme, "http") || !strings.EqualFold(u.Host, expectedOriginHost) {
+				w.Header().Set("Cache-Control", "no-store")
 				w.Header().Set("Connection", "close")
 				http.Error(w, "Forbidden: invalid Origin", http.StatusForbidden)
 				return
@@ -495,11 +544,16 @@ func newLocalAuthMiddleware(proxyPort int, localToken string, next http.Handler)
 		}
 
 		if !authorized {
+			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("Connection", "close")
 			http.Error(w, "Unauthorized: missing local proxy token", http.StatusUnauthorized)
 			return
 		}
 
+		if isStaticAsset {
+			next.ServeHTTP(&staticAssetCacheGuardWriter{ResponseWriter: w}, r)
+			return
+		}
 		next.ServeHTTP(w, r)
 	})
 }

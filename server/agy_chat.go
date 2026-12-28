@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -154,6 +155,7 @@ type agyManager struct {
 	cmdCacheAt      time.Time
 	lastFreshScanAt map[uint32]time.Time
 	lastInputAt     map[uint32]time.Time
+	pendingLaunch   map[uint32]chan struct{}
 	metaCache       map[string]cachedMeta
 	transcriptCache map[string]cachedTranscript
 	subscribers     map[chan struct{}]struct{}
@@ -171,6 +173,7 @@ func newAgyManager() *agyManager {
 		cmdArgsCache:    make(map[uint32]cachedProcArgs),
 		lastFreshScanAt: make(map[uint32]time.Time),
 		lastInputAt:     make(map[uint32]time.Time),
+		pendingLaunch:   make(map[uint32]chan struct{}),
 		metaCache:       make(map[string]cachedMeta),
 		transcriptCache: make(map[string]cachedTranscript),
 		subscribers:     make(map[chan struct{}]struct{}),
@@ -4457,6 +4460,113 @@ func buildAgyLaunchCommand(command, extraArgs, convID string) (string, error) {
 	return cmd, nil
 }
 
+func normalizeCrossPlatformPath(p string) string {
+	s := strings.TrimSpace(p)
+	s = strings.ReplaceAll(s, `\`, "/")
+	return path.Clean(s)
+}
+
+func isRedundantShellLaunch(command, extraArgs, tabShell string) bool {
+	if strings.TrimSpace(extraArgs) != "" {
+		return false
+	}
+	rawCmd := strings.TrimSpace(command)
+	rawShell := strings.TrimSpace(tabShell)
+	if rawCmd == "" || rawShell == "" {
+		return false
+	}
+	// If user explicitly passed a path (which may contain spaces like "Program Files"),
+	// only consider it redundant when the normalized full path matches tabShell.
+	if strings.ContainsAny(rawCmd, `/\`) {
+		return strings.EqualFold(normalizeCrossPlatformPath(rawCmd), normalizeCrossPlatformPath(rawShell))
+	}
+	if strings.ContainsAny(rawCmd, " \t") {
+		return false
+	}
+	cmd := strings.ToLower(strings.TrimSuffix(rawCmd, ".exe"))
+	shellBase := strings.ToLower(strings.TrimSuffix(path.Base(normalizeCrossPlatformPath(rawShell)), ".exe"))
+	return cmd != "" && shellBase != "" && cmd == shellBase
+}
+
+func (m *agyManager) startLaunchCommandAsync(ctx context.Context, wtPID uint32, launchCmd string) {
+	if wtPID == 0 || strings.TrimSpace(launchCmd) == "" {
+		return
+	}
+	done := make(chan struct{})
+	m.mu.Lock()
+	if m.pendingLaunch == nil {
+		m.pendingLaunch = make(map[uint32]chan struct{})
+	}
+	m.pendingLaunch[wtPID] = done
+	m.mu.Unlock()
+
+	go func() {
+		defer func() {
+			m.mu.Lock()
+			if m.pendingLaunch[wtPID] == done {
+				delete(m.pendingLaunch, wtPID)
+			}
+			m.mu.Unlock()
+			close(done)
+		}()
+		timer := time.NewTimer(1100 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		if err := sendToWTBroker(wtPID, []byte(launchCmd+"\r")); err != nil {
+			return
+		}
+		// Give the shell a brief moment to accept CR and spawn the CLI before any queued user prompt writes.
+		settle := time.NewTimer(250 * time.Millisecond)
+		defer settle.Stop()
+		select {
+		case <-ctx.Done():
+		case <-settle.C:
+		}
+	}()
+}
+
+func (m *agyManager) waitPendingLaunch(ctx context.Context, wtPID uint32) error {
+	if wtPID == 0 {
+		return nil
+	}
+	m.mu.RLock()
+	done := m.pendingLaunch[wtPID]
+	m.mu.RUnlock()
+	if done == nil {
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (m *agyManager) waitPendingLaunchStop(stopCh <-chan struct{}, ctx context.Context, wtPID uint32) bool {
+	if wtPID == 0 {
+		return true
+	}
+	m.mu.RLock()
+	done := m.pendingLaunch[wtPID]
+	m.mu.RUnlock()
+	if done == nil {
+		return true
+	}
+	select {
+	case <-done:
+		return true
+	case <-stopCh:
+		return false
+	case <-ctx.Done():
+		return false
+	}
+}
+
 func loadOrCreateHookToken() string {
 	p := filepath.Join(stateRootDir(), "hook-token")
 	if b, err := os.ReadFile(p); err == nil {
@@ -5013,6 +5123,10 @@ func registerAgyChatRoutes(
 				}
 			}
 		}
+		if err := mgr.waitPendingLaunch(r.Context(), bpid); err != nil {
+			http.Error(w, "request canceled while waiting for tab launch", http.StatusRequestTimeout)
+			return
+		}
 		mgr.recordTabInput(bpid)
 		if err := sendAgyQuestionAnswers(bpid, questions, req.Answers); err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
@@ -5065,6 +5179,10 @@ func registerAgyChatRoutes(
 			explicitSrc = strings.TrimSpace(r.Header.Get("X-Source-Conv-Id"))
 		}
 
+		if err := mgr.waitPendingLaunch(r.Context(), targetPID); err != nil {
+			http.Error(w, "request canceled while waiting for tab launch", http.StatusRequestTimeout)
+			return
+		}
 		var err error
 		if req.Control != "" {
 			mgr.recordTabInput(targetPID)
@@ -5223,9 +5341,11 @@ func registerAgyChatRoutes(
 			return
 		}
 		mgr.markTabFresh(info.PID, info.StartedAt, inferLaunchProvider(launchCmd))
-		// Wait briefly for pwsh prompt to initialize before launching CLI.
-		time.Sleep(1100 * time.Millisecond)
-		_ = sendToWTBroker(info.PID, []byte(launchCmd+"\r"))
+		// Avoid spawning a redundant nested shell (e.g. running `pwsh` inside a fresh pwsh tab)
+		// and inject CLI launch commands asynchronously so the HTTP response returns immediately.
+		if !isRedundantShellLaunch(req.Command, req.Args, info.Shell) {
+			mgr.startLaunchCommandAsync(rootCtx, info.PID, launchCmd)
+		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -5290,8 +5410,7 @@ func registerAgyChatRoutes(
 			Source:           "manual",
 			UpdatedAt:        time.Now(),
 		})
-		time.Sleep(1100 * time.Millisecond)
-		_ = sendToWTBroker(info.PID, []byte(launchCmd+"\r"))
+		mgr.startLaunchCommandAsync(rootCtx, info.PID, launchCmd)
 
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusCreated)
@@ -5368,6 +5487,9 @@ func registerAgyChatRoutes(
 					targetCID, bpid, werr := mgr.resolveWriteTarget(convID, reqPID, getCachedTitle)
 					if werr != nil || bpid == 0 {
 						continue
+					}
+					if !mgr.waitPendingLaunchStop(done, rootCtx, bpid) {
+						return
 					}
 					if req.control != "" {
 						mgr.recordTabInput(bpid)

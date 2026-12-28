@@ -305,6 +305,7 @@ func (b *sessionBroker) SnapshotInfo() SessionInfo {
 		StartedAt:        b.startedAt,
 		LastActivity:     lastAct,
 		AutoRetryCapable: true,
+		SnapLimitCapable: true,
 		AutoRetry:        retryPtr,
 	}
 }
@@ -411,7 +412,7 @@ func (b *sessionBroker) handleConn(conn net.Conn) {
 	// Register client and grab initial snapshot atomically enough to avoid missing output.
 	var snap []byte
 	if !req.NoSnap && !req.NoOut {
-		snap = b.ring.Snapshot()
+		snap = b.ring.SnapshotLimit(req.MaxSnapBytes)
 	}
 	b.mu.Lock()
 	if b.closed {
