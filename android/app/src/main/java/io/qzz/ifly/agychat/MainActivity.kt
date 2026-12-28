@@ -75,6 +75,7 @@ class MainActivity : AppCompatActivity() {
         const val EXTRA_ROUTE_TITLE = "route_title"
         const val EXTRA_ROUTE_CWD = "route_cwd"
         private const val INITIAL_HISTORY_LIMIT = 8
+        private const val HISTORY_EXPAND_BATCH = 12
     }
 
     private lateinit var binding: ActivityMainBinding
@@ -102,7 +103,7 @@ class MainActivity : AppCompatActivity() {
     private var serverSearchHitsOrdered: List<AgySearchHit> = emptyList()
     private var isFetchingConversations = false
     private var fetchSeq = 0L
-    private var extraHistoryShown: Int = 0
+    private val expandedHistoryIds = LinkedHashSet<String>()
     private var lastConsumedPairUri: String = ""
     private data class PendingPinOp(
         val seq: Long,
@@ -110,7 +111,10 @@ class MainActivity : AppCompatActivity() {
         val pinnedAt: Long,
         val prevPinned: Boolean,
         val prevPinnedAt: Long,
-        val prevHidden: Boolean = false
+        val prevHidden: Boolean = false,
+        val prevExpanded: Boolean = false,
+        val unhidOnOp: Boolean = false,
+        val unexpandedOnOp: Boolean = false
     )
     private var pinOpSeq: Long = 0L
     private val latestPinOpSeqByKey = mutableMapOf<String, Long>()
@@ -130,7 +134,7 @@ class MainActivity : AppCompatActivity() {
             lastFetchRttMs = 0
             latestPayload = null
             currentAuthUrl = ""
-            extraHistoryShown = 0
+            expandedHistoryIds.clear()
             latestPinOpSeqByKey.clear()
             pendingPinOverrides.clear()
             orderStabilizer.reset()
@@ -222,11 +226,11 @@ class MainActivity : AppCompatActivity() {
                 }
                 is ListRow.LoadMoreHistory -> {
                     if (row.remaining > 0) {
-                        extraHistoryShown += 12
+                        expandMoreHistoryBatch()
                     } else {
-                        extraHistoryShown = 0
+                        expandedHistoryIds.clear()
+                        latestPayload?.let { renderPayload(it) }
                     }
-                    latestPayload?.let { renderPayload(it) }
                 }
                 else -> Unit
             }
@@ -250,11 +254,7 @@ class MainActivity : AppCompatActivity() {
                     toggleSessionPin(row.tab.conversationId, row.tab.wtPid, !row.tab.pinned, title)
                 }
                 is ListRow.HistoryRow -> {
-                    if (row.isHidden) {
-                        unhideHistoryConversationWithUndo(row.conv)
-                    } else {
-                        hideHistoryConversationWithUndo(row.conv)
-                    }
+                    hideHistoryConversationWithUndo(row.conv)
                 }
                 else -> Unit
             }
@@ -367,6 +367,7 @@ class MainActivity : AppCompatActivity() {
             override fun afterTextChanged(s: Editable?) {
                 val raw = s?.toString().orEmpty()
                 binding.btnSearchClear.visibility = if (raw.isEmpty()) View.GONE else View.VISIBLE
+                adapter.closeOpenSwipe(animate = false)
                 searchQuery = raw.trim()
                 triggerDebouncedServerSearch(searchQuery)
                 latestPayload?.let { renderPayload(it) }
@@ -927,6 +928,10 @@ class MainActivity : AppCompatActivity() {
         val existingOp = pendingPinOverrides[opKey]
         val prevHidden = existingOp?.prevHidden
             ?: (cid.isNotEmpty() && cid in ChatSessionStore.getHiddenHistoryIds(reqHostId))
+        val prevExpanded = existingOp?.prevExpanded
+            ?: (cid.isNotEmpty() && cid in expandedHistoryIds)
+        val didUnhide = (existingOp?.unhidOnOp == true) || (unhideOnPin && targetPinned && cid.isNotEmpty() && prevHidden)
+        val didUnexpand = (existingOp?.unexpandedOnOp == true) || (targetPinned && cid.isNotEmpty() && prevExpanded)
         val (prevPinned, prevPinnedAt) = when {
             existingOp != null -> existingOp.prevPinned to existingOp.prevPinnedAt
             else -> {
@@ -951,10 +956,16 @@ class MainActivity : AppCompatActivity() {
             pinnedAt = optimisticTs,
             prevPinned = prevPinned,
             prevPinnedAt = prevPinnedAt,
-            prevHidden = prevHidden
+            prevHidden = prevHidden,
+            prevExpanded = prevExpanded,
+            unhidOnOp = didUnhide,
+            unexpandedOnOp = didUnexpand
         )
-        if (unhideOnPin && targetPinned && cid.isNotEmpty() && prevHidden) {
-            ChatSessionStore.unhideHistoryConversation(reqHostId, cid)
+        if (targetPinned && cid.isNotEmpty()) {
+            expandedHistoryIds.remove(cid)
+            if (unhideOnPin && prevHidden) {
+                ChatSessionStore.unhideHistoryConversation(reqHostId, cid)
+            }
         }
         latestPayload?.let { cur ->
             val optimistic = applyPinOverrides(cur)
@@ -1002,8 +1013,13 @@ class MainActivity : AppCompatActivity() {
                     return@launch
                 }
                 pendingPinOverrides.remove(opKey)
-                if (unhideOnPin && targetPinned && cid.isNotEmpty() && prevHidden) {
-                    ChatSessionStore.hideHistoryConversation(reqHostId, cid)
+                if (cid.isNotEmpty()) {
+                    if (didUnhide) {
+                        ChatSessionStore.hideHistoryConversation(reqHostId, cid)
+                    }
+                    if (didUnexpand) {
+                        expandedHistoryIds.add(cid)
+                    }
                 }
                 val revertedPayload = latestPayload?.let { cur ->
                     applyPinStateToPayload(cur, cid, wtPid, prevPinned, prevPinnedAt).also { reverted ->
@@ -1945,22 +1961,26 @@ class MainActivity : AppCompatActivity() {
                     }
                 )
             }
-            if (isHidden) {
-                val restoreInPrimary = searchQuery.isNotEmpty() || isInRecentHistoryWindow(conv.conversationId)
+            val inRecentWindow = isInRecentHistoryWindow(conv.conversationId)
+            if (isHidden && inRecentWindow) {
                 add(
                     ThemeHelper.SheetAction(
-                        title = if (restoreInPrimary) "恢复显示到历史对话" else "取消完成标记",
-                        subtitle = if (restoreInPrimary) "重新显示在「历史对话」列表中" else "取消该会话的已完成状态"
+                        title = "放回主列表",
+                        subtitle = "重新显示在顶部「历史对话」主列表中"
                     ) {
                         unhideHistoryConversationWithUndo(conv)
                     }
                 )
-            } else {
-                val movesToMore = searchQuery.isEmpty() && extraHistoryShown == 0 && isInRecentHistoryWindow(conv.conversationId)
+            }
+            if (searchQuery.isEmpty() || (!isHidden && inRecentWindow)) {
                 add(
                     ThemeHelper.SheetAction(
-                        title = if (movesToMore) "不显示（标记完成）" else "标记完成",
-                        subtitle = if (movesToMore) "移入底部「更多历史对话」，随时可查看或恢复" else "标记为已完成状态，随时可取消"
+                        title = "完成并收起",
+                        subtitle = if (searchQuery.isEmpty()) {
+                            "从当前列表移出，收进底部「更多历史对话」"
+                        } else {
+                            "收进底部「更多历史对话」，不再占主列表位置"
+                        }
                     ) {
                         hideHistoryConversationWithUndo(conv)
                     }
@@ -1975,7 +1995,7 @@ class MainActivity : AppCompatActivity() {
                 }
             )
         }
-        val baseSub = if (isHidden) "已完成的历史对话 · ${conv.messageCount} 条记录" else "历史对话 · ${conv.messageCount} 条记录"
+        val baseSub = "历史对话 · ${conv.messageCount} 条记录"
         ThemeHelper.showActionSheet(
             context = this,
             title = displayTitle,
@@ -2005,34 +2025,48 @@ class MainActivity : AppCompatActivity() {
             .any { it.conversationId == conversationId }
     }
 
+    private fun expandMoreHistoryBatch(count: Int = HISTORY_EXPAND_BATCH) {
+        val payload = latestPayload ?: return
+        val hostId = AgyChatApp.instance.getActiveHostId()
+        val hiddenIds = ChatSessionStore.getHiddenHistoryIds(hostId)
+        val history = sortedUnboundHistory(payload)
+        val primaryIds = history.asSequence()
+            .take(INITIAL_HISTORY_LIMIT)
+            .filter { it.conversationId !in hiddenIds }
+            .mapTo(HashSet()) { it.conversationId }
+        history.asSequence()
+            .filter { it.conversationId !in primaryIds && it.conversationId !in expandedHistoryIds }
+            .take(count)
+            .forEach { expandedHistoryIds.add(it.conversationId) }
+        renderPayload(payload)
+    }
+
     private fun hideHistoryConversationWithUndo(conv: AgyConversationSummary) {
         val hostId = AgyChatApp.instance.getActiveHostId()
         if (hostId.isBlank()) return
-        val inRecentWindow = isInRecentHistoryWindow(conv.conversationId)
-        val wasHidden = conv.conversationId in ChatSessionStore.getHiddenHistoryIds(hostId)
-        val movedFromCollapsedPrimary = searchQuery.isEmpty() && extraHistoryShown == 0 && inRecentWindow
+        val cid = conv.conversationId
+        val inRecentWindow = isInRecentHistoryWindow(cid)
+        val wasHidden = cid in ChatSessionStore.getHiddenHistoryIds(hostId)
+        val persistedHide = inRecentWindow && !wasHidden
+        val wasExpanded = cid in expandedHistoryIds
         adapter.closeOpenSwipe(animate = false)
-        ChatSessionStore.hideHistoryConversation(hostId, conv.conversationId)
-        if (!wasHidden && searchQuery.isEmpty() && extraHistoryShown > 0 && inRecentWindow) {
-            extraHistoryShown += 1
+        if (persistedHide) {
+            ChatSessionStore.hideHistoryConversation(hostId, cid)
         }
+        expandedHistoryIds.remove(cid)
         latestPayload?.let { renderPayload(it) }
-        val displayTitle = conv.title.ifBlank { conv.conversationId.substringAfter(':').take(8) }.take(24)
-        val toastMsg = if (movedFromCollapsedPrimary) {
-            "已标记完成「$displayTitle」，已移入更多历史对话"
-        } else {
-            "已标记完成「$displayTitle」"
-        }
-        Snackbar.make(binding.rootMain, toastMsg, Snackbar.LENGTH_LONG)
+        val displayTitle = conv.title.ifBlank { cid.substringAfter(':').take(8) }.take(24)
+        Snackbar.make(binding.rootMain, "已收进更多历史对话「$displayTitle」", Snackbar.LENGTH_LONG)
             .setBackgroundTint(ContextCompat.getColor(this, R.color.bg_card))
             .setTextColor(ContextCompat.getColor(this, R.color.text_primary))
             .setActionTextColor(ContextCompat.getColor(this, R.color.accent_blue))
             .setAction("撤销") {
                 if (AgyChatApp.instance.getActiveHostId() == hostId) {
-                    val currentlyHidden = conv.conversationId in ChatSessionStore.getHiddenHistoryIds(hostId)
-                    ChatSessionStore.unhideHistoryConversation(hostId, conv.conversationId)
-                    if (currentlyHidden && searchQuery.isEmpty() && extraHistoryShown > 0 && isInRecentHistoryWindow(conv.conversationId)) {
-                        extraHistoryShown = (extraHistoryShown - 1).coerceAtLeast(0)
+                    if (persistedHide) {
+                        ChatSessionStore.unhideHistoryConversation(hostId, cid)
+                    }
+                    if (wasExpanded) {
+                        expandedHistoryIds.add(cid)
                     }
                     latestPayload?.let { renderPayload(it) }
                 }
@@ -2043,31 +2077,22 @@ class MainActivity : AppCompatActivity() {
     private fun unhideHistoryConversationWithUndo(conv: AgyConversationSummary) {
         val hostId = AgyChatApp.instance.getActiveHostId()
         if (hostId.isBlank()) return
-        val inRecentWindow = isInRecentHistoryWindow(conv.conversationId)
-        val wasHidden = conv.conversationId in ChatSessionStore.getHiddenHistoryIds(hostId)
-        val restoredToPrimary = searchQuery.isNotEmpty() || inRecentWindow
+        val cid = conv.conversationId
+        val wasExpanded = cid in expandedHistoryIds
         adapter.closeOpenSwipe(animate = false)
-        ChatSessionStore.unhideHistoryConversation(hostId, conv.conversationId)
-        if (wasHidden && searchQuery.isEmpty() && extraHistoryShown > 0 && inRecentWindow) {
-            extraHistoryShown = (extraHistoryShown - 1).coerceAtLeast(0)
-        }
+        ChatSessionStore.unhideHistoryConversation(hostId, cid)
+        expandedHistoryIds.remove(cid)
         latestPayload?.let { renderPayload(it) }
-        val displayTitle = conv.title.ifBlank { conv.conversationId.substringAfter(':').take(8) }.take(24)
-        val toastMsg = if (restoredToPrimary) {
-            "已恢复「$displayTitle」到历史对话"
-        } else {
-            "已取消「$displayTitle」的完成标记"
-        }
-        Snackbar.make(binding.rootMain, toastMsg, Snackbar.LENGTH_LONG)
+        val displayTitle = conv.title.ifBlank { cid.substringAfter(':').take(8) }.take(24)
+        Snackbar.make(binding.rootMain, "已放回主列表「$displayTitle」", Snackbar.LENGTH_LONG)
             .setBackgroundTint(ContextCompat.getColor(this, R.color.bg_card))
             .setTextColor(ContextCompat.getColor(this, R.color.text_primary))
             .setActionTextColor(ContextCompat.getColor(this, R.color.accent_blue))
             .setAction("撤销") {
                 if (AgyChatApp.instance.getActiveHostId() == hostId) {
-                    val currentlyHidden = conv.conversationId in ChatSessionStore.getHiddenHistoryIds(hostId)
-                    ChatSessionStore.hideHistoryConversation(hostId, conv.conversationId)
-                    if (!currentlyHidden && searchQuery.isEmpty() && extraHistoryShown > 0 && isInRecentHistoryWindow(conv.conversationId)) {
-                        extraHistoryShown += 1
+                    ChatSessionStore.hideHistoryConversation(hostId, cid)
+                    if (wasExpanded) {
+                        expandedHistoryIds.add(cid)
                     }
                     latestPayload?.let { renderPayload(it) }
                 }
@@ -2080,12 +2105,12 @@ class MainActivity : AppCompatActivity() {
         if (hostId.isBlank() || count <= 0) return
         ThemeHelper.showConfirmSheet(
             context = this,
-            title = "恢复全部已完成的历史对话？",
-            message = "将清除当前主机全部 $count 条历史对话的已完成标记，近期会话将重新显示在主列表。",
+            title = "恢复全部已收起的历史对话？",
+            message = "将恢复当前主机全部 $count 条已收起的历史对话，近期会话将重新显示在主列表。",
             positiveText = "全部恢复",
             onPositive = {
                 ChatSessionStore.clearHiddenHistory(hostId)
-                extraHistoryShown = 0
+                expandedHistoryIds.clear()
                 latestPayload?.let { renderPayload(it) }
                 Toast.makeText(this, "已恢复全部 $count 条历史对话", Toast.LENGTH_SHORT).show()
             }
@@ -2207,85 +2232,71 @@ class MainActivity : AppCompatActivity() {
             }
         }
         val hiddenIds = ChatSessionStore.getHiddenHistoryIds(hostId)
-        val visibleHistory = history.filter { it.conversationId !in hiddenIds }
-        val hiddenHistory = history.filter { it.conversationId in hiddenIds }
 
         if (q.isNotEmpty()) {
-            if (visibleHistory.isNotEmpty()) {
-                rows.add(ListRow.Header("history_search", "历史对话（匹配 ${visibleHistory.size} 条）"))
-                visibleHistory.forEach { c ->
+            if (history.isNotEmpty()) {
+                rows.add(ListRow.Header("history_search", "历史对话（匹配 ${history.size} 条）"))
+                history.forEach { c ->
                     val draft = ChatSessionStore.resolveDraftPreviewForHome(c.conversationId, c.boundPid, c.draftText, c.draftUpdatedAt, hostId)
                     val hit = if (hasServerHits) serverSearchHitsByConvId[c.conversationId] else null
-                    rows.add(ListRow.HistoryRow(c, isHidden = false, draftPreview = draft, searchHit = hit, searchHighlightQuery = if (hit != null) searchQuery else ""))
-                }
-            }
-            if (hiddenHistory.isNotEmpty()) {
-                rows.add(ListRow.Header("hidden_search", "已完成历史对话（匹配 ${hiddenHistory.size} 条）"))
-                hiddenHistory.forEach { c ->
-                    val draft = ChatSessionStore.resolveDraftPreviewForHome(c.conversationId, c.boundPid, c.draftText, c.draftUpdatedAt, hostId)
-                    val hit = if (hasServerHits) serverSearchHitsByConvId[c.conversationId] else null
-                    rows.add(ListRow.HistoryRow(c, isHidden = true, draftPreview = draft, searchHit = hit, searchHighlightQuery = if (hit != null) searchQuery else ""))
+                    rows.add(
+                        ListRow.HistoryRow(
+                            conv = c,
+                            isHidden = c.conversationId in hiddenIds,
+                            draftPreview = draft,
+                            searchHit = hit,
+                            searchHighlightQuery = if (hit != null) searchQuery else "",
+                            allowSwipe = false
+                        )
+                    )
                 }
             }
             if (isServerSearching && serverSearchSupported && shouldTriggerServerSearch(searchQuery)) {
                 rows.add(ListRow.Header("searching_content", "正在检索全部会话正文..."))
             }
-        } else if (visibleHistory.isNotEmpty() || hiddenHistory.isNotEmpty()) {
-            // Slice the default recent window BEFORE applying user-completed filters so
-            // marking a conversation done shrinks the visible list instead of backfilling
+        } else if (history.isNotEmpty()) {
+            if (fromLiveFetch) {
+                val liveIds = history.mapTo(HashSet(history.size)) { it.conversationId }
+                expandedHistoryIds.retainAll(liveIds)
+            }
+            // Slice the default recent window BEFORE applying folded-history filters so
+            // folding a conversation shrinks the visible list instead of backfilling
             // older items out of "more history".
             val recentWindow = history.take(INITIAL_HISTORY_LIMIT)
+            val recentHiddenCount = recentWindow.count { it.conversationId in hiddenIds }
             val primaryHistory = recentWindow.filter { it.conversationId !in hiddenIds }
             val primaryIds = primaryHistory.mapTo(HashSet()) { it.conversationId }
-            val morePool = history.asSequence()
-                .filter { it.conversationId !in primaryIds }
-                .map { it to (it.conversationId in hiddenIds) }
-                .toList()
-            extraHistoryShown = extraHistoryShown.coerceAtMost(morePool.size)
-            val remainingMore = (morePool.size - extraHistoryShown).coerceAtLeast(0)
-            val remainingHidden = if (remainingMore > 0) {
-                morePool.drop(extraHistoryShown).count { it.second }
-            } else {
-                0
-            }
+            expandedHistoryIds.removeAll(primaryIds)
+            val morePool = history.filter { it.conversationId !in primaryIds }
+            val expandedFromMore = morePool.filter { it.conversationId in expandedHistoryIds }
+            val remainingMore = (morePool.size - expandedFromMore.size).coerceAtLeast(0)
 
-            val headerTitle = when {
-                visibleHistory.isEmpty() && remainingMore == 0 -> "历史对话（均已完成 · 共 ${hiddenHistory.size} 条）"
-                visibleHistory.isEmpty() -> "历史对话（均已完成 · 可在下方展开）"
-                primaryHistory.isEmpty() && extraHistoryShown == 0 -> "历史对话（近期均已完成 · 可在下方展开）"
-                hiddenHistory.isNotEmpty() -> "历史对话（未完成 ${visibleHistory.size} 条 · 已完成 ${hiddenHistory.size} 条）"
-                else -> "历史对话（共 ${visibleHistory.size} 条）"
-            }
-            rows.add(ListRow.Header("history", headerTitle))
+            rows.add(ListRow.Header("history", "历史对话（共 ${history.size} 条）"))
             primaryHistory.forEach { c ->
                 val draft = ChatSessionStore.resolveDraftPreviewForHome(c.conversationId, c.boundPid, c.draftText, c.draftUpdatedAt, hostId)
                 rows.add(ListRow.HistoryRow(c, isHidden = false, draftPreview = draft))
             }
-            if (extraHistoryShown > 0 && morePool.isNotEmpty()) {
-                morePool.take(extraHistoryShown).forEach { (c, isHidden) ->
-                    val draft = ChatSessionStore.resolveDraftPreviewForHome(c.conversationId, c.boundPid, c.draftText, c.draftUpdatedAt, hostId)
-                    rows.add(ListRow.HistoryRow(c, isHidden = isHidden, draftPreview = draft))
-                }
+            expandedFromMore.forEach { c ->
+                val draft = ChatSessionStore.resolveDraftPreviewForHome(c.conversationId, c.boundPid, c.draftText, c.draftUpdatedAt, hostId)
+                rows.add(ListRow.HistoryRow(c, isHidden = c.conversationId in hiddenIds, draftPreview = draft))
             }
             if (remainingMore > 0) {
                 rows.add(
                     ListRow.LoadMoreHistory(
                         remaining = remainingMore,
-                        hiddenCount = hiddenHistory.size,
-                        remainingHiddenCount = remainingHidden
+                        hiddenCount = recentHiddenCount
                     )
                 )
-            } else if (extraHistoryShown > 0 && morePool.isNotEmpty()) {
+            } else if (expandedFromMore.isNotEmpty()) {
                 rows.add(
                     ListRow.LoadMoreHistory(
                         remaining = 0,
-                        hiddenCount = hiddenHistory.size,
-                        remainingHiddenCount = 0
+                        hiddenCount = recentHiddenCount
                     )
                 )
             }
-        } else {
-            extraHistoryShown = 0
+        } else if (fromLiveFetch) {
+            expandedHistoryIds.clear()
         }
 
         adapter.submit(rows)
@@ -3419,14 +3430,14 @@ sealed class ListRow {
         val isHidden: Boolean,
         val draftPreview: String,
         val searchHit: AgySearchHit? = null,
-        val searchHighlightQuery: String = ""
+        val searchHighlightQuery: String = "",
+        val allowSwipe: Boolean = true
     ) : ListRow() {
         override val stableKey: String get() = "hist:${conv.conversationId}"
     }
     data class LoadMoreHistory(
         val remaining: Int,
-        val hiddenCount: Int = 0,
-        val remainingHiddenCount: Int = 0
+        val hiddenCount: Int = 0
     ) : ListRow() {
         override val stableKey: String get() = "load_more_history"
     }
@@ -3474,7 +3485,9 @@ class ConversationListAdapter(
     }
 
     fun submit(newRows: List<ListRow>) {
-        if (openedSwipeKey != null && newRows.none { it.stableKey == openedSwipeKey }) {
+        if (openedSwipeKey != null && newRows.none { row ->
+            row.stableKey == openedSwipeKey && (row !is ListRow.HistoryRow || row.allowSwipe)
+        }) {
             openedSwipeKey = null
         }
         val oldRows = rows
@@ -3591,11 +3604,7 @@ class ConversationListAdapter(
                 val vh = holder as LoadMoreVH
                 val ctx = vh.btn.context
                 if (row.remaining > 0) {
-                    vh.btn.text = if (row.remainingHiddenCount > 0) {
-                        "更多历史对话（还有 ${row.remaining} 条，含 ${row.remainingHiddenCount} 条已完成） ▾"
-                    } else {
-                        "更多历史对话（还有 ${row.remaining} 条） ▾"
-                    }
+                    vh.btn.text = "更多历史对话（还有 ${row.remaining} 条） ▾"
                     vh.btn.setTextColor(ContextCompat.getColor(ctx, R.color.accent_blue))
                 } else {
                     vh.btn.text = "收起更多历史对话 ▴"
@@ -3780,23 +3789,16 @@ class ConversationListAdapter(
         ) {
             val conv = row.conv
             boundRowKey = row.stableKey
-            b.swipeRow.swipeEnabled = true
+            b.swipeRow.swipeEnabled = row.allowSwipe
             b.swipeRow.onSwipeStart = onSwipeStart
             b.swipeRow.onDraggingStateChanged = onDraggingStateChanged
             b.swipeRow.onOpenStateChanged = onOpenStateChanged
-            b.swipeRow.setRevealedImmediate(initiallyOpen)
+            b.swipeRow.setRevealedImmediate(row.allowSwipe && initiallyOpen)
 
-            if (row.isHidden) {
-                b.btnSwipeAction.setBackgroundResource(R.drawable.bg_swipe_restore)
-                b.tvSwipeActionIcon.text = "↩"
-                b.tvSwipeActionLabel.text = "恢复"
-                b.cardContent.alpha = 0.84f
-            } else {
-                b.btnSwipeAction.setBackgroundResource(R.drawable.bg_swipe_done)
-                b.tvSwipeActionIcon.text = "✓"
-                b.tvSwipeActionLabel.text = "完成"
-                b.cardContent.alpha = 1f
-            }
+            b.btnSwipeAction.setBackgroundResource(R.drawable.bg_swipe_done)
+            b.tvSwipeActionIcon.text = "✓"
+            b.tvSwipeActionLabel.text = "完成"
+            b.cardContent.alpha = 1f
             b.btnSwipeAction.setOnClickListener { onSwipeAction() }
 
             val baseTitle = conv.title.ifBlank { conv.conversationId.substringAfter(':').take(8) }
@@ -3816,19 +3818,11 @@ class ConversationListAdapter(
             val shortCode = UiFormatHelper.shortSessionCode(conv.conversationId)
             val codePrefix = if (shortCode.isNotEmpty()) "$shortCode · " else ""
             b.tvMeta.text = "${codePrefix}${conv.messageCount} 条记录 · ${rel.ifBlank { conv.updatedAt.take(16).replace('T', ' ') }}"
-            if (row.isHidden) {
-                b.tvBadge.text = "✓ 已完成"
-                b.tvBadge.setTypeface(null, Typeface.NORMAL)
-                val color = ContextCompat.getColor(b.root.context, R.color.status_green)
-                b.tvBadge.setTextColor(color)
-                (b.viewDot.background as? GradientDrawable)?.setColor(color)
-            } else {
-                b.tvBadge.text = "历史"
-                b.tvBadge.setTypeface(null, Typeface.NORMAL)
-                val color = ContextCompat.getColor(b.root.context, R.color.text_muted)
-                b.tvBadge.setTextColor(color)
-                (b.viewDot.background as? GradientDrawable)?.setColor(color)
-            }
+            b.tvBadge.text = "历史"
+            b.tvBadge.setTypeface(null, Typeface.NORMAL)
+            val color = ContextCompat.getColor(b.root.context, R.color.text_muted)
+            b.tvBadge.setTextColor(color)
+            (b.viewDot.background as? GradientDrawable)?.setColor(color)
             b.cardContent.setOnClickListener { click() }
             b.cardContent.setOnLongClickListener {
                 longClick()
