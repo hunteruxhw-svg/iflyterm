@@ -126,51 +126,60 @@ object MonitorSheetHelper {
         }
         root.addView(tvStatus)
 
-        // 3-Tab segmented switcher (only when inside a session)
-        val tabButtons = mutableListOf<TextView>()
+        // 3-Tab sliding segmented switcher + 1:1 horizontal swipe pager (when inside a session)
+        val maxH = (context.resources.displayMetrics.heightPixels * 0.68f).toInt()
+        var tabBar: SlidingSegmentedTabBar? = null
+        var tabPager: SwipeableTabPager? = null
+        val sessionsBody = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        val tasksBody = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        val contextBody = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+
         if (hasSessionContext) {
-            val tabBar = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setBackgroundResource(R.drawable.bg_option_normal)
-                setPadding((4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt())
-            }
-            val labels = listOf("会话", "Task", "Context")
-            labels.forEachIndexed { idx, label ->
-                val tvTab = TextView(context).apply {
-                    text = label
-                    textSize = 13f
-                    gravity = Gravity.CENTER
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                    setPadding((6 * dp).toInt(), (8 * dp).toInt(), (6 * dp).toInt(), (8 * dp).toInt())
-                    isClickable = true
-                    isFocusable = true
-                }
-                tabButtons.add(tvTab)
-                tabBar.addView(
-                    tvTab,
-                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        if (idx > 0) marginStart = (4 * dp).toInt()
-                    }
-                )
-            }
+            val segmentedBar = SlidingSegmentedTabBar(
+                context = context,
+                items = listOf(
+                    SlidingSegmentedTabBar.TabItem("会话"),
+                    SlidingSegmentedTabBar.TabItem("Task"),
+                    SlidingSegmentedTabBar.TabItem("Context")
+                ),
+                initialIndex = activeTab
+            )
+            tabBar = segmentedBar
             root.addView(
-                tabBar,
+                segmentedBar,
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     bottomMargin = (10 * dp).toInt()
                 }
             )
-        }
 
-        val maxH = (context.resources.displayMetrics.heightPixels * 0.68f).toInt()
-        val scroll = MaxHeightScrollView(context, maxH).apply {
-            isFillViewport = false
+            val pageViews = listOf(sessionsBody, tasksBody, contextBody).map { body ->
+                MaxHeightScrollView(context, maxH).apply {
+                    isFillViewport = false
+                    addView(body, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                }
+            }
+            val pager = SwipeableTabPager(
+                context = context,
+                pages = pageViews,
+                initialPage = activeTab,
+                uniformHeight = true
+            )
+            pager.attachTabBar(segmentedBar)
+            tabPager = pager
+            root.addView(
+                pager,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            )
+        } else {
+            val singleScroll = MaxHeightScrollView(context, maxH).apply {
+                isFillViewport = false
+                addView(tasksBody, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            }
+            root.addView(
+                singleScroll,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            )
         }
-        val bodyContainer = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        scroll.addView(bodyContainer)
-        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         var latestPayload: MonitorPayload? = null
         var lastRbuildLoaded = false
@@ -179,7 +188,7 @@ object MonitorSheetHelper {
         var fetchJob: Job? = null
 
         fun updateTabStyles() {
-            if (tabButtons.size != 3) return
+            val bar = tabBar ?: return
             val p = latestPayload
             val sessCount = p?.sessions?.size ?: 0
             val runningTasks = (p?.tasks?.count { it.status == "running" } ?: 0) + (p?.localBuilds?.size ?: 0)
@@ -189,41 +198,39 @@ object MonitorSheetHelper {
                 } else ""
             }.orEmpty()
 
-            val titles = listOf(
-                if (sessCount > 1) "会话 ($sessCount)" else "会话",
-                if (runningTasks > 0) "Task ($runningTasks)" else "Task",
-                "Context$ctxPct"
-            )
-            tabButtons.forEachIndexed { idx, tv ->
-                val selected = idx == activeTab
-                tv.text = titles[idx]
-                tv.setBackgroundResource(if (selected) R.drawable.bg_option_selected else android.R.color.transparent)
-                tv.setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
-                tv.setTextColor(
-                    ContextCompat.getColor(
-                        context,
-                        if (selected) R.color.accent_blue else R.color.text_secondary
-                    )
-                )
-            }
+            bar.updateTabTitle(TAB_SESSIONS, if (sessCount > 1) "会话 ($sessCount)" else "会话")
+            bar.updateTabTitle(TAB_TASKS, if (runningTasks > 0) "Task ($runningTasks)" else "Task")
+            bar.updateTabTitle(TAB_CONTEXT, "Context$ctxPct")
         }
 
         lateinit var loadData: (Boolean) -> Unit
 
+        fun addLoadingHint(container: LinearLayout) {
+            container.addView(TextView(context).apply {
+                text = "正在加载实时数据..."
+                textSize = 13f
+                setTextColor(ContextCompat.getColor(context, R.color.text_muted))
+                setPadding((4 * dp).toInt(), (12 * dp).toInt(), (4 * dp).toInt(), (12 * dp).toInt())
+            })
+        }
+
         fun renderCurrentTab() {
             updateTabStyles()
-            bodyContainer.removeAllViews()
+            sessionsBody.removeAllViews()
+            tasksBody.removeAllViews()
+            contextBody.removeAllViews()
             val payload = latestPayload
             if (payload == null) {
-                if (activeTab == TAB_CONTEXT && initialContext != null && initialContext.contextUsed > 0) {
-                    renderContextTab(context, bodyContainer, initialContext, conversationId, rootConversationId, emptyList())
+                if (hasSessionContext) {
+                    addLoadingHint(sessionsBody)
+                    addLoadingHint(tasksBody)
+                    if (initialContext != null && initialContext.contextUsed > 0) {
+                        renderContextTab(context, contextBody, initialContext, conversationId, rootConversationId, emptyList())
+                    } else {
+                        addLoadingHint(contextBody)
+                    }
                 } else {
-                    bodyContainer.addView(TextView(context).apply {
-                        text = "正在加载实时数据..."
-                        textSize = 13f
-                        setTextColor(ContextCompat.getColor(context, R.color.text_muted))
-                        setPadding((4 * dp).toInt(), (12 * dp).toInt(), (4 * dp).toInt(), (12 * dp).toInt())
-                    })
+                    addLoadingHint(tasksBody)
                 }
                 return
             }
@@ -242,43 +249,44 @@ object MonitorSheetHelper {
                 }
             }
 
-            when (activeTab) {
-                TAB_SESSIONS -> {
-                    val activeId = conversationId.ifBlank { payload.conversationId }
-                    renderSessionsTab(
-                        context = context,
-                        parent = bodyContainer,
-                        payload = payload,
-                        activeConversationId = activeId,
-                        onSelect = { entry ->
-                            dialog.dismiss()
-                            onSelectSession?.invoke(entry)
-                        }
-                    )
-                }
-                TAB_TASKS -> {
-                    if (hasSessionContext) {
-                        renderTasksCard(context, bodyContainer, payload.tasks, onOpenLog)
+            if (hasSessionContext) {
+                val activeId = conversationId.ifBlank { payload.conversationId }
+                renderSessionsTab(
+                    context = context,
+                    parent = sessionsBody,
+                    payload = payload,
+                    activeConversationId = activeId,
+                    onSelect = { entry ->
+                        dialog.dismiss()
+                        onSelectSession?.invoke(entry)
                     }
-                    renderBuildsCard(
-                        context = context,
-                        parent = bodyContainer,
-                        payload = payload,
-                        rbuildQueried = lastRbuildLoaded,
-                        loadingBuilds = isLoadingBuilds,
-                        onQueryRbuild = { loadData(true) }
-                    )
-                }
-                TAB_CONTEXT -> {
-                    renderContextTab(
-                        context = context,
-                        parent = bodyContainer,
-                        ctx = payload.context,
-                        activeConvId = conversationId.ifBlank { payload.conversationId },
-                        rootConvId = rootConversationId.ifBlank { payload.rootConversationId },
-                        sessions = payload.sessions
-                    )
-                }
+                )
+                renderTasksCard(context, tasksBody, payload.tasks, onOpenLog)
+                renderBuildsCard(
+                    context = context,
+                    parent = tasksBody,
+                    payload = payload,
+                    rbuildQueried = lastRbuildLoaded,
+                    loadingBuilds = isLoadingBuilds,
+                    onQueryRbuild = { loadData(true) }
+                )
+                renderContextTab(
+                    context = context,
+                    parent = contextBody,
+                    ctx = payload.context,
+                    activeConvId = conversationId.ifBlank { payload.conversationId },
+                    rootConvId = rootConversationId.ifBlank { payload.rootConversationId },
+                    sessions = payload.sessions
+                )
+            } else {
+                renderBuildsCard(
+                    context = context,
+                    parent = tasksBody,
+                    payload = payload,
+                    rbuildQueried = lastRbuildLoaded,
+                    loadingBuilds = isLoadingBuilds,
+                    onQueryRbuild = { loadData(true) }
+                )
             }
         }
 
@@ -340,12 +348,9 @@ object MonitorSheetHelper {
             }
         }
 
-        tabButtons.forEachIndexed { idx, tv ->
-            tv.setOnClickListener {
-                if (activeTab == idx) return@setOnClickListener
+        tabPager?.onPageSelected = { idx, _ ->
+            if (activeTab != idx) {
                 activeTab = idx
-                scroll.scrollTo(0, 0)
-                renderCurrentTab()
                 if (activeTab == TAB_TASKS && !lastRbuildLoaded && !isLoadingBuilds) {
                     loadData(true)
                 }

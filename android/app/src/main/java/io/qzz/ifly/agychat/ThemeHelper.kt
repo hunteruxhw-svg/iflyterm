@@ -242,51 +242,47 @@ object ThemeHelper {
     ): LinearLayout {
         val dp = context.resources.displayMetrics.density
         val row = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
+            orientation = LinearLayout.VERTICAL
             setPadding(0, (4 * dp).toInt(), 0, (4 * dp).toInt())
         }
-        val current = getThemeMode(prefs)
-        val views = mutableListOf<Pair<TextView, AppThemeMode>>()
-
-        fun refresh(active: AppThemeMode) {
-            for ((tv, m) in views) {
-                val sel = m == active
-                tv.setBackgroundResource(if (sel) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
-                tv.setTextColor(
-                    ContextCompat.getColor(
-                        context,
-                        if (sel) R.color.accent_blue else R.color.text_secondary
-                    )
-                )
-                tv.setTypeface(null, if (sel) Typeface.BOLD else Typeface.NORMAL)
+        val modes = AppThemeMode.values()
+        val currentIdx = modes.indexOf(getThemeMode(prefs)).coerceAtLeast(0)
+        val tabBar = SlidingSegmentedTabBar(
+            context = context,
+            items = modes.map { SlidingSegmentedTabBar.TabItem(it.label) },
+            initialIndex = currentIdx
+        )
+        val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+        var pendingApply: Runnable? = null
+        tabBar.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) = Unit
+            override fun onViewDetachedFromWindow(v: View) {
+                pendingApply?.let { mainHandler.removeCallbacks(it) }
+                pendingApply = null
             }
-        }
-
-        AppThemeMode.values().forEachIndexed { idx, mode ->
-            val chip = TextView(context).apply {
-                text = mode.label
-                textSize = 12.5f
-                gravity = Gravity.CENTER
-                setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
-                isClickable = true
-                isFocusable = true
-                setOnClickListener {
-                    if (getThemeMode(prefs) != mode) {
-                        refresh(mode)
+        })
+        tabBar.onTabSelected = { idx, fromUser ->
+            if (fromUser) {
+                pendingApply?.let { mainHandler.removeCallbacks(it) }
+                pendingApply = null
+                val mode = modes[idx.coerceIn(0, modes.lastIndex)]
+                if (getThemeMode(prefs) != mode) {
+                    val task = Runnable {
+                        pendingApply = null
+                        if (!tabBar.isAttachedToWindow) return@Runnable
                         onChanged()
                         saveAndApplyTheme(prefs, mode)
                     }
+                    pendingApply = task
+                    // Let the sliding pill finish gliding smoothly before dismissing sheet & applying DayNight.
+                    mainHandler.postDelayed(task, 190L)
                 }
             }
-            views.add(chip to mode)
-            row.addView(
-                chip,
-                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    if (idx > 0) marginStart = (8 * dp).toInt()
-                }
-            )
         }
-        refresh(current)
+        row.addView(
+            tabBar,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
         return row
     }
 

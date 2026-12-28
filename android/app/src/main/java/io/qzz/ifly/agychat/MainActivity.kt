@@ -2948,22 +2948,26 @@ class MainActivity : AppCompatActivity() {
             Triple(ConnectionMode.TSNET, "内置 Tailscale", "免开系统 VPN"),
             Triple(ConnectionMode.DIRECT, "直连模式", "局域网 / 自定义地址")
         )
-        val modeCards = mutableListOf<Triple<ConnectionMode, LinearLayout, TextView>>()
+        val initialModeIdx = modeOptions.indexOfFirst { it.first == selectedMode }.coerceAtLeast(0)
+        val modeTabBar = SlidingSegmentedTabBar(
+            context = this,
+            items = modeOptions.map { SlidingSegmentedTabBar.TabItem(it.second, it.third) },
+            initialIndex = initialModeIdx
+        )
+        val modePager = SwipeableTabPager(
+            context = this,
+            pages = listOf(relayGroup, tsGroup, directGroup),
+            initialPage = initialModeIdx,
+            uniformHeight = false
+        )
+        modePager.attachTabBar(modeTabBar)
+        modePager.onPageSelected = { idx, _ ->
+            selectedMode = modeOptions[idx.coerceIn(0, modeOptions.lastIndex)].first
+        }
 
-        fun updateModeUi() {
-            for ((m, card, titleTv) in modeCards) {
-                val active = m == selectedMode
-                card.setBackgroundResource(if (active) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
-                titleTv.setTextColor(
-                    ContextCompat.getColor(
-                        this,
-                        if (active) R.color.accent_blue else R.color.text_primary
-                    )
-                )
-            }
-            relayGroup.visibility = if (selectedMode == ConnectionMode.RELAY) View.VISIBLE else View.GONE
-            tsGroup.visibility = if (selectedMode == ConnectionMode.TSNET) View.VISIBLE else View.GONE
-            directGroup.visibility = if (selectedMode == ConnectionMode.DIRECT) View.VISIBLE else View.GONE
+        fun updateModeUi(animate: Boolean = true) {
+            val idx = modeOptions.indexOfFirst { it.first == selectedMode }.coerceAtLeast(0)
+            modePager.setCurrentPage(idx, animate = animate)
         }
 
         val btnScanQr = com.google.android.material.button.MaterialButton(this).apply {
@@ -3055,65 +3059,28 @@ class MainActivity : AppCompatActivity() {
         box.addView(ThemeHelper.createFieldLabel(this, "主机别名"))
         box.addView(etHostName)
 
-        box.addView(ThemeHelper.createFieldLabel(this, "连接方式"))
-        val modeRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, (4 * dp).toInt(), 0, (4 * dp).toInt())
-        }
-        modeOptions.forEachIndexed { idx, (mode, title, sub) ->
-            val tvTitle = TextView(this).apply {
-                text = title
-                textSize = 12.5f
-                setTypeface(typeface, Typeface.BOLD)
-                maxLines = 1
+        box.addView(ThemeHelper.createFieldLabel(this, "连接方式（支持左右滑动切换）"))
+        box.addView(
+            modeTabBar,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (4 * dp).toInt()
+                bottomMargin = (4 * dp).toInt()
             }
-            val tvSub = TextView(this).apply {
-                text = sub
-                textSize = 10f
-                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_muted))
-                maxLines = 2
-                setPadding(0, (2 * dp).toInt(), 0, 0)
-            }
-            val card = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding((9 * dp).toInt(), (9 * dp).toInt(), (9 * dp).toInt(), (9 * dp).toInt())
-                isClickable = true
-                isFocusable = true
-                addView(tvTitle)
-                addView(tvSub)
-                setOnClickListener {
-                    selectedMode = mode
-                    updateModeUi()
-                }
-            }
-            modeCards.add(Triple(mode, card, tvTitle))
-            modeRow.addView(
-                card,
-                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
-                    if (idx > 0) marginStart = (7 * dp).toInt()
-                }
-            )
-        }
-        box.addView(modeRow)
-        updateModeUi()
-
-        box.addView(relayGroup)
-        box.addView(tsGroup)
-        box.addView(directGroup)
+        )
+        box.addView(
+            modePager,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        updateModeUi(animate = false)
         box.addView(ThemeHelper.createFieldLabel(this, "该主机默认启动 / 恢复命令"))
         box.addView(etDefaultCmd)
 
-        val scroll = ScrollView(this).apply {
+        val maxScrollH = (resources.displayMetrics.heightPixels * 0.60f).toInt()
+        val scroll = MaxHeightScrollView(this, maxScrollH).apply {
             isVerticalScrollBarEnabled = false
             addView(box)
         }
-        val maxScrollH = (resources.displayMetrics.heightPixels * 0.60f).toInt()
         root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        scroll.post {
-            if (scroll.height > maxScrollH) {
-                scroll.layoutParams = scroll.layoutParams.apply { height = maxScrollH }
-            }
-        }
 
         val bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
