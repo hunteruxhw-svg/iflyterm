@@ -275,13 +275,19 @@ if (-not $DryRun) {
     Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
     Start-ScheduledTask -TaskName $taskName
     $ready = $false
-    for ($i = 0; $i -lt 20; $i++) {
-        Start-Sleep -Milliseconds 250
-        $stOut = (& $installedExe relay status --json 2>$null) -join "`n"
-        if ($LASTEXITCODE -eq 0 -and $stOut -and ($stOut -notmatch 'web daemon not running')) {
-            $ready = $true
-            break
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        for ($i = 0; $i -lt 20; $i++) {
+            Start-Sleep -Milliseconds 250
+            $stOut = (& $installedExe relay status --json 2>$null) -join "`n"
+            if ($LASTEXITCODE -eq 0 -and $stOut -and ($stOut -notmatch 'web daemon not running')) {
+                $ready = $true
+                break
+            }
         }
+    } finally {
+        $ErrorActionPreference = $prevEAP
     }
     if ($ready) {
         Write-Ok "计划任务 $taskName 已注册并就绪（监听 127.0.0.1:$Port）"

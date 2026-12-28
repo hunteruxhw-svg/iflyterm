@@ -367,7 +367,7 @@ func IsOfficialRelayURL(rawURL string, dir *VerifiedDirectory) bool {
 	}
 	if dir != nil {
 		for _, n := range dir.Payload.Nodes {
-			if !n.Official {
+			if !n.Official || n.Status == "disabled" {
 				continue
 			}
 			if nu, err := normalizeRelayURL(n.URL); err == nil && got == nu {

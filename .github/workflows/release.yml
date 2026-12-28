@@ -143,7 +143,13 @@ jobs:
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go vet ./...
           CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go vet ./...
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go test -c -o /dev/null .
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go test -c -o /dev/null ./internal/relayproto
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go test -c -o /dev/null ./internal/relaydir
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go test -c -o /dev/null ./cmd/tailterm-relay
           CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go test -c -o /dev/null .
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go test -c -o /dev/null ./internal/relayproto
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go test -c -o /dev/null ./internal/relaydir
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go test -c -o /dev/null ./cmd/tailterm-relay
 
       - name: Build macOS server bundles (arm64 + amd64)
         working-directory: server

@@ -172,13 +172,45 @@ func validateAuthBaseURL(raw string) (*url.URL, error) {
 	if u.User != nil || u.Fragment != "" || u.RawQuery != "" || u.ForceQuery {
 		return nil, fmt.Errorf("auth url must not contain userinfo, query, or fragment: %q", raw)
 	}
+	if u.Path != "" && u.Path != "/" {
+		return nil, fmt.Errorf("auth url must not contain a custom path: %q", raw)
+	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "https" {
 		if !(scheme == "http" && isLoopbackHostname(u.Hostname())) {
 			return nil, fmt.Errorf("auth url must use https:// for non-loopback host: %q", raw)
 		}
 	}
+	if !isLoopbackHostname(u.Hostname()) {
+		defU, derr := url.Parse(relaydir.DefaultAuthBaseURL)
+		if derr != nil || relayproto.CanonicalHost(u.Host) != relayproto.CanonicalHost(defU.Host) {
+			return nil, fmt.Errorf("auth url host %q is not the official auth server (%s)", u.Host, relaydir.DefaultAuthBaseURL)
+		}
+	}
 	return u, nil
+}
+
+func verifyPassportIssuerIfDirAvailable(token string) error {
+	fp, err := relayproto.ParseFullPassport(token)
+	if err != nil {
+		return err
+	}
+	roots := relaydir.BuiltinRoots()
+	if len(roots.Keys) == 0 {
+		return nil
+	}
+	raw, err := os.ReadFile(relayDirectoryCachePath())
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	vd, err := relaydir.VerifyDirectory(raw, roots, 0, nil, time.Now(), true)
+	if err != nil || len(vd.IssuerPubKeys) == 0 {
+		return nil
+	}
+	if !relayproto.VerifyIssuerSig(&fp.ParsedCert, vd.IssuerPubKeys, vd.RevokedKids) {
+		return fmt.Errorf("passport issuer signature invalid or kid %q untrusted/revoked", fp.Payload.Kid)
+	}
+	return nil
 }
 
 func validateAuthEndpointPath(p string) error {
@@ -535,21 +567,26 @@ func (c *RelayAuthClient) SyncDirectory(ctx context.Context) (*relaydir.Verified
 		now = c.NowFn()
 	}
 	cachePath := relayDirectoryCachePath()
-	var prevSerial uint64
-	var prevPayloadRaw []byte
-	if oldRaw, rerr := os.ReadFile(cachePath); rerr == nil && len(oldRaw) > 0 {
-		if oldVD, verr := relaydir.VerifyDirectory(oldRaw, roots, 0, nil, now, true); verr == nil {
-			prevSerial = oldVD.Payload.Serial
-			prevPayloadRaw = oldVD.PayloadRaw
+	var vd *relaydir.VerifiedDirectory
+	err = withRelayStoreLock(func() error {
+		var prevSerial uint64
+		var prevPayloadRaw []byte
+		if oldRaw, rerr := os.ReadFile(cachePath); rerr == nil && len(oldRaw) > 0 {
+			if oldVD, verr := relaydir.VerifyDirectory(oldRaw, roots, 0, nil, now, true); verr == nil {
+				prevSerial = oldVD.Payload.Serial
+				prevPayloadRaw = oldVD.PayloadRaw
+			}
 		}
-	}
-	vd, err := relaydir.VerifyDirectory(raw, roots, prevSerial, prevPayloadRaw, now, false)
+		var verr error
+		vd, verr = relaydir.VerifyDirectory(raw, roots, prevSerial, prevPayloadRaw, now, false)
+		if verr != nil {
+			return verr
+		}
+		_ = os.MkdirAll(filepath.Dir(cachePath), 0o700)
+		return atomicWriteFile(cachePath, raw)
+	})
 	if err != nil {
-		return nil, err
-	}
-	_ = os.MkdirAll(filepath.Dir(cachePath), 0o700)
-	if werr := atomicWriteFile(cachePath, raw); werr != nil {
-		return vd, werr
+		return vd, err
 	}
 	return vd, nil
 }

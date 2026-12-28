@@ -79,15 +79,26 @@ func runInteractiveDeviceAuth(ctx context.Context, authURL string) (*DevicePollR
 		return nil, fmt.Errorf("初始化设备授权失败: %w", err)
 	}
 
+	cleanCode := relayproto.SanitizeMetadata(start.UserCode, 32)
+	cleanURI := relayproto.SanitizeMetadata(start.VerificationURI, 256)
+	if !strings.HasPrefix(cleanURI, "https://") && !strings.HasPrefix(cleanURI, "http://127.0.0.1") && !strings.HasPrefix(cleanURI, "http://localhost") {
+		return nil, fmt.Errorf("服务端返回的授权链接不安全: %q", cleanURI)
+	}
+
 	fmt.Fprintln(os.Stderr, "==========================================")
 	fmt.Fprintln(os.Stderr, "  iFlyTerm 官方公网中转首次登录")
 	fmt.Fprintln(os.Stderr, "==========================================")
-	fmt.Fprintf(os.Stderr, "授权码   : %s\n", start.UserCode)
-	fmt.Fprintf(os.Stderr, "授权链接 : %s\n", start.VerificationURI)
+	fmt.Fprintf(os.Stderr, "授权码   : %s\n", cleanCode)
+	fmt.Fprintf(os.Stderr, "授权链接 : %s\n", cleanURI)
+	if qr, qerr := renderTerminalQR(cleanURI); qerr == nil {
+		fmt.Fprintln(os.Stderr, "")
+		fmt.Fprintln(os.Stderr, "手机扫描下方二维码（已有账号用 iFlyTerm App「扫一扫」直接批准；新用户用浏览器打开）：")
+		fmt.Fprint(os.Stderr, qr)
+	}
 	fmt.Fprintln(os.Stderr, "")
 	fmt.Fprintln(os.Stderr, "任选以下方式完成授权（有效期 10 分钟）：")
 	fmt.Fprintln(os.Stderr, "  1) 新用户：用浏览器打开上方链接，登录 GitHub 并给 kegechen/iflyterm 点 Star")
-	fmt.Fprintln(os.Stderr, "  2) 已有账号：用已登录的 iFlyTerm 手机 App「扫一扫」直接批准（免开浏览器）")
+	fmt.Fprintln(os.Stderr, "  2) 已有账号：用已登录的 iFlyTerm 手机 App「扫一扫」直接批准，或在「中转名额管理 → 账号操作」手动输入授权码")
 	fmt.Fprintln(os.Stderr, "  3) 有邀请码：按 Ctrl+C 取消，改用 iflyterm pair --relay --invite <邀请码>")
 	fmt.Fprintln(os.Stderr, "==========================================")
 	fmt.Fprintln(os.Stderr, "正在等待授权完成...")
@@ -121,6 +132,9 @@ func runInteractiveDeviceAuth(ctx context.Context, authURL string) (*DevicePollR
 		case "ok":
 			if !relayproto.IsPassportToken(res.Passport) {
 				return nil, errors.New("服务端返回的通行证格式无效")
+			}
+			if fp, perr := relayproto.ParseFullPassport(res.Passport); perr != nil || fp.Payload.Scope != relayproto.ScopeFull || time.Now().Unix() >= fp.Payload.EXP {
+				return nil, errors.New("服务端返回的通行证无效或已过期")
 			}
 			fmt.Fprintf(os.Stderr, "[OK] 已领取官方中转通行证（账号=%s, 等级=%s）\n", res.Sub, res.Tier)
 			return res, nil
@@ -252,13 +266,21 @@ func runRelayPairCLI(args []string) int {
 		effAuthURL = existingCfg.EffectiveAuthURL()
 	}
 
-	// 1) Explicit invite code redemption
+	// 1) Explicit invite code redemption (pre-check custom --relay-url before consuming one-time code)
 	if inviteCode != "" {
+		if relayURL != "" && !IsOfficialRelayURL(relayURL) {
+			fmt.Fprintln(os.Stderr, "错误：--invite 仅适用于官方公网中转，不能与非官方 --relay-url 混用（邀请码未被消费）。")
+			return 1
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		resp, rerr := newRelayAuthClient(effAuthURL, nil).RedeemInvite(ctx, inviteCode)
 		cancel()
 		if rerr != nil {
 			fmt.Fprintf(os.Stderr, "邀请码兑换失败: %v\n", rerr)
+			return 1
+		}
+		if fp, perr := relayproto.ParseFullPassport(resp.Passport); perr != nil || fp.Payload.Scope != relayproto.ScopeFull || time.Now().Unix() >= fp.Payload.EXP {
+			fmt.Fprintln(os.Stderr, "邀请码兑换失败: 服务端返回的通行证格式无效或已过期")
 			return 1
 		}
 		tok = resp.Passport
@@ -341,7 +363,12 @@ func runRelayPairCLI(args []string) int {
 		fmt.Printf("有效期至   : %s（一次性消费，失败 5 次自动作废）\n", res.ExpiresAt.Local().Format("15:04:05"))
 		fmt.Printf("授权库路径 : %s\n", authorizedDevicesPath())
 		fmt.Println()
-		fmt.Println("复制下方一次性配对链接，在 iFlyTerm 手机端「连接设置 → 粘贴配对链接」完成配对：")
+		fmt.Println("使用 iFlyTerm 手机 App「+ → 扫码添加主机」扫描下方二维码，或复制配对链接粘贴完成配对：")
+		if qr, qerr := renderTerminalQR(res.PairURI); qerr == nil {
+			fmt.Println()
+			fmt.Print(qr)
+		}
+		fmt.Println()
 		fmt.Printf("  %s\n", res.PairURI)
 		fmt.Println("==========================================")
 	}
@@ -640,6 +667,8 @@ func runRelayCLI(args []string) int {
 				cancel()
 				if rerr != nil {
 					err = rerr
+				} else if fp, perr := relayproto.ParseFullPassport(resp.Passport); perr != nil || fp.Payload.Scope != relayproto.ScopeFull || time.Now().Unix() >= fp.Payload.EXP {
+					err = errors.New("服务端返回的通行证无效或已过期")
 				} else {
 					newTok = resp.Passport
 					fmt.Printf("[OK] 邀请码兑换成功（账号=%s, 等级=%s）\n", resp.Sub, resp.Tier)
@@ -655,6 +684,8 @@ func runRelayCLI(args []string) int {
 				cancel()
 				if rerr != nil {
 					err = rerr
+				} else if fp, perr := relayproto.ParseFullPassport(resp.Passport); perr != nil || fp.Payload.Scope != relayproto.ScopeFull || time.Now().Unix() >= fp.Payload.EXP {
+					err = errors.New("服务端返回的通行证无效或已过期")
 				} else {
 					newTok = resp.Passport
 					fmt.Printf("[OK] 转移码登录成功（账号=%s, 等级=%s）\n", resp.Sub, resp.Tier)
@@ -672,6 +703,11 @@ func runRelayCLI(args []string) int {
 			fmt.Fprintf(os.Stderr, "登录失败: %v\n", err)
 			return 1
 		}
+		if relayproto.IsPassportToken(newTok) {
+			dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, _ = newRelayAuthClient(effAuth, nil).SyncDirectory(dctx)
+			dcancel()
+		}
 		cfg.Enabled = true
 		cfg.RelayToken = newTok
 		if relayURL != "" {
@@ -682,11 +718,6 @@ func runRelayCLI(args []string) int {
 		if err := allowPassportForRelayURL(cfg.RelayURL, cfg.RelayToken); err != nil {
 			fmt.Fprintf(os.Stderr, "配置被拒绝: %v\n", err)
 			return 1
-		}
-		if relayproto.IsPassportToken(newTok) {
-			dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_, _ = newRelayAuthClient(effAuth, nil).SyncDirectory(dctx)
-			dcancel()
 		}
 		return applyRelayConfigUpdate(cfg, true)
 
@@ -832,6 +863,7 @@ func runRelayCLI(args []string) int {
 			relayToken string
 			tokenFile  string
 			tokenStdin bool
+			clearToken bool
 			authURL    string
 			disable    bool
 			promptTok  bool
@@ -840,6 +872,8 @@ func runRelayCLI(args []string) int {
 			switch args[i] {
 			case "--disable":
 				disable = true
+			case "--clear-token":
+				clearToken = true
 			case "--prompt-token":
 				promptTok = true
 			case "--token-stdin":
@@ -876,7 +910,9 @@ func runRelayCLI(args []string) int {
 		if relayURL != "" {
 			cfg.RelayURL = relayURL
 		}
-		if tok != "" {
+		if clearToken {
+			cfg.RelayToken = ""
+		} else if tok != "" {
 			cfg.RelayToken = tok
 		}
 		if authURL != "" {

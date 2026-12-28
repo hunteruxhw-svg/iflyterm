@@ -168,6 +168,8 @@ func (e *RelayConnectError) Error() string {
 		return "此电脑已从手机端解绑，请重新执行 iflyterm pair --relay 绑定"
 	case "token_expired":
 		return "中转通行证已过期，请执行 iflyterm relay login 或 iflyterm relay refresh 续期"
+	case "revoked":
+		return "中转通行证已被吊销，请执行 iflyterm relay login 重新登录"
 	default:
 		if e.Code != "" {
 			return "relay error: " + e.Code
@@ -178,7 +180,7 @@ func (e *RelayConnectError) Error() string {
 
 func isTerminalRelayCode(code string) bool {
 	switch code {
-	case "host_limit_reached", "unbound", "token_expired", "invalid_relay_url":
+	case "host_limit_reached", "unbound", "token_expired", "revoked", "invalid_relay_url":
 		return true
 	default:
 		return false
@@ -294,11 +296,18 @@ func NewRelayManager(id *relayproto.Identity, outerTLS *tls.Config) (*RelayManag
 	if host == "" {
 		host = "iFlyTerm-PC"
 	}
-	var outerClient *http.Client
+	// Always build a dedicated HTTP client with redirects disabled so custom auth
+	// headers (X-TT-Cert / X-TT-Sig / X-TT-Node) can never leak across redirects
+	// or downgrade from wss:// to ws://.
+	tr := http.DefaultTransport.(*http.Transport).Clone()
 	if outerTLS != nil {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
 		tr.TLSClientConfig = outerTLS.Clone()
-		outerClient = &http.Client{Transport: tr}
+	}
+	outerClient := &http.Client{
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 	return &RelayManager{
 		id:              id,
@@ -393,7 +402,7 @@ func (m *RelayManager) StartOrReloadWithRebind(cfg RelayConfig, rebindOnce bool)
 	nextSub := passportSubFromToken(cfg.RelayToken)
 	needCloseSessions := !cfg.Enabled || nextURL == "" ||
 		(prevURL != "" && prevURL != nextURL) ||
-		(prevSub != "" && prevSub != nextSub)
+		prevSub != nextSub
 
 	if m.runCancel != nil {
 		m.runCancel()
@@ -750,14 +759,19 @@ func (m *RelayManager) RevokeDevice(idOrFP string) (*AuthorizedDevice, error) {
 }
 
 func (m *RelayManager) dialOptions(hdr http.Header) *websocket.DialOptions {
-	opts := &websocket.DialOptions{
+	httpCli := m.outerHTTPClient
+	if httpCli == nil {
+		httpCli = &http.Client{
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+	return &websocket.DialOptions{
 		HTTPHeader:      hdr,
+		HTTPClient:      httpCli,
 		CompressionMode: websocket.CompressionDisabled,
 	}
-	if m.outerHTTPClient != nil {
-		opts.HTTPClient = m.outerHTTPClient
-	}
-	return opts
 }
 
 func (m *RelayManager) controlLoop(ctx context.Context, rebindOnce bool) {
@@ -919,9 +933,26 @@ func (m *RelayManager) tryAutoRenewOnce(ctx context.Context) {
 		return
 	}
 	if resp == nil || !relayproto.IsPassportToken(resp.Passport) {
+		m.runMu.Lock()
+		if ctx.Err() == nil && m.cfg.RelayToken == cfg.RelayToken {
+			m.autoRenewBackoffUntil = now.Add(6 * time.Hour)
+		}
+		m.runMu.Unlock()
 		return
 	}
-	if newFP, perr := relayproto.ParseFullPassport(resp.Passport); perr != nil || newFP.Payload.Scope != relayproto.ScopeFull || newFP.Payload.Sub != fp.Payload.Sub {
+	newFP, perr := relayproto.ParseFullPassport(resp.Passport)
+	if perr != nil ||
+		newFP.Payload.Scope != relayproto.ScopeFull ||
+		newFP.Payload.Sub != fp.Payload.Sub ||
+		newFP.Payload.EXP <= now.Unix() ||
+		newFP.Payload.EXP <= fp.Payload.EXP ||
+		newFP.Payload.JTI == fp.Payload.JTI ||
+		verifyPassportIssuerIfDirAvailable(resp.Passport) != nil {
+		m.runMu.Lock()
+		if ctx.Err() == nil && m.cfg.RelayToken == cfg.RelayToken {
+			m.autoRenewBackoffUntil = now.Add(6 * time.Hour)
+		}
+		m.runMu.Unlock()
 		return
 	}
 
@@ -1030,7 +1061,7 @@ func (m *RelayManager) runControlOnce(ctx context.Context, rebindOnce bool) (con
 	if err != nil {
 		regCancel()
 		if rce := mapCloseStatusToConnectErr(websocket.CloseStatus(err), nil); rce != nil {
-			if rce.Code == "token_expired" && m.checkAutoRenewedReplacement(connJTI) {
+			if (rce.Code == "token_expired" || rce.Code == "revoked") && m.checkAutoRenewedReplacement(connJTI) {
 				return false, false, true, nil
 			}
 			return false, false, false, rce
@@ -1065,7 +1096,7 @@ func (m *RelayManager) runControlOnce(ctx context.Context, rebindOnce bool) (con
 	if err := ws.Write(regCtx, websocket.MessageText, regBytes); err != nil {
 		regCancel()
 		if rce := mapCloseStatusToConnectErr(websocket.CloseStatus(err), nil); rce != nil {
-			if rce.Code == "token_expired" && m.checkAutoRenewedReplacement(connJTI) {
+			if (rce.Code == "token_expired" || rce.Code == "revoked") && m.checkAutoRenewedReplacement(connJTI) {
 				return false, false, true, nil
 			}
 			return false, false, false, rce
@@ -1076,7 +1107,7 @@ func (m *RelayManager) runControlOnce(ctx context.Context, rebindOnce bool) (con
 	regCancel()
 	if err != nil {
 		if rce := mapCloseStatusToConnectErr(websocket.CloseStatus(err), nil); rce != nil {
-			if rce.Code == "token_expired" && m.checkAutoRenewedReplacement(connJTI) {
+			if (rce.Code == "token_expired" || rce.Code == "revoked") && m.checkAutoRenewedReplacement(connJTI) {
 				return false, false, true, nil
 			}
 			return false, false, false, rce
@@ -1086,7 +1117,7 @@ func (m *RelayManager) runControlOnce(ctx context.Context, rebindOnce bool) (con
 	var regOK relayproto.ControlMsg
 	if err := json.Unmarshal(raw2, &regOK); err != nil || regOK.Type != "registered" {
 		if regOK.Type == "error" && regOK.Code != "" {
-			if regOK.Code == "token_expired" && m.checkAutoRenewedReplacement(connJTI) {
+			if (regOK.Code == "token_expired" || regOK.Code == "revoked") && m.checkAutoRenewedReplacement(connJTI) {
 				return false, false, true, nil
 			}
 			return false, false, false, &RelayConnectError{
@@ -1220,8 +1251,8 @@ func (m *RelayManager) runControlOnce(ctx context.Context, rebindOnce bool) (con
 			}
 			closeCode := websocket.CloseStatus(rerr)
 			if rce := mapCloseStatusToConnectErr(closeCode, lastServerErr); rce != nil {
-				// Anti-false-stop guard on Close 4011: if a newer valid passport already arrived, reconnect immediately!
-				if rce.Code == "token_expired" && m.checkAutoRenewedReplacement(connJTI) {
+				// Anti-false-stop guard on Close 4011 / revoked: if a newer valid passport already arrived, reconnect immediately!
+				if (rce.Code == "token_expired" || rce.Code == "revoked") && m.checkAutoRenewedReplacement(connJTI) {
 					return true, false, true, nil
 				}
 				return true, false, false, rce
@@ -1287,6 +1318,8 @@ func mapCloseStatusToConnectErr(status websocket.StatusCode, lastErr *relayproto
 		return &RelayConnectError{Code: "unbound"}
 	case relayproto.CloseTokenExpired:
 		return &RelayConnectError{Code: "token_expired"}
+	case websocket.StatusPolicyViolation:
+		return &RelayConnectError{Code: "revoked"}
 	default:
 		return nil
 	}
@@ -1545,8 +1578,13 @@ func (m *RelayManager) handlePairConn(parentCtx context.Context, tlsConn *tls.Co
 			})
 			return
 		}
+		curSub := passportSubFromToken(curCfg.RelayToken)
 		delParsed, perr := relayproto.ParseFullPassport(delResp.Passport)
-		if perr != nil || delParsed.Payload.Scope != relayproto.ScopeFull || m.now().Unix() >= delParsed.Payload.EXP {
+		if perr != nil ||
+			delParsed.Payload.Scope != relayproto.ScopeFull ||
+			(curSub != "" && delParsed.Payload.Sub != curSub) ||
+			m.now().Unix() >= delParsed.Payload.EXP ||
+			verifyPassportIssuerIfDirAvailable(delResp.Passport) != nil {
 			writePairResp(5*time.Second, relayproto.PairResp{
 				OK: false, ErrorCode: "delegate_failed", Message: "为手机委派的中转通行证校验失败，请重试",
 			})
