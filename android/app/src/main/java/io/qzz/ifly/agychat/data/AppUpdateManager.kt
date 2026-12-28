@@ -78,7 +78,7 @@ object AppUpdateManager {
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(12, TimeUnit.SECONDS)
             .followRedirects(true)
-            .followSslRedirects(true)
+            .followSslRedirects(false)
             .build()
     }
 
@@ -251,7 +251,7 @@ object AppUpdateManager {
                     .header("Accept", "application/vnd.github+json")
                     .build()
                 checkClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use
+                    if (!resp.isSuccessful || !resp.request.url.isHttps) return@use
                     val bodyStr = resp.body?.string().orEmpty()
                     if (bodyStr.isBlank()) return@use
                     val parsed = parseReleaseApiJson(bodyStr, tier.label)
@@ -270,7 +270,7 @@ object AppUpdateManager {
                     .header("User-Agent", ua)
                     .build()
                 checkClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use
+                    if (!resp.isSuccessful || !resp.request.url.isHttps) return@use
                     val text = resp.body?.string().orEmpty()
                     val parsed = parseFromSha256Sums(text, tier.label)
                     if (parsed != null) return parsed
@@ -361,7 +361,7 @@ object AppUpdateManager {
                     .header("User-Agent", ua)
                     .build()
                 checkClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use
+                    if (!resp.isSuccessful || !resp.request.url.isHttps) return@use
                     val text = resp.body?.string().orEmpty()
                     for (line in text.lineSequence()) {
                         val trimmed = line.trim()

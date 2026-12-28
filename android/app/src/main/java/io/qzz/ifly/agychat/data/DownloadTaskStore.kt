@@ -111,7 +111,7 @@ object DownloadTaskStore {
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(90, TimeUnit.SECONDS)
             .followRedirects(true)
-            .followSslRedirects(true)
+            .followSslRedirects(false)
             .build()
     }
 
@@ -913,6 +913,9 @@ object DownloadTaskStore {
                         var written = 0L
                         var expectedTotal = -1L
                         call.execute().use { resp ->
+                            if (!resp.request.url.isHttps) {
+                                throw IOException("拒绝降级重定向到非 HTTPS 下载地址")
+                            }
                             if (resp.code == 416 && existingBytes > 0L && !retriedRange) {
                                 retriedRange = true
                                 runCatching { partFile.delete() }

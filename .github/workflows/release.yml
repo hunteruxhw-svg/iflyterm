@@ -308,6 +308,15 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
@@ -317,8 +326,18 @@ jobs:
       - name: Generate SHA256SUMS.txt
         working-directory: release-files
         run: |
-          sha256sum * > SHA256SUMS.txt
+          rm -f SHA256SUMS.txt SHA256SUMS.txt.sig
+          sha256sum -- * > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt ./SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Sign SHA256SUMS.txt (Ed25519)
+        working-directory: server
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          go run ./cmd/sign-release ../release-files/SHA256SUMS.txt ../release-files/SHA256SUMS.txt.sig
+          cat ../release-files/SHA256SUMS.txt.sig
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

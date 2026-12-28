@@ -3,11 +3,12 @@ set -euo pipefail
 
 # iFlyTerm macOS / Linux Installer
 # Usage:
-#   ./scripts/install.sh [--bin-dir ~/.local/bin] [--port 7681] [--with-auth] [--no-hooks] [--no-service]
+#   ./scripts/install.sh [--bin-dir ~/.local/bin] [--port 7681] [--bind 127.0.0.1] [--with-auth|--no-auth] [--no-hooks] [--no-service]
 
 BIN_DIR="${HOME}/.local/bin"
 PORT="7681"
-NO_AUTH="1"
+BIND_ADDR="127.0.0.1"
+NO_AUTH="0"
 INSTALL_HOOKS="1"
 INSTALL_SERVICE="1"
 
@@ -19,6 +20,9 @@ while [[ $# -gt 0 ]]; do
     --port|-p)
       if [[ $# -lt 2 ]]; then echo "错误：--port 缺少参数" >&2; exit 1; fi
       PORT="$2"; shift 2 ;;
+    --bind|-b)
+      if [[ $# -lt 2 ]]; then echo "错误：--bind 缺少参数" >&2; exit 1; fi
+      BIND_ADDR="$2"; shift 2 ;;
     --with-auth)
       NO_AUTH="0"; shift ;;
     --no-auth)
@@ -28,7 +32,7 @@ while [[ $# -gt 0 ]]; do
     --no-service)
       INSTALL_SERVICE="0"; shift ;;
     -h|--help)
-      echo "Usage: $0 [--bin-dir DIR] [--port 7681] [--with-auth] [--no-hooks] [--no-service]"
+      echo "Usage: $0 [--bin-dir DIR] [--port 7681] [--bind 127.0.0.1|auto] [--with-auth|--no-auth] [--no-hooks] [--no-service]"
       exit 0 ;;
     *)
       echo "Unknown option: $1" >&2
@@ -38,6 +42,10 @@ done
 
 if ! [[ "${PORT}" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
   echo "错误：--port 必须为 1..65535 之间的数字（当前值: ${PORT}）" >&2
+  exit 1
+fi
+if [[ "${BIND_ADDR}" != "auto" && "${BIND_ADDR}" != "" ]] && ! [[ "${BIND_ADDR}" =~ ^[0-9A-Za-z:][0-9A-Za-z._:-]*$ ]]; then
+  echo "错误：--bind 参数包含非法字符（当前值: ${BIND_ADDR}）" >&2
   exit 1
 fi
 
@@ -146,9 +154,16 @@ if [[ "${INSTALL_SERVICE}" == "1" ]]; then
     XML_BIN="$(xml_escape "${TARGET_BIN}")"
     XML_BIN_DIR="$(xml_escape "${BIN_DIR}")"
     XML_LOG="$(xml_escape "${STATE_DIR}/web-daemon.log")"
-    AUTH_ARG_XML=""
+    EXTRA_ARGS_XML=""
+    if [[ -n "${BIND_ADDR}" && "${BIND_ADDR}" != "auto" ]]; then
+      XML_BIND="$(xml_escape "${BIND_ADDR}")"
+      EXTRA_ARGS_XML="${EXTRA_ARGS_XML}
+    <string>--bind</string>
+    <string>${XML_BIND}</string>"
+    fi
     if [[ "${NO_AUTH}" == "1" ]]; then
-      AUTH_ARG_XML="    <string>--no-auth</string>"
+      EXTRA_ARGS_XML="${EXTRA_ARGS_XML}
+    <string>--no-auth</string>"
     fi
 
     cat > "${PLIST_PATH}" <<EOF
@@ -163,8 +178,7 @@ if [[ "${INSTALL_SERVICE}" == "1" ]]; then
     <string>${XML_BIN}</string>
     <string>web</string>
     <string>--port</string>
-    <string>${PORT}</string>
-${AUTH_ARG_XML}
+    <string>${PORT}</string>${EXTRA_ARGS_XML}
   </array>
   <key>RunAtLoad</key>
   <true/>
@@ -201,6 +215,9 @@ EOF
       SD_BIN="${TARGET_BIN//\\/\\\\}"
       SD_BIN="${SD_BIN//\"/\\\"}"
       EXEC_LINE="\"${SD_BIN}\" web --port ${PORT}"
+      if [[ -n "${BIND_ADDR}" && "${BIND_ADDR}" != "auto" ]]; then
+        EXEC_LINE="${EXEC_LINE} --bind ${BIND_ADDR}"
+      fi
       if [[ "${NO_AUTH}" == "1" ]]; then
         EXEC_LINE="${EXEC_LINE} --no-auth"
       fi
@@ -235,6 +252,9 @@ EOF
       echo "[3/4] 未检测到活跃的 systemd --user，改用内建后台守护模式启动..."
       "${TARGET_BIN}" web-daemon stop 2>/dev/null || true
       DAEMON_ARGS=("web-daemon" "start" "--port" "${PORT}")
+      if [[ -n "${BIND_ADDR}" && "${BIND_ADDR}" != "auto" ]]; then
+        DAEMON_ARGS+=("--bind" "${BIND_ADDR}")
+      fi
       if [[ "${NO_AUTH}" == "1" ]]; then
         DAEMON_ARGS+=("--no-auth")
       fi
@@ -244,6 +264,9 @@ EOF
     echo "[3/4] 未知系统 ${OS}，尝试内建后台守护模式启动..."
     "${TARGET_BIN}" web-daemon stop 2>/dev/null || true
     DAEMON_ARGS=("web-daemon" "start" "--port" "${PORT}")
+    if [[ -n "${BIND_ADDR}" && "${BIND_ADDR}" != "auto" ]]; then
+      DAEMON_ARGS+=("--bind" "${BIND_ADDR}")
+    fi
     if [[ "${NO_AUTH}" == "1" ]]; then
       DAEMON_ARGS+=("--no-auth")
     fi

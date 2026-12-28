@@ -1,6 +1,8 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -137,5 +139,83 @@ func TestIsSideThreadHead(t *testing.T) {
 	btwHead := `{"step_index":1951,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nbtw\n</USER_REQUEST>"}` + "\n"
 	if !isSideThreadHead(btwHead) {
 		t.Fatal("expected /btw side branch with step_index>0 to be flagged as side thread")
+	}
+}
+
+func TestSecurityHeadersAndFetchMetadata(t *testing.T) {
+	handler := withSecurityHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7681/", nil)
+	handler.ServeHTTP(rec, req)
+
+	if rec.Header().Get("X-Frame-Options") != "DENY" {
+		t.Fatalf("missing X-Frame-Options=DENY, got %q", rec.Header().Get("X-Frame-Options"))
+	}
+	if rec.Header().Get("Content-Security-Policy") != "frame-ancestors 'none'" {
+		t.Fatalf("missing CSP frame-ancestors 'none', got %q", rec.Header().Get("Content-Security-Policy"))
+	}
+	if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing X-Content-Type-Options=nosniff, got %q", rec.Header().Get("X-Content-Type-Options"))
+	}
+	if rec.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("missing Referrer-Policy=no-referrer, got %q", rec.Header().Get("Referrer-Policy"))
+	}
+
+	// Block iframe/embed/object destinations.
+	for _, dest := range []string{"iframe", "frame", "embed", "object"} {
+		r := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7681/", nil)
+		r.Header.Set("Sec-Fetch-Dest", dest)
+		if isSafeFetchMetadata(r) {
+			t.Fatalf("expected Sec-Fetch-Dest=%s to be blocked", dest)
+		}
+	}
+
+	// Block cross-site API & WS requests, allow top-level GET / document navigation.
+	rCrossAPI := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7681/api/agy/send", nil)
+	rCrossAPI.Header.Set("Sec-Fetch-Site", "cross-site")
+	if isSafeFetchMetadata(rCrossAPI) {
+		t.Fatal("expected cross-site POST /api/* to be blocked")
+	}
+	rCrossGetAPI := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7681/api/sessions", nil)
+	rCrossGetAPI.Header.Set("Sec-Fetch-Site", "cross-site")
+	if isSafeFetchMetadata(rCrossGetAPI) {
+		t.Fatal("expected cross-site GET /api/* to be blocked")
+	}
+	rSameSiteAPI := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7681/api/sessions", nil)
+	rSameSiteAPI.Header.Set("Sec-Fetch-Site", "same-site")
+	if isSafeFetchMetadata(rSameSiteAPI) {
+		t.Fatal("expected same-site cross-subdomain GET /api/* to be blocked")
+	}
+	rTopNav := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7681/", nil)
+	rTopNav.Header.Set("Sec-Fetch-Site", "cross-site")
+	rTopNav.Header.Set("Sec-Fetch-Dest", "document")
+	if !isSafeFetchMetadata(rTopNav) {
+		t.Fatal("expected top-level GET / document navigation to be allowed")
+	}
+}
+
+func TestSecurityTailscaleAndTrustedRemote(t *testing.T) {
+	if !isTailscaleInterfaceName("tailscale0") || !isTailscaleInterfaceName("Tailscale") {
+		t.Fatal("expected tailscale interface names to match")
+	}
+	if isTailscaleInterfaceName("eth0") || isTailscaleInterfaceName("Ethernet") || isTailscaleInterfaceName("wlan0") {
+		t.Fatal("ordinary LAN/ISP interfaces must NOT match Tailscale interface check")
+	}
+	if !isTrustedRemoteForLocal("127.0.0.1:54321", "127.0.0.1:7681", "") {
+		t.Fatal("loopback must always be trusted")
+	}
+	if isTrustedRemoteForLocal("100.64.10.20:54321", "100.64.10.1:7681", "") {
+		t.Fatal("ISP CGNAT 100.64.0.0/10 must be rejected when no verified Tailscale interface is active")
+	}
+	if isTrustedRemoteForLocal("100.64.10.20:54321", "100.64.99.1:7681", "100.64.10.1") {
+		t.Fatal("CGNAT traffic arriving on non-Tailscale local IP must be rejected even when Tailscale exists")
+	}
+	if !isTrustedRemoteForLocal("100.64.10.20:54321", "100.64.10.1:7681", "100.64.10.1") {
+		t.Fatal("Tailscale 100.64.0.0/10 peer arriving on verified Tailscale IP should be trusted")
+	}
+	if isTrustedRemoteForLocal("192.168.1.50:54321", "192.168.1.10:7681", "100.64.10.1") {
+		t.Fatal("LAN IP must not bypass trusted remote check")
 	}
 }

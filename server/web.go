@@ -11,8 +11,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,15 +38,72 @@ func loadOrCreateWebToken() string {
 	return tok
 }
 
-// detectTailscaleIPv4 returns the first Tailscale CGNAT (100.64.0.0/10) IPv4 address.
+var (
+	tsIPCacheMu sync.Mutex
+	tsIPCacheAt time.Time
+	tsIPCached  string
+)
+
+// isTailscaleInterfaceName identifies OS interfaces belonging to Tailscale (e.g. tailscale0, Tailscale).
+func isTailscaleInterfaceName(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	return strings.Contains(low, "tailscale")
+}
+
+// isUtunInterfaceName identifies BSD/macOS utun interfaces that may host Tailscale.
+func isUtunInterfaceName(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	return strings.HasPrefix(low, "utun")
+}
+
+// queryTailscaleCLIIPv4 queries `tailscale ip -4` with a tight timeout for macOS/utun verification.
+func queryTailscaleCLIIPv4() string {
+	bin, err := exec.LookPath("tailscale")
+	if err != nil && runtime.GOOS == "darwin" {
+		const macAppCLI = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+		if fi, serr := os.Stat(macAppCLI); serr == nil && !fi.IsDir() {
+			bin = macAppCLI
+			err = nil
+		}
+	}
+	if err != nil || bin == "" {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, "ip", "-4").Output()
+	if err != nil {
+		return ""
+	}
+	_, cgnat, _ := net.ParseCIDR("100.64.0.0/10")
+	for _, line := range strings.Split(string(out), "\n") {
+		ip := net.ParseIP(strings.TrimSpace(line))
+		if ip == nil {
+			continue
+		}
+		if v4 := ip.To4(); v4 != nil && cgnat.Contains(v4) {
+			return v4.String()
+		}
+	}
+	return ""
+}
+
+// detectTailscaleIPv4 returns the verified Tailscale CGNAT (100.64.0.0/10) IPv4 address,
+// refusing to mistake ordinary ISP CGNAT interfaces (eth0/en0/Ethernet) for Tailscale.
 func detectTailscaleIPv4() string {
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return ""
 	}
 	_, cgnat, _ := net.ParseCIDR("100.64.0.0/10")
+	utunCandidates := make(map[string]bool)
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagUp == 0 {
+			continue
+		}
+		isTS := isTailscaleInterfaceName(iface.Name)
+		isUtun := !isTS && isUtunInterfaceName(iface.Name)
+		if !isTS && !isUtun {
 			continue
 		}
 		addrs, err := iface.Addrs()
@@ -58,14 +117,39 @@ func detectTailscaleIPv4() string {
 			}
 			v4 := ipNet.IP.To4()
 			if v4 != nil && cgnat.Contains(v4) {
-				return v4.String()
+				if isTS {
+					return v4.String()
+				}
+				utunCandidates[v4.String()] = true
 			}
+		}
+	}
+	if len(utunCandidates) > 0 {
+		if cliIP := queryTailscaleCLIIPv4(); cliIP != "" && utunCandidates[cliIP] {
+			return cliIP
 		}
 	}
 	return ""
 }
 
-func isTrustedRemote(remoteAddr string) bool {
+func detectTailscaleIPv4Cached() string {
+	tsIPCacheMu.Lock()
+	if !tsIPCacheAt.IsZero() && time.Since(tsIPCacheAt) < 15*time.Second {
+		v := tsIPCached
+		tsIPCacheMu.Unlock()
+		return v
+	}
+	tsIPCacheMu.Unlock()
+
+	v := detectTailscaleIPv4()
+	tsIPCacheMu.Lock()
+	tsIPCached = v
+	tsIPCacheAt = time.Now()
+	tsIPCacheMu.Unlock()
+	return v
+}
+
+func isTrustedRemoteForLocal(remoteAddr, localAddr, tsIP string) bool {
 	host, _, err := net.SplitHostPort(remoteAddr)
 	if err != nil {
 		host = remoteAddr
@@ -79,7 +163,81 @@ func isTrustedRemote(remoteAddr string) bool {
 	}
 	_, cgnat, _ := net.ParseCIDR("100.64.0.0/10")
 	v4 := ip.To4()
-	return v4 != nil && cgnat.Contains(v4)
+	if v4 == nil || !cgnat.Contains(v4) {
+		return false
+	}
+	if tsIP == "" {
+		return false
+	}
+	// If local socket address is known (e.g. --bind 0.0.0.0 on a dual-homed host),
+	// require the connection to arrive on the verified Tailscale interface IP.
+	if localAddr != "" {
+		lhost, _, lerr := net.SplitHostPort(localAddr)
+		if lerr != nil {
+			lhost = localAddr
+		}
+		if lip := net.ParseIP(lhost); lip != nil && !lip.IsUnspecified() {
+			if lv4 := lip.To4(); lv4 != nil && lv4.String() != tsIP {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isTrustedRequest(r *http.Request) bool {
+	// Short-circuit loopback before enumerating interfaces or invoking Tailscale CLI.
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() {
+		return true
+	}
+	_, cgnat, _ := net.ParseCIDR("100.64.0.0/10")
+	v4 := ip.To4()
+	if v4 == nil || !cgnat.Contains(v4) {
+		return false
+	}
+	localAddr := ""
+	if la, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && la != nil {
+		localAddr = la.String()
+	}
+	return isTrustedRemoteForLocal(r.RemoteAddr, localAddr, detectTailscaleIPv4Cached())
+}
+
+// withSecurityHeaders adds clickjacking and MIME-sniffing defenses to all HTTP responses.
+func withSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Content-Security-Policy", "frame-ancestors 'none'")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
+}
+
+// isSafeFetchMetadata blocks browser framing (iframe/embed/object) and non-same-origin
+// API/WS requests using Fetch Metadata headers, while permitting top-level GET / navigation.
+func isSafeFetchMetadata(r *http.Request) bool {
+	dest := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest")))
+	switch dest {
+	case "iframe", "frame", "embed", "object":
+		return false
+	}
+	site := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+	if site != "" && site != "same-origin" && site != "none" {
+		if r.Method == http.MethodGet && r.URL.Path == "/" && dest == "document" {
+			return true
+		}
+		return false
+	}
+	return true
 }
 
 // isAllowedHost defends against DNS Rebinding when --no-auth is enabled by restricting
@@ -335,6 +493,10 @@ func runWebServer(args []string) (exitCode int) {
 	mux := http.NewServeMux()
 
 	checkAuth := func(w http.ResponseWriter, r *http.Request) bool {
+		if !isSafeFetchMetadata(r) {
+			http.Error(w, "Forbidden: unsafe cross-site or embedded fetch blocked", http.StatusForbidden)
+			return false
+		}
 		if ra, ok := RelayAuthFromContext(r.Context()); ok {
 			if relayMgr == nil || !relayMgr.IsDeviceAuthorized(ra.DeviceFP) {
 				http.Error(w, "Forbidden: relay device revoked", http.StatusForbidden)
@@ -346,7 +508,7 @@ func runWebServer(args []string) (exitCode int) {
 			}
 			return true
 		}
-		if !isTrustedRemote(r.RemoteAddr) {
+		if !isTrustedRequest(r) {
 			http.Error(w, "Forbidden: Tailscale/loopback only", http.StatusForbidden)
 			return false
 		}
@@ -763,7 +925,7 @@ func runWebServer(args []string) (exitCode int) {
 
 	var addrs []string
 	if explicitBind != "" {
-		addrs = append(addrs, fmt.Sprintf("%s:%d", explicitBind, port))
+		addrs = append(addrs, net.JoinHostPort(strings.Trim(explicitBind, "[]"), strconv.Itoa(port)))
 	} else {
 		addrs = append(addrs, fmt.Sprintf("127.0.0.1:%d", port))
 		if tsIP := detectTailscaleIPv4(); tsIP != "" {
@@ -835,8 +997,9 @@ func runWebServer(args []string) (exitCode int) {
 		}
 	}
 
+	securedHandler := withSecurityHeaders(mux)
 	srv := &http.Server{
-		Handler:           mux,
+		Handler:           securedHandler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -844,7 +1007,7 @@ func runWebServer(args []string) (exitCode int) {
 	var adminSrv *RelayAdminServer
 	if relayMgr != nil {
 		relayHTTP = &http.Server{
-			Handler:           mux,
+			Handler:           securedHandler,
 			ConnContext:       InjectRelayConnContext,
 			ReadHeaderTimeout: 10 * time.Second,
 			MaxHeaderBytes:    64 * 1024,

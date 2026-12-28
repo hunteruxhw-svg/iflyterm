@@ -5,7 +5,10 @@ import (
 	"archive/zip"
 	"compress/gzip"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
@@ -121,6 +124,11 @@ func TestParseReleaseAPIJSONAndSHA256Sums(t *testing.T) {
 				"name": "SHA256SUMS.txt",
 				"browser_download_url": "https://github.com/kegechen/iflyterm/releases/download/v0.5.2/SHA256SUMS.txt",
 				"size": 256
+			},
+			{
+				"name": "SHA256SUMS.txt.sig",
+				"browser_download_url": "https://github.com/kegechen/iflyterm/releases/download/v0.5.2/SHA256SUMS.txt.sig",
+				"size": 110
 			}
 		]
 	}`
@@ -200,19 +208,35 @@ func TestUpdateHTTPRedirectAndFailClosedFallback(t *testing.T) {
 	goodSum := sha256.Sum256(goodZipBytes)
 	goodHex := hex.EncodeToString(goodSum[:])
 
+	testPub, testPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origPub := updateReleasePubKeyB64
+	updateReleasePubKeyB64 = base64.StdEncoding.EncodeToString(testPub)
+	defer func() { updateReleasePubKeyB64 = origPub }()
+
+	sumsPayload := []byte(goodHex + "  iFlyTerm-server-v0.5.2-windows-amd64.zip\n")
+	sigPayload := []byte(updateReleaseSignPrefix + base64.StdEncoding.EncodeToString(ed25519.Sign(testPriv, sumsPayload)) + "\n")
+
 	trustedSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/releases/latest") {
 			_, _ = w.Write([]byte(`{
 				"tag_name": "v0.5.2",
 				"assets": [
 					{"name":"iFlyTerm-server-v0.5.2-windows-amd64.zip","browser_download_url":"https://github.com/kegechen/iflyterm/releases/download/v0.5.2/iFlyTerm-server-v0.5.2-windows-amd64.zip","size":31},
-					{"name":"SHA256SUMS.txt","browser_download_url":"https://github.com/kegechen/iflyterm/releases/download/v0.5.2/SHA256SUMS.txt","size":120}
+					{"name":"SHA256SUMS.txt","browser_download_url":"https://github.com/kegechen/iflyterm/releases/download/v0.5.2/SHA256SUMS.txt","size":120},
+					{"name":"SHA256SUMS.txt.sig","browser_download_url":"https://github.com/kegechen/iflyterm/releases/download/v0.5.2/SHA256SUMS.txt.sig","size":110}
 				]
 			}`))
 			return
 		}
 		if strings.HasSuffix(r.URL.Path, "/SHA256SUMS.txt") {
-			_, _ = w.Write([]byte(goodHex + "  iFlyTerm-server-v0.5.2-windows-amd64.zip\n"))
+			_, _ = w.Write(sumsPayload)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/SHA256SUMS.txt.sig") {
+			_, _ = w.Write(sigPayload)
 			return
 		}
 		_, _ = w.Write(goodZipBytes)
@@ -280,6 +304,112 @@ func TestUpdateHTTPRedirectAndFailClosedFallback(t *testing.T) {
 	}
 	if _, err := os.Stat(allBadDest); !os.IsNotExist(err) {
 		t.Fatalf("failed download must not leave unverified file behind")
+	}
+}
+
+func TestVerifySHA256SumsEd25519Signature(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origPub := updateReleasePubKeyB64
+	updateReleasePubKeyB64 = base64.StdEncoding.EncodeToString(pub)
+	defer func() { updateReleasePubKeyB64 = origPub }()
+
+	sums := []byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  iFlyTerm-server-v0.5.4-windows-amd64.zip\n")
+	sig := []byte(updateReleaseSignPrefix + base64.StdEncoding.EncodeToString(ed25519.Sign(priv, sums)) + "\n")
+
+	if err := verifySHA256SumsSignature(sums, sig); err != nil {
+		t.Fatalf("expected valid signature to verify, got %v", err)
+	}
+
+	tampered := []byte("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  iFlyTerm-server-v0.5.4-windows-amd64.zip\n")
+	if err := verifySHA256SumsSignature(tampered, sig); err == nil {
+		t.Fatal("expected tampered SHA256SUMS.txt to fail Ed25519 verification")
+	}
+
+	if err := verifySHA256SumsSignature(sums, []byte("bad-prefix:AAAA")); err == nil {
+		t.Fatal("expected malformed signature prefix to fail")
+	}
+
+	otherPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updateReleasePubKeyB64 = base64.StdEncoding.EncodeToString(otherPub)
+	if err := verifySHA256SumsSignature(sums, sig); err == nil {
+		t.Fatal("expected signature from mismatched key to fail")
+	}
+
+	// End-to-end fetchLatestServerReleaseWithClient Fail-Closed cases:
+	// 1. Missing SHA256SUMS.txt.sig asset in release JSON
+	updateReleasePubKeyB64 = base64.StdEncoding.EncodeToString(pub)
+	noSigAssetSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{
+			"tag_name": "v0.5.4",
+			"assets": [
+				{"name":"iFlyTerm-server-v0.5.4-windows-amd64.zip","browser_download_url":"https://github.com/kegechen/iflyterm/releases/download/v0.5.4/iFlyTerm-server-v0.5.4-windows-amd64.zip","size":100},
+				{"name":"SHA256SUMS.txt","browser_download_url":"https://github.com/kegechen/iflyterm/releases/download/v0.5.4/SHA256SUMS.txt","size":120}
+			]
+		}`))
+	}))
+	defer noSigAssetSrv.Close()
+	c1 := newUpdateHTTPClient(5 * time.Second)
+	c1.Transport = noSigAssetSrv.Client().Transport
+	if _, err := fetchLatestServerReleaseWithClient(context.Background(), c1, updateReleaseAPIURL, []updateProxyTier{{Prefix: noSigAssetSrv.URL + "/", Label: "t", TrustedForMetadata: true}}, "windows", "amd64"); err == nil {
+		t.Fatal("expected missing SHA256SUMS.txt.sig asset to fail closed")
+	}
+
+	// 2. SHA256SUMS.txt.sig returns HTTP 404
+	missingSigFileSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/releases/latest") {
+			_, _ = w.Write([]byte(`{
+				"tag_name": "v0.5.4",
+				"assets": [
+					{"name":"iFlyTerm-server-v0.5.4-windows-amd64.zip","browser_download_url":"https://github.com/kegechen/iflyterm/releases/download/v0.5.4/iFlyTerm-server-v0.5.4-windows-amd64.zip","size":100},
+					{"name":"SHA256SUMS.txt","browser_download_url":"https://github.com/kegechen/iflyterm/releases/download/v0.5.4/SHA256SUMS.txt","size":120},
+					{"name":"SHA256SUMS.txt.sig","browser_download_url":"https://github.com/kegechen/iflyterm/releases/download/v0.5.4/SHA256SUMS.txt.sig","size":110}
+				]
+			}`))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/SHA256SUMS.txt") {
+			_, _ = w.Write(sums)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer missingSigFileSrv.Close()
+	c2 := newUpdateHTTPClient(5 * time.Second)
+	c2.Transport = missingSigFileSrv.Client().Transport
+	if _, err := fetchLatestServerReleaseWithClient(context.Background(), c2, updateReleaseAPIURL, []updateProxyTier{{Prefix: missingSigFileSrv.URL + "/", Label: "t", TrustedForMetadata: true}}, "windows", "amd64"); err == nil {
+		t.Fatal("expected HTTP 404 on SHA256SUMS.txt.sig to fail closed")
+	}
+
+	// 3. Proxy tampers with SHA256SUMS.txt while serving original .sig
+	tamperedProxySrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/releases/latest") {
+			_, _ = w.Write([]byte(`{
+				"tag_name": "v0.5.4",
+				"assets": [
+					{"name":"iFlyTerm-server-v0.5.4-windows-amd64.zip","browser_download_url":"https://github.com/kegechen/iflyterm/releases/download/v0.5.4/iFlyTerm-server-v0.5.4-windows-amd64.zip","size":100},
+					{"name":"SHA256SUMS.txt","browser_download_url":"https://github.com/kegechen/iflyterm/releases/download/v0.5.4/SHA256SUMS.txt","size":120},
+					{"name":"SHA256SUMS.txt.sig","browser_download_url":"https://github.com/kegechen/iflyterm/releases/download/v0.5.4/SHA256SUMS.txt.sig","size":110}
+				]
+			}`))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/SHA256SUMS.txt") {
+			_, _ = w.Write(tampered)
+			return
+		}
+		_, _ = w.Write(sig)
+	}))
+	defer tamperedProxySrv.Close()
+	c3 := newUpdateHTTPClient(5 * time.Second)
+	c3.Transport = tamperedProxySrv.Client().Transport
+	if _, err := fetchLatestServerReleaseWithClient(context.Background(), c3, updateReleaseAPIURL, []updateProxyTier{{Prefix: tamperedProxySrv.URL + "/", Label: "t", TrustedForMetadata: true}}, "windows", "amd64"); err == nil {
+		t.Fatal("expected tampered SHA256SUMS.txt to fail closed in fetchLatestServerReleaseWithClient")
 	}
 }
 

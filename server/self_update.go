@@ -5,9 +5,11 @@ import (
 	"archive/zip"
 	"compress/gzip"
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -43,12 +45,18 @@ const (
 	updateCheckInterval    = 6 * time.Hour
 	maxReleaseMetadataSize = 2 * 1024 * 1024   // 2 MiB
 	maxChecksumsSize       = 256 * 1024        // 256 KiB
+	maxSignatureSize       = 4 * 1024          // 4 KiB
 	maxArchiveDownloadSize = 128 * 1024 * 1024 // 128 MiB
 	maxExtractedBinarySize = 128 * 1024 * 1024 // 128 MiB
+
+	updateReleaseSignPrefix    = "iflyterm-ed25519-v1:"
+	updateReleaseSignPubKeyB64 = "cKIE1abIjJqzQAgyp373t/kBeehxCXVhHfjS7y47ock="
 )
 
 var (
-	updatePublicProxies = []string{
+	// Overridable in unit tests to inject an ephemeral Ed25519 keypair.
+	updateReleasePubKeyB64 = updateReleaseSignPubKeyB64
+	updatePublicProxies    = []string{
 		"https://gh-proxy.com/",
 		"https://ghfast.top/",
 	}
@@ -78,14 +86,15 @@ type updateProxyTier struct {
 }
 
 type releaseAssetInfo struct {
-	VersionTag     string
-	ReleaseNotes   string
-	AssetName      string
-	AssetRawURL    string
-	AssetSize      int64
-	SHA256RawURL   string
-	ExpectedSHA256 string
-	CheckedVia     string
+	VersionTag      string
+	ReleaseNotes    string
+	AssetName       string
+	AssetRawURL     string
+	AssetSize       int64
+	SHA256RawURL    string
+	SHA256SigRawURL string
+	ExpectedSHA256  string
+	CheckedVia      string
 }
 
 type stagedUpdateMeta struct {
@@ -543,6 +552,8 @@ func parseReleaseAPIJSON(body []byte, checkedVia, goos, goarch string) (*release
 			info.AssetSize = a.Size
 		} else if strings.EqualFold(name, "SHA256SUMS.txt") && isValidReleaseAssetURL(dlURL, tag, "SHA256SUMS.txt") {
 			info.SHA256RawURL = dlURL
+		} else if strings.EqualFold(name, "SHA256SUMS.txt.sig") && isValidReleaseAssetURL(dlURL, tag, "SHA256SUMS.txt.sig") {
+			info.SHA256SigRawURL = dlURL
 		}
 	}
 	if info.AssetRawURL == "" {
@@ -551,7 +562,32 @@ func parseReleaseAPIJSON(body []byte, checkedVia, goos, goarch string) (*release
 	if info.SHA256RawURL == "" {
 		return nil, fmt.Errorf("Release %s 缺少 SHA256SUMS.txt 校验文件", tag)
 	}
+	if info.SHA256SigRawURL == "" {
+		return nil, fmt.Errorf("Release %s 缺少 SHA256SUMS.txt.sig 签名文件", tag)
+	}
 	return info, nil
+}
+
+// verifySHA256SumsSignature verifies the detached Ed25519 signature over SHA256SUMS.txt
+// against the pinned release signing public key (Fail-Closed).
+func verifySHA256SumsSignature(sumsBytes, sigBytes []byte) error {
+	pubRaw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(updateReleasePubKeyB64))
+	if err != nil || len(pubRaw) != ed25519.PublicKeySize {
+		return errors.New("内置发布签名公钥配置无效")
+	}
+	sigLine := strings.TrimSpace(string(sigBytes))
+	if !strings.HasPrefix(sigLine, updateReleaseSignPrefix) {
+		return errors.New("SHA256SUMS.txt.sig 格式无效（缺少签名版本前缀）")
+	}
+	sigB64 := strings.TrimSpace(strings.TrimPrefix(sigLine, updateReleaseSignPrefix))
+	sigRaw, err := base64.StdEncoding.DecodeString(sigB64)
+	if err != nil || len(sigRaw) != ed25519.SignatureSize {
+		return errors.New("SHA256SUMS.txt.sig 签名解码失败或长度异常")
+	}
+	if !ed25519.Verify(ed25519.PublicKey(pubRaw), sumsBytes, sigRaw) {
+		return errors.New("SHA256SUMS.txt Ed25519 签名校验失败，拒绝安装疑似被篡改的更新")
+	}
+	return nil
 }
 
 func parseSHA256Sums(content, targetAsset string) (string, bool) {
@@ -636,7 +672,8 @@ func fetchLatestServerReleaseWithClient(
 		return nil, lastErr
 	}
 
-	// Fetch authoritative SHA256SUMS.txt from trusted tiers only.
+	// Fetch SHA256SUMS.txt and its detached Ed25519 signature SHA256SUMS.txt.sig,
+	// verifying the cryptographic signature Fail-Closed before trusting any digest.
 	var shaErr error
 	for _, tier := range tiers {
 		if !tier.TrustedForMetadata {
@@ -667,6 +704,37 @@ func fetchLatestServerReleaseWithClient(
 			shaErr = errors.New("SHA256SUMS.txt 文件过大")
 			continue
 		}
+
+		sigReq, err := http.NewRequestWithContext(ctx, http.MethodGet, buildUpdateTierURL(tier.Prefix, rel.SHA256SigRawURL), nil)
+		if err != nil {
+			shaErr = err
+			continue
+		}
+		sigReq.Header.Set("User-Agent", ua)
+		sigResp, err := client.Do(sigReq)
+		if err != nil {
+			shaErr = err
+			continue
+		}
+		sigBody, srerr := io.ReadAll(io.LimitReader(sigResp.Body, maxSignatureSize+1))
+		_ = sigResp.Body.Close()
+		if srerr != nil {
+			shaErr = srerr
+			continue
+		}
+		if sigResp.StatusCode != http.StatusOK {
+			shaErr = fmt.Errorf("%s 读取 SHA256SUMS.txt.sig 失败 (HTTP %d)", tier.Label, sigResp.StatusCode)
+			continue
+		}
+		if int64(len(sigBody)) > maxSignatureSize {
+			shaErr = errors.New("SHA256SUMS.txt.sig 文件过大")
+			continue
+		}
+		if err := verifySHA256SumsSignature(body, sigBody); err != nil {
+			shaErr = fmt.Errorf("%s: %w", tier.Label, err)
+			continue
+		}
+
 		digest, ok := parseSHA256Sums(string(body), rel.AssetName)
 		if !ok {
 			shaErr = fmt.Errorf("SHA256SUMS.txt 中未找到 %s 的有效 SHA-256 摘要", rel.AssetName)
@@ -676,7 +744,7 @@ func fetchLatestServerReleaseWithClient(
 		return rel, nil
 	}
 	if shaErr == nil {
-		shaErr = errors.New("无法获取权威 SHA256SUMS.txt")
+		shaErr = errors.New("无法获取经 Ed25519 验签通过的 SHA256SUMS.txt")
 	}
 	return nil, shaErr
 }
