@@ -191,50 +191,125 @@ func runRelayPairCLI(args []string) int {
 		promptTok   bool
 	)
 	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--relay":
-		case "--json":
-			asJSON = true
-		case "--wait", "-w":
-			waitPair = true
-		case "--prompt-token":
-			promptTok = true
-		case "--token-stdin":
-			tokenStdin = true
-		case "--invite-stdin":
-			inviteStdin = true
-		case "--relay-url":
-			if i+1 < len(args) {
-				relayURL = strings.TrimSpace(args[i+1])
-				i++
+		arg := args[i]
+		val := ""
+		hasEq := false
+		if strings.HasPrefix(arg, "--") {
+			if eq := strings.IndexByte(arg, '='); eq > 0 {
+				val = arg[eq+1:]
+				arg = arg[:eq]
+				hasEq = true
 			}
-		case "--auth-url":
-			if i+1 < len(args) {
-				authURL = strings.TrimRight(strings.TrimSpace(args[i+1]), "/")
-				i++
-			}
-		case "--relay-token":
-			if i+1 < len(args) {
-				relayToken = strings.TrimSpace(args[i+1])
-				i++
-			}
-		case "--relay-token-file":
-			if i+1 < len(args) {
-				tokenFile = strings.TrimSpace(args[i+1])
-				i++
-			}
-		case "--invite":
-			if i+1 < len(args) {
-				inviteCode = strings.TrimSpace(args[i+1])
-				i++
-			}
-		case "--ttl":
-			if i+1 < len(args) {
-				if d, err := time.ParseDuration(args[i+1]); err == nil && d >= 30*time.Second && d <= 30*time.Minute {
-					ttl = d
+		}
+		nextVal := func(flagName string, rejectDashPrefix bool) (string, bool) {
+			var raw string
+			if hasEq {
+				raw = strings.TrimSpace(val)
+			} else {
+				if i+1 >= len(args) {
+					fmt.Fprintf(os.Stderr, "错误：%s 缺少参数值\n", flagName)
+					return "", false
+				}
+				if rejectDashPrefix && strings.HasPrefix(args[i+1], "-") {
+					fmt.Fprintf(os.Stderr, "错误：%s 缺少参数值（紧跟参数 %q；如值确实以 '-' 开头请使用 %s=<值>）\n", flagName, args[i+1], flagName)
+					return "", false
 				}
 				i++
+				raw = strings.TrimSpace(args[i])
 			}
+			if raw == "" {
+				fmt.Fprintf(os.Stderr, "错误：%s 缺少参数值\n", flagName)
+				return "", false
+			}
+			return raw, true
+		}
+		switch arg {
+		case "-h", "--help":
+			if hasEq {
+				fmt.Fprintf(os.Stderr, "错误：参数 %s 不接受赋值: %q\n", arg, args[i])
+				return 2
+			}
+			fmt.Println("用法: iflyterm pair --relay [--invite <邀请码>|--invite-stdin] [--relay-url wss://...] [--auth-url https://...] [--relay-token <令牌>|--relay-token-file <路径>|--token-stdin|--prompt-token] [--ttl 5m] [--wait|-w] [--json]")
+			return 0
+		case "--relay":
+			if hasEq {
+				fmt.Fprintf(os.Stderr, "错误：参数 --relay 不接受赋值: %q\n", args[i])
+				return 2
+			}
+		case "--json":
+			if hasEq {
+				fmt.Fprintf(os.Stderr, "错误：参数 --json 不接受赋值: %q\n", args[i])
+				return 2
+			}
+			asJSON = true
+		case "--wait", "-w":
+			if hasEq {
+				fmt.Fprintf(os.Stderr, "错误：参数 %s 不接受赋值: %q\n", arg, args[i])
+				return 2
+			}
+			waitPair = true
+		case "--prompt-token":
+			if hasEq {
+				fmt.Fprintf(os.Stderr, "错误：参数 --prompt-token 不接受赋值: %q\n", args[i])
+				return 2
+			}
+			promptTok = true
+		case "--token-stdin":
+			if hasEq {
+				fmt.Fprintf(os.Stderr, "错误：参数 --token-stdin 不接受赋值: %q\n", args[i])
+				return 2
+			}
+			tokenStdin = true
+		case "--invite-stdin":
+			if hasEq {
+				fmt.Fprintf(os.Stderr, "错误：参数 --invite-stdin 不接受赋值: %q\n", args[i])
+				return 2
+			}
+			inviteStdin = true
+		case "--relay-url":
+			v, ok := nextVal("--relay-url", true)
+			if !ok {
+				return 2
+			}
+			relayURL = v
+		case "--auth-url":
+			v, ok := nextVal("--auth-url", true)
+			if !ok {
+				return 2
+			}
+			authURL = strings.TrimRight(v, "/")
+		case "--relay-token":
+			v, ok := nextVal("--relay-token", false)
+			if !ok {
+				return 2
+			}
+			relayToken = v
+		case "--relay-token-file":
+			v, ok := nextVal("--relay-token-file", false)
+			if !ok {
+				return 2
+			}
+			tokenFile = v
+		case "--invite":
+			v, ok := nextVal("--invite", true)
+			if !ok {
+				return 2
+			}
+			inviteCode = v
+		case "--ttl":
+			v, ok := nextVal("--ttl", true)
+			if !ok {
+				return 2
+			}
+			d, err := time.ParseDuration(v)
+			if err != nil || d < 30*time.Second || d > 30*time.Minute {
+				fmt.Fprintf(os.Stderr, "错误：--ttl 必须为 30s..30m 之间的时长（收到: %q）\n", v)
+				return 2
+			}
+			ttl = d
+		default:
+			fmt.Fprintf(os.Stderr, "错误：未知参数: %q（请检查拼写，或运行 iflyterm pair --relay --help 查看可用参数）\n", args[i])
+			return 2
 		}
 	}
 

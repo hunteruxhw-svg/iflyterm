@@ -122,3 +122,61 @@ func TestBuildWebRestartArgsPreservesAllowLAN(t *testing.T) {
 		t.Fatalf("expected fallback restart args to preserve --allow-lan, got %q", joined)
 	}
 }
+
+func TestParsePairArgsStrictValidation(t *testing.T) {
+	// Misspelled flag like --derect must fail immediately instead of silently falling back to Tailscale.
+	if _, err := parsePairArgs([]string{"--derect", "--ip", "192.168.10.9"}); err == nil {
+		t.Fatal("expected unknown flag --derect to return an error")
+	}
+	if _, err := parsePairArgs([]string{"unexpected-positional"}); err == nil {
+		t.Fatal("expected unexpected positional argument to return an error")
+	}
+	if _, err := parsePairArgs([]string{"--direct=true"}); err == nil {
+		t.Fatal("expected --direct=true boolean assignment to return an error")
+	}
+	if _, err := parsePairArgs([]string{"--ip"}); err == nil {
+		t.Fatal("expected missing --ip value to return an error")
+	}
+	if _, err := parsePairArgs([]string{"--port", "99999"}); err == nil {
+		t.Fatal("expected out-of-range --port to return an error")
+	}
+
+	// Passing --ip implies direct mode automatically, and --ip=value / --port=value work.
+	opts, err := parsePairArgs([]string{"--ip=192.168.10.9", "--port=8080", "--no-qr"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !opts.DirectMode || opts.ExplicitIP != "192.168.10.9" || opts.Port != 8080 || !opts.NoQR {
+		t.Fatalf("unexpected parsed opts: %+v", opts)
+	}
+
+	// Strict rejection in relay pair CLI too.
+	if rc := runRelayPairCLI([]string{"--relay", "--waitt"}); rc != 2 {
+		t.Fatalf("expected runRelayPairCLI unknown flag --waitt to exit 2, got %d", rc)
+	}
+	if rc := runRelayPairCLI([]string{"--relay", "--ttl", "5s"}); rc != 2 {
+		t.Fatalf("expected runRelayPairCLI invalid --ttl to exit 2, got %d", rc)
+	}
+	for _, bad := range [][]string{
+		{"--relay", "--invite="},
+		{"--relay", "--invite", ""},
+		{"--relay", "--ttl="},
+		{"--relay", "--relay-url", "   "},
+		{"--relay", "--help=foo"},
+		{"--relay=true"},
+		{"--help=foo"},
+	} {
+		if rc := runPairInfo(bad); rc != 2 {
+			t.Fatalf("expected runPairInfo(%v) to exit 2, got %d", bad, rc)
+		}
+	}
+	if rc := runPairInfo([]string{"--help"}); rc != 0 {
+		t.Fatalf("expected runPairInfo(--help) to exit 0, got %d", rc)
+	}
+	if rc := runPairInfo([]string{"--relay", "--help"}); rc != 0 {
+		t.Fatalf("expected runPairInfo(--relay --help) to exit 0, got %d", rc)
+	}
+	if rc := runPairInfo([]string{"--derect", "--ip", "192.168.10.9"}); rc != 2 {
+		t.Fatalf("expected runPairInfo unknown flag --derect to exit 2, got %d", rc)
+	}
+}

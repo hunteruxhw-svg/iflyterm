@@ -403,51 +403,127 @@ func isListeningLoopbackOnly(addrs []string) bool {
 	return true
 }
 
+type pairCLIOptions struct {
+	Port       int
+	AsJSON     bool
+	DirectMode bool
+	NoQR       bool
+	ExplicitIP string
+	Scheme     string
+	ShowHelp   bool
+}
+
+func printPairUsage(w *os.File) {
+	fmt.Fprintln(w, "用法:")
+	fmt.Fprintln(w, "  iflyterm pair [--port|-p 7681] [--http|--https] [--no-qr] [--json]")
+	fmt.Fprintln(w, "  iflyterm pair --direct|--lan [--ip <局域网IP>] [--port|-p 7681] [--http|--https] [--no-qr] [--json]")
+	fmt.Fprintln(w, "  iflyterm pair --relay [--invite <邀请码>|--invite-stdin] [--wait|-w] [--json]")
+}
+
+func parsePairArgs(args []string) (pairCLIOptions, error) {
+	opts := pairCLIOptions{Scheme: "http"}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		val := ""
+		hasEq := false
+		if strings.HasPrefix(arg, "-") {
+			if eq := strings.IndexByte(arg, '='); eq > 0 {
+				val = arg[eq+1:]
+				arg = arg[:eq]
+				hasEq = true
+			}
+		}
+		switch arg {
+		case "-h", "--help":
+			if hasEq {
+				return opts, fmt.Errorf("参数 %s 不接受赋值: %q", arg, args[i])
+			}
+			opts.ShowHelp = true
+			return opts, nil
+		case "--json":
+			if hasEq {
+				return opts, fmt.Errorf("参数 --json 不接受赋值: %q", args[i])
+			}
+			opts.AsJSON = true
+		case "--direct", "--lan":
+			if hasEq {
+				return opts, fmt.Errorf("参数 %s 不接受赋值: %q", arg, args[i])
+			}
+			opts.DirectMode = true
+		case "--no-qr":
+			if hasEq {
+				return opts, fmt.Errorf("参数 --no-qr 不接受赋值: %q", args[i])
+			}
+			opts.NoQR = true
+		case "--https":
+			if hasEq {
+				return opts, fmt.Errorf("参数 --https 不接受赋值: %q", args[i])
+			}
+			opts.Scheme = "https"
+		case "--http":
+			if hasEq {
+				return opts, fmt.Errorf("参数 --http 不接受赋值: %q", args[i])
+			}
+			opts.Scheme = "http"
+		case "--ip":
+			rawIP := val
+			if !hasEq {
+				if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+					return opts, fmt.Errorf("--ip 缺少 IP 地址参数")
+				}
+				rawIP = args[i+1]
+				i++
+			}
+			rawIP = strings.TrimSpace(rawIP)
+			if rawIP == "" {
+				return opts, fmt.Errorf("--ip 缺少 IP 地址参数")
+			}
+			opts.ExplicitIP = rawIP
+			// Explicitly passing --ip implies direct LAN pairing rather than silently falling back to Tailscale.
+			opts.DirectMode = true
+		case "--port", "-p":
+			rawPort := val
+			if !hasEq {
+				if i+1 >= len(args) {
+					return opts, fmt.Errorf("--port 缺少端口参数")
+				}
+				rawPort = args[i+1]
+				i++
+			}
+			v, err := strconv.Atoi(strings.TrimSpace(rawPort))
+			if err != nil || v <= 0 || v >= 65536 {
+				return opts, fmt.Errorf("--port 必须为 1..65535 之间的整数（收到: %q）", rawPort)
+			}
+			opts.Port = v
+		default:
+			return opts, fmt.Errorf("未知参数: %q（请检查拼写，或运行 iflyterm pair --help 查看可用参数）", args[i])
+		}
+	}
+	return opts, nil
+}
+
 func runPairInfo(args []string) int {
 	for _, a := range args {
-		if a == "--relay" {
+		if a == "--relay" || strings.HasPrefix(a, "--relay=") {
 			return runRelayPairCLI(args)
 		}
 	}
-	port := 0
-	asJSON := false
-	directMode := false
-	noQR := false
-	explicitIP := ""
-	scheme := "http"
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--json":
-			asJSON = true
-		case "--direct", "--lan":
-			directMode = true
-		case "--no-qr":
-			noQR = true
-		case "--https":
-			scheme = "https"
-		case "--http":
-			scheme = "http"
-		case "--ip":
-			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
-				fmt.Fprintln(os.Stderr, "错误：--ip 缺少 IP 地址参数")
-				return 1
-			}
-			explicitIP = strings.TrimSpace(args[i+1])
-			i++
-		case "--port", "-p":
-			if i+1 >= len(args) {
-				fmt.Fprintln(os.Stderr, "错误：--port 缺少端口参数")
-				return 1
-			}
-			v, err := strconv.Atoi(strings.TrimSpace(args[i+1]))
-			if err != nil || v <= 0 || v >= 65536 {
-				fmt.Fprintf(os.Stderr, "错误：--port 必须为 1..65535 之间的整数（收到: %q）\n", args[i+1])
-				return 1
-			}
-			port = v
-			i++
-		}
+	opts, err := parsePairArgs(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "错误：%v\n", err)
+		printPairUsage(os.Stderr)
+		return 2
 	}
+	if opts.ShowHelp {
+		printPairUsage(os.Stdout)
+		return 0
+	}
+	port := opts.Port
+	asJSON := opts.AsJSON
+	directMode := opts.DirectMode
+	noQR := opts.NoQR
+	explicitIP := opts.ExplicitIP
+	scheme := opts.Scheme
 
 	if directMode {
 		normIP, err := validateAndNormalizeDirectIP(explicitIP, scheme)
@@ -518,7 +594,7 @@ func runPairInfo(args []string) int {
 			if !noQR {
 				if qr, qerr := renderTerminalQR(info.PairURI); qerr == nil {
 					fmt.Println()
-					fmt.Println("打开手机 iFlyTerm App → 右上角「+」→「扫码添加主机」扫描下方二维码：")
+					fmt.Println("打开手机 iFlyTerm App → 右上角「+」→「扫码添加/批准主机」扫描下方二维码：")
 					fmt.Print(qr)
 				} else {
 					fmt.Fprintf(os.Stderr, "[提示] 终端二维码渲染失败（%v），请直接复制下方链接或添加 --no-qr。\n", qerr)
