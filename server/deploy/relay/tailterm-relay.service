@@ -1,3 +1,6 @@
+# Reference systemd unit template.
+# Canonical installed unit name: /etc/systemd/system/iflyterm-relay.service
+# (automatically generated & enabled by server/deploy/relay/install-relay.sh).
 [Unit]
 Description=iFlyTerm Zero-Trust E2EE Relay Server
 After=network-online.target

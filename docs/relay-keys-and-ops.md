@@ -139,7 +139,12 @@ npm run deploy:iflyterm-auth
 
 ### 4.4 Relay VPS 侧：升级并启动 `iflyterm-relay`
 
-1. 将离线生成的**纯公钥文件**（`issuer-pubkeys.txt`、`revocation-pubkeys.txt`，不含私钥）上传至 Relay 服务器 `/etc/iflyterm-relay/`（权限 `0640`）。文件内容采用 `tailterm-relay` 约定的纯文本逐行 `kid:<base64url>` 格式（支持 `#` 注释），例如：
+1. 将离线生成的**纯公钥文件**（`issuer-pubkeys.txt`、`revocation-pubkeys.txt`，不含私钥）上传至 Relay 服务器 `/etc/iflyterm-relay/`，并设置属主为 `root:iflyterm`、权限 `0640`（供 `User=iflyterm` 只读访问，禁止留作 `root:root 0640`）：
+   ```bash
+   sudo chown root:iflyterm /etc/iflyterm-relay/issuer-pubkeys.txt /etc/iflyterm-relay/revocation-pubkeys.txt
+   sudo chmod 0640 /etc/iflyterm-relay/issuer-pubkeys.txt /etc/iflyterm-relay/revocation-pubkeys.txt
+   ```
+   文件内容采用 `iflyterm-relay` 约定的纯文本逐行 `kid:<base64url>` 格式（支持 `#` 注释），例如：
    ```text
    # /etc/iflyterm-relay/issuer-pubkeys.txt
    k1:<ISSUER_K1_PUB_B64U>
@@ -148,13 +153,14 @@ npm run deploy:iflyterm-auth
    # /etc/iflyterm-relay/revocation-pubkeys.txt
    r1:<REVOCATION_R1_PUB_B64U>
    ```
-2. 在 Relay 服务器编译/部署新版 `iflyterm-relay`，配置 `server/deploy/relay/tailterm-relay.service`（已内置 `StateDirectory=iflyterm-relay` 与 `GOMEMLIMIT=128MiB`）：
+2. 在 Relay 服务器编译/部署新版 `iflyterm-relay`，推荐使用 `server/deploy/relay/install-relay.sh` 安装并启用 `iflyterm-relay.service`（对应模板 `server/deploy/relay/tailterm-relay.service`，已内置 `StateDirectory=iflyterm-relay` 与 `GOMEMLIMIT=128MiB`）：
    - `--issuer-pubkey-file /etc/iflyterm-relay/issuer-pubkeys.txt`
    - `--revocation-pubkey-file /etc/iflyterm-relay/revocation-pubkeys.txt`
+   - `--revoked-file /etc/iflyterm-relay/revoked.txt`（可选，供离线应急吊销热重载）
    - `--directory-url https://auth.ifly.qzz.io/v1/directory.json`
    - `--revocations-url https://auth.ifly.qzz.io/v1/revocations.json`
    - `--static-vip-owner-sub gh:<作者数字ID>`（使原有 Mode 1 静态令牌 VIP 与 Mode 2 作者账号无缝互通）
-3. `systemctl daemon-reload && systemctl restart tailterm-relay`，确认日志显示首拉 `directory.json` 与 `revocations.json` 成功且无报错。
+3. `systemctl daemon-reload && systemctl restart iflyterm-relay`，确认日志显示首拉 `directory.json` 与 `revocations.json` 成功且无报错。
 
 ---
 
@@ -162,5 +168,5 @@ npm run deploy:iflyterm-auth
 
 - **批量发邀请码**：浏览器打开 `https://auth.ifly.qzz.io/admin`，填写备注、数量（1~100）、等级（`free`/`vip`）、最大主机数、码有效期、证周期与是否开启自动续期，点击生成并一键下载 CSV（自动防公式注入）。
 - **紧急封禁某用户或单张证**：调用 `/admin/users/ban` 或 `/admin/certs/revoke`，`auth.ifly.qzz.io` 会立即 `serial++` 重签 `/v1/revocations.json` 并清边缘缓存；Relay 同步后毫秒级踢断活跃控制面与数据桥接。
-- **Relay 侧离线应急吊销**（即使 `auth.ifly.qzz.io` 不可达）：编辑 Relay 本地 `--revoked-file` 后执行 `systemctl reload tailterm-relay`（发送 `SIGHUP` 热重载，不中断在线隧道）。
+- **Relay 侧离线应急吊销**（即使 `auth.ifly.qzz.io` 不可达）：编辑 Relay 本地 `--revoked-file` 后执行 `systemctl reload iflyterm-relay`（发送 `SIGHUP` 热重载，不中断在线隧道）。
 - **目录到期预警**：建议在日历设置每 **75 天** 提醒一次，提前 15 天使用 `primary` 签发下一期 `directory.json`。

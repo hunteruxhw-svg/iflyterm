@@ -20,25 +20,46 @@ CLIENT_IP_HEADER=""
 ADMIN_LISTEN=""
 ISSUER_PUBKEY_FILE=""
 REVOCATION_PUBKEY_FILE=""
+REVOKED_FILE=""
 DIRECTORY_URL=""
 REVOCATIONS_URL=""
 STATIC_VIP_OWNER_SUB=""
 
+validate_exec_arg() {
+  local name="$1"
+  local val="$2"
+  if [[ -z "$val" ]]; then
+    return 0
+  fi
+  if [[ "$val" =~ [[:space:][:cntrl:]%\$\`\"\'\\] ]]; then
+    echo "ERROR: unsafe characters in ${name}: value must not contain whitespace, control chars, quotes, backslash, '$', backtick, or '%'" >&2
+    exit 1
+  fi
+}
+
+require_arg_value() {
+  if [[ "$2" -lt 2 ]]; then
+    echo "ERROR: missing value for $1" >&2
+    exit 1
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --binary) BINARY="$2"; shift 2 ;;
-    --listen) LISTEN="$2"; shift 2 ;;
-    --public-host) PUBLIC_HOST="$2"; shift 2 ;;
-    --tls-cert) TLS_CERT="$2"; shift 2 ;;
-    --tls-key) TLS_KEY="$2"; shift 2 ;;
-    --trusted-proxy-cidrs) TRUSTED_PROXY_CIDRS="$2"; shift 2 ;;
-    --client-ip-header) CLIENT_IP_HEADER="$2"; shift 2 ;;
-    --admin-listen) ADMIN_LISTEN="$2"; shift 2 ;;
-    --issuer-pubkey-file) ISSUER_PUBKEY_FILE="$2"; shift 2 ;;
-    --revocation-pubkey-file) REVOCATION_PUBKEY_FILE="$2"; shift 2 ;;
-    --directory-url) DIRECTORY_URL="$2"; shift 2 ;;
-    --revocations-url) REVOCATIONS_URL="$2"; shift 2 ;;
-    --static-vip-owner-sub) STATIC_VIP_OWNER_SUB="$2"; shift 2 ;;
+    --binary) require_arg_value "$1" "$#"; BINARY="$2"; shift 2 ;;
+    --listen) require_arg_value "$1" "$#"; LISTEN="$2"; shift 2 ;;
+    --public-host) require_arg_value "$1" "$#"; PUBLIC_HOST="$2"; shift 2 ;;
+    --tls-cert) require_arg_value "$1" "$#"; TLS_CERT="$2"; shift 2 ;;
+    --tls-key) require_arg_value "$1" "$#"; TLS_KEY="$2"; shift 2 ;;
+    --trusted-proxy-cidrs) require_arg_value "$1" "$#"; TRUSTED_PROXY_CIDRS="$2"; shift 2 ;;
+    --client-ip-header) require_arg_value "$1" "$#"; CLIENT_IP_HEADER="$2"; shift 2 ;;
+    --admin-listen) require_arg_value "$1" "$#"; ADMIN_LISTEN="$2"; shift 2 ;;
+    --issuer-pubkey-file) require_arg_value "$1" "$#"; ISSUER_PUBKEY_FILE="$2"; shift 2 ;;
+    --revocation-pubkey-file) require_arg_value "$1" "$#"; REVOCATION_PUBKEY_FILE="$2"; shift 2 ;;
+    --revoked-file) require_arg_value "$1" "$#"; REVOKED_FILE="$2"; shift 2 ;;
+    --directory-url) require_arg_value "$1" "$#"; DIRECTORY_URL="$2"; shift 2 ;;
+    --revocations-url) require_arg_value "$1" "$#"; REVOCATIONS_URL="$2"; shift 2 ;;
+    --static-vip-owner-sub) require_arg_value "$1" "$#"; STATIC_VIP_OWNER_SUB="$2"; shift 2 ;;
     *) echo "Unknown arg: $1" >&2; exit 1 ;;
   esac
 done
@@ -47,6 +68,26 @@ if [[ -z "$PUBLIC_HOST" ]]; then
   echo "ERROR: --public-host is required (e.g. relay.example.com)" >&2
   exit 1
 fi
+if [[ ( -n "$TLS_CERT" && -z "$TLS_KEY" ) || ( -z "$TLS_CERT" && -n "$TLS_KEY" ) ]]; then
+  echo "ERROR: --tls-cert and --tls-key must be specified together" >&2
+  exit 1
+fi
+for kv in \
+  "LISTEN:${LISTEN}" \
+  "PUBLIC_HOST:${PUBLIC_HOST}" \
+  "TLS_CERT:${TLS_CERT}" \
+  "TLS_KEY:${TLS_KEY}" \
+  "TRUSTED_PROXY_CIDRS:${TRUSTED_PROXY_CIDRS}" \
+  "CLIENT_IP_HEADER:${CLIENT_IP_HEADER}" \
+  "ADMIN_LISTEN:${ADMIN_LISTEN}" \
+  "ISSUER_PUBKEY_FILE:${ISSUER_PUBKEY_FILE}" \
+  "REVOCATION_PUBKEY_FILE:${REVOCATION_PUBKEY_FILE}" \
+  "REVOKED_FILE:${REVOKED_FILE}" \
+  "DIRECTORY_URL:${DIRECTORY_URL}" \
+  "REVOCATIONS_URL:${REVOCATIONS_URL}" \
+  "STATIC_VIP_OWNER_SUB:${STATIC_VIP_OWNER_SUB}"; do
+  validate_exec_arg "${kv%%:*}" "${kv#*:}"
+done
 if [[ ! -f "$BINARY" && "$BINARY" == "./iflyterm-relay" && -f "./tailterm-relay" ]]; then
   BINARY="./tailterm-relay"
 fi
@@ -101,6 +142,9 @@ if [[ -n "$ISSUER_PUBKEY_FILE" ]]; then
 fi
 if [[ -n "$REVOCATION_PUBKEY_FILE" ]]; then
   EXTRA_ARGS+=" --revocation-pubkey-file ${REVOCATION_PUBKEY_FILE}"
+fi
+if [[ -n "$REVOKED_FILE" ]]; then
+  EXTRA_ARGS+=" --revoked-file ${REVOKED_FILE}"
 fi
 if [[ -n "$DIRECTORY_URL" ]]; then
   EXTRA_ARGS+=" --directory-url ${DIRECTORY_URL}"

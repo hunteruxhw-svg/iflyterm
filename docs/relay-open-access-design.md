@@ -1,7 +1,7 @@
 # iFlyTerm 公网中转开放化、GitHub Star / 批量邀请码个人通行证与多节点演进架构设计
 
 > 版本：v1.1（已定稿，含 Stargazers 快照 + 每周随机抖动自动静默续期、手机 App 扫码直接批准新电脑免开浏览器）  
-> 状态：双路独立安全与系统架构终审 + 跨会话 `#3e11` 里程碑评审全票 LGTM（0 个未解决 P0/P1/P2 问题）  
+> 状态：双路独立安全与系统架构终审 + 跨会话里程碑评审全票 LGTM（0 个未解决 P0/P1/P2 问题）  
 > 关联文档：[`docs/relay-e2ee-design.md`](./relay-e2ee-design.md)、[`docs/cross-platform-multi-host-design.md`](./cross-platform-multi-host-design.md)  
 > 适用仓库：
 > - `iflyterm/server/`（PC 端 `iflyterm`、中转服务端 `iflyterm-relay`、共享协议 `internal/relayproto`、签名目录 `internal/relaydir`、安装脚本 `server/scripts/`）
@@ -336,8 +336,8 @@ Relay 抽象 `BindingStore` 接口（当前单节点为 `LocalFileBindingStore`�
 ## 5. 发证、批量邀请码与目录中心设计（`proxy-worker/iflyterm-auth`）
 
 ### 5.1 Worker 目录与部署规范
-严格对齐 `D:\src\proxy-worker\timer\wrangler.toml` 规范：
-- 目录：`D:\src\proxy-worker\iflyterm-auth\`，`compatibility_date = "2026-12-21"`，`workers_dev = false`，`routes = [{ pattern = "auth.ifly.qzz.io", custom_domain = true }]`；
+严格对齐同类 Cloudflare Worker 部署规范（`proxy-worker/timer/wrangler.toml`）：
+- 目录：`proxy-worker/iflyterm-auth/`，`compatibility_date = "2026-12-21"`，`workers_dev = false`，`routes = [{ pattern = "auth.ifly.qzz.io", custom_domain = true }]`；
 - 单例 SQLite Durable Object：`[[durable_objects.bindings]] name = "AUTH" class_name = "AuthDO"` + `[exports.AuthDO] type = "durable-object" storage = "sqlite"`；
 - **密钥隔离**（全部经 `wrangler secret put` 注入，绝不入库）：
   - `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET`（优先 **GitHub App User-to-Server OAuth**，仅开 Account Permissions → `Starring: Read-only`，零仓库写权限）
@@ -498,7 +498,7 @@ Relay 抽象 `BindingStore` 接口（当前单节点为 `LocalFileBindingStore`�
 - **密钥治理与一期边界**：热密钥 `k1`/`r1` 疑似泄露时，离线根签发 `serial+1` 将其纳入 `revoked_kids` 并启用 `k2`/`r2`（Relay 同步即清退）；v1 阶段官方节点 ≤ 3 个，有意不引入 `StatusKey`，若 `primary` 泄露则启用 `backup` 根并随小版本更新内置吊销。
 
 ### 6.2 防回滚校验、冷启动兜底与节点生命周期
-1. **三端防回滚缓存**：Relay（`/var/lib/iflyterm-relay/directory.cache.json`）、PC（`<stateRootDir>/relay-directory.json`）与 Android（`noBackupFilesDir/relay-state/directory.cache.json`）均保存完整签名信封，加载/更新强制校验：`signer ∈ {"primary","backup"}`、验签通过、`version==1`、`issued_at <= now+300s`、`now < expires_at`、`expires_at - issued_at <= 90天`、`new.serial > cur.serial || bytes.Equal(newPayloadRaw, curPayloadRaw)`。
+1. **三端防回滚缓存**：Relay（`/var/lib/iflyterm-relay/directory.cache.json`）、PC（`<stateRootDir>/directory.cache.json`）与 Android（`noBackupFilesDir/relay-state/directory.cache.json`）均保存完整签名信封，加载/更新强制校验：`signer ∈ {"primary","backup"}`、验签通过、`version==1`、`issued_at <= now+300s`、`now < expires_at`、`expires_at - issued_at <= 90天`、`new.serial > cur.serial || bytes.Equal(newPayloadRaw, curPayloadRaw)`。
 2. **冷启动防循环依赖与误杀兜底**：
    - **Relay 冷启动**：同时支持 `--issuer-pubkey-file` 与 **`--revocation-pubkey-file`**（均支持 `SIGHUP` 热重载），消除无 `directory.cache.json` 时无法验签 `revocations.cache.json` 的循环依赖；启动时先加载本地缓存，无有效吊销缓存时**同步执行一次 5s 超时首拉**，失败则后台快速指数重试（`5s → 15s → 30s → 5min`），未拿到有效吊销表前免费池 Fail-Closed、Mode 1 静态 VIP 正常放行，`install-relay.sh` 部署验收步骤校验首拉成功；
    - **PC / Android 冷启动**：已有 `relay-config.json` / 本地缓存时直接工作，不因 `auth.ifly.qzz.io` 短暂不可达阻塞启动；无目录缓存时安全回退内置默认地址 `wss://relay.ifly.qzz.io/v1`（及内置种子热公钥，仅用于验签且可被更高 `serial` 目录覆盖）；目录距过期 `< 14天` 时在状态与看板发出续签预警，超期后仍允许已配置连接运行但停止采信该目录新增节点。
