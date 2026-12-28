@@ -614,7 +614,7 @@ func (m *RelayManager) runControlOnce(ctx context.Context, cfg RelayConfig) (rep
 		return false, false, err
 	}
 	hdr := make(http.Header)
-	if err := relayproto.SignEdgeHeaders(hdr, cfg.RelayToken, http.MethodGet, urlPath, m.id.NodeID, "", time.Now()); err != nil {
+	if err := relayproto.SignEdgeHeaders(hdr, cfg.RelayToken, canonHost, http.MethodGet, urlPath, m.id.NodeID, "", time.Now()); err != nil {
 		return false, false, err
 	}
 
@@ -810,8 +810,12 @@ func (m *RelayManager) handleIncomingSession(parentCtx context.Context, cfg Rela
 	if err != nil {
 		return
 	}
+	canonHost, err := relayproto.CanonicalHostFromURL(wsURL)
+	if err != nil {
+		return
+	}
 	hdr := make(http.Header)
-	if err := relayproto.SignEdgeHeaders(hdr, cfg.RelayToken, http.MethodGet, urlPath, m.id.NodeID, sessionID, time.Now()); err != nil {
+	if err := relayproto.SignEdgeHeaders(hdr, cfg.RelayToken, canonHost, http.MethodGet, urlPath, m.id.NodeID, "session="+sessionID, time.Now()); err != nil {
 		return
 	}
 

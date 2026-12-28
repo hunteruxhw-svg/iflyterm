@@ -337,7 +337,7 @@ const adminDashboardHTML = `<!doctype html>
     <div style="overflow-x:auto">
       <table>
         <thead>
-          <tr><th>匿名节点 ID</th><th>状态</th><th>活跃隧道</th><th>来源 IP</th><th>持续在线</th></tr>
+          <tr><th>匿名节点 ID</th><th>主机名 / 等级</th><th>活跃隧道</th><th>来源 IP</th><th>持续在线</th></tr>
         </thead>
         <tbody id="nodeBody">
           <tr><td colspan="5" class="empty">暂无在线节点</td></tr>
@@ -432,11 +432,13 @@ async function loadStats() {
       + ' · 更新于 ' + new Date(d.server_time).toLocaleTimeString();
 
     $('kOnline').textContent = d.online_nodes;
-    $('kOnlineSub').textContent = '峰值 ' + d.peak_nodes + ' / 上限 ' + d.max_nodes;
+    $('kOnlineSub').textContent = '免费 ' + (d.public_online_nodes || 0) + '/' + (d.public_max_nodes || d.max_nodes)
+      + ' · VIP ' + (d.vip_online_nodes || 0) + ' · 峰值 ' + d.peak_nodes + ' / 总上限 ' + d.max_nodes;
     $('barNodes').style.width = Math.min(100, d.max_nodes > 0 ? (d.online_nodes * 100 / d.max_nodes) : 0) + '%';
 
     $('kActive').textContent = d.active_sessions;
-    $('kActiveSub').textContent = '峰值 ' + d.peak_sessions + ' · 建连中 ' + d.pending_sessions;
+    $('kActiveSub').textContent = '免费池 ' + (d.public_sessions || 0) + '/' + (d.public_max_sessions || d.max_sessions)
+      + ' · 峰值 ' + d.peak_sessions + ' · 建连中 ' + d.pending_sessions;
     $('barSessions').style.width = Math.min(100, d.max_sessions > 0 ? (d.active_sessions * 100 / d.max_sessions) : 0) + '%';
 
     $('kDAU').textContent = d.dau_nodes;
@@ -458,7 +460,8 @@ async function loadStats() {
       $('nodeBody').innerHTML = nodes.map(n =>
         '<tr>'
         + '<td class="mono" title="' + esc(n.node_id) + '">' + esc(n.node_short) + '…</td>'
-        + '<td><span class="pill pill-green">在线</span></td>'
+        + '<td>' + (n.host_label ? esc(n.host_label) + ' ' : '')
+        + '<span class="pill ' + (n.tier === 'vip' ? 'pill-green' : 'pill-blue') + '">' + esc((n.tier || 'vip').toUpperCase()) + '</span></td>'
         + '<td><span class="pill ' + (Number(n.active_sessions) > 0 ? 'pill-blue' : 'pill-muted') + '">' + Number(n.active_sessions || 0) + ' 条隧道</span></td>'
         + '<td class="mono">' + esc(n.client_ip || '-') + '</td>'
         + '<td>' + fmtDur(n.uptime_sec) + '</td>'
@@ -466,12 +469,19 @@ async function loadStats() {
       ).join('');
     }
 
+    const tr = d.trust || {};
+    const revTxt = tr.revocations_enabled
+      ? (tr.revocations_expired ? '<strong style="color:var(--red)">已硬过期(免费池熔断)</strong>' : ('<strong>#' + (tr.revocations_serial || 0) + ' 正常</strong>'))
+      : '<strong>未启用</strong>';
     $('rtMeta').innerHTML =
       '<span>Goroutines: <strong>' + Number(d.goroutines || 0) + '</strong></span>'
       + '<span>Heap 内存: <strong>' + Number(d.heap_alloc_mb || 0).toFixed(1) + ' MB</strong></span>'
       + '<span>系统内存: <strong>' + Number(d.sys_mem_mb || 0).toFixed(1) + ' MB</strong></span>'
       + '<span>GC 次数: <strong>' + Number(d.num_gc || 0) + '</strong></span>'
-      + '<span>鉴权模式: <strong>' + (d.anonymous_mode ? '匿名开放' : 'HMAC 令牌') + '</strong></span>';
+      + '<span>已绑免费用户: <strong>' + Number(d.bound_free_users || 0) + '</strong></span>'
+      + '<span>吊销列表: ' + revTxt + '</span>'
+      + '<span>目录版本: <strong>#' + Number(tr.directory_serial || 0) + '</strong></span>'
+      + '<span>鉴权模式: <strong>' + (d.anonymous_mode ? '匿名开放' : (tr.issuer_key_count > 0 ? '双模(VIP+ift1)' : 'HMAC 令牌')) + '</strong></span>';
   } catch (e) {
     $('liveDot').style.background = 'var(--red)';
     $('subMeta').textContent = '刷新失败: ' + e.message;

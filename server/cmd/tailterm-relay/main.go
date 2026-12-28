@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/tls"
 	"flag"
 	"fmt"
@@ -16,6 +17,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"wt-mirror/internal/relaydir"
 )
 
 type certReloader struct {
@@ -122,24 +125,37 @@ func isLoopbackListenAddr(listenAddr string) bool {
 
 func main() {
 	var (
-		listenAddr         = flag.String("listen", ":443", "Listen address (e.g. :443 or 127.0.0.1:18445)")
-		publicHost         = flag.String("public-host", "", "Canonical public hostname[:port] (required for non-loopback listen)")
-		tlsCert            = flag.String("tls-cert", "", "Path to TLS certificate PEM (empty for plain HTTP behind reverse proxy)")
-		tlsKey             = flag.String("tls-key", "", "Path to TLS private key PEM")
-		tokenFile          = flag.String("token-file", "", "Path to newline-separated relay access tokens (>=16 chars, # comments supported)")
-		allowAnonymous     = flag.Bool("allow-anonymous", false, "Allow connections without edge HMAC token (open public relay mode)")
-		trustedProxyCIDRs  = flag.String("trusted-proxy-cidrs", "", "Comma-separated trusted reverse proxy CIDRs (e.g. 127.0.0.1/32)")
-		clientIPHeader     = flag.String("client-ip-header", "", "Explicit client IP header when behind trusted proxy (e.g. CF-Connecting-IP)")
-		maxTCPConns        = flag.Int("max-tcp-conns", 512, "Max global concurrent TCP connections")
-		maxTCPPerIP        = flag.Int("max-tcp-per-ip", 16, "Max concurrent TCP connections per untrusted source IP")
-		maxNodes           = flag.Int("max-nodes", 64, "Max concurrent online PC nodes")
-		maxSessions        = flag.Int("max-sessions", 128, "Max global concurrent data sessions (active + pending)")
-		maxSessionsPerNode = flag.Int("max-sessions-per-node", 8, "Max concurrent data sessions per PC node")
-		maxPendingPerNode  = flag.Int("max-pending-per-node", 4, "Max pending sessions per PC node")
-		maxPendingPerIP    = flag.Int("max-pending-per-ip", 2, "Max pending sessions per client IP")
-		pendingTimeout     = flag.Duration("pending-timeout", 6*time.Second, "Pending session wait timeout")
-		idleTimeout        = flag.Duration("idle-timeout", 90*time.Second, "Data bridge idle timeout")
-		adminListen        = flag.String("admin-listen", "", "Optional private admin dashboard listen address (loopback / LAN / Tailscale IP only, e.g. 127.0.0.1:18446)")
+		listenAddr               = flag.String("listen", ":443", "Listen address (e.g. :443 or 127.0.0.1:18445)")
+		publicHost               = flag.String("public-host", "", "Canonical public hostname[:port] (required for non-loopback listen)")
+		tlsCert                  = flag.String("tls-cert", "", "Path to TLS certificate PEM (empty for plain HTTP behind reverse proxy)")
+		tlsKey                   = flag.String("tls-key", "", "Path to TLS private key PEM")
+		tokenFile                = flag.String("token-file", "", "Path to newline-separated legacy VIP relay access tokens (>=16 chars)")
+		staticVIPOwnerSub        = flag.String("static-vip-owner-sub", "", "Optional subject (e.g. gh:12345) mapped to legacy --token-file VIP tokens")
+		issuerPubKeyFile         = flag.String("issuer-pubkey-file", "", "Path to kid:base64url Ed25519 issuer public keys for ift1 passports")
+		revocationPubKeyFile     = flag.String("revocation-pubkey-file", "", "Path to kid:base64url Ed25519 revocation signing public keys")
+		revokedFile              = flag.String("revoked-file", "", "Optional offline emergency revocations file (jti:/sub:/before: lines)")
+		directoryURL             = flag.String("directory-url", "", "Optional signed directory & trust bundle URL (e.g. https://auth.ifly.qzz.io/v1/directory.json)")
+		revocationsURL           = flag.String("revocations-url", "", "Optional signed revocations URL (e.g. https://auth.ifly.qzz.io/v1/revocations.json)")
+		stateDir                 = flag.String("state-dir", "", "Persistent state directory for bindings.json and signed caches (e.g. /var/lib/iflyterm-relay)")
+		allowAnonymous           = flag.Bool("allow-anonymous", false, "Allow connections without edge auth (open public relay mode)")
+		trustedProxyCIDRs        = flag.String("trusted-proxy-cidrs", "", "Comma-separated trusted reverse proxy CIDRs (e.g. 127.0.0.1/32)")
+		clientIPHeader           = flag.String("client-ip-header", "", "Explicit client IP header when behind trusted proxy (e.g. CF-Connecting-IP)")
+		maxTCPConns              = flag.Int("max-tcp-conns", 512, "Max global concurrent TCP connections")
+		maxTCPPerIP              = flag.Int("max-tcp-per-ip", 32, "Max concurrent TCP connections per untrusted source IP")
+		maxNodes                 = flag.Int("max-nodes", 64, "Max concurrent online PC nodes (VIP + Free)")
+		publicMaxNodes           = flag.Int("public-max-nodes", 48, "Max concurrent online PC nodes for Free tier (rest reserved for VIP)")
+		maxNodesPerIP            = flag.Int("max-nodes-per-ip", 12, "Max concurrent online Free PC nodes per source IP (VIP exempt)")
+		maxSessions              = flag.Int("max-sessions", 128, "Max global concurrent data sessions (active + pending)")
+		publicMaxSessions        = flag.Int("public-max-sessions", 96, "Max concurrent data sessions for Free tier (rest reserved for VIP)")
+		maxSessionsPerNode       = flag.Int("max-sessions-per-node", 8, "Max concurrent data sessions per VIP PC node")
+		publicMaxSessionsPerNode = flag.Int("public-max-sessions-per-node", 4, "Max concurrent data sessions per Free PC node")
+		maxSessionsPerUser       = flag.Int("max-sessions-per-user", 6, "Max concurrent data sessions per Free user subject")
+		maxPendingPerNode        = flag.Int("max-pending-per-node", 4, "Max pending sessions per PC node")
+		maxPendingPerIP          = flag.Int("max-pending-per-ip", 2, "Max pending sessions per client IP")
+		pendingTimeout           = flag.Duration("pending-timeout", 6*time.Second, "Pending session wait timeout")
+		idleTimeout              = flag.Duration("idle-timeout", 90*time.Second, "Data bridge idle timeout")
+		bindingTTL               = flag.Duration("binding-ttl", 720*time.Hour, "Inactive free host binding expiry TTL")
+		adminListen              = flag.String("admin-listen", "", "Optional private admin dashboard listen address (loopback / LAN / Tailscale IP only)")
 	)
 	flag.Parse()
 
@@ -150,18 +166,45 @@ func main() {
 	}
 
 	var tokens []string
-	if !*allowAnonymous {
-		if strings.TrimSpace(*tokenFile) == "" {
-			logger.Fatalf("FATAL: --token-file is required unless --allow-anonymous is explicitly set")
-		}
-		var err error
+	var issuerPubs map[string]ed25519.PublicKey
+	var revPubs map[string]ed25519.PublicKey
+	var localRev LocalRevocations
+	var err error
+
+	if strings.TrimSpace(*tokenFile) != "" {
 		tokens, err = loadTokensFromFile(*tokenFile)
 		if err != nil {
 			logger.Fatalf("FATAL: %v", err)
 		}
-		logger.Printf("loaded %d active relay access token(s)", len(tokens))
+		logger.Printf("loaded %d active legacy VIP relay access token(s)", len(tokens))
+	}
+	if strings.TrimSpace(*issuerPubKeyFile) != "" {
+		issuerPubs, err = loadPubKeyFile(*issuerPubKeyFile)
+		if err != nil {
+			logger.Fatalf("FATAL: %v", err)
+		}
+		logger.Printf("loaded %d issuer public key(s) from %s", len(issuerPubs), *issuerPubKeyFile)
+	}
+	if strings.TrimSpace(*revocationPubKeyFile) != "" {
+		revPubs, err = loadPubKeyFile(*revocationPubKeyFile)
+		if err != nil {
+			logger.Fatalf("FATAL: %v", err)
+		}
+		logger.Printf("loaded %d revocation public key(s) from %s", len(revPubs), *revocationPubKeyFile)
+	}
+	if strings.TrimSpace(*revokedFile) != "" {
+		localRev, err = loadLocalRevokedFile(*revokedFile)
+		if err != nil {
+			logger.Fatalf("FATAL: %v", err)
+		}
+	}
+
+	if !*allowAnonymous {
+		if len(tokens) == 0 && len(issuerPubs) == 0 && strings.TrimSpace(*directoryURL) == "" {
+			logger.Fatalf("FATAL: at least one of --token-file, --issuer-pubkey-file, or --directory-url is required unless --allow-anonymous is set")
+		}
 	} else {
-		logger.Printf("WARNING: running in --allow-anonymous mode (no edge HMAC token)")
+		logger.Printf("WARNING: running in --allow-anonymous mode (no edge auth)")
 	}
 
 	cidrs, err := parseCIDRs(*trustedProxyCIDRs)
@@ -170,20 +213,35 @@ func main() {
 	}
 
 	srv := NewRelayServer(ServerConfig{
-		PublicHost:         strings.TrimSpace(*publicHost),
-		AllowAnonymous:     *allowAnonymous,
-		Tokens:             tokens,
-		TrustedProxyCIDRs:  cidrs,
-		ClientIPHeader:     strings.TrimSpace(*clientIPHeader),
-		MaxNodes:           *maxNodes,
-		MaxSessions:        *maxSessions,
-		MaxSessionsPerNode: *maxSessionsPerNode,
-		MaxPendingPerNode:  *maxPendingPerNode,
-		MaxPendingPerIP:    *maxPendingPerIP,
-		PendingTimeout:     *pendingTimeout,
-		IdleTimeout:        *idleTimeout,
-		Logger:             logger,
+		PublicHost:               strings.TrimSpace(*publicHost),
+		AllowAnonymous:           *allowAnonymous,
+		Tokens:                   tokens,
+		StaticVIPOwnerSub:        strings.TrimSpace(*staticVIPOwnerSub),
+		StateDir:                 strings.TrimSpace(*stateDir),
+		DirectoryURL:             strings.TrimSpace(*directoryURL),
+		RevocationsURL:           strings.TrimSpace(*revocationsURL),
+		Roots:                    relaydir.BuiltinRoots(),
+		IssuerPubKeys:            issuerPubs,
+		RevocationPubKeys:        revPubs,
+		LocalRevocations:         localRev,
+		TrustedProxyCIDRs:        cidrs,
+		ClientIPHeader:           strings.TrimSpace(*clientIPHeader),
+		MaxNodes:                 *maxNodes,
+		PublicMaxNodes:           *publicMaxNodes,
+		MaxNodesPerIP:            *maxNodesPerIP,
+		MaxSessions:              *maxSessions,
+		PublicMaxSessions:        *publicMaxSessions,
+		MaxSessionsPerNode:       *maxSessionsPerNode,
+		PublicMaxSessionsPerNode: *publicMaxSessionsPerNode,
+		MaxSessionsPerUser:       *maxSessionsPerUser,
+		MaxPendingPerNode:        *maxPendingPerNode,
+		MaxPendingPerIP:          *maxPendingPerIP,
+		PendingTimeout:           *pendingTimeout,
+		IdleTimeout:              *idleTimeout,
+		BindingTTL:               *bindingTTL,
+		Logger:                   logger,
 	})
+	srv.StartBackground()
 
 	var reloader *certReloader
 	useTLS := strings.TrimSpace(*tlsCert) != "" || strings.TrimSpace(*tlsKey) != ""
@@ -244,7 +302,7 @@ func main() {
 		}()
 	}
 
-	// Handle SIGHUP hot-reload (certs + tokens) and graceful shutdown.
+	// Handle SIGHUP hot-reload (TLS + tokens + issuer/revocation keys + local revocations) and graceful shutdown.
 	sigCh := make(chan os.Signal, 4)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	registerReloadSignal(sigCh)
@@ -257,14 +315,47 @@ func main() {
 				if reloader != nil {
 					go reloader.reloadWithRetry()
 				}
-				if !*allowAnonymous && *tokenFile != "" {
+				if !*allowAnonymous && strings.TrimSpace(*tokenFile) != "" {
 					if newToks, err := loadTokensFromFile(*tokenFile); err != nil {
 						logger.Printf("[WARN] reload token-file failed (keeping previous tokens): %v", err)
 					} else if err := srv.SetTokens(newToks); err != nil {
 						logger.Printf("[WARN] apply reloaded tokens failed (keeping previous tokens): %v", err)
 					} else {
-						logger.Printf("[INFO] reloaded %d active relay access token(s)", len(newToks))
+						logger.Printf("[INFO] reloaded %d legacy VIP token(s)", len(newToks))
 					}
+				}
+				var newIss map[string]ed25519.PublicKey
+				var newRevPub map[string]ed25519.PublicKey
+				var newLocalRev *LocalRevocations
+				reloadTrust := false
+				if strings.TrimSpace(*issuerPubKeyFile) != "" {
+					if m, err := loadPubKeyFile(*issuerPubKeyFile); err != nil {
+						logger.Printf("[WARN] reload issuer-pubkey-file failed: %v", err)
+					} else {
+						newIss = m
+						reloadTrust = true
+					}
+				}
+				if strings.TrimSpace(*revocationPubKeyFile) != "" {
+					if m, err := loadPubKeyFile(*revocationPubKeyFile); err != nil {
+						logger.Printf("[WARN] reload revocation-pubkey-file failed: %v", err)
+					} else {
+						newRevPub = m
+						reloadTrust = true
+					}
+				}
+				if strings.TrimSpace(*revokedFile) != "" {
+					if lr, err := loadLocalRevokedFile(*revokedFile); err != nil {
+						logger.Printf("[WARN] reload revoked-file failed (preserving previous local revocations): %v", err)
+					} else {
+						lrCopy := lr
+						newLocalRev = &lrCopy
+						reloadTrust = true
+					}
+				}
+				if reloadTrust {
+					srv.Trust().SetFileKeys(newIss, newRevPub, newLocalRev)
+					logger.Printf("[INFO] reloaded trust keys & local revocations")
 				}
 				continue
 			}
@@ -290,17 +381,19 @@ func main() {
 			if sampler != nil {
 				sampler.Close()
 			}
+			srv.FlushState()
 			shutdownOnce.Do(func() { close(shutdownDone) })
 			return
 		}
 	}()
 
-	logger.Printf("listening on %s (tls=%v, public_host=%q, max_nodes=%d, max_sessions=%d)",
-		*listenAddr, useTLS, *publicHost, *maxNodes, *maxSessions)
+	logger.Printf("listening on %s (tls=%v, public_host=%q, max_nodes=%d/%d, max_sessions=%d/%d)",
+		*listenAddr, useTLS, *publicHost, *publicMaxNodes, *maxNodes, *publicMaxSessions, *maxSessions)
 	if err := httpSrv.Serve(serveLn); err != nil && err != http.ErrServerClosed {
 		if sampler != nil {
 			sampler.Close()
 		}
+		srv.FlushState()
 		logger.Fatalf("serve error: %v", err)
 	}
 	<-shutdownDone

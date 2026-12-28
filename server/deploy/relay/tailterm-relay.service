@@ -8,29 +8,38 @@ Type=simple
 User=iflyterm
 Group=iflyterm
 WorkingDirectory=/opt/iflyterm-relay
-Environment="GOMEMLIMIT=96MiB"
+Environment="GOMEMLIMIT=128MiB"
 Environment="GOGC=50"
 ExecStart=/opt/iflyterm-relay/iflyterm-relay \
   --listen :443 \
-  --public-host relay.example.com \
+  --public-host relay.ifly.qzz.io \
   --tls-cert /etc/iflyterm-relay/certs/fullchain.pem \
   --tls-key /etc/iflyterm-relay/certs/privkey.pem \
   --token-file /etc/iflyterm-relay/relay.token \
+  --state-dir /var/lib/iflyterm-relay \
   --max-tcp-conns 512 \
-  --max-tcp-per-ip 16 \
+  --max-tcp-per-ip 32 \
   --max-nodes 64 \
+  --public-max-nodes 48 \
+  --max-nodes-per-ip 12 \
   --max-sessions 128 \
+  --public-max-sessions 96 \
   --max-sessions-per-node 8 \
+  --public-max-sessions-per-node 4 \
+  --max-sessions-per-user 6 \
   --max-pending-per-node 4 \
   --max-pending-per-ip 2 \
   --pending-timeout 6s \
-  --idle-timeout 90s
+  --idle-timeout 90s \
+  --binding-ttl 720h
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=3
 LimitNOFILE=8192
-MemoryHigh=128M
-MemoryMax=160M
+MemoryHigh=160M
+MemoryMax=192M
+StateDirectory=iflyterm-relay
+StateDirectoryMode=0750
 
 # Least-privilege hardening
 AmbientCapabilities=CAP_NET_BIND_SERVICE

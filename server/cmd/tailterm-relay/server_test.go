@@ -32,8 +32,25 @@ func dialSignedWS(ctx context.Context, baseHTTPURL, path, rawQuery, token, nodeI
 	u.Scheme = "ws"
 	u.Path = path
 	u.RawQuery = rawQuery
+	signHost := hostOverride
+	if signHost == "" {
+		signHost = u.Host
+	}
+	actionParam := ""
+	switch path {
+	case relayproto.PathData:
+		if sessionID != "" {
+			actionParam = "session=" + sessionID
+		}
+	case relayproto.PathConnect:
+		if strings.Contains(rawQuery, "purpose=pair") {
+			actionParam = "purpose=pair"
+		} else {
+			actionParam = "purpose=mux"
+		}
+	}
 	hdr := make(http.Header)
-	if err := relayproto.SignEdgeHeaders(hdr, token, http.MethodGet, path, nodeID, sessionID, time.Now()); err != nil {
+	if err := relayproto.SignEdgeHeaders(hdr, token, signHost, http.MethodGet, path, nodeID, actionParam, time.Now()); err != nil {
 		return nil, nil, err
 	}
 	opts := &websocket.DialOptions{
@@ -114,7 +131,7 @@ func TestEdgeAuthSilent404AndReplayFailClosed(t *testing.T) {
 	// 2. Host mismatch -> silent 404 (blocks IP scan & Host spoofing)
 	req, _ := http.NewRequest(http.MethodGet, ts.URL+relayproto.PathPC, nil)
 	req.Host = "evil.example.com"
-	_ = relayproto.SignEdgeHeaders(req.Header, token, http.MethodGet, relayproto.PathPC, nodeID, "", time.Now())
+	_ = relayproto.SignEdgeHeaders(req.Header, token, req.Host, http.MethodGet, relayproto.PathPC, nodeID, "", time.Now())
 	resp2, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)

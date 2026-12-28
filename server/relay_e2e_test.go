@@ -146,8 +146,12 @@ func dialPhoneThroughRelay(ctx context.Context, relayURL, relayToken, nodeID, pu
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	canonHost, err := relayproto.CanonicalHostFromURL(wsURL)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	hdr := make(http.Header)
-	if err := relayproto.SignEdgeHeaders(hdr, relayToken, http.MethodGet, urlPath, nodeID, "", time.Now()); err != nil {
+	if err := relayproto.SignEdgeHeaders(hdr, relayToken, canonHost, http.MethodGet, urlPath, nodeID, "purpose="+purpose, time.Now()); err != nil {
 		return nil, nil, nil, err
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()

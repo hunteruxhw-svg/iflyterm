@@ -35,27 +35,44 @@ const (
 	ALPNMux  = "tailterm-mux/1"
 	ALPNPair = "tailterm-pair/1"
 
-	PathPC      = "/v1/pc"
-	PathConnect = "/v1/connect"
-	PathData    = "/v1/data"
+	PathPC       = "/v1/pc"
+	PathConnect  = "/v1/connect"
+	PathData     = "/v1/data"
+	PathUnbind   = "/v1/unbind"
+	PathBindings = "/v1/bindings"
+
+	ZeroNodeID = "00000000000000000000000000000000"
 
 	HeaderTs    = "X-TT-Ts"
 	HeaderNonce = "X-TT-Nonce"
 	HeaderNode  = "X-TT-Node"
 	HeaderSig   = "X-TT-Sig"
+	HeaderCert  = "X-TT-Cert"
 
-	PairCBLabel    = "tailterm-pair-cb-v1"
-	PairProofPfx   = "tailterm-pair-proof-v1\x00"
-	RelayRegPrefix = "tailterm-relay-reg-v1"
+	PairCBLabel           = "tailterm-pair-cb-v1"
+	PairProofPfx          = "tailterm-pair-proof-v1\x00"
+	RelayRegPrefix        = "tailterm-relay-reg-v1"
+	RelayRegPrefixV2      = "tailterm-relay-reg-v2"
+	PassportSignPrefix    = "iflyterm-passport-v1\x00"
+	EdgeV2SignPrefix      = "iflyterm-edge-v2"
+	AuthV1SignPrefix      = "iflyterm-auth-v1"
+	RevocationsSignPrefix = "iflyterm-revocations-v1\x00"
+	DirectorySignPrefix   = "iflyterm-directory-v1\x00"
 
-	MaxControlReadLimit = 4096
-	MaxDataReadLimit    = 64 * 1024
-	DataWriteChunkSize  = 32 * 1024
-	MaxPairFrameSize    = 8 * 1024
+	MaxControlReadLimit   = 4096
+	MaxDataReadLimit      = 64 * 1024
+	DataWriteChunkSize    = 32 * 1024
+	MaxPairFrameSize      = 8 * 1024
+	MaxCertHeaderLen      = 1536
+	MaxPassportPayloadLen = 1024
 
-	CloseReplaced  websocket.StatusCode = 4001
-	ClosePCOffline websocket.StatusCode = 4004
-	CloseBusy      websocket.StatusCode = 4008
+	CloseReplaced     websocket.StatusCode = 4001
+	ClosePCOffline    websocket.StatusCode = 4004
+	CloseBusy         websocket.StatusCode = 4008
+	CloseHostLimit    websocket.StatusCode = 4009
+	CloseUnbound      websocket.StatusCode = 4010
+	CloseTokenExpired websocket.StatusCode = 4011
+	CloseNotBound     websocket.StatusCode = 4012
 )
 
 // ControlMsg is the JSON frame used on /v1/pc and pre-ready /v1/connect & /v1/data.
@@ -66,31 +83,38 @@ type ControlMsg struct {
 	NodeID       string `json:"node_id,omitempty"`
 	PubKey       string `json:"pub_key,omitempty"`
 	Sig          string `json:"sig,omitempty"`
+	RegVer       int    `json:"reg_ver,omitempty"`
+	Rebind       bool   `json:"rebind,omitempty"`
+	HostLabel    string `json:"host_label,omitempty"`
 	HeartbeatSec int    `json:"heartbeat_sec,omitempty"`
 	SessionID    string `json:"session_id,omitempty"`
 	Purpose      string `json:"purpose,omitempty"`
 	TS           int64  `json:"ts,omitempty"`
 	Code         string `json:"code,omitempty"`
 	Message      string `json:"message,omitempty"`
+	MaxHosts     int    `json:"max_hosts,omitempty"`
+	BoundCount   int    `json:"bound_count,omitempty"`
 }
 
 // PairReq is sent from mobile to PC inside ALPN tailterm-pair/1 TLS 1.3.
 type PairReq struct {
-	Version     int    `json:"version"`
-	Proof       string `json:"proof"`
-	DeviceName  string `json:"device_name"`
-	DeviceModel string `json:"device_model"`
-	AppVersion  string `json:"app_version"`
+	Version      int    `json:"version"`
+	Proof        string `json:"proof"`
+	DeviceName   string `json:"device_name"`
+	DeviceModel  string `json:"device_model"`
+	AppVersion   string `json:"app_version"`
+	NeedPassport bool   `json:"need_passport,omitempty"`
 }
 
 // PairResp is sent from PC to mobile inside ALPN tailterm-pair/1 TLS 1.3.
 type PairResp struct {
-	OK        bool   `json:"ok"`
-	DeviceID  string `json:"device_id,omitempty"`
-	PCName    string `json:"pc_name,omitempty"`
-	DeviceFP  string `json:"device_fp,omitempty"`
-	ErrorCode string `json:"error_code,omitempty"`
-	Message   string `json:"message,omitempty"`
+	OK            bool   `json:"ok"`
+	DeviceID      string `json:"device_id,omitempty"`
+	PCName        string `json:"pc_name,omitempty"`
+	DeviceFP      string `json:"device_fp,omitempty"`
+	RelayPassport string `json:"relay_passport,omitempty"`
+	ErrorCode     string `json:"error_code,omitempty"`
+	Message       string `json:"message,omitempty"`
 }
 
 // Identity holds a long-lived Ed25519 key pair, self-signed X.509 cert and derived IDs.
@@ -344,7 +368,10 @@ func VerifyEdgeSig(tokens []string, gotSig, method, path, nodeID, sessionID stri
 }
 
 // SignEdgeHeaders populates X-TT-* headers on an HTTP request header map.
-func SignEdgeHeaders(hdr http.Header, token, method, path, nodeID, sessionID string, now time.Time) error {
+// It supports both Mode 1 legacy static HMAC tokens and Mode 2 ift1 Ed25519 passports.
+// canonicalHost is required for Mode 2 (v2 Ed25519 edge signatures); actionParam is
+// the canonical action query parameter (e.g. "", "purpose=mux", "purpose=pair", "session=<32hex>").
+func SignEdgeHeaders(hdr http.Header, token, canonicalHost, method, path, nodeID, actionParam string, now time.Time) error {
 	nonce, err := RandomHex(16)
 	if err != nil {
 		return err
@@ -353,15 +380,45 @@ func SignEdgeHeaders(hdr http.Header, token, method, path, nodeID, sessionID str
 	hdr.Set(HeaderNode, nodeID)
 	hdr.Set(HeaderTs, strconv.FormatInt(ts, 10))
 	hdr.Set(HeaderNonce, nonce)
-	if token != "" {
-		hdr.Set(HeaderSig, ComputeEdgeSig(token, method, path, nodeID, sessionID, ts, nonce))
+	tok := strings.TrimSpace(token)
+	if tok == "" {
+		return nil
 	}
+	if IsPassportToken(tok) {
+		p, err := ParseFullPassport(tok)
+		if err != nil {
+			return err
+		}
+		if !isValidCanonicalHost(canonicalHost) {
+			return errors.New("valid canonicalHost is required for ift1 passport edge signing")
+		}
+		if strings.ContainsAny(method+path+nodeID+actionParam, "\r\n\x00") {
+			return errors.New("invalid characters in edge signing parameters")
+		}
+		hdr.Set(HeaderCert, p.CertHeader)
+		hdr.Set(HeaderSig, ComputeEdgeV2Sig(p.PrivateKey, canonicalHost, method, path, nodeID, actionParam, ts, nonce))
+		return nil
+	}
+	sessionID := ""
+	if strings.HasPrefix(actionParam, "session=") {
+		sessionID = strings.TrimPrefix(actionParam, "session=")
+	}
+	hdr.Set(HeaderSig, ComputeEdgeSig(tok, method, path, nodeID, sessionID, ts, nonce))
 	return nil
 }
 
-// BuildRegSignMessage builds the domain-bound Ed25519 registration message.
+// BuildRegSignMessage builds the domain-bound Ed25519 registration message (v1).
 func BuildRegSignMessage(canonicalHost, nodeID, nonce string, serverTS int64) []byte {
 	return []byte(RelayRegPrefix + "\n" + CanonicalHost(canonicalHost) + "\n" + PathPC + "\n" + nodeID + "\n" + nonce + "\n" + strconv.FormatInt(serverTS, 10))
+}
+
+// BuildRegSignMessageV2 builds the domain-bound Ed25519 registration message (v2) covering explicit rebind flag.
+func BuildRegSignMessageV2(canonicalHost, nodeID, nonce string, serverTS int64, rebind bool) []byte {
+	rf := "0"
+	if rebind {
+		rf = "1"
+	}
+	return []byte(RelayRegPrefixV2 + "\n" + CanonicalHost(canonicalHost) + "\n" + PathPC + "\n" + nodeID + "\n" + nonce + "\n" + strconv.FormatInt(serverTS, 10) + "\n" + rf)
 }
 
 // ComputePairProof computes hex(HMAC-SHA256(raw16(code), "tailterm-pair-proof-v1\0"||cb||raw32(pcFP)||raw32(deviceFP))).

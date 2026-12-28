@@ -18,6 +18,11 @@ TLS_KEY=""
 TRUSTED_PROXY_CIDRS=""
 CLIENT_IP_HEADER=""
 ADMIN_LISTEN=""
+ISSUER_PUBKEY_FILE=""
+REVOCATION_PUBKEY_FILE=""
+DIRECTORY_URL=""
+REVOCATIONS_URL=""
+STATIC_VIP_OWNER_SUB=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -29,6 +34,11 @@ while [[ $# -gt 0 ]]; do
     --trusted-proxy-cidrs) TRUSTED_PROXY_CIDRS="$2"; shift 2 ;;
     --client-ip-header) CLIENT_IP_HEADER="$2"; shift 2 ;;
     --admin-listen) ADMIN_LISTEN="$2"; shift 2 ;;
+    --issuer-pubkey-file) ISSUER_PUBKEY_FILE="$2"; shift 2 ;;
+    --revocation-pubkey-file) REVOCATION_PUBKEY_FILE="$2"; shift 2 ;;
+    --directory-url) DIRECTORY_URL="$2"; shift 2 ;;
+    --revocations-url) REVOCATIONS_URL="$2"; shift 2 ;;
+    --static-vip-owner-sub) STATIC_VIP_OWNER_SUB="$2"; shift 2 ;;
     *) echo "Unknown arg: $1" >&2; exit 1 ;;
   esac
 done
@@ -86,6 +96,21 @@ fi
 if [[ -n "$ADMIN_LISTEN" ]]; then
   EXTRA_ARGS+=" --admin-listen ${ADMIN_LISTEN}"
 fi
+if [[ -n "$ISSUER_PUBKEY_FILE" ]]; then
+  EXTRA_ARGS+=" --issuer-pubkey-file ${ISSUER_PUBKEY_FILE}"
+fi
+if [[ -n "$REVOCATION_PUBKEY_FILE" ]]; then
+  EXTRA_ARGS+=" --revocation-pubkey-file ${REVOCATION_PUBKEY_FILE}"
+fi
+if [[ -n "$DIRECTORY_URL" ]]; then
+  EXTRA_ARGS+=" --directory-url ${DIRECTORY_URL}"
+fi
+if [[ -n "$REVOCATIONS_URL" ]]; then
+  EXTRA_ARGS+=" --revocations-url ${REVOCATIONS_URL}"
+fi
+if [[ -n "$STATIC_VIP_OWNER_SUB" ]]; then
+  EXTRA_ARGS+=" --static-vip-owner-sub ${STATIC_VIP_OWNER_SUB}"
+fi
 
 cat > /etc/systemd/system/iflyterm-relay.service <<EOF
 [Unit]
@@ -98,15 +123,17 @@ Type=simple
 User=iflyterm
 Group=iflyterm
 WorkingDirectory=/opt/iflyterm-relay
-Environment="GOMEMLIMIT=96MiB"
+Environment="GOMEMLIMIT=128MiB"
 Environment="GOGC=50"
-ExecStart=/opt/iflyterm-relay/iflyterm-relay --listen ${LISTEN} --public-host ${PUBLIC_HOST} --token-file ${TOKEN_FILE}${EXTRA_ARGS} --max-tcp-conns 512 --max-tcp-per-ip 16 --max-nodes 64 --max-sessions 128 --max-sessions-per-node 8 --max-pending-per-node 4 --max-pending-per-ip 2 --pending-timeout 6s --idle-timeout 90s
+ExecStart=/opt/iflyterm-relay/iflyterm-relay --listen ${LISTEN} --public-host ${PUBLIC_HOST} --token-file ${TOKEN_FILE} --state-dir /var/lib/iflyterm-relay${EXTRA_ARGS} --max-tcp-conns 512 --max-tcp-per-ip 32 --max-nodes 64 --public-max-nodes 48 --max-nodes-per-ip 12 --max-sessions 128 --public-max-sessions 96 --max-sessions-per-node 8 --public-max-sessions-per-node 4 --max-sessions-per-user 6 --max-pending-per-node 4 --max-pending-per-ip 2 --pending-timeout 6s --idle-timeout 90s --binding-ttl 720h
 ExecReload=/bin/kill -HUP \$MAINPID
 Restart=always
 RestartSec=3
 LimitNOFILE=8192
-MemoryHigh=128M
-MemoryMax=160M
+MemoryHigh=160M
+MemoryMax=192M
+StateDirectory=iflyterm-relay
+StateDirectoryMode=0750
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
