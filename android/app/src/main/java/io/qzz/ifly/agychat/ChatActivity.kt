@@ -49,6 +49,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.checkbox.MaterialCheckBox
 import com.google.android.material.snackbar.Snackbar
 import io.noties.markwon.AbstractMarkwonPlugin
 import io.noties.markwon.Markwon
@@ -155,6 +156,8 @@ class ChatActivity : AppCompatActivity() {
     private var monitorPulseAnim: ObjectAnimator? = null
     private var lastMonitorActiveCount: Int = -1
     private var currentTeamInfo: SessionTeamInfo? = null
+    private var isResumingConversation: Boolean = false
+    private var activeCustomResumeSheet: BottomSheetDialog? = null
 
     private val previewFileLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -425,13 +428,21 @@ class ChatActivity : AppCompatActivity() {
                 true
             } else false
         }
+        binding.btnResumeCustom.setOnClickListener {
+            if (!isResumingConversation) {
+                showCustomResumeDialog()
+            }
+        }
         binding.btnResumeConv.setOnClickListener {
+            if (isResumingConversation) return@setOnClickListener
             val (defaultCmd, defaultArgs) = resolveOneTapResumeLaunch(conversationId)
             // Pass empty cwd on 1-tap resume so server authoritatively restores the session's original directory.
             resumeConversation(defaultCmd, defaultArgs, "")
         }
         binding.btnResumeConv.setOnLongClickListener {
-            showCustomResumeDialog()
+            if (!isResumingConversation) {
+                showCustomResumeDialog()
+            }
             true
         }
         binding.llChatHeader.setOnClickListener { openMonitorSheet() }
@@ -2175,6 +2186,8 @@ class ChatActivity : AppCompatActivity() {
     override fun onDestroy() {
         stopMonitorPulse()
         dismissActiveAuthSheet()
+        runCatching { activeCustomResumeSheet?.dismiss() }
+        activeCustomResumeSheet = null
         if (::binding.isInitialized) {
             binding.btnScrollBottom.removeCallbacks(fadeScrollBottomFabRunnable)
             binding.btnScrollBottom.animate().cancel()
@@ -3466,6 +3479,9 @@ class ChatActivity : AppCompatActivity() {
         binding.barInput.visibility = if (online) View.VISIBLE else View.GONE
         renderPendingImagesPanel()
         binding.barResume.visibility = if (!isSide && !online && conversationId.isNotBlank()) View.VISIBLE else View.GONE
+        if (binding.barResume.visibility == View.VISIBLE) {
+            refreshResumeBarUi()
+        }
 
         val telemetry = MonitorSheetHelper.formatCompactSubtitleTelemetry(
             warmSession.contextStats,
@@ -3973,20 +3989,24 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun showCustomResumeDialog() {
+        val targetConvId = conversationId.trim()
+        if (targetConvId.isEmpty() || isFinishing || isDestroyed || isResumingConversation) return
+        if (activeCustomResumeSheet?.isShowing == true) return
         val app = AgyChatApp.instance
         val dp = resources.displayMetrics.density
+        val targetProvider = resumeProviderForConversation(targetConvId)
         val (sheet, root) = ThemeHelper.createStyledSheet(this)
+        activeCustomResumeSheet = sheet
         root.addView(
             ThemeHelper.createSheetHeader(
                 this,
-                "自定义命令恢复对话",
-                "指定恢复时在目标主机终端运行的 CLI 命令与目录"
+                "自定义恢复对话",
+                "指定在目标主机终端恢复该 $targetProvider 对话的命令与工作目录"
             )
         )
 
-        val targetProvider = resumeProviderForConversation(conversationId)
-        val (prefillCmd, prefillArgs) = resolveCustomResumePrefill(conversationId)
-        val etCmd = ThemeHelper.createStyledEditText(this, "例如 claude / codex / pi / agy", prefillCmd)
+        val (prefillCmd, prefillArgs) = resolveCustomResumePrefill(targetConvId)
+        val etCmd = ThemeHelper.createStyledEditText(this, "例如 agxy / agy / claude / codex / pi", prefillCmd)
         val etArgs = ThemeHelper.createStyledEditText(this, "例如 --model ...", prefillArgs)
         val etCwd = ThemeHelper.createStyledEditText(this, "留空将自动使用原会话目录", cwd)
 
@@ -3995,7 +4015,114 @@ class ChatActivity : AppCompatActivity() {
             setPadding(0, (4 * dp).toInt(), 0, (4 * dp).toInt())
         }
 
+        // Quick command presets compatible with the current conversation provider (mirrors Web resume UX).
+        val quickCmds = LinkedHashSet<String>().apply {
+            when (targetProvider) {
+                "agy" -> {
+                    add("agy")
+                    add("agxy")
+                    add("agx")
+                }
+                else -> add(targetProvider)
+            }
+            if (prefillCmd.isNotBlank()) {
+                add(prefillCmd)
+            }
+        }.toList()
+
+        val chipViews = mutableListOf<Pair<TextView, String>>()
+        fun refreshPresetChips() {
+            val cur = etCmd.text.toString().trim()
+            for ((tv, cmdVal) in chipViews) {
+                val selected = cur.equals(cmdVal, ignoreCase = false)
+                tv.setBackgroundResource(if (selected) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
+                tv.setTextColor(
+                    ContextCompat.getColor(
+                        this@ChatActivity,
+                        if (selected) R.color.accent_blue else R.color.text_secondary
+                    )
+                )
+            }
+        }
+
+        val tvPreview = TextView(this).apply {
+            textSize = 12f
+            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.accent_blue))
+            setBackgroundResource(R.drawable.bg_tool_card)
+            setPadding((12 * dp).toInt(), (9 * dp).toInt(), (12 * dp).toInt(), (9 * dp).toInt())
+        }
+        val tvCompatWarn = TextView(this).apply {
+            textSize = 11.5f
+            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.status_amber))
+            setPadding((4 * dp).toInt(), (6 * dp).toInt(), (4 * dp).toInt(), 0)
+            visibility = View.GONE
+        }
+        val cbSaveDefault = MaterialCheckBox(this).apply {
+            text = "设为 $targetProvider 历史对话默认一键恢复命令"
+            textSize = 12.5f
+            setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_primary))
+            isChecked = false
+        }
+
+        fun updatePreview() {
+            val rawCmd = etCmd.text.toString().trim()
+            val rawArgs = etArgs.text.toString().trim()
+            val rawCwd = etCwd.text.toString().trim()
+            val cmdProv = inferKnownCliProvider(rawCmd)
+            val mismatched = cmdProv != null && cmdProv != targetProvider
+            if (mismatched) {
+                tvCompatWarn.text = "提示：「$rawCmd」属于 $cmdProv，恢复 $targetProvider 对话时服务端将自动改用 $targetProvider。"
+                tvCompatWarn.visibility = View.VISIBLE
+                cbSaveDefault.isEnabled = false
+                if (cbSaveDefault.isChecked) cbSaveDefault.isChecked = false
+            } else {
+                tvCompatWarn.visibility = View.GONE
+                cbSaveDefault.isEnabled = true
+            }
+            val effectiveCmd = if (rawCmd.isEmpty() || mismatched) targetProvider else rawCmd
+            val effectiveArgs = if (mismatched) "" else rawArgs
+            val previewCmd = buildResumePreviewCommand(targetConvId, effectiveCmd, effectiveArgs)
+            val dirLabel = rawCwd.ifEmpty { "(原会话目录)" }
+            val shortCode = UiFormatHelper.shortSessionCode(targetConvId)
+            val prefix = if (shortCode.isNotEmpty()) "[恢复 $shortCode] " else ""
+            tvPreview.text = "${prefix}$dirLabel\n> $previewCmd"
+        }
+
+        box.addView(ThemeHelper.createFieldLabel(this, "快捷恢复命令"))
+        val presetScroll = android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+        }
+        val presetRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, (2 * dp).toInt(), 0, (8 * dp).toInt())
+        }
+        for (cmdVal in quickCmds) {
+            val chip = TextView(this).apply {
+                text = cmdVal
+                textSize = 12.5f
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                setPadding((12 * dp).toInt(), (6 * dp).toInt(), (12 * dp).toInt(), (6 * dp).toInt())
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    etCmd.setText(cmdVal)
+                    etCmd.setSelection(cmdVal.length)
+                }
+            }
+            chipViews.add(chip to cmdVal)
+            presetRow.addView(
+                chip,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = (8 * dp).toInt()
+                }
+            )
+        }
+        presetScroll.addView(presetRow)
+        box.addView(presetScroll)
+
         val recentPresets = app.getRecentLaunchPresets(boundHostId)
+            .filter { isResumeCommandCompatible(targetProvider, it.command) }
         if (recentPresets.isNotEmpty()) {
             box.addView(ThemeHelper.createFieldLabel(this, "最近常用命令组合"))
             val scrollPresets = android.widget.HorizontalScrollView(this).apply {
@@ -4034,6 +4161,18 @@ class ChatActivity : AppCompatActivity() {
             box.addView(scrollPresets)
         }
 
+        val watcher = object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                refreshPresetChips()
+                updatePreview()
+            }
+        }
+        etCmd.addTextChangedListener(watcher)
+        etArgs.addTextChangedListener(watcher)
+        etCwd.addTextChangedListener(watcher)
+
         box.addView(ThemeHelper.createFieldLabel(this, "启动命令"))
         box.addView(etCmd)
         box.addView(ThemeHelper.createFieldLabel(this, "附加参数（可选）"))
@@ -4041,7 +4180,7 @@ class ChatActivity : AppCompatActivity() {
         box.addView(ThemeHelper.createFieldLabel(this, "工作目录（输入或点击下方目录补全）"))
         box.addView(etCwd)
 
-        val extraQuick = if (cwd.isNotBlank()) listOf("当前目录" to cwd) else emptyList()
+        val extraQuick = if (cwd.isNotBlank()) listOf("原会话目录" to cwd) else emptyList()
         val completer = PathCompletionHelper(
             context = this,
             scope = scope,
@@ -4056,6 +4195,23 @@ class ChatActivity : AppCompatActivity() {
                 topMargin = (8 * dp).toInt()
             }
         )
+
+        box.addView(
+            cbSaveDefault,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (8 * dp).toInt()
+            }
+        )
+        box.addView(tvCompatWarn)
+        box.addView(
+            tvPreview,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (8 * dp).toInt()
+            }
+        )
+
+        refreshPresetChips()
+        updatePreview()
 
         val scroll = androidx.core.widget.NestedScrollView(this).apply {
             isVerticalScrollBarEnabled = false
@@ -4084,16 +4240,31 @@ class ChatActivity : AppCompatActivity() {
             setOnClickListener {
                 hideKeyboard()
                 sheet.dismiss()
+                if (isResumingConversation || conversationId.trim() != targetConvId) return@setOnClickListener
                 if (app.getActiveHostId() != boundHostId || app.currentHostEpoch() != boundEpoch) {
                     Toast.makeText(this@ChatActivity, "主机已切换，已取消恢复", Toast.LENGTH_SHORT).show()
                     return@setOnClickListener
                 }
-                val cmd = etCmd.text.toString().trim().ifEmpty { targetProvider }
-                val args = etArgs.text.toString().trim()
+                val rawCmd = etCmd.text.toString().trim().ifEmpty { targetProvider }
+                val rawArgs = etArgs.text.toString().trim()
                 val targetCwd = etCwd.text.toString().trim()
-                // Record preset for quick reuse without overwriting the host's global default launch command.
-                app.recordRecentLaunchPreset(cmd, args, boundHostId)
-                resumeConversation(cmd, args, targetCwd)
+                val compatible = isResumeCommandCompatible(targetProvider, rawCmd)
+                val effectiveCmd = if (compatible) {
+                    rawCmd
+                } else if (targetProvider == "agy") {
+                    ""
+                } else {
+                    targetProvider
+                }
+                val effectiveArgs = if (compatible) rawArgs else ""
+                if (compatible) {
+                    // Record preset for quick reuse without overwriting the host's global default launch command.
+                    app.recordRecentLaunchPreset(rawCmd, rawArgs, boundHostId)
+                    if (cbSaveDefault.isChecked) {
+                        app.saveResumeDefaultPreset(targetProvider, rawCmd, rawArgs, boundHostId)
+                    }
+                }
+                resumeConversation(effectiveCmd, effectiveArgs, targetCwd)
             }
         }
         actions.addView(btnCancel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (10 * dp).toInt() })
@@ -4102,6 +4273,9 @@ class ChatActivity : AppCompatActivity() {
 
         sheet.setContentView(root)
         sheet.setOnDismissListener {
+            if (activeCustomResumeSheet === sheet) {
+                activeCustomResumeSheet = null
+            }
             completer.dispose()
             hideKeyboard()
         }
@@ -4118,20 +4292,34 @@ class ChatActivity : AppCompatActivity() {
         }
     }
 
-    private fun inferKnownCliProvider(command: String): String? {
+    private fun rawConversationIdForResume(convId: String): String {
+        val clean = convId.trim()
+        return when {
+            clean.startsWith("claude:") -> clean.removePrefix("claude:")
+            clean.startsWith("codex:") -> clean.removePrefix("codex:")
+            clean.startsWith("pi:") -> clean.removePrefix("pi:")
+            else -> clean
+        }
+    }
+
+    private fun extractFirstLaunchToken(command: String): String {
         val trimmed = command.trim()
-        if (trimmed.isEmpty()) return null
-        val firstToken = if (trimmed[0] == '"' || trimmed[0] == '\'') {
+        if (trimmed.isEmpty()) return ""
+        return if (trimmed[0] == '"' || trimmed[0] == '\'') {
             val quote = trimmed[0]
             val end = trimmed.indexOf(quote, startIndex = 1)
             if (end > 0) {
-                trimmed.substring(1, end)
+                trimmed.substring(1, end).trim()
             } else {
-                trimmed.split(Regex("\\s+"), limit = 2).firstOrNull().orEmpty().trim('"', '\'')
+                trimmed.split(Regex("\\s+"), limit = 2).firstOrNull().orEmpty().trim('"', '\'').trim()
             }
         } else {
-            trimmed.split(Regex("\\s+"), limit = 2).firstOrNull().orEmpty().trim('"', '\'')
+            trimmed.split(Regex("\\s+"), limit = 2).firstOrNull().orEmpty().trim('"', '\'').trim()
         }
+    }
+
+    private fun inferKnownCliProvider(command: String): String? {
+        val firstToken = extractFirstLaunchToken(command)
         if (firstToken.isEmpty()) return null
         val baseWithExt = firstToken.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
         var bin = baseWithExt.lowercase(Locale.US)
@@ -4149,45 +4337,113 @@ class ChatActivity : AppCompatActivity() {
         }
     }
 
+    private fun isResumeCommandCompatible(targetProvider: String, command: String): Boolean {
+        val trimmed = command.trim()
+        if (trimmed.isEmpty()) return false
+        val prov = inferKnownCliProvider(trimmed)
+        return prov == null || prov == targetProvider
+    }
+
+    private fun compactResumeCmdLabel(command: String, fallbackProvider: String): String {
+        val firstToken = extractFirstLaunchToken(command)
+        if (firstToken.isEmpty()) return fallbackProvider
+        val base = firstToken.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
+        return base.ifBlank { fallbackProvider }
+    }
+
+    private fun buildResumePreviewCommand(convId: String, command: String, extraArgs: String): String {
+        val prov = resumeProviderForConversation(convId)
+        val rawId = rawConversationIdForResume(convId)
+        val base = command.trim().ifEmpty { prov }
+        val args = extraArgs.trim()
+        val combined = if (args.isEmpty()) base else "$base $args"
+        if (rawId.isEmpty()) return combined
+        val lower = combined.lowercase(Locale.US)
+        return when (prov) {
+            "claude" -> if (!lower.contains("--resume") && !lower.contains(" -r ")) "$combined --resume $rawId" else combined
+            "codex" -> if (!lower.contains("resume")) "$combined resume $rawId" else combined
+            "pi" -> if (!lower.contains("--session")) "$combined --session $rawId" else combined
+            else -> if (!lower.contains("--conversation") && !lower.contains("--resume") && !lower.contains(" -r ")) {
+                "$combined --conversation $rawId"
+            } else {
+                combined
+            }
+        }
+    }
+
+    private fun refreshResumeBarUi() {
+        if (isFinishing || isDestroyed) return
+        if (isResumingConversation) {
+            binding.btnResumeConv.isEnabled = false
+            binding.btnResumeCustom.isEnabled = false
+            return
+        }
+        binding.btnResumeConv.isEnabled = true
+        binding.btnResumeCustom.isEnabled = true
+        if (conversationId.isBlank()) {
+            binding.btnResumeConv.text = "一键恢复对话"
+            return
+        }
+        val targetProvider = resumeProviderForConversation(conversationId)
+        val (oneTapCmd, _) = resolveOneTapResumeLaunch(conversationId)
+        val label = compactResumeCmdLabel(oneTapCmd, targetProvider)
+        binding.btnResumeConv.text = "一键恢复 ($label)"
+    }
+
     private fun resolveOneTapResumeLaunch(convId: String): Pair<String, String> {
         val targetProvider = resumeProviderForConversation(convId)
-        if (targetProvider != "agy") {
-            return targetProvider to ""
-        }
         val app = AgyChatApp.instance
-        val savedCmd = app.getLaunchCommand().trim()
+        val resumeDefault = app.getResumeDefaultPreset(targetProvider, boundHostId)
+        if (resumeDefault != null && isResumeCommandCompatible(targetProvider, resumeDefault.command)) {
+            return resumeDefault.command to resumeDefault.args
+        }
+        val savedCmd = app.getLaunchCommand(boundHostId).trim()
+        val savedArgs = app.getLaunchArgs(boundHostId).trim()
         val savedProv = inferKnownCliProvider(savedCmd)
+        if (targetProvider != "agy") {
+            return if (savedProv == targetProvider) {
+                savedCmd to savedArgs
+            } else {
+                targetProvider to ""
+            }
+        }
         if (savedCmd.isEmpty() || (savedProv != null && savedProv != "agy")) {
             // Global default points to another CLI (e.g. pi/claude/codex); pass empty command & args
             // so the server launches via its authoritative agy default command without foreign flags.
             return "" to ""
         }
-        return savedCmd to app.getLaunchArgs().trim()
+        return savedCmd to savedArgs
     }
 
     private fun resolveCustomResumePrefill(convId: String): Pair<String, String> {
         val targetProvider = resumeProviderForConversation(convId)
         val app = AgyChatApp.instance
-        val savedCmd = app.getLaunchCommand().trim()
+        val resumeDefault = app.getResumeDefaultPreset(targetProvider, boundHostId)
+        if (resumeDefault != null && isResumeCommandCompatible(targetProvider, resumeDefault.command)) {
+            return resumeDefault.command to resumeDefault.args
+        }
+        val savedCmd = app.getLaunchCommand(boundHostId).trim()
         val savedProv = inferKnownCliProvider(savedCmd)
         val compatible = when (targetProvider) {
             "agy" -> savedCmd.isNotEmpty() && (savedProv == null || savedProv == "agy")
             else -> savedProv == targetProvider
         }
         return if (compatible) {
-            savedCmd to app.getLaunchArgs().trim()
+            savedCmd to app.getLaunchArgs(boundHostId).trim()
         } else {
             targetProvider to ""
         }
     }
 
     private fun resumeConversation(command: String, args: String, targetCwd: String) {
-        if (conversationId.isBlank()) return
+        if (conversationId.isBlank() || isResumingConversation) return
         val targetConv = conversationId
         val targetSession = warmSession
-        val displayCmd = command.trim().ifEmpty { resumeProviderForConversation(targetConv) }
+        val displayCmd = compactResumeCmdLabel(command, resumeProviderForConversation(targetConv))
+        isResumingConversation = true
         binding.btnResumeConv.isEnabled = false
-        binding.btnResumeConv.text = "正在电脑终端恢复 ($displayCmd)..."
+        binding.btnResumeCustom.isEnabled = false
+        binding.btnResumeConv.text = "正在恢复 ($displayCmd)..."
         val reqTag = HostTag(boundHostId, boundEpoch)
         scope.launch {
             try {
@@ -4232,9 +4488,13 @@ class ChatActivity : AppCompatActivity() {
                 if (t is HostSwitchingException || isFinishing || isDestroyed) return@launch
                 Toast.makeText(this@ChatActivity, "恢复失败: ${t.message}", Toast.LENGTH_LONG).show()
             } finally {
-                if (!isFinishing && !isDestroyed) {
-                    binding.btnResumeConv.isEnabled = true
-                    binding.btnResumeConv.text = "在电脑终端恢复并继续对话"
+                isResumingConversation = false
+                val app = AgyChatApp.instance
+                if (!isFinishing && !isDestroyed &&
+                    app.getActiveHostId() == boundHostId &&
+                    app.currentHostEpoch() == boundEpoch
+                ) {
+                    refreshResumeBarUi()
                 }
             }
         }

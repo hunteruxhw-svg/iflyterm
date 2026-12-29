@@ -381,6 +381,51 @@ class AgyChatApp : Application() {
     fun getLaunchArgs(): String = getActiveHost()?.launchArgs.orEmpty()
     fun getLaunchCwd(): String = getActiveHost()?.launchCwd.orEmpty()
 
+    fun getLaunchCommand(hostId: String): String {
+        if (hostId.isBlank()) return DEFAULT_LAUNCH_CMD
+        return HostStore.getHost(hostId)?.launchCmd?.ifBlank { DEFAULT_LAUNCH_CMD } ?: DEFAULT_LAUNCH_CMD
+    }
+
+    fun getLaunchArgs(hostId: String): String {
+        if (hostId.isBlank()) return ""
+        return HostStore.getHost(hostId)?.launchArgs.orEmpty()
+    }
+
+    fun getResumeDefaultPreset(provider: String, hostId: String = getActiveHostId()): LaunchPreset? {
+        val cleanProv = provider.trim().lowercase(Locale.US)
+        if (hostId.isBlank() || cleanProv.isEmpty()) return null
+        val raw = prefs.getString("resume_default::$hostId::$cleanProv", null).orEmpty()
+        if (raw.isBlank()) return null
+        return runCatching {
+            val o = JSONObject(raw)
+            val cmd = o.optString("command", "").trim()
+            val args = o.optString("args", "").trim()
+            if (cmd.isNotEmpty()) LaunchPreset(cmd, args) else null
+        }.getOrNull()
+    }
+
+    fun saveResumeDefaultPreset(
+        provider: String,
+        command: String,
+        args: String,
+        hostId: String = getActiveHostId()
+    ) {
+        val cleanProv = provider.trim().lowercase(Locale.US)
+        val cmd = command.trim()
+        val argStr = args.trim()
+        if (hostId.isBlank() || cleanProv.isEmpty()) return
+        val key = "resume_default::$hostId::$cleanProv"
+        if (cmd.isEmpty()) {
+            prefs.edit().remove(key).apply()
+            return
+        }
+        val json = JSONObject().apply {
+            put("command", cmd)
+            put("args", argStr)
+        }.toString()
+        prefs.edit().putString(key, json).apply()
+    }
+
     fun saveLaunchDefaults(command: String, args: String, cwd: String) {
         val activeId = getActiveHostId()
         if (activeId.isNotBlank()) {
@@ -675,11 +720,17 @@ class AgyChatApp : Application() {
         val wasActive = getActiveHostId() == hostId
         val nextActiveId = HostStore.deleteHost(hostId)
         serverHealthByHost.remove(hostId)
-        prefs.edit()
+        val editor = prefs.edit()
             .remove("recent_cwds::$hostId")
             .remove("recent_presets::$hostId")
             .remove(KEY_STATIC_TAB_ORDER_PREFIX + hostId)
-            .apply()
+        val resumePrefix = "resume_default::$hostId::"
+        for (k in prefs.all.keys) {
+            if (k.startsWith(resumePrefix)) {
+                editor.remove(k)
+            }
+        }
+        editor.apply()
         ChatSessionStore.clearHostCache(hostId)
         ChatImageHelper.clearHostThumbnails(hostId)
         SlashCompletionHelper.clearHostCache(hostId)
