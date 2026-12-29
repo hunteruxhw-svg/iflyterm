@@ -36,33 +36,84 @@ const TERM_THEME = {
 };
 
 let xtermLoaderPromise = null;
+function ensureXtermCss() {
+  if (document.querySelector('link[data-xterm-css]')) return;
+  const lnk = document.createElement('link');
+  lnk.rel = 'stylesheet';
+  lnk.href = '/assets/xterm/xterm.css';
+  lnk.setAttribute('data-xterm-css', '1');
+  lnk.onerror = () => {
+    try { lnk.remove(); } catch {}
+  };
+  document.head.appendChild(lnk);
+}
+
+function loadScriptOnce(src, checkReady, attempt) {
+  if (checkReady()) return Promise.resolve();
+  return new Promise((res, rej) => {
+    const s = document.createElement('script');
+    const url = attempt > 0
+      ? (src + (src.includes('?') ? '&' : '?') + '_r=' + Date.now() + '_' + attempt)
+      : src;
+    let settled = false;
+    const finish = (ok, err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      s.onload = null;
+      s.onerror = null;
+      if (!ok) {
+        try { s.remove(); } catch {}
+        rej(err);
+        return;
+      }
+      if (!checkReady()) {
+        try { s.remove(); } catch {}
+        rej(new Error('加载 ' + src + ' 后初始化异常'));
+        return;
+      }
+      res();
+    };
+    const timer = setTimeout(() => {
+      finish(false, new Error('加载 ' + src + ' 超时'));
+    }, 12000);
+    s.async = true;
+    s.onload = () => finish(true);
+    s.onerror = () => finish(false, new Error('加载 ' + src + ' 失败'));
+    s.src = url;
+    document.head.appendChild(s);
+  });
+}
+
+async function loadScriptWithRetry(src, checkReady, delaysMs = [350, 900]) {
+  let lastErr = null;
+  for (let attempt = 0; attempt <= delaysMs.length; attempt++) {
+    try {
+      await loadScriptOnce(src, checkReady, attempt);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < delaysMs.length) {
+        await new Promise(r => setTimeout(r, delaysMs[attempt]));
+      }
+    }
+  }
+  throw lastErr || new Error('加载 ' + src + ' 失败');
+}
+
 function ensureXtermLoaded() {
-  if (typeof window.Terminal !== 'undefined' && typeof window.FitAddon !== 'undefined') {
+  ensureXtermCss();
+  const hasTerm = () => typeof window.Terminal === 'function';
+  const hasFit = () => !!window.FitAddon && typeof window.FitAddon.FitAddon === 'function';
+  if (hasTerm() && hasFit()) {
     return Promise.resolve();
   }
   if (xtermLoaderPromise) return xtermLoaderPromise;
-  xtermLoaderPromise = new Promise((resolve, reject) => {
-    const loadScript = src => new Promise((res, rej) => {
-      const s = document.createElement('script');
-      s.src = src;
-      s.onload = res;
-      s.onerror = () => rej(new Error('加载 ' + src + ' 失败'));
-      document.head.appendChild(s);
-    });
-    if (!document.querySelector('link[data-xterm-css]')) {
-      const lnk = document.createElement('link');
-      lnk.rel = 'stylesheet';
-      lnk.href = '/assets/xterm/xterm.css';
-      lnk.setAttribute('data-xterm-css', '1');
-      document.head.appendChild(lnk);
-    }
-    loadScript('/assets/xterm/xterm.js')
-      .then(() => loadScript('/assets/xterm/addon-fit.js'))
-      .then(resolve)
-      .catch(err => {
-        xtermLoaderPromise = null;
-        reject(err);
-      });
+  xtermLoaderPromise = (async () => {
+    await loadScriptWithRetry('/assets/xterm/xterm.js', hasTerm);
+    await loadScriptWithRetry('/assets/xterm/addon-fit.js', hasFit);
+  })().finally(() => {
+    xtermLoaderPromise = null;
   });
   return xtermLoaderPromise;
 }
@@ -250,6 +301,9 @@ export class InlineTerminalController {
     this.lastRows = 0;
     this.setStatus('加载终端引擎...', 'warn');
     this.updateControlButtons();
+    if (!this.term) {
+      this.mountEl.innerHTML = '<div class="empty-hint" style="color:#94a3b8;padding:36px 16px">正在加载终端引擎...</div>';
+    }
 
     try {
       await ensureXtermLoaded();
@@ -257,11 +311,27 @@ export class InlineTerminalController {
       if (gen !== this.gen) return;
       this.setStatus('终端脚本加载失败', 'err');
       this.mountEl.innerHTML = '';
-      const errDiv = document.createElement('div');
-      errDiv.className = 'empty-hint';
-      errDiv.style.color = '#f87171';
-      errDiv.textContent = e && e.message ? e.message : '终端脚本加载失败';
-      this.mountEl.appendChild(errDiv);
+      const errWrap = document.createElement('div');
+      errWrap.className = 'empty-hint';
+      errWrap.style.display = 'flex';
+      errWrap.style.flexDirection = 'column';
+      errWrap.style.alignItems = 'center';
+      errWrap.style.gap = '10px';
+      const errMsg = document.createElement('div');
+      errMsg.style.color = '#f87171';
+      errMsg.textContent = e && e.message ? e.message : '终端脚本加载失败';
+      const retryBtn = document.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.className = 'mini-btn';
+      retryBtn.textContent = '重试加载';
+      retryBtn.onclick = () => {
+        if (gen !== this.gen) return;
+        retryBtn.disabled = true;
+        this.attach(pid);
+      };
+      errWrap.appendChild(errMsg);
+      errWrap.appendChild(retryBtn);
+      this.mountEl.appendChild(errWrap);
       return;
     }
     if (gen !== this.gen) return;
