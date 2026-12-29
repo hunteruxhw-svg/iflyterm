@@ -754,17 +754,6 @@
                             android:padding="7dp"
                             android:scaleType="centerInside"
                             android:src="@drawable/ic_mention_at" />
-
-                        <ImageButton
-                            android:id="@+id/btnAuthSecret"
-                            android:layout_width="38dp"
-                            android:layout_height="38dp"
-                            android:layout_marginStart="2dp"
-                            android:background="?attr/selectableItemBackgroundBorderless"
-                            android:contentDescription="安全凭据输入"
-                            android:padding="7dp"
-                            android:scaleType="centerInside"
-                            android:src="@drawable/ic_lock_secret" />
                     </LinearLayout>
                 </HorizontalScrollView>
 

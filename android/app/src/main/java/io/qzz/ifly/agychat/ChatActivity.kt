@@ -385,7 +385,6 @@ class ChatActivity : AppCompatActivity() {
         binding.btnAttachImage.setOnClickListener { openImagePicker() }
         binding.btnSlashCommands.setOnClickListener { showSlashCommandsSheet() }
         binding.btnMentionSession.setOnClickListener { showMentionSessionSheet() }
-        binding.btnAuthSecret.setOnClickListener { openManualSecretInputSheet() }
         binding.btnAuthPromptAction.setOnClickListener {
             currentAuthPrompt?.let { openAuthPromptSheet(it) }
         }
@@ -2920,42 +2919,6 @@ class ChatActivity : AppCompatActivity() {
         }
     }
 
-    private fun openManualSecretInputSheet() {
-        if (isFinishing || isDestroyed || authSheetOpen) return
-        if (activeSessionKind != "main" || boundPid <= 0L) {
-            Toast.makeText(this, "请先在电脑终端恢复对话后再输入凭据", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val existing = currentAuthPrompt
-        if (existing != null) {
-            openAuthPromptSheet(existing)
-            return
-        }
-        val myGen = ++authSheetGen
-        authSheetOpen = true
-        val shown = AuthPromptSheetHelper.showManualSecretSheet(
-            activity = this,
-            scope = scope,
-            wtPid = boundPid,
-            hostTag = HostTag(boundHostId, boundEpoch),
-            onCompleted = { msg ->
-                if (!isFinishing && !isDestroyed) {
-                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-                }
-            },
-            onDismissed = {
-                if (authSheetGen == myGen) {
-                    activeAuthSheet = null
-                    authSheetOpen = false
-                }
-            }
-        )
-        if (authSheetGen == myGen) {
-            activeAuthSheet = shown
-            if (shown == null) authSheetOpen = false
-        }
-    }
-
     private fun updatePendingAuthPromptUi(prompt: PendingAuthPrompt?, clearDismissed: Boolean = true) {
         if (!::binding.isInitialized) return
         val expired = prompt != null && prompt.expiresAtMs > 0L && System.currentTimeMillis() >= prompt.expiresAtMs
@@ -3453,8 +3416,6 @@ class ChatActivity : AppCompatActivity() {
         binding.btnSlashCommands.alpha = if (binding.btnSlashCommands.isEnabled) 1f else 0.45f
         binding.btnMentionSession.isEnabled = !isSending && boundPid > 0L
         binding.btnMentionSession.alpha = if (binding.btnMentionSession.isEnabled) 1f else 0.45f
-        binding.btnAuthSecret.isEnabled = !isSending && boundPid > 0L
-        binding.btnAuthSecret.alpha = if (binding.btnAuthSecret.isEnabled) 1f else 0.45f
         binding.etMessage.isEnabled = !isSending
         renderPendingImagesPanel()
 
