@@ -114,13 +114,25 @@ object ServerUpgradeManager {
         return out
     }
 
+    fun hasSemverPrerelease(raw: String): Boolean {
+        val base = raw.trim().substringBefore('+')
+        val dash = base.indexOf('-')
+        return dash in 0 until base.lastIndex
+    }
+
     fun compareSemver(a: String, b: String): Int {
         val pa = parseSemver(a) ?: return 0
         val pb = parseSemver(b) ?: return 0
         for (i in 0..2) {
             if (pa[i] != pb[i]) return pa[i].compareTo(pb[i])
         }
-        return 0
+        val preA = hasSemverPrerelease(a)
+        val preB = hasSemverPrerelease(b)
+        return when {
+            preA && !preB -> -1
+            !preA && preB -> 1
+            else -> 0
+        }
     }
 
     fun isOutdated(health: ServerHealthInfo?): Boolean {
