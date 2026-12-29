@@ -151,6 +151,7 @@ let globalSearchTimer = null;
 let convPollTimer = null;
 let lastGapBackfillAt = 0;
 let activeSocketGen = 0;
+let openSessionSeq = 0;
 let suppressDraftSync = false;
 let workbenchOpen = false;
 let workbenchTab = 'term'; // 'term' | 'monitor' | 'preview'
@@ -177,13 +178,18 @@ const monitorPanel = new MonitorPanelController({
   mountEl: wbMonitorMount,
   onCopy: copyText,
   onOpenSubSession({ conversationId, isMain, title }) {
+    const mainPid = store.active.rootBoundPid || store.active.boundPid;
+    const rootCid = store.active.rootConversationId || store.active.conversationId;
     if (isMain) {
-      openConversation({ conversationId, pid: store.active.boundPid });
+      if (!store.active.rootConversationId && store.active.conversationId === conversationId) return;
+      openConversation({ conversationId, pid: mainPid });
     } else {
+      if (store.active.rootConversationId && store.active.conversationId === conversationId) return;
       openConversation({
         conversationId,
-        pid: store.active.boundPid,
-        rootConversationId: store.active.rootConversationId || store.active.conversationId,
+        pid: 0,
+        rootConversationId: rootCid,
+        rootBoundPid: mainPid,
         sideLabel: title
       });
     }
@@ -192,6 +198,10 @@ const monitorPanel = new MonitorPanelController({
     openWorkbench('preview', { filePath: path });
   }
 });
+
+function activeTerminalPid() {
+  return store.active.boundPid || store.active.rootBoundPid || 0;
+}
 
 function isFocusInTerminal() {
   const el = document.activeElement;
@@ -213,7 +223,7 @@ function openWorkbench(tab, opts = {}) {
 
   if (workbenchTab === 'term') {
     monitorPanel.stop();
-    inlineTerm.attach(store.active.boundPid);
+    inlineTerm.attach(activeTerminalPid());
   } else {
     // Always restore host terminal size & close inline WS when leaving term tab
     inlineTerm.detach();
@@ -221,7 +231,7 @@ function openWorkbench(tab, opts = {}) {
       monitorPanel.start(() => ({
         conversationId: store.active.conversationId,
         rootConversationId: store.active.rootConversationId || store.active.conversationId,
-        boundPid: store.active.boundPid,
+        boundPid: store.active.rootBoundPid || store.active.boundPid,
         title: store.active.title
       }));
     } else {
@@ -304,7 +314,7 @@ function triggerQuickPalette() {
     actions: {
       newChat: () => openLaunchModal({ isResume: false }),
       toggleTerm: () => {
-        if (window.innerWidth < 768) openTerminalUrl(store.active.boundPid || 0);
+        if (window.innerWidth < 768) openTerminalUrl(activeTerminalPid());
         else if (workbenchOpen && workbenchTab === 'term') closeWorkbench();
         else openWorkbench('term');
       },
@@ -444,6 +454,8 @@ function renderChatHeader() {
   const subParts = [];
   if (a.wsStatus === 'closed' || a.wsStatus === 'error') {
     subParts.push('连接重连中...');
+  } else if (a.rootConversationId) {
+    subParts.push('子会话 · 只读');
   } else if (a.boundPid <= 0) {
     subParts.push('历史只读');
   } else {
@@ -690,6 +702,9 @@ function scheduleDraftSync() {
 
 // WebSocket instance
 const chatSocket = new ChatSocket({
+  onGen(gen) {
+    activeSocketGen = gen;
+  },
   onStatus(st, gen) {
     if (gen !== activeSocketGen) return;
     store.active.wsStatus = st;
@@ -699,27 +714,30 @@ const chatSocket = new ChatSocket({
     if (gen !== activeSocketGen) return;
     const prevDraft = store.active.draftText;
     const res = mergeChatFrame(store.active, frame);
+    const isSide = !!store.active.rootConversationId;
 
     if (res.promoted || res.cleared || res.pidChanged || res.convSwitched) {
       chatSocket.updateTarget({
         conversationId: store.active.conversationId,
-        pid: store.active.boundPid
+        pid: isSide ? 0 : store.active.boundPid
       });
-      syncUrl(store.active.conversationId, store.active.boundPid);
-      if (res.pidChanged && workbenchOpen && workbenchTab === 'term') {
-        inlineTerm.attach(store.active.boundPid);
+      if (!isSide) {
+        syncUrl(store.active.conversationId, store.active.boundPid);
+      }
+      if (res.pidChanged && !isSide && workbenchOpen && workbenchTab === 'term') {
+        inlineTerm.attach(activeTerminalPid());
       }
       if (workbenchOpen && workbenchTab === 'monitor') {
         monitorPanel.resetForSessionChange();
       }
-      if (res.promoted && composerInput.value) {
+      if (res.promoted && !isSide && composerInput.value) {
         scheduleDraftSync();
       }
       refreshConversationsList();
     }
 
     // Apply server draft if user hasn't typed locally and draft changed
-    if (frame.type === 'snapshot' && frame.draft_text !== undefined && !composerInput.value && frame.draft_text && frame.draft_text !== prevDraft) {
+    if (!isSide && frame.type === 'snapshot' && frame.draft_text !== undefined && !composerInput.value && frame.draft_text && frame.draft_text !== prevDraft) {
       suppressDraftSync = true;
       composerInput.value = frame.draft_text;
       autoGrowComposer();
@@ -739,7 +757,7 @@ const chatSocket = new ChatSocket({
       lastGapBackfillAt = Date.now();
       fetchChat({
         conversationId: store.active.conversationId,
-        pid: store.active.boundPid,
+        pid: isSide ? 0 : store.active.boundPid,
         limit: 60
       }).then(snap => {
         if (gen !== activeSocketGen || !snap) return;
@@ -751,14 +769,27 @@ const chatSocket = new ChatSocket({
 });
 
 // Select & open a conversation
-async function openConversation({ conversationId = '', pid = 0, includeSeq = 0, rootConversationId = '', sideLabel = '' }) {
+async function openConversation({
+  conversationId = '',
+  pid = 0,
+  includeSeq = 0,
+  rootConversationId = '',
+  rootBoundPid = 0,
+  sideLabel = ''
+}) {
+  const openSeq = ++openSessionSeq;
+  chatSocket.disconnect();
   closeSuggest();
   closePopover();
+  const isSide = !!rootConversationId;
   const a = store.active;
   a.conversationId = conversationId;
   a.rootConversationId = rootConversationId;
-  a.sideLabel = sideLabel;
-  a.boundPid = Number(pid || 0);
+  a.rootBoundPid = isSide ? Number(rootBoundPid || 0) : 0;
+  a.sideLabel = isSide ? sideLabel : '';
+  // Side sessions (subagent / btw) MUST NOT bind the main terminal pid; otherwise
+  // /ws/agy/chat and /api/agy/chat resolve the live tab back to the main session.
+  a.boundPid = isSide ? 0 : Number(pid || 0);
   a.items = [];
   a.hasMore = false;
   a.loadedOlder = false;
@@ -775,37 +806,50 @@ async function openConversation({ conversationId = '', pid = 0, includeSeq = 0, 
   followBottom = !includeSeq;
 
   // Fill metadata from cached list immediately for snappy header
-  const tab = store.tabs.find(t => (conversationId && t.conversation_id === conversationId) || (pid > 0 && t.wt_pid === pid));
-  const hist = store.conversations.find(c => conversationId && c.conversation_id === conversationId);
-  if (tab) {
-    a.title = tab.title || '新对话';
-    a.provider = tab.provider || '';
-    a.cwd = tab.cwd || '';
-    a.runState = tab.run_state || 'idle';
-    if (!a.conversationId && tab.conversation_id) a.conversationId = tab.conversation_id;
-    if (!a.boundPid && tab.wt_pid) a.boundPid = tab.wt_pid;
-  } else if (hist) {
-    a.title = hist.title || shortConvId(conversationId) || '历史对话';
-    a.provider = hist.provider || '';
-    a.cwd = '';
-    a.runState = hist.run_state || 'idle';
-    if (!a.boundPid && hist.bound_pid) a.boundPid = hist.bound_pid;
-  } else {
-    a.title = sideLabel || shortConvId(conversationId) || '新对话';
-    a.provider = '';
-    a.cwd = '';
+  let tab = null;
+  let hist = null;
+  if (isSide) {
+    const rootTab = store.tabs.find(t =>
+      (rootConversationId && t.conversation_id === rootConversationId) ||
+      (a.rootBoundPid > 0 && t.wt_pid === a.rootBoundPid)
+    );
+    a.title = sideLabel || shortConvId(conversationId) || '子会话';
+    a.provider = (rootTab && rootTab.provider) || '';
+    a.cwd = (rootTab && rootTab.cwd) || '';
     a.runState = 'idle';
+  } else {
+    tab = store.tabs.find(t => (conversationId && t.conversation_id === conversationId) || (pid > 0 && t.wt_pid === pid));
+    hist = store.conversations.find(c => conversationId && c.conversation_id === conversationId);
+    if (tab) {
+      a.title = tab.title || '新对话';
+      a.provider = tab.provider || '';
+      a.cwd = tab.cwd || '';
+      a.runState = tab.run_state || 'idle';
+      if (!a.conversationId && tab.conversation_id) a.conversationId = tab.conversation_id;
+      if (!a.boundPid && tab.wt_pid) a.boundPid = tab.wt_pid;
+    } else if (hist) {
+      a.title = hist.title || shortConvId(conversationId) || '历史对话';
+      a.provider = hist.provider || '';
+      a.cwd = '';
+      a.runState = hist.run_state || 'idle';
+      if (!a.boundPid && hist.bound_pid) a.boundPid = hist.bound_pid;
+    } else {
+      a.title = shortConvId(conversationId) || '新对话';
+      a.provider = '';
+      a.cwd = '';
+      a.runState = 'idle';
+    }
   }
 
   // Clear local composer & restore server draft if available
   suppressDraftSync = true;
-  composerInput.value = (tab && tab.draft_text) || (hist && hist.draft_text) || '';
+  composerInput.value = isSide ? '' : ((tab && tab.draft_text) || (hist && hist.draft_text) || '');
   autoGrowComposer();
   suppressDraftSync = false;
   clearPendingImages();
 
   document.body.classList.add('mobile-chat-open');
-  if (!rootConversationId) syncUrl(a.conversationId, a.boundPid);
+  if (!isSide) syncUrl(a.conversationId, a.boundPid);
   renderSidebar();
   renderChatHeader();
   renderMessages();
@@ -815,7 +859,7 @@ async function openConversation({ conversationId = '', pid = 0, includeSeq = 0, 
   // Sync workbench if open (always restore previous terminal size before re-attaching)
   if (workbenchOpen) {
     if (workbenchTab === 'term') {
-      inlineTerm.attach(a.boundPid);
+      inlineTerm.attach(activeTerminalPid());
     } else if (workbenchTab === 'monitor') {
       monitorPanel.resetForSessionChange();
     }
@@ -824,26 +868,23 @@ async function openConversation({ conversationId = '', pid = 0, includeSeq = 0, 
   // When jumping to a specific search hit seq, fetch context first before opening WS
   // so WS initial snapshot doesn't flash the viewport back to the bottom.
   if (includeSeq > 0 && a.conversationId) {
-    const preGen = ++activeSocketGen;
-    chatSocket.disconnect();
     try {
-      const snap = await fetchChat({ conversationId: a.conversationId, pid: a.boundPid, includeSeq, limit: 40 });
-      if (preGen !== activeSocketGen) return;
+      const snap = await fetchChat({ conversationId: a.conversationId, pid: isSide ? 0 : a.boundPid, includeSeq, limit: 40 });
+      if (openSeq !== openSessionSeq) return;
       if (snap) {
         mergeChatFrame(store.active, { ...snap, type: 'page' });
         store.active.loadedOlder = true;
         renderMessages({ scrollToSeq: includeSeq });
       }
     } catch {}
-    if (preGen !== activeSocketGen) return;
+    if (openSeq !== openSessionSeq) return;
   }
 
-  const gen = chatSocket.connect({
+  chatSocket.connect({
     conversationId: a.conversationId,
-    pid: a.boundPid,
+    pid: isSide ? 0 : a.boundPid,
     limit: 25
   });
-  activeSocketGen = gen;
 }
 
 async function loadOlderMessages() {
@@ -856,7 +897,7 @@ async function loadOlderMessages() {
     const oldestSeq = a.items[0].seq;
     const page = await fetchChat({
       conversationId: a.conversationId,
-      pid: a.boundPid,
+      pid: a.rootConversationId ? 0 : a.boundPid,
       beforeSeq: oldestSeq,
       limit: 30
     });
@@ -887,14 +928,16 @@ async function refreshConversationsList(isInitial = false) {
     store.conversations = Array.isArray(data.conversations) ? data.conversations : [];
 
     // Sync active cwd/team if open
-    if (store.active.conversationId || store.active.boundPid > 0) {
+    const lookupCid = store.active.rootConversationId || store.active.conversationId;
+    const lookupPid = store.active.rootBoundPid || store.active.boundPid;
+    if (lookupCid || lookupPid > 0) {
       const t = store.tabs.find(x =>
-        (store.active.conversationId && x.conversation_id === store.active.conversationId) ||
-        (store.active.boundPid > 0 && x.wt_pid === store.active.boundPid)
+        (lookupCid && x.conversation_id === lookupCid) ||
+        (lookupPid > 0 && x.wt_pid === lookupPid)
       );
       if (t) {
         store.active.cwd = t.cwd || store.active.cwd;
-        store.active.team = t.team || null;
+        store.active.team = store.active.rootConversationId ? null : (t.team || null);
       }
     }
     renderHostHeader();
@@ -1746,10 +1789,10 @@ function runInChatSearch(dir = 0) {
 
 // Event Wiring
 btnNewChat.onclick = () => openLaunchModal({ isResume: false });
-btnSidebarTerminal.onclick = () => openTerminalUrl(store.active.boundPid || 0);
+btnSidebarTerminal.onclick = () => openTerminalUrl(activeTerminalPid());
 btnChatTerminal.onclick = () => {
   if (window.innerWidth < 768) {
-    openTerminalUrl(store.active.boundPid || 0);
+    openTerminalUrl(activeTerminalPid());
   } else if (workbenchOpen && workbenchTab === 'term') {
     closeWorkbench();
   } else {
@@ -1768,7 +1811,7 @@ btnQuickPalette.onclick = triggerQuickPalette;
 btnCloseWorkbench.onclick = closeWorkbench;
 btnWbFitMode.onclick = () => inlineTerm.toggleFitMode();
 btnWbRO.onclick = () => inlineTerm.toggleReadOnly();
-btnWbFullscreen.onclick = () => openTerminalUrl(store.active.boundPid || 0);
+btnWbFullscreen.onclick = () => openTerminalUrl(activeTerminalPid());
 workbenchEl.querySelectorAll('[data-wb-tab]').forEach(btn => {
   btn.onclick = () => openWorkbench(btn.dataset.wbTab);
 });
@@ -1787,7 +1830,10 @@ wbPreviewMount.onclick = e => {
 btnMobileBack.onclick = () => { document.body.classList.remove('mobile-chat-open'); };
 btnReturnMainSession.onclick = () => {
   if (store.active.rootConversationId) {
-    openConversation({ conversationId: store.active.rootConversationId, pid: store.active.boundPid });
+    openConversation({
+      conversationId: store.active.rootConversationId,
+      pid: store.active.rootBoundPid || store.active.boundPid
+    });
   }
 };
 
@@ -1806,9 +1852,9 @@ btnChatMore.onclick = () => {
   const hasPid = a.boundPid > 0;
   let html = '';
   if (hasConv) {
-    html += '<div class="popover-label">当前会话</div>'
+    html += '<div class="popover-label">' + (a.rootConversationId ? '当前子会话' : '当前会话') + '</div>'
       + '<button type="button" class="popover-item" data-pop="copy-short">复制会话编号 ' + escapeHtml(shortConvId(a.conversationId)) + '</button>'
-      + '<button type="button" class="popover-item" data-pop="rename">修改 / 自动更新标题</button>'
+      + (!a.rootConversationId ? '<button type="button" class="popover-item" data-pop="rename">修改 / 自动更新标题</button>' : '')
       + '<button type="button" class="popover-item" data-pop="chat-search">搜索本会话消息</button>'
       + '<button type="button" class="popover-item" data-pop="monitor">会话与任务监控</button>';
   }
@@ -1877,7 +1923,7 @@ popoverRoot.onclick = async e => {
   if (pop === 'settings') openSettingsModal();
   else if (pop === 'download-file') openDownloadFileModal();
   else if (pop === 'refresh') { await refreshConversationsList(false); showToast('已刷新'); }
-  else if (pop === 'open-term') openTerminalUrl(store.active.boundPid || 0);
+  else if (pop === 'open-term') openTerminalUrl(activeTerminalPid());
   else if (pop === 'copy-short') copyText(shortConvId(store.active.conversationId), '已复制会话编号');
   else if (pop === 'rename') openTitleModal();
   else if (pop === 'chat-search') openInChatSearch();
@@ -2509,7 +2555,7 @@ window.addEventListener('keydown', e => {
     triggerQuickPalette();
   } else if (k === 'j') {
     e.preventDefault();
-    if (window.innerWidth < 768) openTerminalUrl(store.active.boundPid || 0);
+    if (window.innerWidth < 768) openTerminalUrl(activeTerminalPid());
     else if (workbenchOpen && workbenchTab === 'term') closeWorkbench();
     else openWorkbench('term');
   } else if (k === 'b' && !e.shiftKey) {

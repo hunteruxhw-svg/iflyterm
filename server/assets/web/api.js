@@ -233,9 +233,10 @@ export function fetchMonitor({ conversationId = '', rootConversationId = '', pid
 
 // Real-time Chat WebSocket with generation guard, exponential backoff, and online/visibility watchdog.
 export class ChatSocket {
-  constructor({ onFrame, onStatus }) {
+  constructor({ onFrame, onStatus, onGen }) {
     this.onFrame = onFrame;
     this.onStatus = onStatus;
+    this.onGen = onGen;
     this.ws = null;
     this.gen = 0;
     this.target = null;
@@ -262,7 +263,6 @@ export class ChatSocket {
   connect({ conversationId = '', pid = 0, limit = 25 }) {
     this.disconnect();
     this.closed = false;
-    this.gen++;
     this.attempt = 0;
     this.target = { conversationId, pid, limit };
     this._connect(this.gen);
@@ -329,7 +329,9 @@ export class ChatSocket {
 
   disconnect() {
     this.closed = true;
+    this.gen++;
     this.target = null;
+    this.onGen && this.onGen(this.gen);
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
