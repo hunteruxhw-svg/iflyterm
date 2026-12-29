@@ -307,14 +307,6 @@ func (m *agyManager) liveTitle(wtPID uint32, getCachedTitle func(uint32) string)
 	return ""
 }
 
-func agyCLIAppDataDir() string {
-	if envDir := strings.TrimSpace(os.Getenv("ANTIGRAVITY_APP_DATA_DIR")); envDir != "" {
-		return filepath.FromSlash(envDir)
-	}
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".gemini", "antigravity-cli")
-}
-
 func agyDesktopAppDataDir() string {
 	if envDir := strings.TrimSpace(os.Getenv("ANTIGRAVITY_DESKTOP_APP_DATA_DIR")); envDir != "" {
 		return filepath.FromSlash(envDir)
@@ -324,7 +316,7 @@ func agyDesktopAppDataDir() string {
 }
 
 func agyBrainDir() string {
-	return filepath.Join(agyCLIAppDataDir(), "brain")
+	return filepath.Join(agyAppDataDir(), "brain")
 }
 
 func agyDesktopBrainDir() string {
@@ -367,6 +359,8 @@ func agyFullTranscriptPathForConvID(convID string) string {
 	return agyFullTranscriptPathForProvider(prov, rawID)
 }
 
+const maxDesktopSyncAuxFileBytes = 32 * 1024 * 1024
+
 func copyFileIfMissing(src, dst string) error {
 	if _, err := os.Stat(dst); err == nil {
 		return nil
@@ -376,14 +370,15 @@ func copyFileIfMissing(src, dst string) error {
 		return err
 	}
 	defer in.Close()
-	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+	dstDir := filepath.Dir(dst)
+	if err := os.MkdirAll(dstDir, 0755); err != nil {
 		return err
 	}
-	tmp := dst + ".tmp"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	out, err := os.CreateTemp(dstDir, ".iflyterm-sync-*.tmp")
 	if err != nil {
 		return err
 	}
+	tmp := out.Name()
 	if _, err := io.Copy(out, in); err != nil {
 		_ = out.Close()
 		_ = os.Remove(tmp)
@@ -393,49 +388,92 @@ func copyFileIfMissing(src, dst string) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, dst)
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		if _, statErr := os.Stat(dst); statErr == nil {
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
-func copyDirIfMissing(srcDir, dstDir string) error {
+func copyDirIfMissing(srcDir, dstDir string, bestEffort bool, maxFileBytes int64) error {
 	return filepath.Walk(srcDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
+			if bestEffort {
+				return nil
+			}
 			return err
 		}
 		rel, err := filepath.Rel(srcDir, path)
 		if err != nil {
+			if bestEffort {
+				return nil
+			}
 			return err
 		}
 		target := filepath.Join(dstDir, rel)
 		if info.IsDir() {
-			return os.MkdirAll(target, 0755)
+			if mkErr := os.MkdirAll(target, 0755); mkErr != nil && !bestEffort {
+				return mkErr
+			}
+			return nil
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			return nil
 		}
-		return copyFileIfMissing(path, target)
+		if maxFileBytes > 0 && info.Size() > maxFileBytes {
+			return nil
+		}
+		if cpErr := copyFileIfMissing(path, target); cpErr != nil && !bestEffort {
+			return cpErr
+		}
+		return nil
 	})
 }
 
 // syncAgyDesktopSessionToCLI safely copies an Antigravity Desktop conversation's
-// trajectory DB and brain artifacts into the Antigravity CLI data directory if missing,
-// without modifying the Desktop source files or overwriting existing CLI state.
+// SQLite trajectory DB (including WAL/SHM companions when present) and brain artifacts
+// into the Antigravity CLI data directory if missing, without modifying Desktop source
+// files or overwriting existing CLI state.
 func syncAgyDesktopSessionToCLI(rawID string) error {
-	if rawID == "" || !isValidMultiConvID(rawID) {
-		return fmt.Errorf("invalid conversation id")
+	if !validConvIDRe.MatchString(rawID) {
+		return fmt.Errorf("invalid desktop conversation id")
 	}
-	srcDB := filepath.Join(agyDesktopAppDataDir(), "conversations", rawID+".db")
-	dstDB := filepath.Join(agyCLIAppDataDir(), "conversations", rawID+".db")
-	if _, err := os.Stat(srcDB); err == nil {
+	cliAppDir := agyAppDataDir()
+	desktopAppDir := agyDesktopAppDataDir()
+	srcDB := filepath.Join(desktopAppDir, "conversations", rawID+".db")
+	dstDB := filepath.Join(cliAppDir, "conversations", rawID+".db")
+
+	_, dstDBErr := os.Stat(dstDB)
+	_, srcDBErr := os.Stat(srcDB)
+	if dstDBErr != nil {
+		if srcDBErr != nil {
+			return fmt.Errorf("未找到 Antigravity Desktop 会话数据库 (%s.db)", rawID)
+		}
 		if err := copyFileIfMissing(srcDB, dstDB); err != nil {
 			return err
 		}
+		for _, suffix := range []string{"-wal", "-shm"} {
+			if _, err := os.Stat(srcDB + suffix); err == nil {
+				_ = copyFileIfMissing(srcDB+suffix, dstDB+suffix)
+			}
+		}
 	}
+
 	srcBrain := filepath.Join(agyDesktopBrainDir(), rawID)
 	dstBrain := filepath.Join(agyBrainDir(), rawID)
 	if fi, err := os.Stat(srcBrain); err == nil && fi.IsDir() {
-		if err := copyDirIfMissing(srcBrain, dstBrain); err != nil {
-			return err
+		srcLogs := filepath.Join(srcBrain, ".system_generated", "logs")
+		dstLogs := filepath.Join(dstBrain, ".system_generated", "logs")
+		if lfi, lerr := os.Stat(srcLogs); lerr == nil && lfi.IsDir() {
+			if err := copyDirIfMissing(srcLogs, dstLogs, false, 0); err != nil {
+				return err
+			}
 		}
+		// Copy auxiliary brain artifacts best-effort so locked/oversized temp files never block resume.
+		_ = copyDirIfMissing(srcBrain, dstBrain, true, maxDesktopSyncAuxFileBytes)
 	}
 	return nil
 }
@@ -6151,7 +6189,10 @@ func registerAgyChatRoutes(
 			}
 		}
 
-		spawnCwd, origCwd, cwdFallback := resolveResumeSpawnCwd(req.ConversationID, req.Cwd)
+		spawnCwd, origCwd, cwdFallback := resolveResumeSpawnCwd(effectiveConvID, req.Cwd)
+		if spawnCwd == "" && origCwd == "" && effectiveConvID != req.ConversationID {
+			spawnCwd, origCwd, cwdFallback = resolveResumeSpawnCwd(req.ConversationID, req.Cwd)
+		}
 		info, err := spawnNewTab(spawnCwd)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)

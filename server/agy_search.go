@@ -537,6 +537,7 @@ func discoverSearchCandidates(liveTabs []AgyTabSummary, maxTotal int) []discover
 	all = append(all, discoverProviderSessions(providerPi, 30)...)
 
 	seen := make(map[string]struct{}, len(all)+len(liveTabs))
+	seenAgyRaw := make(map[string]struct{}, len(all)+len(liveTabs))
 	ordered := make([]discoveredSession, 0, len(all)+len(liveTabs))
 
 	// Always include live bound tabs first so active conversations are never crowded out.
@@ -557,6 +558,11 @@ func discoverSearchCandidates(liveTabs []AgyTabSummary, maxTotal int) []discover
 			continue
 		}
 		seen[cid] = struct{}{}
+		if isAgyFamilyProvider(prov) {
+			if _, rawID := splitConvID(cid); rawID != "" {
+				seenAgyRaw[rawID] = struct{}{}
+			}
+		}
 		ordered = append(ordered, discoveredSession{
 			ConvID:   cid,
 			Provider: prov,
@@ -566,12 +572,21 @@ func discoverSearchCandidates(liveTabs []AgyTabSummary, maxTotal int) []discover
 		})
 	}
 
+	all = dedupeAgyFamilySessions(all)
 	sort.Slice(all, func(i, j int) bool {
 		return all[i].Info.ModTime().After(all[j].Info.ModTime())
 	})
 	for _, d := range all {
 		if _, dup := seen[d.ConvID]; dup {
 			continue
+		}
+		if isAgyFamilyProvider(d.Provider) {
+			if _, rawID := splitConvID(d.ConvID); rawID != "" {
+				if _, dupRaw := seenAgyRaw[rawID]; dupRaw {
+					continue
+				}
+				seenAgyRaw[rawID] = struct{}{}
+			}
 		}
 		seen[d.ConvID] = struct{}{}
 		ordered = append(ordered, d)

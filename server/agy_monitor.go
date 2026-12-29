@@ -273,7 +273,7 @@ func (ts *telemetryStore) getFullForConversation(convID string) (AgyContextStats
 	var ctxStats AgyContextStats
 	var tasks []AgyBgTask
 	var meta agyTranscriptMeta
-	if prov == providerAgy {
+	if isAgyFamilyProvider(prov) {
 		ctxStats, tasks, meta = parseFullAgyTelemetry(convID, tp)
 	} else {
 		ctxStats, tasks = parseTelemetryByConvID(convID)
@@ -361,6 +361,7 @@ func parseKillSubagentIDs(raw any) []string {
 }
 
 func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, agyTranscriptMeta) {
+	prov, rawConvID := splitConvID(convID)
 	var stats AgyContextStats
 	stats.ContextLimit = 1_000_000
 	meta := agyTranscriptMeta{
@@ -513,7 +514,6 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 					pendingRunCalls = pendingRunCalls[1:]
 				}
 				desc := extractTaskDescription(st.Content, fallbackSum, tid)
-				prov, rawConvID := splitConvID(convID)
 				logPath := filepath.Join(agyBrainDirForProvider(prov), rawConvID, ".system_generated", "tasks", tid+".log")
 				if lm := bgTaskLogRe.FindStringSubmatch(st.Content); len(lm) >= 2 {
 					rawLog := lm[1]
@@ -583,7 +583,6 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 				tid := m[1]
 				t, ok := tasksByID[tid]
 				if !ok {
-					prov, rawConvID := splitConvID(convID)
 					t = &AgyBgTask{
 						TaskID:  tid,
 						LogPath: filepath.Join(agyBrainDirForProvider(prov), rawConvID, ".system_generated", "tasks", tid+".log"),
@@ -612,7 +611,7 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 				}
 			} else if ssm := subagentSenderRe.FindStringSubmatch(st.Content); len(ssm) >= 2 {
 				subID := ssm[1]
-				if subID != convID {
+				if subID != rawConvID {
 					ref := ensureSubRef(subID)
 					if body := extractInterAgentMessage(st.Content); body != "" {
 						ref.LastReply = truncateRunes(strings.ReplaceAll(body, "\n", " "), 96)

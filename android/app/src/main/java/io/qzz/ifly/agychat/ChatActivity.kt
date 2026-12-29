@@ -4487,25 +4487,38 @@ class ChatActivity : AppCompatActivity() {
                 }
                 if (isFinishing || isDestroyed || AgyChatApp.instance.currentHostEpoch() != boundEpoch) return@launch
                 val pid = res.wtPid
+                val resolvedConvId = res.conversationId.trim().ifBlank { targetConv }
                 if (res.cwd.isNotBlank()) {
                     cwd = res.cwd
                 } else if (targetCwd.isNotBlank()) {
                     cwd = targetCwd
                 }
-                targetSession.boundPid = pid
-                if (activeSessionKind == "main" && conversationId == targetConv) {
-                    boundPid = pid
-                    rootBoundPid = pid
-                    if (isActivityStarted) {
-                        SessionNotifier.setActiveChat(boundHostId, conversationId, boundPid)
+                val switchedConv = resolvedConvId != targetConv
+                if (switchedConv) {
+                    if (activeSessionKind == "main" && conversationId == targetConv) {
+                        boundPid = pid
+                        rootBoundPid = pid
+                        switchToConversation(resolvedConvId, rootTitle)
+                    } else if (rootConversationId == targetConv) {
+                        rootConversationId = resolvedConvId
+                        rootBoundPid = pid
                     }
-                    updateModeBars()
-                    renderQueuePanel()
-                    ensureSlashCatalogLoaded(forceRefresh = false)
-                    updateTeamBadgeUi()
-                    ensureMentionTabsFresh(force = true)
-                } else if (rootConversationId == targetConv) {
-                    rootBoundPid = pid
+                } else {
+                    targetSession.boundPid = pid
+                    if (activeSessionKind == "main" && conversationId == targetConv) {
+                        boundPid = pid
+                        rootBoundPid = pid
+                        if (isActivityStarted) {
+                            SessionNotifier.setActiveChat(boundHostId, conversationId, boundPid)
+                        }
+                        updateModeBars()
+                        renderQueuePanel()
+                        ensureSlashCatalogLoaded(forceRefresh = false)
+                        updateTeamBadgeUi()
+                        ensureMentionTabsFresh(force = true)
+                    } else if (rootConversationId == targetConv) {
+                        rootBoundPid = pid
+                    }
                 }
                 if (res.cwdFallback) {
                     Toast.makeText(
@@ -4516,7 +4529,9 @@ class ChatActivity : AppCompatActivity() {
                 } else {
                     Toast.makeText(this@ChatActivity, "已在电脑终端恢复 (PID $pid)", Toast.LENGTH_SHORT).show()
                 }
-                ChatSessionStore.forceReconnect(targetSession, pageSize)
+                if (!switchedConv) {
+                    ChatSessionStore.forceReconnect(targetSession, pageSize)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {

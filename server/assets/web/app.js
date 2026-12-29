@@ -2478,7 +2478,8 @@ function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '
             closeModal();
             showToast(resp.reused ? '已切换到已打开的会话' : '正在恢复对话...');
             await refreshConversationsList(false);
-            await openConversation({ conversationId, pid: resp.wt_pid || 0 });
+            const nextCid = (resp && resp.conversation_id) || conversationId;
+            await openConversation({ conversationId: nextCid, pid: resp.wt_pid || 0 });
           } else {
             recordRecentLaunch(store, command, args);
             const resp = await createNewChat({ cwd, command, args });
@@ -3595,7 +3596,8 @@ btnResumeNow.onclick = async () => {
     const resp = await resumeChat({ conversationId: cid });
     showToast(resp.reused ? '已切换到活跃会话' : '正在恢复对话...');
     await refreshConversationsList(false);
-    await openConversation({ conversationId: cid, pid: resp.wt_pid || 0 });
+    const nextCid = (resp && resp.conversation_id) || cid;
+    await openConversation({ conversationId: nextCid, pid: resp.wt_pid || 0 });
   } catch (e) {
     showToast('恢复失败：' + e.message);
   } finally {

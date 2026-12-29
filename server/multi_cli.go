@@ -592,7 +592,7 @@ func discoverProviderSessions(provider string, limit int) []discoveredSession {
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Info.ModTime().After(out[j].Info.ModTime())
 	})
-	if provider != providerAgy && len(out) > 0 {
+	if !isAgyFamilyProvider(provider) && len(out) > 0 {
 		// Batch-register newest session paths (oldest-to-newest so newest get highest recency seq)
 		// without thrashing sessionPathIndex across thousands of historical JSONL files.
 		regCount := len(out)
@@ -633,6 +633,53 @@ func invalidateDiscoverCache() {
 	convCreatedCacheMu.Unlock()
 }
 
+func dedupeAgyFamilySessions(sessions []discoveredSession) []discoveredSession {
+	if len(sessions) <= 1 {
+		return sessions
+	}
+	bestByRaw := make(map[string]discoveredSession, len(sessions))
+	for _, s := range sessions {
+		if !isAgyFamilyProvider(s.Provider) {
+			continue
+		}
+		_, rawID := splitConvID(s.ConvID)
+		if rawID == "" {
+			continue
+		}
+		prev, exists := bestByRaw[rawID]
+		if !exists {
+			bestByRaw[rawID] = s
+			continue
+		}
+		st := s.Info.ModTime()
+		pt := prev.Info.ModTime()
+		if st.After(pt) || (st.Equal(pt) && s.Provider == providerAgy && prev.Provider != providerAgy) {
+			bestByRaw[rawID] = s
+		}
+	}
+	out := make([]discoveredSession, 0, len(sessions))
+	emitted := make(map[string]struct{}, len(bestByRaw))
+	for _, s := range sessions {
+		if !isAgyFamilyProvider(s.Provider) {
+			out = append(out, s)
+			continue
+		}
+		_, rawID := splitConvID(s.ConvID)
+		if rawID == "" {
+			out = append(out, s)
+			continue
+		}
+		if _, done := emitted[rawID]; done {
+			continue
+		}
+		if best, ok := bestByRaw[rawID]; ok && best.ConvID == s.ConvID {
+			emitted[rawID] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 func discoverAllSessions(maxTotal int) []discoveredSession {
 	discoverCacheMu.Lock()
 	if len(discoverCacheItems) > 0 && time.Since(discoverCacheAt) < 4*time.Second {
@@ -655,6 +702,7 @@ func discoverAllSessions(maxTotal int) []discoveredSession {
 	all = append(all, discoverProviderSessions(providerClaude, 20)...)
 	all = append(all, discoverProviderSessions(providerCodex, 15)...)
 	all = append(all, discoverProviderSessions(providerPi, 15)...)
+	all = dedupeAgyFamilySessions(all)
 	sort.Slice(all, func(i, j int) bool {
 		return all[i].Info.ModTime().After(all[j].Info.ModTime())
 	})
@@ -2051,7 +2099,7 @@ func quickExtractFirstUserText(prov string, chunk []byte) string {
 			continue
 		}
 		switch prov {
-		case providerAgy:
+		case providerAgy, providerAgyDesktop:
 			var st rawAgyStep
 			if json.Unmarshal(line, &st) == nil && st.Type == "USER_INPUT" && st.Source == "USER_EXPLICIT" {
 				if txt, isSum := cleanUserInputContent(st.Content); !isSum && txt != "" {
@@ -2158,7 +2206,7 @@ func quickExtractTailPreviewWithTool(prov string, chunk []byte) (preview string,
 			continue
 		}
 		switch prov {
-		case providerAgy:
+		case providerAgy, providerAgyDesktop:
 			var st rawAgyStep
 			if json.Unmarshal(line, &st) == nil {
 				stUp := strings.ToUpper(strings.TrimSpace(st.Status))

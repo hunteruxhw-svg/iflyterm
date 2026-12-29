@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAgyDesktopSplitAndValidation(t *testing.T) {
@@ -50,6 +51,13 @@ func TestAgyDesktopDiscoverParseSearchAndFamily(t *testing.T) {
 	if err := os.MkdirAll(mainLogDir, 0755); err != nil {
 		t.Fatal(err)
 	}
+	taskLogDir := filepath.Join(desktopAppData, "brain", mainRawID, ".system_generated", "tasks")
+	if err := os.MkdirAll(taskLogDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(taskLogDir, "task-1.log"), []byte("running tests...\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
 	mainLines := strings.Join([]string{
 		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-21T06:47:37Z","content":"<USER_REQUEST>\n云同步异常修复排查\n</USER_REQUEST>"}`,
 		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-21T06:47:40Z","model":"gemini-4-neon-medium","input_tokens":12000,"output_tokens":400,"content":"已定位到 Antigravity Desktop 同步日志差异。"}`,
@@ -58,8 +66,6 @@ func TestAgyDesktopDiscoverParseSearchAndFamily(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Subagent inside Desktop brain directory should be filtered out from main discovery,
-	// but discovered by telemetryStore.discoverSessionFamily with agy-desktop: prefix.
 	subLogDir := filepath.Join(desktopAppData, "brain", subRawID, ".system_generated", "logs")
 	if err := os.MkdirAll(subLogDir, 0755); err != nil {
 		t.Fatal(err)
@@ -78,6 +84,14 @@ func TestAgyDesktopDiscoverParseSearchAndFamily(t *testing.T) {
 	}
 	if found[0].ConvID != mainConvID || found[0].Provider != providerAgyDesktop {
 		t.Fatalf("unexpected discovered session: %+v", found[0])
+	}
+
+	// Ensure agy-desktop does not pollute sessionPathIndex.
+	sessionPathMu.RLock()
+	_, inIndex := sessionPathIndex[mainConvID]
+	sessionPathMu.RUnlock()
+	if inIndex {
+		t.Fatalf("agy-desktop session %q should not be inserted into sessionPathIndex", mainConvID)
 	}
 
 	items, runState, lastSeq, err := parseTranscriptByConvID(mainConvID, 0)
@@ -108,6 +122,149 @@ func TestAgyDesktopDiscoverParseSearchAndFamily(t *testing.T) {
 	}
 }
 
+func TestAgyDesktopTelemetryAndActivitySummary(t *testing.T) {
+	tmpDir := t.TempDir()
+	cliAppData := filepath.Join(tmpDir, "antigravity-cli")
+	desktopAppData := filepath.Join(tmpDir, "antigravity")
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", cliAppData)
+	t.Setenv("ANTIGRAVITY_DESKTOP_APP_DATA_DIR", desktopAppData)
+	t.Setenv("IFLYTERM_AGY_DESKTOP_BRAIN_DIR", "")
+
+	mainRawID := "4079e0be-9a36-4c6a-a182-058d36d76b92"
+	subRawID := "8888e0be-9a36-4c6a-a182-058d36d76b92"
+	mainConvID := formatConvID(providerAgyDesktop, mainRawID)
+
+	mainLogDir := filepath.Join(desktopAppData, "brain", mainRawID, ".system_generated", "logs")
+	if err := os.MkdirAll(mainLogDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	taskLogDir := filepath.Join(desktopAppData, "brain", mainRawID, ".system_generated", "tasks")
+	if err := os.MkdirAll(taskLogDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(taskLogDir, "task-1.log"), []byte("running tests...\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	mainLines := strings.Join([]string{
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-21T06:47:37Z","content":"<USER_REQUEST>\n检查后台任务与子代理\n</USER_REQUEST>"}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-21T06:47:38Z","model":"gemini-4-neon-medium","input_tokens":50000,"output_tokens":1200,"tool_calls":[{"name":"run_command","args":{"CommandLine":"go test ./...","toolSummary":"Run tests"}},{"name":"invoke_subagent","args":{"Role":"Log Auditor","TypeName":"research","Prompt":"audit desktop logs"}}]}`,
+		`{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-21T06:47:39Z","content":"Tool is running as a background task with task id: ` + mainRawID + `/task-1"}`,
+		`{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-21T06:47:40Z","content":"Created the following subagent: {\"conversationId\":\"` + subRawID + `\"}"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(mainLogDir, "transcript.jsonl"), []byte(mainLines), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	subLogDir := filepath.Join(desktopAppData, "brain", subRawID, ".system_generated", "logs")
+	if err := os.MkdirAll(subLogDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	subLines := strings.Join([]string{
+		`{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-21T06:47:40Z","content":"[Message] sender=` + mainRawID + ` content=audit desktop logs"}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"RUNNING","created_at":"2026-12-21T06:47:41Z","content":"checking..."}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(subLogDir, "transcript.jsonl"), []byte(subLines), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	ts := newTelemetryStore()
+	ctxStats, tasks, meta := ts.getFullForConversation(mainConvID)
+	if ctxStats.ContextUsed <= 0 || ctxStats.Model != "gemini-4-neon-medium" {
+		t.Fatalf("expected valid ctxStats for desktop session, got %+v", ctxStats)
+	}
+	if len(tasks) != 1 || !strings.Contains(filepath.ToSlash(tasks[0].LogPath), "/antigravity/brain/"+mainRawID+"/.system_generated/tasks/task-1.log") {
+		t.Fatalf("expected desktop task LogPath, got %+v", tasks)
+	}
+	if len(meta.subOrder) != 1 || meta.subagents[subRawID] == nil || meta.subagents[subRawID].Role != "Log Auditor" {
+		t.Fatalf("expected invoke_subagent metadata preserved for desktop session, got %+v", meta.subagents)
+	}
+	_, _, runningTasks, runningSubagents := ts.getActivitySummary(mainConvID)
+	if runningTasks != 1 || runningSubagents != 1 {
+		t.Fatalf("expected runningTasks=1 runningSubagents=1, got tasks=%d subagents=%d", runningTasks, runningSubagents)
+	}
+}
+
+func TestAgyDesktopLargeTranscriptMetaFast(t *testing.T) {
+	tmpDir := t.TempDir()
+	desktopAppData := filepath.Join(tmpDir, "antigravity")
+	t.Setenv("ANTIGRAVITY_DESKTOP_APP_DATA_DIR", desktopAppData)
+	t.Setenv("IFLYTERM_AGY_DESKTOP_BRAIN_DIR", "")
+
+	rawID := "7777e0be-9a36-4c6a-a182-058d36d76b92"
+	convID := formatConvID(providerAgyDesktop, rawID)
+	logDir := filepath.Join(desktopAppData, "brain", rawID, ".system_generated", "logs")
+	if err := os.MkdirAll(logDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	var sb strings.Builder
+	sb.WriteString(`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-21T06:47:37Z","content":"<USER_REQUEST>\n大体积 Desktop 会话标题提取验证\n</USER_REQUEST>"}` + "\n")
+	pad := strings.Repeat("x", 4096)
+	for i := 1; i <= 150; i++ {
+		sb.WriteString(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-21T06:47:38Z","content":"` + pad + `"}` + "\n")
+	}
+	sb.WriteString(`{"step_index":151,"source":"MODEL","type":"PLANNER_RESPONSE","status":"RUNNING","created_at":"2026-12-21T06:48:00Z","content":"正在分析最新的 Desktop 日志差异"}` + "\n")
+
+	tp := filepath.Join(logDir, "transcript.jsonl")
+	if err := os.WriteFile(tp, []byte(sb.String()), 0644); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(tp)
+	if err != nil || fi.Size() <= 512*1024 {
+		t.Fatalf("expected transcript > 512 KiB, got size=%d err=%v", fi.Size(), err)
+	}
+
+	summary, _ := summarizeConversationMetaFastWithToolState(convID, fi)
+	if !strings.Contains(summary.Title, "大体积 Desktop 会话标题提取验证") {
+		t.Fatalf("unexpected large desktop title: %q", summary.Title)
+	}
+	if !strings.Contains(summary.Preview, "正在分析最新的 Desktop 日志差异") {
+		t.Fatalf("unexpected large desktop preview: %q", summary.Preview)
+	}
+	if summary.RunState != "running" {
+		t.Fatalf("expected large desktop state=running, got %q", summary.RunState)
+	}
+}
+
+func TestAgyDesktopDedupeAndSearch(t *testing.T) {
+	tmpDir := t.TempDir()
+	cliAppData := filepath.Join(tmpDir, "antigravity-cli")
+	desktopAppData := filepath.Join(tmpDir, "antigravity")
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", cliAppData)
+	t.Setenv("ANTIGRAVITY_DESKTOP_APP_DATA_DIR", desktopAppData)
+	t.Setenv("IFLYTERM_AGY_DESKTOP_BRAIN_DIR", "")
+	t.Setenv("CLAUDE_PROJECTS_DIR", filepath.Join(tmpDir, "claude"))
+	t.Setenv("CODEX_SESSIONS_DIR", filepath.Join(tmpDir, "codex"))
+	t.Setenv("PI_SESSIONS_DIR", filepath.Join(tmpDir, "pi"))
+	invalidateDiscoverCache()
+	t.Cleanup(invalidateDiscoverCache)
+
+	rawID := "4079e0be-9a36-4c6a-a182-058d36d76b92"
+	cliTP := filepath.Join(cliAppData, "brain", rawID, ".system_generated", "logs", "transcript.jsonl")
+	deskTP := filepath.Join(desktopAppData, "brain", rawID, ".system_generated", "logs", "transcript.jsonl")
+	for _, p := range []string{cliTP, deskTP} {
+		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\n去重测试\n</USER_REQUEST>"}`+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	older := time.Now().Add(-5 * time.Minute)
+	newer := time.Now()
+	_ = os.Chtimes(deskTP, older, older)
+	_ = os.Chtimes(cliTP, newer, newer)
+
+	all := discoverAllSessions(20)
+	if len(all) != 1 || all[0].ConvID != rawID || all[0].Provider != providerAgy {
+		t.Fatalf("expected newer CLI copy to win dedupe, got %+v", all)
+	}
+	cands := discoverSearchCandidates(nil, 20)
+	if len(cands) != 1 || cands[0].ConvID != rawID {
+		t.Fatalf("expected search candidates deduped to 1 CLI entry, got %+v", cands)
+	}
+}
+
 func TestSyncAgyDesktopSessionToCLI(t *testing.T) {
 	tmpDir := t.TempDir()
 	cliAppData := filepath.Join(tmpDir, "antigravity-cli")
@@ -119,12 +276,28 @@ func TestSyncAgyDesktopSessionToCLI(t *testing.T) {
 	t.Setenv("CODEX_SESSIONS_DIR", filepath.Join(tmpDir, "codex"))
 	t.Setenv("PI_SESSIONS_DIR", filepath.Join(tmpDir, "pi"))
 
+	// Reject prefixed/colon IDs strictly.
+	if err := syncAgyDesktopSessionToCLI("agy-desktop:4079e0be-9a36-4c6a-a182-058d36d76b92"); err == nil {
+		t.Fatalf("expected prefixed rawID with colon to be rejected")
+	}
+
 	rawID := "4079e0be-9a36-4c6a-a182-058d36d76b92"
+	// Missing Desktop DB must fail explicitly rather than silently succeeding.
+	if err := syncAgyDesktopSessionToCLI(rawID); err == nil {
+		t.Fatalf("expected error when desktop .db is missing")
+	}
+
 	srcDB := filepath.Join(desktopAppData, "conversations", rawID+".db")
 	if err := os.MkdirAll(filepath.Dir(srcDB), 0755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(srcDB, []byte("desktop-db-bytes"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srcDB+"-wal", []byte("desktop-wal-bytes"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srcDB+"-shm", []byte("desktop-shm-bytes"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	srcTP := filepath.Join(desktopAppData, "brain", rawID, ".system_generated", "logs", "transcript.jsonl")
@@ -143,6 +316,12 @@ func TestSyncAgyDesktopSessionToCLI(t *testing.T) {
 	gotDB, err := os.ReadFile(dstDB)
 	if err != nil || string(gotDB) != "desktop-db-bytes" {
 		t.Fatalf("unexpected synced db: %q err=%v", string(gotDB), err)
+	}
+	if gotWAL, err := os.ReadFile(dstDB + "-wal"); err != nil || string(gotWAL) != "desktop-wal-bytes" {
+		t.Fatalf("expected WAL file synced, got %q err=%v", string(gotWAL), err)
+	}
+	if gotSHM, err := os.ReadFile(dstDB + "-shm"); err != nil || string(gotSHM) != "desktop-shm-bytes" {
+		t.Fatalf("expected SHM file synced, got %q err=%v", string(gotSHM), err)
 	}
 	dstTP := filepath.Join(cliAppData, "brain", rawID, ".system_generated", "logs", "transcript.jsonl")
 	gotTP, err := os.ReadFile(dstTP)
