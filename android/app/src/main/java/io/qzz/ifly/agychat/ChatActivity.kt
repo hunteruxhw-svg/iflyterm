@@ -3536,14 +3536,19 @@ class ChatActivity : AppCompatActivity() {
             }
         }
         val accentBlue = ContextCompat.getColor(this, R.color.accent_blue)
-        if (isHeaderRunning) {
+        val displaySubtitle = if (isHeaderRunning) {
             binding.viewChatRunDot.visibility = View.VISIBLE
             binding.viewChatRunDot.setStatusDot(color = accentBlue, pulsing = true)
-            binding.tvChatSubtitle.text = rawSubtitle.removePrefix("● ")
+            rawSubtitle.removePrefix("● ")
         } else {
             hideChatRunDot()
-            binding.tvChatSubtitle.text = rawSubtitle
+            rawSubtitle
         }
+        binding.tvChatSubtitle.text = MonitorSheetHelper.buildStyledSubtitle(
+            this,
+            displaySubtitle,
+            warmSession.contextStats
+        )
         binding.tvChatSubtitle.setTextColor(
             ContextCompat.getColor(
                 this,

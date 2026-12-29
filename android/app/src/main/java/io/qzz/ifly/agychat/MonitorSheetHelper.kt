@@ -5,8 +5,13 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.res.ColorStateList
+import android.graphics.Color
 import android.graphics.Typeface
+import android.text.SpannableStringBuilder
+import android.text.Spanned
 import android.text.TextUtils
+import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -45,6 +50,34 @@ object MonitorSheetHelper {
             n >= 1_000_000 -> String.format(Locale.US, "%.2fM", n / 1_000_000.0)
             n >= 1_000 -> String.format(Locale.US, "%.1fK", n / 1_000.0)
             else -> "$n"
+        }
+    }
+
+    /**
+     * 4-tier terminal-aligned context usage color:
+     * green (<50%) -> yellow (50-69%) -> deep yellow/orange (70-84%) -> red (>=85%).
+     */
+    fun resolveContextColor(context: Context, pct: Double): Int {
+        val v = if (pct.isFinite()) pct.coerceIn(0.0, 100.0) else 0.0
+        val dark = ThemeHelper.isNightMode(context)
+        return when {
+            v >= 85.0 -> Color.parseColor(if (dark) "#F87171" else "#DC2626")
+            v >= 70.0 -> Color.parseColor(if (dark) "#FB923C" else "#EA580C")
+            v >= 50.0 -> Color.parseColor(if (dark) "#FACC15" else "#CA8A04")
+            else -> Color.parseColor(if (dark) "#4ADE80" else "#16A34A")
+        }
+    }
+
+    fun buildStyledSubtitle(context: Context, rawText: String, ctx: AgyContextStats?): CharSequence {
+        if (ctx == null || ctx.contextUsed <= 0 || ctx.contextLimit <= 0) return rawText
+        val start = rawText.indexOf("Ctx ")
+        if (start < 0) return rawText
+        val sep = rawText.indexOf(" · ", start)
+        val end = if (sep > start) sep else rawText.length
+        val color = resolveContextColor(context, ctx.contextPercent)
+        return SpannableStringBuilder(rawText).apply {
+            setSpan(ForegroundColorSpan(color), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            setSpan(StyleSpan(Typeface.BOLD), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
     }
 
@@ -626,13 +659,18 @@ object MonitorSheetHelper {
                 gravity = Gravity.CENTER_VERTICAL
             }
             val pctVal = ctx.contextPercent.coerceIn(0.0, 100.0)
-            val barColor = when {
-                pctVal >= 85.0 -> ContextCompat.getColor(context, R.color.status_red)
-                pctVal >= 65.0 -> ContextCompat.getColor(context, R.color.status_amber)
-                else -> ContextCompat.getColor(context, R.color.accent_blue)
-            }
+            val barColor = resolveContextColor(context, pctVal)
+            val usagePrefix = "${formatTokens(ctx.contextUsed)} / ${formatTokens(ctx.contextLimit)} "
+            val usagePctText = "(${String.format(Locale.US, "%.1f%%", pctVal)})"
             val tvUsage = TextView(context).apply {
-                text = "${formatTokens(ctx.contextUsed)} / ${formatTokens(ctx.contextLimit)} (${String.format(Locale.US, "%.1f%%", pctVal)})"
+                text = SpannableStringBuilder(usagePrefix + usagePctText).apply {
+                    setSpan(
+                        ForegroundColorSpan(barColor),
+                        usagePrefix.length,
+                        length,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                }
                 textSize = 14.5f
                 setTypeface(typeface, Typeface.BOLD)
                 setTextColor(ContextCompat.getColor(context, R.color.text_primary))
