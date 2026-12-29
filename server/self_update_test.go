@@ -908,3 +908,440 @@ func TestServerUpgradeHTTPRouteValidation(t *testing.T) {
 		t.Fatalf("unexpected response payload: %+v", payload)
 	}
 }
+
+func TestParseReleaseTagFromLocationSecurityBoundaries(t *testing.T) {
+	goodCases := []struct {
+		name         string
+		location     string
+		allowedHosts []string
+		wantTag      string
+	}{
+		{
+			name:     "direct github.com URL",
+			location: "https://github.com/kegechen/iflyterm/releases/tag/v0.8.0",
+			wantTag:  "v0.8.0",
+		},
+		{
+			name:     "CF Worker rewritten URL",
+			location: "https://gh.ifly.qzz.io/kegechen/iflyterm/releases/tag/v0.8.0",
+			wantTag:  "v0.8.0",
+		},
+		{
+			name:     "proxy prefixed URL",
+			location: "https://gh.ifly.qzz.io/https://github.com/kegechen/iflyterm/releases/tag/v0.8.0",
+			wantTag:  "v0.8.0",
+		},
+		{
+			name:     "same-origin relative path",
+			location: "/kegechen/iflyterm/releases/tag/v0.8.0",
+			wantTag:  "v0.8.0",
+		},
+		{
+			name:         "custom allowed proxy host",
+			location:     "https://mirror.example.test/kegechen/iflyterm/releases/tag/0.8.1",
+			allowedHosts: []string{"mirror.example.test"},
+			wantTag:      "0.8.1",
+		},
+	}
+	for _, tc := range goodCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseReleaseTagFromLocation(tc.location, tc.allowedHosts...)
+			if err != nil {
+				t.Fatalf("parseReleaseTagFromLocation(%q) unexpected err: %v", tc.location, err)
+			}
+			if got != tc.wantTag {
+				t.Fatalf("parseReleaseTagFromLocation(%q) = %q, want %q", tc.location, got, tc.wantTag)
+			}
+		})
+	}
+
+	badCases := []struct {
+		name     string
+		location string
+	}{
+		{"empty location", ""},
+		{"HTTP downgrade github", "http://github.com/kegechen/iflyterm/releases/tag/v0.8.0"},
+		{"HTTP downgrade CF worker", "http://gh.ifly.qzz.io/kegechen/iflyterm/releases/tag/v0.8.0"},
+		{"scheme-relative URL", "//github.com/kegechen/iflyterm/releases/tag/v0.8.0"},
+		{"untrusted host", "https://evil.example.com/kegechen/iflyterm/releases/tag/v0.8.0"},
+		{"other owner repo", "https://github.com/attacker/iflyterm/releases/tag/v0.8.0"},
+		{"other repo on CF worker", "https://gh.ifly.qzz.io/kegechen/otherrepo/releases/tag/v0.8.0"},
+		{"prerelease unsafe tag", "https://github.com/kegechen/iflyterm/releases/tag/v0.8.0-rc1"},
+		{"non-semver tag", "https://github.com/kegechen/iflyterm/releases/tag/latest"},
+		{"trailing slash", "https://github.com/kegechen/iflyterm/releases/tag/v0.8.0/"},
+		{"path traversal", "https://github.com/kegechen/iflyterm/releases/tag/v0.8.0/../../evil"},
+		{"escaped path", "https://github.com/kegechen/iflyterm/releases/tag/v0.8.0%2Fevil"},
+		{"embedded userinfo", "https://user:pass@github.com/kegechen/iflyterm/releases/tag/v0.8.0"},
+		{"query string", "https://github.com/kegechen/iflyterm/releases/tag/v0.8.0?ref=1"},
+		{"fragment", "https://github.com/kegechen/iflyterm/releases/tag/v0.8.0#top"},
+		{"crlf injection", "https://github.com/kegechen/iflyterm/releases/tag/v0.8.0\r\nX-Test: 1"},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := parseReleaseTagFromLocation(tc.location); err == nil {
+				t.Fatalf("expected Location %q to be rejected, got tag=%q", tc.location, got)
+			}
+		})
+	}
+}
+
+func TestReleaseDiscoveryChannelARedirectAndEd25519(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origPub := updateReleasePubKeyB64
+	updateReleasePubKeyB64 = base64.StdEncoding.EncodeToString(pub)
+	t.Cleanup(func() { updateReleasePubKeyB64 = origPub })
+
+	winSum := sha256.Sum256([]byte("synthetic-win-v0.8.0"))
+	winHex := hex.EncodeToString(winSum[:])
+	sumsPayload := []byte(winHex + "  iFlyTerm-server-v0.8.0-windows-amd64.zip\n")
+	sigPayload := []byte(updateReleaseSignPrefix + base64.StdEncoding.EncodeToString(ed25519.Sign(priv, sumsPayload)) + "\n")
+
+	cases := []struct {
+		name       string
+		statusCode int
+		location   string
+	}{
+		{
+			name:       "github direct 302 Location",
+			statusCode: http.StatusFound,
+			location:   "https://github.com/kegechen/iflyterm/releases/tag/v0.8.0",
+		},
+		{
+			name:       "CF Worker rewritten 302 Location",
+			statusCode: http.StatusFound,
+			location:   "https://gh.ifly.qzz.io/kegechen/iflyterm/releases/tag/v0.8.0",
+		},
+		{
+			name:       "308 relative Location",
+			statusCode: http.StatusPermanentRedirect,
+			location:   "/kegechen/iflyterm/releases/tag/v0.8.0",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var apiHits atomic.Int32
+			var latestSumsHits atomic.Int32
+			var pinnedSumsHits atomic.Int32
+			var pinnedSigHits atomic.Int32
+
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.Contains(r.URL.Path, "api.github.com/"):
+					apiHits.Add(1)
+					w.Header().Set("X-RateLimit-Remaining", "0")
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = w.Write([]byte(`{"message":"API rate limit exceeded"}`))
+				case strings.HasSuffix(r.URL.Path, "/releases/latest"):
+					w.Header().Set("Location", tc.location)
+					w.WriteHeader(tc.statusCode)
+				case strings.HasSuffix(r.URL.Path, "/releases/latest/download/SHA256SUMS.txt"):
+					latestSumsHits.Add(1)
+					w.WriteHeader(http.StatusServiceUnavailable)
+				case strings.HasSuffix(r.URL.Path, "/releases/download/v0.8.0/SHA256SUMS.txt"):
+					pinnedSumsHits.Add(1)
+					_, _ = w.Write(sumsPayload)
+				case strings.HasSuffix(r.URL.Path, "/releases/download/v0.8.0/SHA256SUMS.txt.sig"):
+					pinnedSigHits.Add(1)
+					_, _ = w.Write(sigPayload)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			client := newUpdateHTTPClient(5 * time.Second)
+			client.Transport = srv.Client().Transport
+			tiers := []updateProxyTier{
+				{Prefix: srv.URL + "/", Label: "cf-mock", TrustedForMetadata: true},
+			}
+
+			rel, err := fetchLatestServerReleaseWithClient(context.Background(), client, updateReleaseAPIURL, tiers, "windows", "amd64")
+			if err != nil {
+				t.Fatalf("fetchLatestServerReleaseWithClient failed: %v", err)
+			}
+			if apiHits.Load() != 0 {
+				t.Fatalf("Channel A succeeded, api.github.com must NOT be called, hits=%d", apiHits.Load())
+			}
+			if latestSumsHits.Load() != 0 {
+				t.Fatalf("Channel A succeeded, Channel B must NOT be called, hits=%d", latestSumsHits.Load())
+			}
+			if pinnedSumsHits.Load() != 1 || pinnedSigHits.Load() != 1 {
+				t.Fatalf("expected tag-pinned SHA256SUMS + .sig verification once, got sums=%d sig=%d", pinnedSumsHits.Load(), pinnedSigHits.Load())
+			}
+			if rel.VersionTag != "v0.8.0" {
+				t.Fatalf("VersionTag = %q, want v0.8.0", rel.VersionTag)
+			}
+			wantAssetURL := "https://github.com/kegechen/iflyterm/releases/download/v0.8.0/iFlyTerm-server-v0.8.0-windows-amd64.zip"
+			if rel.AssetRawURL != wantAssetURL {
+				t.Fatalf("AssetRawURL = %q, want %q", rel.AssetRawURL, wantAssetURL)
+			}
+			if rel.ExpectedSHA256 != winHex {
+				t.Fatalf("ExpectedSHA256 = %q, want %q", rel.ExpectedSHA256, winHex)
+			}
+		})
+	}
+}
+
+func TestReleaseDiscoveryChannelBFallbackAndPinnedVerification(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origPub := updateReleasePubKeyB64
+	updateReleasePubKeyB64 = base64.StdEncoding.EncodeToString(pub)
+	t.Cleanup(func() { updateReleasePubKeyB64 = origPub })
+
+	winHex := hex.EncodeToString(func() []byte { s := sha256.Sum256([]byte("win-v0.8.0")); return s[:] }())
+	linHex := hex.EncodeToString(func() []byte { s := sha256.Sum256([]byte("lin-v0.8.0")); return s[:] }())
+	sumsPayload := []byte(
+		winHex + "  iFlyTerm-server-v0.8.0-windows-amd64.zip\n" +
+			linHex + "  *iFlyTerm-server-v0.8.0-linux-arm64.tar.gz\n",
+	)
+	sigPayload := []byte(updateReleaseSignPrefix + base64.StdEncoding.EncodeToString(ed25519.Sign(priv, sumsPayload)) + "\n")
+
+	var channelAHits atomic.Int32
+	var channelBHits atomic.Int32
+	var apiHits atomic.Int32
+	var pinnedSumsHits atomic.Int32
+	var pinnedSigHits atomic.Int32
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "api.github.com/"):
+			apiHits.Add(1)
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message":"API rate limit exceeded"}`))
+		case strings.HasSuffix(r.URL.Path, "/releases/latest"):
+			channelAHits.Add(1)
+			w.WriteHeader(http.StatusBadGateway)
+		case strings.HasSuffix(r.URL.Path, "/releases/latest/download/SHA256SUMS.txt"):
+			channelBHits.Add(1)
+			_, _ = w.Write(sumsPayload)
+		case strings.HasSuffix(r.URL.Path, "/releases/download/v0.8.0/SHA256SUMS.txt"):
+			pinnedSumsHits.Add(1)
+			_, _ = w.Write(sumsPayload)
+		case strings.HasSuffix(r.URL.Path, "/releases/download/v0.8.0/SHA256SUMS.txt.sig"):
+			pinnedSigHits.Add(1)
+			_, _ = w.Write(sigPayload)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := newUpdateHTTPClient(5 * time.Second)
+	client.Transport = srv.Client().Transport
+	tiers := []updateProxyTier{
+		{Prefix: srv.URL + "/", Label: "cf-mock", TrustedForMetadata: true},
+	}
+
+	relWin, err := fetchLatestServerReleaseWithClient(context.Background(), client, updateReleaseAPIURL, tiers, "windows", "amd64")
+	if err != nil {
+		t.Fatalf("Channel B fallback (windows/amd64) failed: %v", err)
+	}
+	if relWin.VersionTag != "v0.8.0" || relWin.ExpectedSHA256 != winHex {
+		t.Fatalf("unexpected windows release: %+v", relWin)
+	}
+	if relWin.SHA256SigRawURL != "https://github.com/kegechen/iflyterm/releases/download/v0.8.0/SHA256SUMS.txt.sig" {
+		t.Fatalf("expected tag-pinned .sig URL, got %q", relWin.SHA256SigRawURL)
+	}
+
+	relLin, err := fetchLatestServerReleaseWithClient(context.Background(), client, updateReleaseAPIURL, tiers, "linux", "arm64")
+	if err != nil {
+		t.Fatalf("Channel B fallback (linux/arm64) failed: %v", err)
+	}
+	if relLin.VersionTag != "v0.8.0" || relLin.ExpectedSHA256 != linHex {
+		t.Fatalf("unexpected linux/arm64 release: %+v", relLin)
+	}
+	if channelAHits.Load() != 2 || channelBHits.Load() != 2 || pinnedSumsHits.Load() != 2 || pinnedSigHits.Load() != 2 {
+		t.Fatalf("unexpected hit counts: A=%d B=%d pinnedSums=%d pinnedSig=%d",
+			channelAHits.Load(), channelBHits.Load(), pinnedSumsHits.Load(), pinnedSigHits.Load())
+	}
+	if apiHits.Load() != 0 {
+		t.Fatalf("Channel B succeeded, api.github.com must NOT be called, hits=%d", apiHits.Load())
+	}
+
+	// Channel B must still fail closed on tampered Ed25519 signature at Stage 2.
+	badSigSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/releases/latest"):
+			w.WriteHeader(http.StatusBadGateway)
+		case strings.HasSuffix(r.URL.Path, "/SHA256SUMS.txt"):
+			_, _ = w.Write(sumsPayload)
+		case strings.HasSuffix(r.URL.Path, "/SHA256SUMS.txt.sig"):
+			_, _ = w.Write([]byte(updateReleaseSignPrefix + base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize)) + "\n"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer badSigSrv.Close()
+	cBad := newUpdateHTTPClient(5 * time.Second)
+	cBad.Transport = badSigSrv.Client().Transport
+	if _, err := fetchLatestServerReleaseWithClient(context.Background(), cBad, updateReleaseAPIURL, []updateProxyTier{{Prefix: badSigSrv.URL + "/", Label: "cf", TrustedForMetadata: true}}, "windows", "amd64"); err == nil {
+		t.Fatal("expected invalid Ed25519 signature after Channel B discovery to fail closed")
+	}
+}
+
+func TestReleaseDiscoveryChannelCAndRateLimitSummary(t *testing.T) {
+	// 1. Channel A (502) + Channel B (503) + Channel C (403 X-RateLimit-Remaining: 0)
+	// must surface rate-limit classification AND preserve prior channel failure summaries.
+	rateLimitSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "api.github.com/"):
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message":"API rate limit exceeded"}`))
+		case strings.HasSuffix(r.URL.Path, "/releases/latest"):
+			w.WriteHeader(http.StatusBadGateway)
+		case strings.HasSuffix(r.URL.Path, "/releases/latest/download/SHA256SUMS.txt"):
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer rateLimitSrv.Close()
+
+	c1 := newUpdateHTTPClient(5 * time.Second)
+	c1.Transport = rateLimitSrv.Client().Transport
+	_, err := fetchLatestServerReleaseWithClient(
+		context.Background(),
+		c1,
+		updateReleaseAPIURL,
+		[]updateProxyTier{{Prefix: rateLimitSrv.URL + "/", Label: "cf-mock", TrustedForMetadata: true}},
+		"windows",
+		"amd64",
+	)
+	if err == nil {
+		t.Fatal("expected error when all three channels fail")
+	}
+	errMsg := err.Error()
+	for _, want := range []string{"通道A", "502", "通道B", "503", "通道C", "限流", "403"} {
+		if !strings.Contains(errMsg, want) {
+			t.Fatalf("expected error summary to contain %q, got: %s", want, errMsg)
+		}
+	}
+
+	// 2. HTTP 429 on Channel C is also classified as rate-limited.
+	tooManySrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "api.github.com/"):
+			w.WriteHeader(http.StatusTooManyRequests)
+		case strings.HasSuffix(r.URL.Path, "/releases/latest"):
+			// Malicious HTTP downgrade Location must be rejected by Channel A and fall through.
+			w.Header().Set("Location", "http://github.com/kegechen/iflyterm/releases/tag/v0.8.0")
+			w.WriteHeader(http.StatusFound)
+		case strings.HasSuffix(r.URL.Path, "/releases/latest/download/SHA256SUMS.txt"):
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer tooManySrv.Close()
+
+	c2 := newUpdateHTTPClient(5 * time.Second)
+	c2.Transport = tooManySrv.Client().Transport
+	_, err = fetchLatestServerReleaseWithClient(
+		context.Background(),
+		c2,
+		updateReleaseAPIURL,
+		[]updateProxyTier{{Prefix: tooManySrv.URL + "/", Label: "cf-mock", TrustedForMetadata: true}},
+		"windows",
+		"amd64",
+	)
+	if err == nil {
+		t.Fatal("expected error when Channel A rejects HTTP downgrade, Channel B returns 404, Channel C returns 429")
+	}
+	if !strings.Contains(err.Error(), "非 HTTPS") || !strings.Contains(err.Error(), "限流") || !strings.Contains(err.Error(), "429") {
+		t.Fatalf("unexpected error summary: %s", err.Error())
+	}
+
+	// 3. Custom httptest apiRawURL with empty Prefix must NOT contact real github.com.
+	var customAPIHits atomic.Int32
+	customAPISrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		customAPIHits.Add(1)
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer customAPISrv.Close()
+
+	c3 := newUpdateHTTPClient(5 * time.Second)
+	c3.Transport = customAPISrv.Client().Transport
+	_, err = fetchLatestServerReleaseWithClient(
+		context.Background(),
+		c3,
+		customAPISrv.URL+"/repos/kegechen/iflyterm/releases/latest",
+		[]updateProxyTier{{Prefix: "", Label: "direct-mock", TrustedForMetadata: true}},
+		"windows",
+		"amd64",
+	)
+	if err == nil {
+		t.Fatal("expected custom API 429 to fail")
+	}
+	if customAPIHits.Load() != 1 {
+		t.Fatalf("expected custom API to be hit once without hitting real github.com, hits=%d", customAPIHits.Load())
+	}
+	if strings.Contains(err.Error(), "通道A") || strings.Contains(err.Error(), "通道B") {
+		t.Fatalf("custom apiRawURL without Channel A/B overrides must skip default github.com channels, got: %s", err.Error())
+	}
+
+	// 4. Channel A (502) + Channel B (503) -> falls back to Channel C (API JSON) and verifies Ed25519.
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origPub := updateReleasePubKeyB64
+	updateReleasePubKeyB64 = base64.StdEncoding.EncodeToString(pub)
+	t.Cleanup(func() { updateReleasePubKeyB64 = origPub })
+
+	winHex := hex.EncodeToString(func() []byte { s := sha256.Sum256([]byte("win-v0.8.1")); return s[:] }())
+	sumsPayload := []byte(winHex + "  iFlyTerm-server-v0.8.1-windows-amd64.zip\n")
+	sigPayload := []byte(updateReleaseSignPrefix + base64.StdEncoding.EncodeToString(ed25519.Sign(priv, sumsPayload)) + "\n")
+
+	var fallbackAPIHits atomic.Int32
+	fallbackCSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "api.github.com/"):
+			fallbackAPIHits.Add(1)
+			_, _ = w.Write([]byte(`{
+				"tag_name": "v0.8.1",
+				"assets": [
+					{"name":"iFlyTerm-server-v0.8.1-windows-amd64.zip","browser_download_url":"https://github.com/kegechen/iflyterm/releases/download/v0.8.1/iFlyTerm-server-v0.8.1-windows-amd64.zip","size":100},
+					{"name":"SHA256SUMS.txt","browser_download_url":"https://github.com/kegechen/iflyterm/releases/download/v0.8.1/SHA256SUMS.txt","size":120},
+					{"name":"SHA256SUMS.txt.sig","browser_download_url":"https://github.com/kegechen/iflyterm/releases/download/v0.8.1/SHA256SUMS.txt.sig","size":110}
+				]
+			}`))
+		case strings.HasSuffix(r.URL.Path, "/releases/latest"):
+			w.WriteHeader(http.StatusBadGateway)
+		case strings.HasSuffix(r.URL.Path, "/releases/latest/download/SHA256SUMS.txt"):
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case strings.HasSuffix(r.URL.Path, "/releases/download/v0.8.1/SHA256SUMS.txt"):
+			_, _ = w.Write(sumsPayload)
+		case strings.HasSuffix(r.URL.Path, "/releases/download/v0.8.1/SHA256SUMS.txt.sig"):
+			_, _ = w.Write(sigPayload)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer fallbackCSrv.Close()
+
+	c4 := newUpdateHTTPClient(5 * time.Second)
+	c4.Transport = fallbackCSrv.Client().Transport
+	relC, err := fetchLatestServerReleaseWithClient(
+		context.Background(),
+		c4,
+		updateReleaseAPIURL,
+		[]updateProxyTier{{Prefix: fallbackCSrv.URL + "/", Label: "cf-mock", TrustedForMetadata: true}},
+		"windows",
+		"amd64",
+	)
+	if err != nil {
+		t.Fatalf("Channel C fallback failed: %v", err)
+	}
+	if fallbackAPIHits.Load() != 1 || relC.VersionTag != "v0.8.1" || relC.ExpectedSHA256 != winHex {
+		t.Fatalf("unexpected Channel C result: hits=%d rel=%+v", fallbackAPIHits.Load(), relC)
+	}
+}

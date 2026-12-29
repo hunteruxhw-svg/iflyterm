@@ -37,6 +37,9 @@ var (
 const (
 	updateRepoSlug              = "kegechen/iflyterm"
 	updateAllowedDownloadPath   = "/" + updateRepoSlug + "/releases/download/"
+	updateAllowedTagPathPrefix  = "/" + updateRepoSlug + "/releases/tag/"
+	updateReleaseLatestURL      = "https://github.com/" + updateRepoSlug + "/releases/latest"
+	updateReleaseLatestSumsURL  = "https://github.com/" + updateRepoSlug + "/releases/latest/download/SHA256SUMS.txt"
 	updateReleaseAPIURL         = "https://api.github.com/repos/" + updateRepoSlug + "/releases/latest"
 	updateDefaultPrimaryProxy   = "https://gh.ifly.qzz.io/"
 	updateReexecGuardEnv        = "IFLYTERM_REEXEC_GUARD"
@@ -62,9 +65,11 @@ const (
 )
 
 var (
-	// Overridable in unit tests to inject an ephemeral Ed25519 keypair.
-	updateReleasePubKeyB64 = updateReleaseSignPubKeyB64
-	updatePublicProxies    = []string{
+	// Overridable in unit tests to inject an ephemeral Ed25519 keypair or mock discovery endpoints.
+	updateReleasePubKeyB64       = updateReleaseSignPubKeyB64
+	updateReleaseLatestTargetURL = updateReleaseLatestURL
+	updateReleaseSumsTargetURL   = updateReleaseLatestSumsURL
+	updatePublicProxies          = []string{
 		"https://gh-proxy.com/",
 		"https://ghfast.top/",
 	}
@@ -330,18 +335,20 @@ func buildUpdateTierURL(prefix, rawURL string) string {
 	return prefix + rawURL
 }
 
+func checkHTTPSOnlyRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("重定向次数过多")
+	}
+	if !strings.EqualFold(req.URL.Scheme, "https") {
+		return fmt.Errorf("拒绝降级重定向到非 HTTPS 地址: %s", req.URL.Scheme)
+	}
+	return nil
+}
+
 func newUpdateHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{
-		Timeout: timeout,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return errors.New("重定向次数过多")
-			}
-			if !strings.EqualFold(req.URL.Scheme, "https") {
-				return fmt.Errorf("拒绝降级重定向到非 HTTPS 地址: %s", req.URL.Scheme)
-			}
-			return nil
-		},
+		Timeout:       timeout,
+		CheckRedirect: checkHTTPSOnlyRedirect,
 	}
 }
 
@@ -903,8 +910,375 @@ func parseSHA256Sums(content, targetAsset string) (string, bool) {
 	return "", false
 }
 
-// fetchLatestServerRelease queries GitHub Release metadata and SHA256SUMS.txt ONLY
-// through trusted tiers (primary proxy or direct GitHub) so public mirrors cannot forge digests.
+func isRedirectStatusCode(code int) bool {
+	switch code {
+	case http.StatusMovedPermanently,
+		http.StatusFound,
+		http.StatusSeeOther,
+		http.StatusTemporaryRedirect,
+		http.StatusPermanentRedirect:
+		return true
+	default:
+		return false
+	}
+}
+
+func isRateLimitedHTTPResponse(resp *http.Response, body []byte) bool {
+	if resp == nil {
+		return false
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return true
+	}
+	if resp.StatusCode == http.StatusForbidden {
+		if strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining")) == "0" {
+			return true
+		}
+		if strings.Contains(strings.ToLower(string(body)), "rate limit") {
+			return true
+		}
+	}
+	return false
+}
+
+func formatUpdateHTTPStatusError(tierLabel string, resp *http.Response, body []byte) error {
+	if isRateLimitedHTTPResponse(resp, body) {
+		return fmt.Errorf("%s 触发 GitHub API 限流 (HTTP %d)", tierLabel, resp.StatusCode)
+	}
+	return fmt.Errorf("%s 返回 HTTP %d", tierLabel, resp.StatusCode)
+}
+
+func isAllowedLocationHost(host string, allowedHosts []string) bool {
+	if strings.EqualFold(host, "github.com") {
+		return true
+	}
+	if u, err := url.Parse(updateDefaultPrimaryProxy); err == nil && u.Host != "" && strings.EqualFold(host, u.Host) {
+		return true
+	}
+	for _, allowed := range allowedHosts {
+		if allowed != "" && strings.EqualFold(host, allowed) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseReleaseTagFromLocation validates a 3xx Location header returned by /releases/latest
+// (supporting direct github.com URLs, CF Worker rewritten URLs, proxy-prefixed URLs, and
+// same-origin relative paths) and strictly extracts a safe release tag for updateRepoSlug.
+func parseReleaseTagFromLocation(rawLocation string, allowedHosts ...string) (string, error) {
+	loc := strings.TrimSpace(rawLocation)
+	if loc == "" {
+		return "", errors.New("重定向响应缺少 Location 头")
+	}
+	if strings.ContainsAny(loc, "\r\n\x00\\") || strings.Contains(loc, "..") {
+		return "", errors.New("重定向 Location 包含非法字符或路径穿越")
+	}
+	u, err := url.Parse(loc)
+	if err != nil {
+		return "", fmt.Errorf("重定向 Location 解析失败: %w", err)
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", errors.New("重定向 Location 包含不允许的凭据、查询参数或片段")
+	}
+
+	var path string
+	isProxyHost := false
+	if u.Scheme == "" && u.Host == "" {
+		if !strings.HasPrefix(loc, "/") || strings.HasPrefix(loc, "//") {
+			return "", fmt.Errorf("拒绝非法相对路径 Location: %q", loc)
+		}
+		path = u.Path
+	} else {
+		if !strings.EqualFold(u.Scheme, "https") {
+			return "", fmt.Errorf("拒绝降级重定向到非 HTTPS Location: %s", u.Scheme)
+		}
+		if strings.TrimSpace(u.Host) == "" {
+			return "", errors.New("重定向 Location 缺少主机名")
+		}
+		if !isAllowedLocationHost(u.Host, allowedHosts) {
+			return "", fmt.Errorf("拒绝不受信任的重定向主机: %s", u.Host)
+		}
+		path = u.Path
+		isProxyHost = !strings.EqualFold(u.Host, "github.com")
+	}
+
+	if path != u.EscapedPath() {
+		return "", errors.New("重定向 Location 包含转义路径字符")
+	}
+
+	var tag string
+	switch {
+	case strings.HasPrefix(path, updateAllowedTagPathPrefix):
+		tag = strings.TrimPrefix(path, updateAllowedTagPathPrefix)
+	case isProxyHost && strings.HasPrefix(path, "/https://github.com"+updateAllowedTagPathPrefix):
+		tag = strings.TrimPrefix(path, "/https://github.com"+updateAllowedTagPathPrefix)
+	default:
+		return "", fmt.Errorf("重定向 Location 路径不匹配当前仓库发布页: %s", path)
+	}
+	if !isSafeReleaseTag(tag) {
+		return "", fmt.Errorf("重定向 Location 中的发布版本号无效: %q", tag)
+	}
+	return tag, nil
+}
+
+func buildCanonicalReleaseAssetInfo(tag, checkedVia, goos, goarch string) (*releaseAssetInfo, error) {
+	tag = strings.TrimSpace(tag)
+	if !isSafeReleaseTag(tag) {
+		return nil, fmt.Errorf("无效的发布版本号: %q", tag)
+	}
+	assetName, _, _, err := platformArchiveSpec(goos, goarch, tag)
+	if err != nil {
+		return nil, err
+	}
+	baseURL := "https://github.com" + updateAllowedDownloadPath + tag + "/"
+	assetURL := baseURL + assetName
+	sumsURL := baseURL + "SHA256SUMS.txt"
+	sigURL := baseURL + "SHA256SUMS.txt.sig"
+	if !isValidReleaseAssetURL(assetURL, tag, assetName) ||
+		!isValidReleaseAssetURL(sumsURL, tag, "SHA256SUMS.txt") ||
+		!isValidReleaseAssetURL(sigURL, tag, "SHA256SUMS.txt.sig") {
+		return nil, fmt.Errorf("构造 Release %s 官方下载地址失败", tag)
+	}
+	return &releaseAssetInfo{
+		VersionTag:      tag,
+		AssetName:       assetName,
+		AssetRawURL:     assetURL,
+		SHA256RawURL:    sumsURL,
+		SHA256SigRawURL: sigURL,
+		CheckedVia:      checkedVia,
+	}, nil
+}
+
+func extractReleaseTagFromSHA256Sums(content, goos, goarch string) (string, error) {
+	placeholder, _, _, err := platformArchiveSpec(goos, goarch, "v0.0.0")
+	if err != nil {
+		return "", err
+	}
+	const marker = "v0.0.0"
+	idx := strings.Index(placeholder, marker)
+	if idx < 0 {
+		return "", fmt.Errorf("无法构造 %s/%s 资产匹配规则", goos, goarch)
+	}
+	prefix := placeholder[:idx]
+	suffix := placeholder[idx+len(marker):]
+
+	foundTag := ""
+	for _, rawLine := range strings.Split(content, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		digest := strings.ToLower(strings.TrimSpace(fields[0]))
+		if !isValidHexSHA256(digest) {
+			continue
+		}
+		name := strings.TrimPrefix(strings.TrimSpace(fields[len(fields)-1]), "*")
+		name = strings.TrimPrefix(name, "./")
+		if strings.ContainsAny(name, "/\\") || strings.Contains(name, "..") {
+			continue
+		}
+		if len(name) <= len(prefix)+len(suffix) {
+			continue
+		}
+		if !strings.EqualFold(name[:len(prefix)], prefix) || !strings.EqualFold(name[len(name)-len(suffix):], suffix) {
+			continue
+		}
+		tag := name[len(prefix) : len(name)-len(suffix)]
+		if !isSafeReleaseTag(tag) {
+			continue
+		}
+		if foundTag != "" && !strings.EqualFold(foundTag, tag) {
+			return "", fmt.Errorf("SHA256SUMS.txt 中存在冲突的 %s/%s 版本号 (%s, %s)", goos, goarch, foundTag, tag)
+		}
+		foundTag = tag
+	}
+	if foundTag == "" {
+		return "", fmt.Errorf("SHA256SUMS.txt 中未找到当前平台 (%s/%s) 的有效发布记录", goos, goarch)
+	}
+	return foundTag, nil
+}
+
+func fetchReleaseViaRedirect(
+	ctx context.Context,
+	noRedirectClient *http.Client,
+	latestRawURL string,
+	tiers []updateProxyTier,
+	goos, goarch, ua string,
+) (*releaseAssetInfo, error) {
+	var tierErrs []string
+	for _, tier := range tiers {
+		if !tier.TrustedForMetadata {
+			continue
+		}
+		if ctx.Err() != nil {
+			tierErrs = append(tierErrs, ctx.Err().Error())
+			break
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, buildUpdateTierURL(tier.Prefix, latestRawURL), nil)
+		if err != nil {
+			tierErrs = append(tierErrs, fmt.Sprintf("%s: %v", tier.Label, err))
+			continue
+		}
+		req.Header.Set("User-Agent", ua)
+		resp, err := noRedirectClient.Do(req)
+		if err != nil {
+			tierErrs = append(tierErrs, fmt.Sprintf("%s: %v", tier.Label, err))
+			continue
+		}
+		if !isRedirectStatusCode(resp.StatusCode) {
+			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				tierErrs = append(tierErrs, fmt.Sprintf("%s 返回 HTTP 200（未返回重定向）", tier.Label))
+			} else {
+				tierErrs = append(tierErrs, formatUpdateHTTPStatusError(tier.Label, resp, snippet).Error())
+			}
+			continue
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+
+		tag, err := parseReleaseTagFromLocation(resp.Header.Get("Location"), req.URL.Host)
+		if err != nil {
+			tierErrs = append(tierErrs, fmt.Sprintf("%s: %v", tier.Label, err))
+			continue
+		}
+		rel, err := buildCanonicalReleaseAssetInfo(tag, tier.Label+" (重定向)", goos, goarch)
+		if err != nil {
+			tierErrs = append(tierErrs, fmt.Sprintf("%s: %v", tier.Label, err))
+			continue
+		}
+		return rel, nil
+	}
+	if len(tierErrs) == 0 {
+		return nil, errors.New("无可用可信通道")
+	}
+	return nil, errors.New(strings.Join(tierErrs, "; "))
+}
+
+func fetchReleaseViaLatestSHA256Sums(
+	ctx context.Context,
+	client *http.Client,
+	sumsRawURL string,
+	tiers []updateProxyTier,
+	goos, goarch, ua string,
+) (*releaseAssetInfo, error) {
+	var tierErrs []string
+	for _, tier := range tiers {
+		if !tier.TrustedForMetadata {
+			continue
+		}
+		if ctx.Err() != nil {
+			tierErrs = append(tierErrs, ctx.Err().Error())
+			break
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, buildUpdateTierURL(tier.Prefix, sumsRawURL), nil)
+		if err != nil {
+			tierErrs = append(tierErrs, fmt.Sprintf("%s: %v", tier.Label, err))
+			continue
+		}
+		req.Header.Set("User-Agent", ua)
+		resp, err := client.Do(req)
+		if err != nil {
+			tierErrs = append(tierErrs, fmt.Sprintf("%s: %v", tier.Label, err))
+			continue
+		}
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, maxChecksumsSize+1))
+		_ = resp.Body.Close()
+		if rerr != nil {
+			tierErrs = append(tierErrs, fmt.Sprintf("%s: %v", tier.Label, rerr))
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			tierErrs = append(tierErrs, formatUpdateHTTPStatusError(tier.Label, resp, body).Error())
+			continue
+		}
+		if int64(len(body)) > maxChecksumsSize {
+			tierErrs = append(tierErrs, fmt.Sprintf("%s SHA256SUMS.txt 过大", tier.Label))
+			continue
+		}
+		tag, err := extractReleaseTagFromSHA256Sums(string(body), goos, goarch)
+		if err != nil {
+			tierErrs = append(tierErrs, fmt.Sprintf("%s: %v", tier.Label, err))
+			continue
+		}
+		rel, err := buildCanonicalReleaseAssetInfo(tag, tier.Label+" (SHA256SUMS)", goos, goarch)
+		if err != nil {
+			tierErrs = append(tierErrs, fmt.Sprintf("%s: %v", tier.Label, err))
+			continue
+		}
+		return rel, nil
+	}
+	if len(tierErrs) == 0 {
+		return nil, errors.New("无可用可信通道")
+	}
+	return nil, errors.New(strings.Join(tierErrs, "; "))
+}
+
+func fetchReleaseViaGitHubAPI(
+	ctx context.Context,
+	client *http.Client,
+	apiRawURL string,
+	tiers []updateProxyTier,
+	goos, goarch, ua string,
+) (*releaseAssetInfo, error) {
+	var tierErrs []string
+	for _, tier := range tiers {
+		if !tier.TrustedForMetadata {
+			continue
+		}
+		if ctx.Err() != nil {
+			tierErrs = append(tierErrs, ctx.Err().Error())
+			break
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, buildUpdateTierURL(tier.Prefix, apiRawURL), nil)
+		if err != nil {
+			tierErrs = append(tierErrs, fmt.Sprintf("%s: %v", tier.Label, err))
+			continue
+		}
+		req.Header.Set("User-Agent", ua)
+		req.Header.Set("Accept", "application/vnd.github+json")
+		resp, err := client.Do(req)
+		if err != nil {
+			tierErrs = append(tierErrs, fmt.Sprintf("%s: %v", tier.Label, err))
+			continue
+		}
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, maxReleaseMetadataSize+1))
+		_ = resp.Body.Close()
+		if rerr != nil {
+			tierErrs = append(tierErrs, fmt.Sprintf("%s: %v", tier.Label, rerr))
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			tierErrs = append(tierErrs, formatUpdateHTTPStatusError(tier.Label, resp, body).Error())
+			continue
+		}
+		if int64(len(body)) > maxReleaseMetadataSize {
+			tierErrs = append(tierErrs, fmt.Sprintf("%s 元数据过大", tier.Label))
+			continue
+		}
+		parsed, perr := parseReleaseAPIJSON(body, tier.Label+" (GitHub API)", goos, goarch)
+		if perr != nil {
+			tierErrs = append(tierErrs, fmt.Sprintf("%s: %v", tier.Label, perr))
+			continue
+		}
+		return parsed, nil
+	}
+	if len(tierErrs) == 0 {
+		return nil, errors.New("无可用可信通道")
+	}
+	return nil, errors.New(strings.Join(tierErrs, "; "))
+}
+
+// fetchLatestServerRelease discovers the latest release tag via zero-rate-limit channels first
+// (3xx redirect -> latest/download/SHA256SUMS.txt -> GitHub API JSON fallback), then fetches
+// the tag-pinned SHA256SUMS.txt + SHA256SUMS.txt.sig ONLY through trusted tiers and verifies
+// the detached Ed25519 signature Fail-Closed.
 func fetchLatestServerRelease(ctx context.Context, tiers []updateProxyTier) (*releaseAssetInfo, error) {
 	return fetchLatestServerReleaseWithClient(ctx, newUpdateHTTPClient(12*time.Second), updateReleaseAPIURL, tiers, runtime.GOOS, runtime.GOARCH)
 }
@@ -916,130 +1290,170 @@ func fetchLatestServerReleaseWithClient(
 	tiers []updateProxyTier,
 	goos, goarch string,
 ) (*releaseAssetInfo, error) {
+	if client == nil {
+		client = newUpdateHTTPClient(12 * time.Second)
+	}
+	safeClient := *client
+	if safeClient.CheckRedirect == nil {
+		safeClient.CheckRedirect = checkHTTPSOnlyRedirect
+	}
+	noRedirectClient := *client
+	noRedirectClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
 	ua := "iFlyTerm-Server/" + currentVersion()
 
-	var lastErr error
-	var rel *releaseAssetInfo
-	for _, tier := range tiers {
-		if !tier.TrustedForMetadata {
-			continue
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, buildUpdateTierURL(tier.Prefix, apiRawURL), nil)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		req.Header.Set("User-Agent", ua)
-		req.Header.Set("Accept", "application/vnd.github+json")
-		resp, err := client.Do(req)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		body, rerr := io.ReadAll(io.LimitReader(resp.Body, maxReleaseMetadataSize+1))
-		_ = resp.Body.Close()
-		if rerr != nil {
-			lastErr = rerr
-			continue
-		}
-		if resp.StatusCode != http.StatusOK {
-			lastErr = fmt.Errorf("%s 返回 HTTP %d", tier.Label, resp.StatusCode)
-			continue
-		}
-		if int64(len(body)) > maxReleaseMetadataSize {
-			lastErr = fmt.Errorf("%s 元数据过大", tier.Label)
-			continue
-		}
-		parsed, perr := parseReleaseAPIJSON(body, tier.Label, goos, goarch)
-		if perr != nil {
-			lastErr = perr
-			continue
-		}
-		rel = parsed
-		break
+	// Avoid hitting real github.com when a unit test explicitly passes a custom httptest apiRawURL
+	// without overriding the Channel A / B target URLs.
+	useDefaultDiscovery := apiRawURL == "" || apiRawURL == updateReleaseAPIURL
+	latestRawURL := ""
+	if updateReleaseLatestTargetURL != "" && (useDefaultDiscovery || updateReleaseLatestTargetURL != updateReleaseLatestURL) {
+		latestRawURL = updateReleaseLatestTargetURL
 	}
-	if rel == nil {
-		if lastErr == nil {
-			lastErr = errors.New("无法获取最新版本信息")
-		}
-		return nil, lastErr
+	sumsRawURL := ""
+	if updateReleaseSumsTargetURL != "" && (useDefaultDiscovery || updateReleaseSumsTargetURL != updateReleaseLatestSumsURL) {
+		sumsRawURL = updateReleaseSumsTargetURL
 	}
 
-	// Fetch SHA256SUMS.txt and its detached Ed25519 signature SHA256SUMS.txt.sig,
-	// verifying the cryptographic signature Fail-Closed before trusting any digest.
-	var shaErr error
+	var rel *releaseAssetInfo
+	var channelErrs []string
+
+	// Channel A (primary, zero GitHub API rate limit): 3xx redirect from /releases/latest.
+	if rel == nil && latestRawURL != "" && ctx.Err() == nil {
+		discovered, err := fetchReleaseViaRedirect(ctx, &noRedirectClient, latestRawURL, tiers, goos, goarch, ua)
+		if err == nil {
+			rel = discovered
+		} else {
+			channelErrs = append(channelErrs, "通道A(重定向): "+err.Error())
+		}
+	}
+
+	// Channel B (fallback, zero GitHub API rate limit): /releases/latest/download/SHA256SUMS.txt.
+	if rel == nil && sumsRawURL != "" && ctx.Err() == nil {
+		discovered, err := fetchReleaseViaLatestSHA256Sums(ctx, &safeClient, sumsRawURL, tiers, goos, goarch, ua)
+		if err == nil {
+			rel = discovered
+		} else {
+			channelErrs = append(channelErrs, "通道B(SHA256SUMS): "+err.Error())
+		}
+	}
+
+	// Channel C (last resort): GitHub Releases API JSON.
+	if rel == nil && apiRawURL != "" && ctx.Err() == nil {
+		discovered, err := fetchReleaseViaGitHubAPI(ctx, &safeClient, apiRawURL, tiers, goos, goarch, ua)
+		if err == nil {
+			rel = discovered
+		} else {
+			channelErrs = append(channelErrs, "通道C(GitHub API): "+err.Error())
+		}
+	}
+
+	if rel == nil {
+		if len(channelErrs) > 0 {
+			return nil, fmt.Errorf("所有版本发现通道均失败 [%s]", strings.Join(channelErrs, " | "))
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, errors.New("无法获取最新版本信息")
+	}
+
+	if !isValidReleaseAssetURL(rel.SHA256RawURL, rel.VersionTag, "SHA256SUMS.txt") ||
+		!isValidReleaseAssetURL(rel.SHA256SigRawURL, rel.VersionTag, "SHA256SUMS.txt.sig") {
+		return nil, fmt.Errorf("Release %s 校验文件地址无效", rel.VersionTag)
+	}
+
+	// Stage 2 (invariant security redline): always fetch tag-pinned SHA256SUMS.txt and its
+	// detached Ed25519 signature SHA256SUMS.txt.sig and verify Fail-Closed before trusting any digest.
+	var shaErrs []string
 	for _, tier := range tiers {
 		if !tier.TrustedForMetadata {
 			continue
+		}
+		if ctx.Err() != nil {
+			shaErrs = append(shaErrs, ctx.Err().Error())
+			break
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, buildUpdateTierURL(tier.Prefix, rel.SHA256RawURL), nil)
 		if err != nil {
-			shaErr = err
+			shaErrs = append(shaErrs, fmt.Sprintf("%s: %v", tier.Label, err))
 			continue
 		}
 		req.Header.Set("User-Agent", ua)
-		resp, err := client.Do(req)
+		resp, err := safeClient.Do(req)
 		if err != nil {
-			shaErr = err
+			shaErrs = append(shaErrs, fmt.Sprintf("%s: %v", tier.Label, err))
 			continue
 		}
 		body, rerr := io.ReadAll(io.LimitReader(resp.Body, maxChecksumsSize+1))
 		_ = resp.Body.Close()
 		if rerr != nil {
-			shaErr = rerr
+			shaErrs = append(shaErrs, fmt.Sprintf("%s: %v", tier.Label, rerr))
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
-			shaErr = fmt.Errorf("%s 读取 SHA256SUMS.txt 失败 (HTTP %d)", tier.Label, resp.StatusCode)
+			if isRateLimitedHTTPResponse(resp, body) {
+				shaErrs = append(shaErrs, fmt.Sprintf("%s 读取 SHA256SUMS.txt 触发 GitHub API 限流 (HTTP %d)", tier.Label, resp.StatusCode))
+			} else {
+				shaErrs = append(shaErrs, fmt.Sprintf("%s 读取 SHA256SUMS.txt 失败 (HTTP %d)", tier.Label, resp.StatusCode))
+			}
 			continue
 		}
 		if int64(len(body)) > maxChecksumsSize {
-			shaErr = errors.New("SHA256SUMS.txt 文件过大")
+			shaErrs = append(shaErrs, fmt.Sprintf("%s SHA256SUMS.txt 文件过大", tier.Label))
 			continue
 		}
 
 		sigReq, err := http.NewRequestWithContext(ctx, http.MethodGet, buildUpdateTierURL(tier.Prefix, rel.SHA256SigRawURL), nil)
 		if err != nil {
-			shaErr = err
+			shaErrs = append(shaErrs, fmt.Sprintf("%s: %v", tier.Label, err))
 			continue
 		}
 		sigReq.Header.Set("User-Agent", ua)
-		sigResp, err := client.Do(sigReq)
+		sigResp, err := safeClient.Do(sigReq)
 		if err != nil {
-			shaErr = err
+			shaErrs = append(shaErrs, fmt.Sprintf("%s: %v", tier.Label, err))
 			continue
 		}
 		sigBody, srerr := io.ReadAll(io.LimitReader(sigResp.Body, maxSignatureSize+1))
 		_ = sigResp.Body.Close()
 		if srerr != nil {
-			shaErr = srerr
+			shaErrs = append(shaErrs, fmt.Sprintf("%s: %v", tier.Label, srerr))
 			continue
 		}
 		if sigResp.StatusCode != http.StatusOK {
-			shaErr = fmt.Errorf("%s 读取 SHA256SUMS.txt.sig 失败 (HTTP %d)", tier.Label, sigResp.StatusCode)
+			if isRateLimitedHTTPResponse(sigResp, sigBody) {
+				shaErrs = append(shaErrs, fmt.Sprintf("%s 读取 SHA256SUMS.txt.sig 触发 GitHub API 限流 (HTTP %d)", tier.Label, sigResp.StatusCode))
+			} else {
+				shaErrs = append(shaErrs, fmt.Sprintf("%s 读取 SHA256SUMS.txt.sig 失败 (HTTP %d)", tier.Label, sigResp.StatusCode))
+			}
 			continue
 		}
 		if int64(len(sigBody)) > maxSignatureSize {
-			shaErr = errors.New("SHA256SUMS.txt.sig 文件过大")
+			shaErrs = append(shaErrs, fmt.Sprintf("%s SHA256SUMS.txt.sig 文件过大", tier.Label))
 			continue
 		}
 		if err := verifySHA256SumsSignature(body, sigBody); err != nil {
-			shaErr = fmt.Errorf("%s: %w", tier.Label, err)
+			shaErrs = append(shaErrs, fmt.Sprintf("%s: %v", tier.Label, err))
 			continue
 		}
 
 		digest, ok := parseSHA256Sums(string(body), rel.AssetName)
 		if !ok {
-			shaErr = fmt.Errorf("SHA256SUMS.txt 中未找到 %s 的有效 SHA-256 摘要", rel.AssetName)
+			shaErrs = append(shaErrs, fmt.Sprintf("%s SHA256SUMS.txt 中未找到 %s 的有效 SHA-256 摘要", tier.Label, rel.AssetName))
 			continue
 		}
 		rel.ExpectedSHA256 = digest
 		return rel, nil
 	}
-	if shaErr == nil {
-		shaErr = errors.New("无法获取经 Ed25519 验签通过的 SHA256SUMS.txt")
+	if len(shaErrs) == 0 {
+		return nil, errors.New("无法获取经 Ed25519 验签通过的 SHA256SUMS.txt")
 	}
-	return nil, shaErr
+	if len(shaErrs) == 1 {
+		return nil, errors.New(shaErrs[0])
+	}
+	return nil, fmt.Errorf("无法获取经 Ed25519 验签通过的 SHA256SUMS.txt [%s]", strings.Join(shaErrs, "; "))
 }
 
 // downloadAndVerifyArchive downloads the release archive across all tiers (primary -> public -> direct)
