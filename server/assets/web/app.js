@@ -2360,7 +2360,8 @@ function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '
   const presets = isWin
     ? ['agy', 'claude', 'codex', 'pi', 'pwsh']
     : ['agy', 'claude', 'codex', 'pi', 'zsh', 'bash'];
-  const initCmd = isResume ? (store.active.provider || 'agy') : 'agy';
+  const activeProv = store.active.provider === 'agy-desktop' ? 'agy' : (store.active.provider || 'agy');
+  const initCmd = isResume ? activeProv : 'agy';
   const initCwd = defaultCwd || store.active.cwd || '';
 
   const bodyHtml = '<div class="field-group"><label class="field-label">快捷启动预设</label>'
@@ -2908,7 +2909,8 @@ function resolveShareMeta() {
   const cleanTitle = (rawTitle === '新对话' || rawTitle === '加载中...') ? '' : rawTitle;
   let provider = a.provider || '';
   if (!provider && a.conversationId) {
-    if (a.conversationId.startsWith('claude:')) provider = 'claude';
+    if (a.conversationId.startsWith('agy-desktop:')) provider = 'agy-desktop';
+    else if (a.conversationId.startsWith('claude:')) provider = 'claude';
     else if (a.conversationId.startsWith('codex:')) provider = 'codex';
     else if (a.conversationId.startsWith('pi:')) provider = 'pi';
     else provider = 'agy';

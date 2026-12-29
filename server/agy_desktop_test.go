@@ -169,4 +169,18 @@ func TestSyncAgyDesktopSessionToCLI(t *testing.T) {
 	if !strings.Contains(launchCmd, "--conversation "+rawID) {
 		t.Fatalf("expected --conversation %s in launch cmd, got %q", rawID, launchCmd)
 	}
+	wrapperCmd, err := buildAgyLaunchCommand("agxy", "--model neon", formatConvID(providerAgyDesktop, rawID))
+	if err != nil {
+		t.Fatalf("buildAgyLaunchCommand wrapper failed: %v", err)
+	}
+	if wrapperCmd != "agxy --model neon --conversation "+rawID {
+		t.Fatalf("expected agxy wrapper and args preserved for agy-desktop, got %q", wrapperCmd)
+	}
+	foreignCmd, err := buildAgyLaunchCommand("claude", "--model sonnet", formatConvID(providerAgyDesktop, rawID))
+	if err != nil {
+		t.Fatalf("buildAgyLaunchCommand foreign failed: %v", err)
+	}
+	if foreignCmd != "agy --conversation "+rawID {
+		t.Fatalf("expected foreign claude cmd/args sanitized for agy-desktop, got %q", foreignCmd)
+	}
 }

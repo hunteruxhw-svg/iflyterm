@@ -4329,6 +4329,7 @@ class ChatActivity : AppCompatActivity() {
     private fun rawConversationIdForResume(convId: String): String {
         val clean = convId.trim()
         return when {
+            clean.startsWith("agy-desktop:") -> clean.removePrefix("agy-desktop:")
             clean.startsWith("claude:") -> clean.removePrefix("claude:")
             clean.startsWith("codex:") -> clean.removePrefix("codex:")
             clean.startsWith("pi:") -> clean.removePrefix("pi:")

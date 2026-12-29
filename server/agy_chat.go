@@ -4757,13 +4757,17 @@ func buildAgyLaunchCommand(command, extraArgs, convID string) (string, error) {
 
 	if isValidConvID(convID) {
 		prov, rawID := splitConvID(convID)
+		targetProv := prov
+		if targetProv == providerAgyDesktop {
+			targetProv = providerAgy
+		}
 		cmdProv := inferLaunchProvider(cmd)
 		if cmd == "" {
-			cmd = defaultLaunchCommandForProvider(prov)
-		} else if cmdProv != "" && cmdProv != prov {
+			cmd = defaultLaunchCommandForProvider(targetProv)
+		} else if cmdProv != "" && cmdProv != targetProv {
 			// Cross-CLI mismatch (e.g. resuming an agy session while client passed "pi"/"claude"):
 			// replace the entire command (dropping foreign inline flags) and drop foreign extraArgs.
-			cmd = defaultLaunchCommandForProvider(prov)
+			cmd = defaultLaunchCommandForProvider(targetProv)
 			args = ""
 		}
 		if args != "" {
