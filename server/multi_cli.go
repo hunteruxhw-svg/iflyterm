@@ -17,11 +17,27 @@ import (
 )
 
 const (
-	providerAgy    = "agy"
-	providerClaude = "claude"
-	providerCodex  = "codex"
-	providerPi     = "pi"
+	providerAgy        = "agy"
+	providerAgyDesktop = "agy-desktop"
+	providerClaude     = "claude"
+	providerCodex      = "codex"
+	providerPi         = "pi"
 )
+
+func isAgyFamilyProvider(provider string) bool {
+	return provider == providerAgy || provider == providerAgyDesktop
+}
+
+func formatConvID(provider, rawID string) string {
+	rawID = strings.TrimSpace(rawID)
+	if rawID == "" {
+		return ""
+	}
+	if provider == "" || provider == providerAgy {
+		return rawID
+	}
+	return provider + ":" + rawID
+}
 
 type discoveredSession struct {
 	ConvID   string
@@ -123,7 +139,7 @@ func trimSessionCwdCacheLocked(maxEntries int) {
 
 func splitConvID(convID string) (provider, rawID string) {
 	s := strings.TrimSpace(convID)
-	for _, p := range []string{providerClaude, providerCodex, providerPi} {
+	for _, p := range []string{providerAgyDesktop, providerClaude, providerCodex, providerPi} {
 		prefix := p + ":"
 		if strings.HasPrefix(s, prefix) {
 			return p, strings.TrimPrefix(s, prefix)
@@ -238,7 +254,7 @@ func extractSessionCwdFromFile(provider, absPath string) string {
 }
 
 func extractSessionCwdFromFileWithStatus(provider, absPath string) (cwd string, windowExhausted bool) {
-	if absPath == "" || provider == providerAgy {
+	if absPath == "" || isAgyFamilyProvider(provider) {
 		return "", false
 	}
 	f, err := os.Open(absPath)
@@ -304,7 +320,7 @@ func extractSessionCwdCached(provider, convID, absPath string, fi os.FileInfo) s
 	if convID == "" {
 		return ""
 	}
-	if provider == providerAgy {
+	if isAgyFamilyProvider(provider) {
 		return lookupSessionCwd(convID)
 	}
 	if absPath == "" {
@@ -360,7 +376,7 @@ func extractSessionCwdCached(provider, convID, absPath string, fi os.FileInfo) s
 
 func resolveConversationOriginalCwd(convID string) string {
 	prov, absPath := resolveSessionPath(convID)
-	if prov != providerAgy && absPath != "" {
+	if !isAgyFamilyProvider(prov) && absPath != "" {
 		if fi, err := os.Stat(absPath); err == nil {
 			if cwd := extractSessionCwdCached(prov, convID, absPath, fi); cwd != "" {
 				return cwd
@@ -399,8 +415,8 @@ func resolveResumeSpawnCwd(convID, explicitCwd string) (spawnCwd, origCwd string
 
 func resolveSessionPath(convID string) (provider, absPath string) {
 	provider, rawID := splitConvID(convID)
-	if provider == providerAgy {
-		return providerAgy, agyTranscriptPath(rawID)
+	if isAgyFamilyProvider(provider) {
+		return provider, agyTranscriptPathForProvider(provider, rawID)
 	}
 	sessionPathMu.RLock()
 	p := sessionPathIndex[convID]
@@ -450,18 +466,20 @@ var uuidInNameRe = regexp.MustCompile(`([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F
 func discoverProviderSessions(provider string, limit int) []discoveredSession {
 	var out []discoveredSession
 	switch provider {
-	case providerAgy:
-		if entries, err := os.ReadDir(agyBrainDir()); err == nil {
+	case providerAgy, providerAgyDesktop:
+		brainRoot := agyBrainDirForProvider(provider)
+		if entries, err := os.ReadDir(brainRoot); err == nil {
 			var candidates []discoveredSession
 			for _, e := range entries {
 				if !e.IsDir() || !isValidMultiConvID(e.Name()) {
 					continue
 				}
-				tp := agyTranscriptPath(e.Name())
+				cid := formatConvID(provider, e.Name())
+				tp := agyTranscriptPathForProvider(provider, e.Name())
 				if fi, err := os.Stat(tp); err == nil {
 					candidates = append(candidates, discoveredSession{
-						ConvID:   e.Name(),
-						Provider: providerAgy,
+						ConvID:   cid,
+						Provider: provider,
 						Path:     tp,
 						Info:     fi,
 					})
@@ -633,6 +651,7 @@ func discoverAllSessions(maxTotal int) []discoveredSession {
 
 	var all []discoveredSession
 	all = append(all, discoverProviderSessions(providerAgy, 30)...)
+	all = append(all, discoverProviderSessions(providerAgyDesktop, 30)...)
 	all = append(all, discoverProviderSessions(providerClaude, 20)...)
 	all = append(all, discoverProviderSessions(providerCodex, 15)...)
 	all = append(all, discoverProviderSessions(providerPi, 15)...)

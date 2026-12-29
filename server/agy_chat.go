@@ -307,20 +307,137 @@ func (m *agyManager) liveTitle(wtPID uint32, getCachedTitle func(uint32) string)
 	return ""
 }
 
-func agyBrainDir() string {
+func agyCLIAppDataDir() string {
 	if envDir := strings.TrimSpace(os.Getenv("ANTIGRAVITY_APP_DATA_DIR")); envDir != "" {
-		return filepath.Join(filepath.FromSlash(envDir), "brain")
+		return filepath.FromSlash(envDir)
 	}
 	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".gemini", "antigravity-cli", "brain")
+	return filepath.Join(home, ".gemini", "antigravity-cli")
+}
+
+func agyDesktopAppDataDir() string {
+	if envDir := strings.TrimSpace(os.Getenv("ANTIGRAVITY_DESKTOP_APP_DATA_DIR")); envDir != "" {
+		return filepath.FromSlash(envDir)
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".gemini", "antigravity")
+}
+
+func agyBrainDir() string {
+	return filepath.Join(agyCLIAppDataDir(), "brain")
+}
+
+func agyDesktopBrainDir() string {
+	if envDir := strings.TrimSpace(os.Getenv("IFLYTERM_AGY_DESKTOP_BRAIN_DIR")); envDir != "" {
+		return filepath.FromSlash(envDir)
+	}
+	return filepath.Join(agyDesktopAppDataDir(), "brain")
+}
+
+func agyBrainDirForProvider(provider string) string {
+	if provider == providerAgyDesktop {
+		return agyDesktopBrainDir()
+	}
+	return agyBrainDir()
 }
 
 func agyTranscriptPath(convID string) string {
-	return filepath.Join(agyBrainDir(), convID, ".system_generated", "logs", "transcript.jsonl")
+	return agyTranscriptPathForConvID(convID)
 }
 
 func agyFullTranscriptPath(convID string) string {
-	return filepath.Join(agyBrainDir(), convID, ".system_generated", "logs", "transcript_full.jsonl")
+	return agyFullTranscriptPathForConvID(convID)
+}
+
+func agyTranscriptPathForProvider(provider, rawID string) string {
+	return filepath.Join(agyBrainDirForProvider(provider), rawID, ".system_generated", "logs", "transcript.jsonl")
+}
+
+func agyFullTranscriptPathForProvider(provider, rawID string) string {
+	return filepath.Join(agyBrainDirForProvider(provider), rawID, ".system_generated", "logs", "transcript_full.jsonl")
+}
+
+func agyTranscriptPathForConvID(convID string) string {
+	prov, rawID := splitConvID(convID)
+	return agyTranscriptPathForProvider(prov, rawID)
+}
+
+func agyFullTranscriptPathForConvID(convID string) string {
+	prov, rawID := splitConvID(convID)
+	return agyFullTranscriptPathForProvider(prov, rawID)
+}
+
+func copyFileIfMissing(src, dst string) error {
+	if _, err := os.Stat(dst); err == nil {
+		return nil
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+		return err
+	}
+	tmp := dst + ".tmp"
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, dst)
+}
+
+func copyDirIfMissing(srcDir, dstDir string) error {
+	return filepath.Walk(srcDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(srcDir, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dstDir, rel)
+		if info.IsDir() {
+			return os.MkdirAll(target, 0755)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil
+		}
+		return copyFileIfMissing(path, target)
+	})
+}
+
+// syncAgyDesktopSessionToCLI safely copies an Antigravity Desktop conversation's
+// trajectory DB and brain artifacts into the Antigravity CLI data directory if missing,
+// without modifying the Desktop source files or overwriting existing CLI state.
+func syncAgyDesktopSessionToCLI(rawID string) error {
+	if rawID == "" || !isValidMultiConvID(rawID) {
+		return fmt.Errorf("invalid conversation id")
+	}
+	srcDB := filepath.Join(agyDesktopAppDataDir(), "conversations", rawID+".db")
+	dstDB := filepath.Join(agyCLIAppDataDir(), "conversations", rawID+".db")
+	if _, err := os.Stat(srcDB); err == nil {
+		if err := copyFileIfMissing(srcDB, dstDB); err != nil {
+			return err
+		}
+	}
+	srcBrain := filepath.Join(agyDesktopBrainDir(), rawID)
+	dstBrain := filepath.Join(agyBrainDir(), rawID)
+	if fi, err := os.Stat(srcBrain); err == nil && fi.IsDir() {
+		if err := copyDirIfMissing(srcBrain, dstBrain); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 var validConvIDRe = regexp.MustCompile(`^[a-fA-F0-9-]{8,64}$`)
@@ -1350,10 +1467,10 @@ func isSideThreadHead(head string) bool {
 // before its transcript.jsonl is written to disk.
 func isConfirmedMainAgyTranscript(convID string) bool {
 	prov, rawID := splitConvID(convID)
-	if prov != providerAgy || rawID == "" {
+	if !isAgyFamilyProvider(prov) || rawID == "" {
 		return true
 	}
-	tp := agyTranscriptPath(rawID)
+	tp := agyTranscriptPathForProvider(prov, rawID)
 	f, err := os.Open(tp)
 	if err != nil {
 		return false
@@ -1399,19 +1516,20 @@ func isConfirmedMainAgyTranscript(convID string) bool {
 // background subagent or /btw side branch rather than a user-facing main conversation.
 func isSubagentTranscript(convID string) bool {
 	prov, rawID := splitConvID(convID)
-	if prov != providerAgy || rawID == "" {
+	if !isAgyFamilyProvider(prov) || rawID == "" {
 		return false
 	}
-	tp := agyTranscriptPath(rawID)
+	tp := agyTranscriptPathForProvider(prov, rawID)
 	fi, err := os.Stat(tp)
 	if err != nil {
 		return false
 	}
 	size := fi.Size()
 	modNano := fi.ModTime().UnixNano()
+	cacheKey := formatConvID(prov, rawID)
 
 	subagentCacheMu.RLock()
-	if c, ok := subagentCache[rawID]; ok && c.size == size && c.modNano == modNano {
+	if c, ok := subagentCache[cacheKey]; ok && c.size == size && c.modNano == modNano {
 		subagentCacheMu.RUnlock()
 		return c.isSub
 	}
@@ -1437,7 +1555,7 @@ func isSubagentTranscript(convID string) bool {
 			isSub   bool
 		})
 	}
-	subagentCache[rawID] = struct {
+	subagentCache[cacheKey] = struct {
 		size    int64
 		modNano int64
 		isSub   bool
@@ -2369,9 +2487,9 @@ func (m *agyManager) getParsedTranscript(convID string) (cachedTranscript, error
 	size := fi.Size()
 	modNano := fi.ModTime().UnixNano()
 	var fullSize, fullModNano int64
-	if prov == providerAgy {
+	if isAgyFamilyProvider(prov) {
 		_, rawID := splitConvID(convID)
-		if ffi, ferr := os.Stat(agyFullTranscriptPath(rawID)); ferr == nil {
+		if ffi, ferr := os.Stat(agyFullTranscriptPathForProvider(prov, rawID)); ferr == nil {
 			fullSize = ffi.Size()
 			fullModNano = ffi.ModTime().UnixNano()
 		}
@@ -6001,15 +6119,27 @@ func registerAgyChatRoutes(
 			http.Error(w, lerr.Error(), http.StatusBadRequest)
 			return
 		}
+		prov, rawID := splitConvID(req.ConversationID)
+		effectiveConvID := req.ConversationID
+		effectiveProv := prov
+		if prov == providerAgyDesktop {
+			if err := syncAgyDesktopSessionToCLI(rawID); err != nil {
+				http.Error(w, "同步 Antigravity Desktop 会话到 CLI 目录失败: "+err.Error(), http.StatusInternalServerError)
+				return
+			}
+			invalidateDiscoverCache()
+			effectiveConvID = rawID
+			effectiveProv = providerAgy
+		}
 		// If already bound to a live tab, just return it.
 		tabs, _ := mgr.listConversationsAndTabs(getCachedTitle)
 		for _, t := range tabs {
-			if t.ConversationID == req.ConversationID && t.HasAgy {
+			if (t.ConversationID == effectiveConvID || t.ConversationID == req.ConversationID) && t.HasAgy {
 				w.Header().Set("Content-Type", "application/json; charset=utf-8")
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"ok":              true,
 					"wt_pid":          t.WTPID,
-					"conversation_id": req.ConversationID,
+					"conversation_id": t.ConversationID,
 					"cwd":             t.Cwd,
 					"reused":          true,
 				})
@@ -6023,12 +6153,11 @@ func registerAgyChatRoutes(
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		prov, _ := splitConvID(req.ConversationID)
 		mgr.setBinding(agyBinding{
 			WTPID:            info.PID,
 			SessionStartedAt: info.StartedAt,
-			Provider:         prov,
-			ConversationID:   req.ConversationID,
+			Provider:         effectiveProv,
+			ConversationID:   effectiveConvID,
 			Source:           "manual",
 			UpdatedAt:        time.Now(),
 		})
@@ -6037,7 +6166,7 @@ func registerAgyChatRoutes(
 		resp := map[string]any{
 			"ok":              true,
 			"wt_pid":          info.PID,
-			"conversation_id": req.ConversationID,
+			"conversation_id": effectiveConvID,
 			"cwd":             info.Cwd,
 			"reused":          false,
 			"launch_cmd":      launchCmd,
@@ -6277,9 +6406,9 @@ func registerAgyChatRoutes(
 			customTitle := mgr.getCustomTitle(cid)
 			convSwitched := sentInitial && (cid != lastSentConvID || lastSentEmpty)
 			var fullSigSize int64
-			if prov == providerAgy {
+			if isAgyFamilyProvider(prov) {
 				_, rawID := splitConvID(cid)
-				if ffi, ferr := os.Stat(agyFullTranscriptPath(rawID)); ferr == nil {
+				if ffi, ferr := os.Stat(agyFullTranscriptPathForProvider(prov, rawID)); ferr == nil {
 					fullSigSize = ffi.Size()
 				}
 			}

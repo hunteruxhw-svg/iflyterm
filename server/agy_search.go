@@ -509,9 +509,9 @@ func (m *agyManager) getCachedTranscriptReadOnly(convID, prov, tp string, fi os.
 	size := fi.Size()
 	modNano := fi.ModTime().UnixNano()
 	var fullSize, fullModNano int64
-	if prov == providerAgy {
+	if isAgyFamilyProvider(prov) {
 		_, rawID := splitConvID(convID)
-		if ffi, ferr := os.Stat(agyFullTranscriptPath(rawID)); ferr == nil {
+		if ffi, ferr := os.Stat(agyFullTranscriptPathForProvider(prov, rawID)); ferr == nil {
 			fullSize = ffi.Size()
 			fullModNano = ffi.ModTime().UnixNano()
 		}
@@ -531,6 +531,7 @@ func discoverSearchCandidates(liveTabs []AgyTabSummary, maxTotal int) []discover
 	}
 	var all []discoveredSession
 	all = append(all, discoverProviderSessions(providerAgy, 80)...)
+	all = append(all, discoverProviderSessions(providerAgyDesktop, 80)...)
 	all = append(all, discoverProviderSessions(providerClaude, 60)...)
 	all = append(all, discoverProviderSessions(providerCodex, 30)...)
 	all = append(all, discoverProviderSessions(providerPi, 30)...)
@@ -648,9 +649,9 @@ func (m *agyManager) searchConversations(ctx context.Context, rawQuery string, l
 			oversized := cand.Info.Size() > agySearchMaxFileBytes
 			var fullPath string
 			var fullSize int64
-			if cand.Provider == providerAgy {
+			if isAgyFamilyProvider(cand.Provider) {
 				_, rawID := splitConvID(cand.ConvID)
-				fullPath = agyFullTranscriptPath(rawID)
+				fullPath = agyFullTranscriptPathForProvider(cand.Provider, rawID)
 				if ffi, ferr := os.Stat(fullPath); ferr == nil {
 					fullSize = ffi.Size()
 					if fullSize > agySearchMaxFileBytes {
@@ -662,7 +663,7 @@ func (m *agyManager) searchConversations(ctx context.Context, rawQuery string, l
 			mayMatch := false
 			if !oversized {
 				mayMatch = fileMayContainAllTokens(searchCtx, cand.Path, tokenVariants, maxVarBytes, agySearchMaxFileBytes)
-				if !mayMatch && cand.Provider == providerAgy && fullSize > 0 && fullSize <= agySearchMaxFileBytes {
+				if !mayMatch && isAgyFamilyProvider(cand.Provider) && fullSize > 0 && fullSize <= agySearchMaxFileBytes {
 					mayMatch = fileMayContainAllTokens(searchCtx, fullPath, tokenVariants, maxVarBytes, agySearchMaxFileBytes)
 				}
 			}

@@ -600,6 +600,7 @@ class ChatActivity : AppCompatActivity() {
             rawTitle
         }
         val provider = when {
+            conversationId.startsWith("agy-desktop:") -> "agy-desktop"
             conversationId.startsWith("claude:") -> "claude"
             conversationId.startsWith("codex:") -> "codex"
             conversationId.startsWith("pi:") -> "pi"
@@ -1045,6 +1046,7 @@ class ChatActivity : AppCompatActivity() {
     private fun activeProviderName(): String {
         val cid = if (activeSessionKind == "main") conversationId else rootConversationId
         return when {
+            cid.startsWith("agy-desktop:") -> "agy-desktop"
             cid.startsWith("claude:") -> "claude"
             cid.startsWith("codex:") -> "codex"
             cid.startsWith("pi:") -> "pi"
