@@ -39,12 +39,16 @@ class PathCompletionHelper(
     private val mode: String = "dir", // "dir" | "all"
     private val hostTag: HostTag = AgyChatApp.instance.currentHostTag(),
     private val extraQuickPaths: List<Pair<String, String>> = emptyList(),
+    private val excludeHomeFromExtra: Boolean = false,
+    private val maxExtraQuickPaths: Int = Int.MAX_VALUE,
+    private val onPayloadLoaded: ((FsCompletePayload) -> Unit)? = null,
     private val onFileSelected: ((FsCompleteEntry) -> Unit)? = null
 ) {
     private val dp = context.resources.displayMetrics.density
     private var fetchJob: Job? = null
     private var suppressWatcher = false
     private var lastPayload: FsCompletePayload? = null
+    private var initialFetchFailed = false
     private var disposed = false
 
     val container: LinearLayout
@@ -191,11 +195,17 @@ class PathCompletionHelper(
                     return@launch
                 }
                 lastPayload = payload
+                initialFetchFailed = false
                 renderPayload(payload)
+                onPayloadLoaded?.invoke(payload)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
-                if (disposed || t is HostSwitchingException) return@launch
+                if (disposed || t is HostSwitchingException ||
+                    app.currentHostEpoch() != hostTag.epoch || app.getActiveHostId() != hostTag.hostId
+                ) {
+                    return@launch
+                }
                 val msg = t.message.orEmpty()
                 if (msg.contains("HTTP 404")) {
                     tvStatus.text = "当前主机版本暂不支持路径补全（升级电脑端后可用）"
@@ -204,6 +214,10 @@ class PathCompletionHelper(
                 }
                 btnParent.visibility = View.GONE
                 listContainer.removeAllViews()
+                if (lastPayload == null && !initialFetchFailed) {
+                    initialFetchFailed = true
+                    rebuildQuickChips(null)
+                }
             }
         }
     }
@@ -302,22 +316,40 @@ class PathCompletionHelper(
         }
     }
 
+    private fun normalizeDirKey(raw: String): String {
+        val unified = raw.trim().replace('\\', '/')
+        val trimmed = if (unified.length > 1) unified.trimEnd('/') else unified
+        return trimmed.lowercase(Locale.ROOT)
+    }
+
     private fun rebuildQuickChips(payload: FsCompletePayload?) {
         quickChipRow.removeAllViews()
         val seen = LinkedHashSet<String>()
         val chips = mutableListOf<Pair<String, String>>()
 
-        fun addChip(label: String, rawPath: String, allowEmpty: Boolean = false) {
+        fun addChip(label: String, rawPath: String, allowEmpty: Boolean = false): Boolean {
             val clean = rawPath.trim()
-            if (clean.isEmpty() && !allowEmpty) return
-            val key = if (clean.isEmpty()) "__ROOT__" else clean.lowercase(Locale.ROOT).trimEnd('/', '\\')
+            if (clean.isEmpty() && !allowEmpty) return false
+            val key = if (clean.isEmpty()) "__ROOT__" else normalizeDirKey(clean)
             if (seen.add(key)) {
                 chips.add(label to clean)
+                return true
             }
+            return false
         }
 
-        for ((label, p) in extraQuickPaths) {
-            addChip(label, p)
+        val homeKey = payload?.homeDir?.let { if (it.isBlank()) "" else normalizeDirKey(it) }.orEmpty()
+        if (!excludeHomeFromExtra || payload != null || initialFetchFailed) {
+            var extraAdded = 0
+            for ((label, p) in extraQuickPaths) {
+                if (extraAdded >= maxExtraQuickPaths) break
+                if (excludeHomeFromExtra && homeKey.isNotEmpty() && normalizeDirKey(p) == homeKey) {
+                    continue
+                }
+                if (addChip(label, p)) {
+                    extraAdded++
+                }
+            }
         }
         val recentCwds = AgyChatApp.instance.getRecentCwds(hostTag.hostId)
         for (rc in recentCwds) {

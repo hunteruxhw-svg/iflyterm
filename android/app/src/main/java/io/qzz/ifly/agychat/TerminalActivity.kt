@@ -79,6 +79,7 @@ class TerminalActivity : AppCompatActivity() {
     private val imeSettledRunnable = Runnable { notifyWebImeSettled() }
     private var authPollJob: Job? = null
     private var currentAuthPrompt: PendingAuthPrompt? = null
+    private var tuiConfirmSubmittingPromptId: String = ""
     private var activeAuthSheet: BottomSheetDialog? = null
     private var dismissedAuthPromptId: String = ""
     private var authSheetOpen: Boolean = false
@@ -122,9 +123,24 @@ class TerminalActivity : AppCompatActivity() {
         }
         binding.btnTermMore.setOnClickListener { showTerminalMoreMenu() }
         binding.btnTermAuthAction.setOnClickListener {
-            currentAuthPrompt?.let { openTermAuthPromptSheet(it) }
+            currentAuthPrompt?.let { prompt ->
+                if (prompt.kind == "tui_confirm") {
+                    if (prompt.options.any { it.key == "trust" }) {
+                        submitTermTuiConfirmOption(prompt, "trust")
+                    }
+                } else {
+                    openTermAuthPromptSheet(prompt)
+                }
+            }
         }
-        binding.btnTermAuthCancel.setOnClickListener { cancelTermAuthPrompt() }
+        binding.btnTermAuthCancel.setOnClickListener {
+            val prompt = currentAuthPrompt
+            if (prompt != null && prompt.kind == "tui_confirm" && prompt.options.any { it.key == "exit" }) {
+                submitTermTuiConfirmOption(prompt, "exit")
+            } else {
+                cancelTermAuthPrompt()
+            }
+        }
         setupShortcutKeyBar()
 
         app.addHostSwitchListener(hostSwitchListener)
@@ -587,24 +603,28 @@ class TerminalActivity : AppCompatActivity() {
 
         val keys = listOf(
             Triple("Esc", "\u001b", "esc"),
-            Triple("Tab", "\t", ""),
-            Triple("Ctrl+C", "\u0003", "ctrl_c"),
-            Triple("Ctrl+D", "\u0004", ""),
             Triple("↑", "\u001b[A", ""),
             Triple("↓", "\u001b[B", ""),
+            Triple("Enter", "\r", "enter"),
+            Triple("Ctrl+C", "\u0003", "ctrl_c"),
+            Triple("Tab", "\t", ""),
+            Triple("粘贴", "__PASTE__", ""),
             Triple("←", "\u001b[D", ""),
             Triple("→", "\u001b[C", ""),
-            Triple("Ctrl+L", "\u000c", ""),
-            Triple("Enter", "\r", "enter")
+            Triple("Ctrl+D", "\u0004", ""),
+            Triple("Ctrl+L", "\u000c", "")
         )
         for ((label, seq, fallbackCtrl) in keys) {
-            container.addView(buildShortcutKeyChip(label, dp) {
-                sendRawTerminalInput(seq, fallbackCtrl)
-            })
+            if (seq == "__PASTE__") {
+                container.addView(buildShortcutKeyChip(label, dp) {
+                    pasteClipboardToTerminal()
+                })
+            } else {
+                container.addView(buildShortcutKeyChip(label, dp) {
+                    sendRawTerminalInput(seq, fallbackCtrl)
+                })
+            }
         }
-        container.addView(buildShortcutKeyChip("粘贴", dp) {
-            pasteClipboardToTerminal()
-        })
     }
 
     private fun buildShortcutKeyChip(label: String, dp: Float, onClick: () -> Unit): TextView {
@@ -756,6 +776,7 @@ class TerminalActivity : AppCompatActivity() {
             if (clearDismissed && (prompt == null || prompt.promptId.isBlank() || expired)) {
                 dismissedAuthPromptId = ""
             }
+            tuiConfirmSubmittingPromptId = ""
             currentAuthPrompt = null
             binding.cardTermAuthPrompt.visibility = View.GONE
             if (wasVisible) scheduleWebImeSettled()
@@ -764,9 +785,29 @@ class TerminalActivity : AppCompatActivity() {
         if (dismissedAuthPromptId.isNotEmpty() && prompt.promptId != dismissedAuthPromptId) {
             dismissedAuthPromptId = ""
         }
+        if (tuiConfirmSubmittingPromptId.isNotEmpty() && tuiConfirmSubmittingPromptId != prompt.promptId) {
+            tuiConfirmSubmittingPromptId = ""
+        }
         currentAuthPrompt = prompt
         binding.cardTermAuthPrompt.visibility = View.VISIBLE
         if (!wasVisible) scheduleWebImeSettled()
+        if (prompt.kind == "tui_confirm") {
+            val trustOpt = prompt.options.firstOrNull { it.key == "trust" }
+            val exitOpt = prompt.options.firstOrNull { it.key == "exit" }
+            val busy = tuiConfirmSubmittingPromptId == prompt.promptId
+            binding.tvTermAuthTitle.text = prompt.title.ifBlank { "目录信任确认" }
+            binding.tvTermAuthHint.text = prompt.sourceHint.ifBlank { "终端正在等待目录信任确认" }
+            binding.btnTermAuthAction.text = if (busy) "处理中..." else (trustOpt?.label?.ifBlank { "信任并继续" } ?: "信任并继续")
+            binding.btnTermAuthAction.isEnabled = !busy && trustOpt != null
+            binding.btnTermAuthCancel.visibility = View.VISIBLE
+            binding.btnTermAuthCancel.text = exitOpt?.label?.ifBlank { "拒绝并退出" } ?: "忽略"
+            binding.btnTermAuthCancel.setTextColor(
+                ContextCompat.getColor(this, if (exitOpt != null) R.color.status_red else R.color.text_muted)
+            )
+            binding.btnTermAuthCancel.isEnabled = !busy
+            return
+        }
+        tuiConfirmSubmittingPromptId = ""
         binding.tvTermAuthTitle.text = prompt.title.ifBlank {
             if (prompt.kind == "oauth_handoff") "需要完成网页授权登录" else "终端等待安全凭据"
         }
@@ -780,7 +821,89 @@ class TerminalActivity : AppCompatActivity() {
             else ->
                 "直写终端，不留痕、不保存密码"
         }
+        binding.btnTermAuthCancel.visibility = View.VISIBLE
+        binding.btnTermAuthCancel.text = "忽略"
+        binding.btnTermAuthCancel.setTextColor(ContextCompat.getColor(this, R.color.text_muted))
+        binding.btnTermAuthCancel.isEnabled = true
         binding.btnTermAuthAction.text = if (prompt.kind == "oauth_handoff") "去授权" else "去输入"
+        binding.btnTermAuthAction.isEnabled = true
+    }
+
+    private fun submitTermTuiConfirmOption(prompt: PendingAuthPrompt, optionKey: String) {
+        if (isFinishing || isDestroyed) return
+        if (tuiConfirmSubmittingPromptId == prompt.promptId) return
+        val app = AgyChatApp.instance
+        if (app.getActiveHostId() != boundHostId || app.currentHostEpoch() != boundEpoch) return
+        if (prompt.expiresAtMs > 0L && System.currentTimeMillis() >= prompt.expiresAtMs) {
+            if (currentAuthPrompt?.promptId == prompt.promptId) {
+                updateTermAuthPromptUi(null, clearDismissed = true)
+            }
+            Toast.makeText(this, "目录信任提示已过期", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val targetWtPid = if (prompt.wtPid > 0L) prompt.wtPid else wtPid
+        if (targetWtPid <= 0L) {
+            Toast.makeText(this, "未找到对应的终端进程", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val reqTag = HostTag(boundHostId, boundEpoch)
+        tuiConfirmSubmittingPromptId = prompt.promptId
+        updateTermAuthPromptUi(prompt, clearDismissed = false)
+        scope.launch {
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    app.api.submitAuthPrompt(
+                        promptId = prompt.promptId,
+                        wtPid = targetWtPid,
+                        manualMode = false,
+                        confirmEchoOn = true,
+                        values = mapOf("option_key" to optionKey),
+                        hostTag = reqTag
+                    )
+                }
+                if (isFinishing || isDestroyed || app.currentHostEpoch() != boundEpoch || app.getActiveHostId() != boundHostId) {
+                    return@launch
+                }
+                if (tuiConfirmSubmittingPromptId == prompt.promptId) {
+                    tuiConfirmSubmittingPromptId = ""
+                }
+                val stillSamePrompt = currentAuthPrompt?.promptId == prompt.promptId
+                when {
+                    res.ok -> {
+                        if (stillSamePrompt) {
+                            dismissedAuthPromptId = prompt.promptId
+                            updateTermAuthPromptUi(null, clearDismissed = false)
+                        }
+                        val msg = if (optionKey == "trust") "已确认信任目录" else "已拒绝并退出"
+                        Toast.makeText(this@TerminalActivity, msg, Toast.LENGTH_SHORT).show()
+                    }
+                    res.httpCode == 409 || res.httpCode == 410 || res.code == "expired" -> {
+                        if (stillSamePrompt) {
+                            dismissedAuthPromptId = prompt.promptId
+                            updateTermAuthPromptUi(null, clearDismissed = false)
+                        }
+                        Toast.makeText(this@TerminalActivity, "确认提示已过期或终端状态已变化", Toast.LENGTH_SHORT).show()
+                    }
+                    else -> {
+                        if (stillSamePrompt) {
+                            updateTermAuthPromptUi(currentAuthPrompt, clearDismissed = false)
+                        }
+                        Toast.makeText(this@TerminalActivity, "操作失败：${res.error.ifBlank { "HTTP ${res.httpCode}" }}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (isFinishing || isDestroyed || t is HostSwitchingException) return@launch
+                if (tuiConfirmSubmittingPromptId == prompt.promptId) {
+                    tuiConfirmSubmittingPromptId = ""
+                }
+                if (currentAuthPrompt?.promptId == prompt.promptId) {
+                    updateTermAuthPromptUi(currentAuthPrompt, clearDismissed = false)
+                }
+                Toast.makeText(this@TerminalActivity, "发送确认失败：${t.message}", Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     private fun openTermAuthPromptSheet(prompt: PendingAuthPrompt, prefillCallbackUrl: String = "") {

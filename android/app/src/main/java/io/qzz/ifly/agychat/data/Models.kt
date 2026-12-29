@@ -37,6 +37,7 @@ data class AgyConversationSummary(
     val conversationId: String,
     val provider: String = "",
     val title: String,
+    val cwd: String = "",
     val preview: String,
     val updatedAt: String,
     val lastActiveAt: Long = 0L,
@@ -47,6 +48,14 @@ data class AgyConversationSummary(
     val runState: String,
     val draftText: String = "",
     val draftUpdatedAt: Long = 0L
+)
+
+data class ResumeConversationResult(
+    val wtPid: Long,
+    val cwd: String = "",
+    val cwdFallback: Boolean = false,
+    val origCwd: String = "",
+    val reused: Boolean = false
 )
 
 data class ServerRollbackInfo(
@@ -95,6 +104,7 @@ data class FsCompletePayload(
     val parentDir: String = "",
     val homeDir: String = "",
     val defaultCwd: String = "",
+    val defaultCwdIsHome: Boolean = false,
     val entries: List<FsCompleteEntry> = emptyList(),
     val truncated: Boolean = false
 )
@@ -181,14 +191,24 @@ data class PendingAuthField(
         "PendingAuthField(key=$key, label=$label, kind=$kind, required=$required)"
 }
 
+data class PendingAuthOption(
+    val key: String,
+    val label: String,
+    val rawLabel: String = "",
+    val style: String = "",
+    val index: Int = 0
+)
+
 data class PendingAuthPrompt(
     val promptId: String,
     val wtPid: Long,
-    val kind: String, // "askpass" | "pty_secret" | "oauth_handoff"
+    val kind: String, // "askpass" | "pty_secret" | "oauth_handoff" | "tui_confirm"
     val title: String,
     val sourceHint: String = "",
     val processName: String = "",
     val fields: List<PendingAuthField> = emptyList(),
+    val options: List<PendingAuthOption> = emptyList(),
+    val selectedIndex: Int = 0,
     val authorizeUrl: String = "",
     val deviceCode: String = "",
     val callbackPort: Int = 0,
@@ -198,7 +218,7 @@ data class PendingAuthPrompt(
     val expiresAtMs: Long = 0L
 ) {
     override fun toString(): String =
-        "PendingAuthPrompt(promptId=$promptId, wtPid=$wtPid, kind=$kind, title=$title, callbackPort=$callbackPort, echoState=$echoState)"
+        "PendingAuthPrompt(promptId=$promptId, wtPid=$wtPid, kind=$kind, title=$title, selectedIndex=$selectedIndex, callbackPort=$callbackPort, echoState=$echoState)"
 }
 
 data class AuthSubmitResult(
@@ -392,6 +412,7 @@ object AgyJsonParser {
                     conversationId = o.optString("conversation_id", ""),
                     provider = o.optString("provider", ""),
                     title = o.optString("title", ""),
+                    cwd = o.optString("cwd", ""),
                     preview = o.optString("preview", ""),
                     updatedAt = o.optString("updated_at", ""),
                     lastActiveAt = o.optLong("last_active_at", 0L),
@@ -539,13 +560,23 @@ object AgyJsonParser {
                 )
             }
         }
+        val homeDir = root.optString("home_dir", "")
+        val defaultCwd = root.optString("default_cwd", "")
+        val derivedIsHome = if (root.has("default_cwd_is_home")) {
+            root.optBoolean("default_cwd_is_home", false)
+        } else {
+            val nh = homeDir.trim().replace('\\', '/').let { if (it.length > 1) it.trimEnd('/') else it }.lowercase(java.util.Locale.ROOT)
+            val nd = defaultCwd.trim().replace('\\', '/').let { if (it.length > 1) it.trimEnd('/') else it }.lowercase(java.util.Locale.ROOT)
+            nh.isNotEmpty() && nh == nd
+        }
         return FsCompletePayload(
             os = root.optString("os", ""),
             sep = root.optString("sep", "/").ifBlank { "/" },
             baseDir = root.optString("base_dir", ""),
             parentDir = root.optString("parent_dir", ""),
-            homeDir = root.optString("home_dir", ""),
-            defaultCwd = root.optString("default_cwd", ""),
+            homeDir = homeDir,
+            defaultCwd = defaultCwd,
+            defaultCwdIsHome = derivedIsHome,
             entries = entries,
             truncated = root.optBoolean("truncated", false) || arr.length() > maxEntries
         )
@@ -677,6 +708,24 @@ object AgyJsonParser {
                 )
             }
         }
+        val options = mutableListOf<PendingAuthOption>()
+        val oArr = o.optJSONArray("options")
+        if (oArr != null) {
+            for (i in 0 until oArr.length()) {
+                val oo = oArr.optJSONObject(i) ?: continue
+                val key = oo.optString("key", "").trim()
+                if (key.isEmpty()) continue
+                options.add(
+                    PendingAuthOption(
+                        key = key,
+                        label = oo.optString("label", key),
+                        rawLabel = oo.optString("raw_label", ""),
+                        style = oo.optString("style", ""),
+                        index = oo.optInt("index", i)
+                    )
+                )
+            }
+        }
         return PendingAuthPrompt(
             promptId = promptId,
             wtPid = o.optLong("wt_pid", 0L),
@@ -685,6 +734,8 @@ object AgyJsonParser {
             sourceHint = o.optString("source_hint", ""),
             processName = o.optString("process_name", ""),
             fields = fields,
+            options = options,
+            selectedIndex = o.optInt("selected_index", 0),
             authorizeUrl = o.optString("authorize_url", ""),
             deviceCode = o.optString("device_code", ""),
             callbackPort = o.optInt("callback_port", 0),

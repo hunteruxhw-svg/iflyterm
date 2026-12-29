@@ -687,7 +687,7 @@ class AgyApiClient(
         command: String = "",
         args: String = "",
         hostTag: HostTag
-    ): Long {
+    ): ResumeConversationResult {
         val base = requireBaseUrl()
         val payload = JSONObject().apply {
             put("conversation_id", conversationId)
@@ -696,7 +696,14 @@ class AgyApiClient(
             if (args.isNotBlank()) put("args", args)
         }
         val resp = postJson("$base/api/agy/resume", payload, hostTag)
-        return JSONObject(resp).optLong("wt_pid", 0)
+        val obj = JSONObject(resp)
+        return ResumeConversationResult(
+            wtPid = obj.optLong("wt_pid", 0),
+            cwd = obj.optString("cwd", ""),
+            cwdFallback = obj.optBoolean("cwd_fallback", false),
+            origCwd = obj.optString("orig_cwd", ""),
+            reused = obj.optBoolean("reused", false)
+        )
     }
 
     fun bindConversation(wtPid: Long, conversationId: String, hostTag: HostTag) {

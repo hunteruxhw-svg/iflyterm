@@ -1913,7 +1913,7 @@ class MainActivity : AppCompatActivity() {
                 putExtra(ChatActivity.EXTRA_CONV_ID, conv.conversationId)
                 putExtra(ChatActivity.EXTRA_WT_PID, conv.boundPid)
                 putExtra(ChatActivity.EXTRA_TITLE, conv.title)
-                putExtra(ChatActivity.EXTRA_CWD, AgyChatApp.instance.getLaunchCwd())
+                putExtra(ChatActivity.EXTRA_CWD, conv.cwd)
                 if (searchHit != null && searchHit.bestSeq > 0 && highlightQuery.isNotBlank()) {
                     putExtra(ChatActivity.EXTRA_INITIAL_SEARCH_QUERY, highlightQuery)
                     putExtra(ChatActivity.EXTRA_JUMP_SEQ, searchHit.bestSeq)
@@ -2854,12 +2854,49 @@ class MainActivity : AppCompatActivity() {
             setBackgroundResource(R.drawable.bg_tool_card)
             setPadding((12 * dp).toInt(), (9 * dp).toInt(), (12 * dp).toInt(), (9 * dp).toInt())
         }
+        val tvHomeCwdWarn = TextView(this).apply {
+            textSize = 11.5f
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.status_amber))
+            setPadding((4 * dp).toInt(), (6 * dp).toInt(), (4 * dp).toInt(), 0)
+            visibility = View.GONE
+        }
+        var detectedHomeDir = ""
+        var detectedDefaultIsHome = false
+
+        fun normalizeDirKey(raw: String): String {
+            val unified = raw.trim().replace('\\', '/')
+            val trimmed = if (unified.length > 1) unified.trimEnd('/') else unified
+            return trimmed.lowercase(Locale.ROOT)
+        }
 
         fun updatePreview() {
             val c = etCommand.text.toString().trim().ifEmpty { AgyChatApp.DEFAULT_LAUNCH_CMD }
             val a = etArgs.text.toString().trim()
             val full = if (a.isEmpty()) c else "$c $a"
             tvPreview.text = "将在「${app.getActiveHostName()}」新终端执行：$full"
+
+            val cmdBase = c.lowercase(Locale.ROOT)
+                .substringBefore(' ')
+                .substringAfterLast('\\')
+                .substringAfterLast('/')
+                .removeSuffix(".exe")
+            val needsTrustCheck = cmdBase == "claude" || cmdBase == "codex"
+            val cwdVal = etCwd.text.toString().trim()
+            val normCwd = normalizeDirKey(cwdVal)
+            val normHome = if (detectedHomeDir.isBlank()) "" else normalizeDirKey(detectedHomeDir)
+            val landsInHome = (cwdVal.isEmpty() && detectedDefaultIsHome) ||
+                (cwdVal.isNotEmpty() && (normCwd == "~" || (normHome.isNotEmpty() && normCwd == normHome)))
+            if (needsTrustCheck && landsInHome) {
+                val prefix = if (cwdVal.isEmpty()) "提示：未指定项目目录将落在家目录" else "提示：当前目录为家目录"
+                tvHomeCwdWarn.text = if (cmdBase == "claude") {
+                    "$prefix，Claude 每次启动都需重新确认信任"
+                } else {
+                    "$prefix，建议优先选择具体项目目录"
+                }
+                tvHomeCwdWarn.visibility = View.VISIBLE
+            } else {
+                tvHomeCwdWarn.visibility = View.GONE
+            }
         }
 
         val chipViews = mutableListOf<Pair<TextView, String>>()
@@ -2955,6 +2992,7 @@ class MainActivity : AppCompatActivity() {
         }
         etCommand.addTextChangedListener(watcher)
         etArgs.addTextChangedListener(watcher)
+        etCwd.addTextChangedListener(watcher)
         refreshChips()
         updatePreview()
 
@@ -2965,12 +3003,47 @@ class MainActivity : AppCompatActivity() {
         box.addView(ThemeHelper.createFieldLabel(this, "工作目录（输入或点击下方目录实时补全）"))
         box.addView(etCwd)
 
+        val recentProjectPaths = buildList<Pair<String, String>> {
+            val seen = LinkedHashSet<String>()
+            fun compactDirLabel(raw: String): String {
+                val parts = raw.trim().trimEnd('/', '\\').split('/', '\\').filter { it.isNotBlank() }
+                val tail = when {
+                    parts.size >= 2 -> "${parts[parts.size - 2]}/${parts.last()}"
+                    parts.size == 1 -> parts[0]
+                    else -> raw
+                }
+                return if (tail.length > 26) "…${tail.takeLast(25)}" else tail
+            }
+            fun offer(rawCwd: String) {
+                if (size >= 6) return
+                val clean = rawCwd.trim()
+                if (clean.isEmpty()) return
+                val key = normalizeDirKey(clean)
+                if (seen.add(key)) {
+                    add("项目: ${compactDirLabel(clean)}" to clean)
+                }
+            }
+            val payload = latestPayload
+            if (payload != null) {
+                payload.tabs.sortedByDescending { it.lastActiveAt }.forEach { offer(it.cwd) }
+                payload.conversations.sortedByDescending { it.lastActiveAt }.forEach { offer(it.cwd) }
+            }
+        }
+
         val pathCompleter = PathCompletionHelper(
             context = this,
             scope = scope,
             editText = etCwd,
             mode = "dir",
-            hostTag = sheetTag
+            hostTag = sheetTag,
+            extraQuickPaths = recentProjectPaths,
+            excludeHomeFromExtra = true,
+            maxExtraQuickPaths = 3,
+            onPayloadLoaded = { fsPayload ->
+                detectedHomeDir = fsPayload.homeDir
+                detectedDefaultIsHome = fsPayload.defaultCwdIsHome
+                updatePreview()
+            }
         )
         box.addView(
             pathCompleter.container,
@@ -2984,6 +3057,10 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = (12 * dp).toInt()
             }
+        )
+        box.addView(
+            tvHomeCwdWarn,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
 
         val scroll = androidx.core.widget.NestedScrollView(this).apply {

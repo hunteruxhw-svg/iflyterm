@@ -237,6 +237,7 @@ class ChatActivity : AppCompatActivity() {
     private var currentPendingQuestion: AgyPendingQuestion? = null
     private val questionStates = mutableListOf<QuestionDraftState>()
     private var currentAuthPrompt: PendingAuthPrompt? = null
+    private var tuiConfirmSubmittingPromptId: String = ""
     private var activeAuthSheet: BottomSheetDialog? = null
     private var dismissedAuthPromptId: String = ""
     private var authSheetOpen: Boolean = false
@@ -285,7 +286,7 @@ class ChatActivity : AppCompatActivity() {
         boundPid = intent.getLongExtra(EXTRA_WT_PID, 0L)
         rootConversationId = conversationId
         rootBoundPid = boundPid
-        cwd = intent.getStringExtra(EXTRA_CWD).orEmpty().ifBlank { app.getLaunchCwd() }
+        cwd = intent.getStringExtra(EXTRA_CWD).orEmpty()
         val initTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "终端对话" }
         pendingInitialSearchQuery = intent.getStringExtra(EXTRA_INITIAL_SEARCH_QUERY).orEmpty().trim()
         pendingJumpSeq = intent.getIntExtra(EXTRA_JUMP_SEQ, -1)
@@ -387,9 +388,24 @@ class ChatActivity : AppCompatActivity() {
         binding.btnSlashCommands.setOnClickListener { showSlashCommandsSheet() }
         binding.btnMentionSession.setOnClickListener { showMentionSessionSheet() }
         binding.btnAuthPromptAction.setOnClickListener {
-            currentAuthPrompt?.let { openAuthPromptSheet(it) }
+            currentAuthPrompt?.let { prompt ->
+                if (prompt.kind == "tui_confirm") {
+                    if (prompt.options.any { it.key == "trust" }) {
+                        submitTuiConfirmOption(prompt, "trust")
+                    }
+                } else {
+                    openAuthPromptSheet(prompt)
+                }
+            }
         }
-        binding.btnAuthPromptCancel.setOnClickListener { cancelCurrentAuthPrompt() }
+        binding.btnAuthPromptCancel.setOnClickListener {
+            val prompt = currentAuthPrompt
+            if (prompt != null && prompt.kind == "tui_confirm" && prompt.options.any { it.key == "exit" }) {
+                submitTuiConfirmOption(prompt, "exit")
+            } else {
+                cancelCurrentAuthPrompt()
+            }
+        }
         binding.btnSend.setOnClickListener { onPrimaryActionClicked() }
         binding.btnSteerSend.setOnClickListener { onSteerSendClicked() }
         binding.btnSend.setOnLongClickListener {
@@ -399,6 +415,7 @@ class ChatActivity : AppCompatActivity() {
                 !isSending &&
                 inFlightPastedImages == 0
             ) {
+                if (isTuiConfirmBlocking()) return@setOnLongClickListener true
                 showSendOptionsDialog(txt)
                 true
             } else false
@@ -412,7 +429,8 @@ class ChatActivity : AppCompatActivity() {
                 else -> app.getLaunchCommand()
             }
             val defaultArgs = if (conversationId.contains(':')) "" else app.getLaunchArgs()
-            resumeConversation(defaultCmd, defaultArgs, cwd)
+            // Pass empty cwd on 1-tap resume so server authoritatively restores the session's original directory.
+            resumeConversation(defaultCmd, defaultArgs, "")
         }
         binding.btnResumeConv.setOnLongClickListener {
             showCustomResumeDialog()
@@ -928,18 +946,19 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun showSendOptionsDialog(text: String) {
+        if (isTuiConfirmBlocking()) return
         ThemeHelper.showActionSheet(
             context = this,
             title = "选择发送方式",
             options = listOf(
                 ThemeHelper.SheetAction("⚡ 立即引导发送 (Alt+M)", "在 AI 当前轮次中立即插话引导") {
-                    sendWithOptionalImages(text, steer = true, enqueue = false)
+                    if (!isTuiConfirmBlocking()) sendWithOptionalImages(text, steer = true, enqueue = false)
                 },
                 ThemeHelper.SheetAction("加入待发送队列", "等本轮执行结束后自动发送") {
-                    sendWithOptionalImages(text, steer = false, enqueue = true)
+                    if (!isTuiConfirmBlocking()) sendWithOptionalImages(text, steer = false, enqueue = true)
                 },
                 ThemeHelper.SheetAction("直接发送 (Enter)", "立即向终端回车发送") {
-                    sendWithOptionalImages(text, steer = false, enqueue = false)
+                    if (!isTuiConfirmBlocking()) sendWithOptionalImages(text, steer = false, enqueue = false)
                 }
             )
         )
@@ -984,7 +1003,7 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun dispatchSlashCommand(cmd: String) {
-        if (!isSlashActionAllowed()) return
+        if (!isSlashActionAllowed() || isTuiConfirmBlocking()) return
         if (runState == "running") {
             enqueueText(cmd, clearInput = false)
         } else {
@@ -997,6 +1016,7 @@ class ChatActivity : AppCompatActivity() {
             Toast.makeText(this, "当前对话状态已变化，无法发送 $cmd", Toast.LENGTH_SHORT).show()
             return
         }
+        if (isTuiConfirmBlocking()) return
         ThemeHelper.showConfirmSheet(
             context = this,
             title = "执行 $cmd",
@@ -1246,7 +1266,7 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun dispatchInteractiveTuiCommand(cmd: String, clearInput: Boolean = true) {
-        if (!isSlashActionAllowed()) return
+        if (!isSlashActionAllowed() || isTuiConfirmBlocking()) return
         if (!warmSession.wsConnected || runState == "running") {
             Toast.makeText(
                 this,
@@ -2619,6 +2639,7 @@ class ChatActivity : AppCompatActivity() {
                 contentDescription = "立即引导发送 (Alt+M)"
                 setPadding((6 * dp).toInt(), (6 * dp).toInt(), (6 * dp).toInt(), (6 * dp).toInt())
                 setOnClickListener {
+                    if (isTuiConfirmBlocking()) return@setOnClickListener
                     it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                     ChatSessionStore.steerQueuedPrompt(
                         session = warmSession,
@@ -2960,6 +2981,7 @@ class ChatActivity : AppCompatActivity() {
             if (clearDismissed && (prompt == null || prompt.promptId.isBlank() || expired)) {
                 dismissedAuthPromptId = ""
             }
+            tuiConfirmSubmittingPromptId = ""
             currentAuthPrompt = null
             binding.cardPendingAuthPrompt.visibility = View.GONE
             return
@@ -2967,8 +2989,28 @@ class ChatActivity : AppCompatActivity() {
         if (dismissedAuthPromptId.isNotEmpty() && prompt.promptId != dismissedAuthPromptId) {
             dismissedAuthPromptId = ""
         }
+        if (tuiConfirmSubmittingPromptId.isNotEmpty() && tuiConfirmSubmittingPromptId != prompt.promptId) {
+            tuiConfirmSubmittingPromptId = ""
+        }
         currentAuthPrompt = prompt
         binding.cardPendingAuthPrompt.visibility = View.VISIBLE
+        if (prompt.kind == "tui_confirm") {
+            val trustOpt = prompt.options.firstOrNull { it.key == "trust" }
+            val exitOpt = prompt.options.firstOrNull { it.key == "exit" }
+            val busy = tuiConfirmSubmittingPromptId == prompt.promptId
+            binding.tvAuthPromptTitle.text = prompt.title.ifBlank { "目录信任确认" }
+            binding.tvAuthPromptHint.text = prompt.sourceHint.ifBlank { "终端正在等待目录信任确认" }
+            binding.btnAuthPromptAction.text = if (busy) "处理中..." else (trustOpt?.label?.ifBlank { "信任并继续" } ?: "信任并继续")
+            binding.btnAuthPromptAction.isEnabled = !busy && trustOpt != null
+            binding.btnAuthPromptCancel.visibility = View.VISIBLE
+            binding.btnAuthPromptCancel.text = exitOpt?.label?.ifBlank { "拒绝并退出" } ?: "忽略"
+            binding.btnAuthPromptCancel.setTextColor(
+                ContextCompat.getColor(this, if (exitOpt != null) R.color.status_red else R.color.text_muted)
+            )
+            binding.btnAuthPromptCancel.isEnabled = !busy
+            return
+        }
+        tuiConfirmSubmittingPromptId = ""
         binding.tvAuthPromptTitle.text = prompt.title.ifBlank {
             if (prompt.kind == "oauth_handoff") "需要完成网页授权登录" else "终端等待安全凭据"
         }
@@ -2982,7 +3024,102 @@ class ChatActivity : AppCompatActivity() {
             else ->
                 "直写终端，不进入聊天记录、不保存密码"
         }
+        binding.btnAuthPromptCancel.visibility = View.VISIBLE
+        binding.btnAuthPromptCancel.text = "忽略"
+        binding.btnAuthPromptCancel.setTextColor(ContextCompat.getColor(this, R.color.text_muted))
+        binding.btnAuthPromptCancel.isEnabled = true
         binding.btnAuthPromptAction.text = if (prompt.kind == "oauth_handoff") "去授权" else "去输入"
+        binding.btnAuthPromptAction.isEnabled = true
+    }
+
+    private fun isTuiConfirmBlocking(showToast: Boolean = true): Boolean {
+        val prompt = currentAuthPrompt ?: return false
+        if (prompt.kind != "tui_confirm") return false
+        if (prompt.expiresAtMs > 0L && System.currentTimeMillis() >= prompt.expiresAtMs) {
+            updatePendingAuthPromptUi(null, clearDismissed = true)
+            return false
+        }
+        if (showToast) {
+            Toast.makeText(this, "终端正在等待目录信任确认，请先点击上方卡片处理", Toast.LENGTH_SHORT).show()
+        }
+        return true
+    }
+
+    private fun submitTuiConfirmOption(prompt: PendingAuthPrompt, optionKey: String) {
+        if (isFinishing || isDestroyed) return
+        if (tuiConfirmSubmittingPromptId == prompt.promptId) return
+        val app = AgyChatApp.instance
+        if (app.getActiveHostId() != boundHostId || app.currentHostEpoch() != boundEpoch) return
+        if (prompt.expiresAtMs > 0L && System.currentTimeMillis() >= prompt.expiresAtMs) {
+            if (currentAuthPrompt?.promptId == prompt.promptId) {
+                updatePendingAuthPromptUi(null, clearDismissed = true)
+            }
+            Toast.makeText(this, "目录信任提示已过期", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val targetWtPid = if (prompt.wtPid > 0L) prompt.wtPid else boundPid
+        if (targetWtPid <= 0L) {
+            Toast.makeText(this, "未找到对应的终端进程，请切到终端确认", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val reqTag = HostTag(boundHostId, boundEpoch)
+        tuiConfirmSubmittingPromptId = prompt.promptId
+        updatePendingAuthPromptUi(prompt, clearDismissed = false)
+        scope.launch {
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    app.api.submitAuthPrompt(
+                        promptId = prompt.promptId,
+                        wtPid = targetWtPid,
+                        manualMode = false,
+                        confirmEchoOn = true,
+                        values = mapOf("option_key" to optionKey),
+                        hostTag = reqTag
+                    )
+                }
+                if (isFinishing || isDestroyed || app.currentHostEpoch() != boundEpoch || app.getActiveHostId() != boundHostId) {
+                    return@launch
+                }
+                if (tuiConfirmSubmittingPromptId == prompt.promptId) {
+                    tuiConfirmSubmittingPromptId = ""
+                }
+                val stillSamePrompt = currentAuthPrompt?.promptId == prompt.promptId
+                when {
+                    res.ok -> {
+                        if (stillSamePrompt) {
+                            dismissedAuthPromptId = prompt.promptId
+                            updatePendingAuthPromptUi(null, clearDismissed = false)
+                        }
+                        val msg = if (optionKey == "trust") "已确认信任目录" else "已拒绝并退出"
+                        Toast.makeText(this@ChatActivity, msg, Toast.LENGTH_SHORT).show()
+                    }
+                    res.httpCode == 409 || res.httpCode == 410 || res.code == "expired" -> {
+                        if (stillSamePrompt) {
+                            dismissedAuthPromptId = prompt.promptId
+                            updatePendingAuthPromptUi(null, clearDismissed = false)
+                        }
+                        Toast.makeText(this@ChatActivity, "确认提示已过期或终端状态已变化", Toast.LENGTH_SHORT).show()
+                    }
+                    else -> {
+                        if (stillSamePrompt) {
+                            updatePendingAuthPromptUi(currentAuthPrompt, clearDismissed = false)
+                        }
+                        Toast.makeText(this@ChatActivity, "操作失败：${res.error.ifBlank { "HTTP ${res.httpCode}" }}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (isFinishing || isDestroyed || t is HostSwitchingException) return@launch
+                if (tuiConfirmSubmittingPromptId == prompt.promptId) {
+                    tuiConfirmSubmittingPromptId = ""
+                }
+                if (currentAuthPrompt?.promptId == prompt.promptId) {
+                    updatePendingAuthPromptUi(currentAuthPrompt, clearDismissed = false)
+                }
+                Toast.makeText(this@ChatActivity, "发送确认失败：${t.message}", Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     private fun openAuthPromptSheet(prompt: PendingAuthPrompt, prefillCallbackUrl: String = "") {
@@ -3524,6 +3661,7 @@ class ChatActivity : AppCompatActivity() {
             Toast.makeText(this, "当前对话未绑定活跃终端，请先恢复到终端", Toast.LENGTH_SHORT).show()
             return
         }
+        if (isTuiConfirmBlocking()) return
         binding.btnSend.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
         if (!warmSession.wsConnected && !hasImages) {
             enqueueText(text)
@@ -3546,6 +3684,7 @@ class ChatActivity : AppCompatActivity() {
         }
         val text = binding.etMessage.text.toString().trim()
         if ((text.isEmpty() && pendingImageUris.isEmpty()) || boundPid <= 0L || isSending) return
+        if (isTuiConfirmBlocking()) return
         binding.btnSteerSend.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
         sendWithOptionalImages(text, steer = true, enqueue = false)
     }
@@ -3760,7 +3899,7 @@ class ChatActivity : AppCompatActivity() {
 
         val etCmd = ThemeHelper.createStyledEditText(this, "例如 claude / codex / pi / agy", app.getLaunchCommand())
         val etArgs = ThemeHelper.createStyledEditText(this, "例如 --model ...", app.getLaunchArgs())
-        val etCwd = ThemeHelper.createStyledEditText(this, "目标主机工作目录", cwd)
+        val etCwd = ThemeHelper.createStyledEditText(this, "留空将自动使用原会话目录", cwd)
 
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -3862,9 +4001,8 @@ class ChatActivity : AppCompatActivity() {
                 }
                 val cmd = etCmd.text.toString().trim().ifEmpty { AgyChatApp.DEFAULT_LAUNCH_CMD }
                 val args = etArgs.text.toString().trim()
-                val targetCwd = etCwd.text.toString().trim().ifEmpty { cwd }
-                app.saveLaunchDefaults(cmd, args, targetCwd)
-                cwd = targetCwd
+                val targetCwd = etCwd.text.toString().trim()
+                app.saveLaunchDefaults(cmd, args, app.getLaunchCwd())
                 resumeConversation(cmd, args, targetCwd)
             }
         }
@@ -3889,10 +4027,16 @@ class ChatActivity : AppCompatActivity() {
         val reqTag = HostTag(boundHostId, boundEpoch)
         scope.launch {
             try {
-                val pid = withContext(Dispatchers.IO) {
+                val res = withContext(Dispatchers.IO) {
                     AgyChatApp.instance.api.resumeConversation(targetConv, targetCwd, command, args, hostTag = reqTag)
                 }
                 if (isFinishing || isDestroyed || AgyChatApp.instance.currentHostEpoch() != boundEpoch) return@launch
+                val pid = res.wtPid
+                if (res.cwd.isNotBlank()) {
+                    cwd = res.cwd
+                } else if (targetCwd.isNotBlank()) {
+                    cwd = targetCwd
+                }
                 targetSession.boundPid = pid
                 if (activeSessionKind == "main" && conversationId == targetConv) {
                     boundPid = pid
@@ -3908,7 +4052,15 @@ class ChatActivity : AppCompatActivity() {
                 } else if (rootConversationId == targetConv) {
                     rootBoundPid = pid
                 }
-                Toast.makeText(this@ChatActivity, "已在电脑终端恢复 (PID $pid)", Toast.LENGTH_SHORT).show()
+                if (res.cwdFallback) {
+                    Toast.makeText(
+                        this@ChatActivity,
+                        "原目录已不存在，已降级到默认目录恢复 (PID $pid)",
+                        Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    Toast.makeText(this@ChatActivity, "已在电脑终端恢复 (PID $pid)", Toast.LENGTH_SHORT).show()
+                }
                 ChatSessionStore.forceReconnect(targetSession, pageSize)
             } catch (e: CancellationException) {
                 throw e
