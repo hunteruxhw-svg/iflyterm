@@ -115,7 +115,7 @@ func resolveRelayTokenInput(explicitToken, tokenFile string, tokenStdin, prompt 
 	return "", nil
 }
 
-func runInteractiveDeviceAuth(ctx context.Context, authURL string) (*DevicePollResp, error) {
+func runInteractiveDeviceAuth(ctx context.Context, authURL string, qrMode qrDisplayMode) (*DevicePollResp, error) {
 	cli := newRelayAuthClient(authURL, nil)
 	start, err := cli.DeviceStart(ctx)
 	if err != nil {
@@ -135,16 +135,26 @@ func runInteractiveDeviceAuth(ctx context.Context, authURL string) (*DevicePollR
 	fmt.Fprintln(os.Stderr, "==========================================")
 	fmt.Fprintf(os.Stderr, "授权码   : %s\n", cleanCode)
 	fmt.Fprintf(os.Stderr, "授权链接 : %s\n", cleanURI)
-	if qr, qerr := renderTerminalQR(cleanURI); qerr == nil {
-		fmt.Fprintln(os.Stderr, "")
-		fmt.Fprintln(os.Stderr, "手机扫描下方二维码（已有账号用 iFlyTerm App「扫一扫」直接批准；新用户用浏览器打开）：")
-		fmt.Fprint(os.Stderr, qr)
-	}
-	fmt.Fprintln(os.Stderr, "")
 	fmt.Fprintln(os.Stderr, "任选以下方式完成授权（有效期 10 分钟）：")
 	fmt.Fprintln(os.Stderr, "  1) 新用户：用浏览器打开上方链接，登录 GitHub 并给 kegechen/iflyterm 点 Star")
 	fmt.Fprintln(os.Stderr, "  2) 已有账号：用已登录的 iFlyTerm 手机 App「扫一扫」直接批准，或在「中转名额管理 → 账号操作」手动输入授权码")
 	fmt.Fprintln(os.Stderr, "  3) 有邀请码：按 Ctrl+C 取消，改用 iflyterm pair --relay --invite <邀请码>")
+	cleanupQR := presentPairingQR(qrPresentationOptions{
+		Out:            os.Stderr,
+		ErrOut:         os.Stderr,
+		Mode:           qrMode,
+		Payload:        cleanURI,
+		Title:          "iFlyTerm 官方公网中转首次登录",
+		Subtitle:       "已有账号用 iFlyTerm 手机 App「扫一扫」直接批准；新用户用手机或电脑浏览器扫码打开链接完成领取",
+		HighlightLabel: "授权码",
+		HighlightValue: cleanCode,
+		DisplayLink:    cleanURI,
+		TermIntro:      "手机扫描下方二维码（已有账号用 iFlyTerm App「扫一扫」直接批准；新用户用浏览器打开）：",
+		ReserveRows:    4,
+		KeepAlive:      true,
+		Ctx:            ctx,
+	})
+	defer cleanupQR()
 	fmt.Fprintln(os.Stderr, "==========================================")
 	fmt.Fprintln(os.Stderr, "正在等待授权完成...")
 
@@ -231,6 +241,22 @@ type relayPairOptions struct {
 	WaitPair    bool
 	AsJSON      bool
 	PromptTok   bool
+	NoQR        bool
+	BrowserQR   bool
+	TermQR      bool
+}
+
+func (o relayPairOptions) qrMode() qrDisplayMode {
+	switch {
+	case o.NoQR:
+		return qrModeNone
+	case o.BrowserQR:
+		return qrModeBrowser
+	case o.TermQR:
+		return qrModeTerm
+	default:
+		return qrModeAuto
+	}
 }
 
 func parseRelayPairArgs(args []string, errOut io.Writer) (relayPairOptions, int) {
@@ -298,6 +324,24 @@ func parseRelayPairArgs(args []string, errOut io.Writer) (relayPairOptions, int)
 				return relayPairOptions{}, 2
 			}
 			opts.WaitPair = true
+		case "--no-qr":
+			if hasEq {
+				fmt.Fprintln(errOut, "错误：--no-qr 不接受等号赋值")
+				return relayPairOptions{}, 2
+			}
+			opts.NoQR = true
+		case "--browser-qr", "--web-qr":
+			if hasEq {
+				fmt.Fprintf(errOut, "错误：%s 不接受等号赋值\n", arg)
+				return relayPairOptions{}, 2
+			}
+			opts.BrowserQR = true
+		case "--term-qr":
+			if hasEq {
+				fmt.Fprintln(errOut, "错误：--term-qr 不接受等号赋值")
+				return relayPairOptions{}, 2
+			}
+			opts.TermQR = true
 		case "--prompt-token":
 			if hasEq {
 				fmt.Fprintln(errOut, "错误：--prompt-token 不接受等号赋值")
@@ -375,6 +419,10 @@ func parseRelayPairArgs(args []string, errOut io.Writer) (relayPairOptions, int)
 			return relayPairOptions{}, 2
 		}
 	}
+	if (opts.NoQR && (opts.BrowserQR || opts.TermQR)) || (opts.BrowserQR && opts.TermQR) {
+		fmt.Fprintln(errOut, "错误：--no-qr、--browser-qr 与 --term-qr 互斥，请仅指定其中一个")
+		return relayPairOptions{}, 2
+	}
 	return opts, 0
 }
 
@@ -384,7 +432,7 @@ func runRelayPairCLI(args []string) int {
 		return rc
 	}
 	if opts.ShowHelp {
-		fmt.Println("用法: iflyterm pair --relay [--invite <邀请码>|--invite-stdin] [--relay-url wss://...] [--auth-url https://...] [--relay-token <令牌>|--relay-token-file <路径>|--token-stdin|--prompt-token] [--ttl 5m] [--wait|-w] [--json]")
+		fmt.Println("用法: iflyterm pair --relay [--invite <邀请码>|--invite-stdin] [--relay-url wss://...] [--auth-url https://...] [--relay-token <令牌>|--relay-token-file <路径>|--token-stdin|--prompt-token] [--ttl 5m] [--wait|-w] [--no-qr|--browser-qr|--term-qr] [--json]")
 		return 0
 	}
 
@@ -482,7 +530,11 @@ func runRelayPairCLI(args []string) int {
 	}
 
 	if needDeviceAuth {
-		polled, derr := runInteractiveDeviceAuth(context.Background(), effAuthURL)
+		authQRMode := opts.qrMode()
+		if asJSON {
+			authQRMode = qrModeNone
+		}
+		polled, derr := runInteractiveDeviceAuth(context.Background(), effAuthURL, authQRMode)
 		if derr != nil {
 			fmt.Fprintf(os.Stderr, "官方中转登录失败: %v\n", derr)
 			return 1
@@ -527,14 +579,21 @@ func runRelayPairCLI(args []string) int {
 		fmt.Printf("电脑指纹   : %s\n", shortFingerprint(res.PCFP, 12, 12))
 		fmt.Printf("有效期至   : %s（一次性消费，失败 5 次自动作废）\n", res.ExpiresAt.Local().Format("15:04:05"))
 		fmt.Printf("授权库路径 : %s\n", authorizedDevicesPath())
-		fmt.Println()
-		fmt.Println("使用 iFlyTerm 手机 App「+ → 扫码添加主机」扫描下方二维码，或复制配对链接粘贴完成配对：")
-		if qr, qerr := renderTerminalQR(res.PairURI); qerr == nil {
-			fmt.Println()
-			fmt.Print(qr)
-		}
-		fmt.Println()
-		fmt.Printf("  %s\n", res.PairURI)
+		fmt.Printf("配对链接   : %s\n", res.PairURI)
+		fmt.Println("（也可复制上方链接，在 App「主机管理与切换 → 粘贴配对链接」一键完成配对）")
+		cleanupQR := presentPairingQR(qrPresentationOptions{
+			Out:         os.Stdout,
+			ErrOut:      os.Stderr,
+			Mode:        opts.qrMode(),
+			Payload:     res.PairURI,
+			Title:       "公网加密中转（E2EE）一次性配对",
+			Subtitle:    fmt.Sprintf("打开手机 iFlyTerm App「+ → 扫码添加主机」扫描下方二维码（有效期至 %s，一次性有效）", res.ExpiresAt.Local().Format("15:04:05")),
+			DisplayLink: res.PairURI,
+			TermIntro:   "使用 iFlyTerm 手机 App「+ → 扫码添加主机」扫描下方二维码：",
+			ReserveRows: 4,
+			KeepAlive:   waitPair,
+		})
+		defer cleanupQR()
 		fmt.Println("==========================================")
 	}
 
@@ -1327,7 +1386,7 @@ func runRelayLoginCLI(args []string, out, errOut io.Writer) int {
 			}
 		}
 	default:
-		polled, derr := runInteractiveDeviceAuth(context.Background(), effAuth)
+		polled, derr := runInteractiveDeviceAuth(context.Background(), effAuth, qrModeAuto)
 		if derr != nil {
 			err = derr
 		} else {

@@ -643,7 +643,14 @@ run_tailscale_flow() {
   register_and_start_service "auto" "${ts_no_auth}" "0" "本机 + Tailscale (${ts_ip}:${PORT})"
   configure_unix_firewall "${PORT}"
   echo
-  "${TARGET_BIN}" pair --port "${PORT}"
+  if "${TARGET_BIN}" pair --port "${PORT}"; then
+    if [[ "${interactive}" == "1" ]]; then
+      local _pair_pause=""
+      prompt_tty "扫码配对完成后按回车继续查看后续指引: " _pair_pause
+    fi
+  else
+    echo "[警告] 生成 Tailscale 配对二维码返回异常，请检查上方提示。"
+  fi
 }
 
 run_lan_flow() {
@@ -701,10 +708,23 @@ run_lan_flow() {
   configure_unix_firewall "${PORT}"
   echo
   if printf '%s' "${direct_json}" | grep -q '"selected_ip"'; then
+    local pair_ok="0"
     if [[ -n "${selected_ip}" ]]; then
-      "${TARGET_BIN}" pair --direct --ip "${selected_ip}" --port "${PORT}"
+      if "${TARGET_BIN}" pair --direct --ip "${selected_ip}" --port "${PORT}"; then
+        pair_ok="1"
+      fi
     else
-      "${TARGET_BIN}" pair --direct --port "${PORT}"
+      if "${TARGET_BIN}" pair --direct --port "${PORT}"; then
+        pair_ok="1"
+      fi
+    fi
+    if [[ "${pair_ok}" == "1" ]]; then
+      if [[ "${interactive}" == "1" ]]; then
+        local _pair_pause=""
+        prompt_tty "扫码配对完成后按回车继续查看后续指引: " _pair_pause
+      fi
+    else
+      echo "[警告] 生成局域网直连二维码返回异常，请检查上方提示。"
     fi
   else
     echo "[警告] 当前安装的 iflyterm 版本较旧，暂不支持局域网直连（需要 v0.7.1+）。请升级后重试：iflyterm upgrade"

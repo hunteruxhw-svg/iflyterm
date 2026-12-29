@@ -707,7 +707,20 @@ function Invoke-TailscaleSetupFlow([string]$exePath, [bool]$interactive) {
         Write-Step "生成 Tailscale 手机扫码配对二维码"
         $pairArgs = @('pair', '--port', "$Port")
         if ($UseHttps) { $pairArgs += '--https' }
-        & $exePath @pairArgs | Out-Host
+        $prevEAP = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $pairRc = 0
+        try {
+            & $exePath @pairArgs | Out-Host
+            $pairRc = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEAP
+        }
+        if ($pairRc -ne 0) {
+            Write-Warn "生成 Tailscale 配对二维码返回异常 (exit=$pairRc)，请检查上方提示。"
+        } elseif ($interactive) {
+            [void](Read-Host "扫码配对完成后按回车继续查看后续指引")
+        }
     }
     return 'done'
 }
@@ -782,6 +795,8 @@ function Invoke-LanSetupFlow([string]$exePath, [bool]$interactive) {
             }
             if ($pairRc -ne 0) {
                 Write-Warn "生成局域网直连二维码返回异常 (exit=$pairRc)，请检查上方提示。"
+            } elseif ($interactive) {
+                [void](Read-Host "扫码配对完成后按回车继续查看后续指引")
             }
         } else {
             Write-Warn "当前安装的 iflyterm 版本较旧，暂不支持局域网直连（需要 v0.7.1+）。请升级后重试：iflyterm upgrade"
