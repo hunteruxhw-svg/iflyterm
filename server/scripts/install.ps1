@@ -1149,16 +1149,42 @@ try {
     # ------------------------------------------------------------------------
     Write-Host ""
     Write-Host "==========================================================" -ForegroundColor Green
-    Write-Host "  全部就绪！最后两件小事：" -ForegroundColor White
+    Write-Host "  全部就绪！你可以在浏览器或手机 App 中继续对话：" -ForegroundColor White
     Write-Host "==========================================================" -ForegroundColor Green
+    $webUrlLines = @()
+    if (-not $DryRun) {
+        $prevUrlEAP = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $rawUrls = & $installedExe url --no-token 2>$null
+            if ($LASTEXITCODE -eq 0 -and $rawUrls) {
+                $webUrlLines = @($rawUrls | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            }
+        } catch {} finally {
+            $global:LASTEXITCODE = 0
+            $ErrorActionPreference = $prevUrlEAP
+        }
+    }
+    if ($webUrlLines.Count -gt 0) {
+        Write-Host "  在浏览器中继续对话（免装手机 App 也可直接使用）：" -ForegroundColor Cyan
+        foreach ($ln in $webUrlLines) {
+            Write-Host "  $ln" -ForegroundColor White
+        }
+        Write-Host "    一键打开浏览器：iflyterm url --open" -ForegroundColor Gray
+        Write-Host ""
+    } else {
+        Write-Host "  浏览器对话模式（免装 App）：运行 iflyterm url 查看链接，或 iflyterm url --open 一键打开" -ForegroundColor Cyan
+        Write-Host ""
+    }
     if ($downloadedApkName) {
         Write-Host "  1. 还没装手机 App？下载安装 APK（CF 加速）：$apkPortalUrl/$downloadedApkName" -ForegroundColor Yellow
     } else {
         Write-Host "  1. 还没装手机 App？前往下载最新版 APK（CF 加速）：$apkPortalUrl" -ForegroundColor Yellow
     }
-    Write-Host "  2. 请重新打开一个终端窗口（新开的终端才会自动同步到手机）" -ForegroundColor White
+    Write-Host "  2. 请重新打开一个终端窗口（新开的终端才会自动同步到浏览器与手机）" -ForegroundColor White
     Write-Host ""
     Write-Host "  后台服务管理（已无窗口静默运行，关掉当前终端也不会停服务）：" -ForegroundColor Cyan
+    Write-Host "    查看链接/打开： iflyterm url  /  iflyterm url --open" -ForegroundColor Gray
     Write-Host "    查看状态：      iflyterm web-daemon status" -ForegroundColor Gray
     Write-Host "    停止/关闭服务： iflyterm web-daemon stop" -ForegroundColor Gray
     Write-Host "    重新启动服务：  iflyterm web-daemon stop; Start-ScheduledTask -TaskName '$taskName'" -ForegroundColor Gray

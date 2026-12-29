@@ -1274,6 +1274,7 @@ func runWebServer(args []string) (exitCode int) {
 	}
 
 	var listeners []net.Listener
+	var boundAddrs []string
 	for _, a := range addrs {
 		ln, err := net.Listen("tcp", a)
 		if err != nil {
@@ -1281,6 +1282,7 @@ func runWebServer(args []string) (exitCode int) {
 			continue
 		}
 		listeners = append(listeners, ln)
+		boundAddrs = append(boundAddrs, a)
 	}
 	if len(listeners) == 0 {
 		fmt.Fprintln(os.Stderr, "没有任何地址监听成功，退出。")
@@ -1311,7 +1313,7 @@ func runWebServer(args []string) (exitCode int) {
 	webInfo := map[string]any{
 		"pid":       myPID,
 		"port":      port,
-		"addrs":     addrs,
+		"addrs":     boundAddrs,
 		"token":     token,
 		"no_auth":   noAuth,
 		"allow_lan": allowLAN,
@@ -1343,13 +1345,17 @@ func runWebServer(args []string) (exitCode int) {
 			confirmCurrentVersionHealthy()
 		}
 	}()
-	for _, a := range addrs {
-		if noAuth {
-			fmt.Printf("  http://%s/\n", a)
-		} else {
-			fmt.Printf("  http://%s/?token=%s\n", a, token)
-		}
-	}
+	urls := buildWebAccessURLs(webURLBuildOpts{
+		Addrs:    boundAddrs,
+		Port:     port,
+		Token:    token,
+		NoAuth:   noAuth || token == "",
+		AllowLAN: allowLAN,
+	})
+	printWebAccessURLs(os.Stdout, urls, webURLPrintOpts{
+		NoAuth:       noAuth || token == "",
+		ShowTermHint: true,
+	})
 
 	securedHandler := withSecurityHeaders(mux)
 	baseCtxFn := func(net.Listener) context.Context { return rootCtx }

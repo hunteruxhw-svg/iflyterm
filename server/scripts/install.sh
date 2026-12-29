@@ -1025,17 +1025,33 @@ EOF
   fi
 
   echo
-  echo "[4/4] 全部就绪！最后两件小事："
+  echo "[4/4] 全部就绪！你可以在浏览器或手机 App 中继续对话："
   echo "=========================================================="
+  local web_urls_out=""
+  if [[ "${INSTALL_SERVICE}" == "1" && -x "${TARGET_BIN}" ]]; then
+    web_urls_out="$("${TARGET_BIN}" url --no-token 2>/dev/null || true)"
+  fi
+  if [[ -n "${web_urls_out}" ]]; then
+    echo "  在浏览器中继续对话（免装手机 App 也可直接使用）："
+    while IFS= read -r _url_line; do
+      [[ -n "${_url_line}" ]] && echo "  ${_url_line}"
+    done <<< "${web_urls_out}"
+    echo "    一键打开浏览器：iflyterm url --open"
+    echo
+  else
+    echo "  浏览器对话模式（免装 App）：运行 iflyterm url 查看链接，或 iflyterm url --open 一键打开"
+    echo
+  fi
   if [[ -n "${DOWNLOADED_APK_NAME}" ]]; then
     echo "  1. 还没装手机 App？下载安装 APK（CF 加速）：${APK_PORTAL_URL}/${DOWNLOADED_APK_NAME}"
   else
     echo "  1. 还没装手机 App？前往下载最新版 APK（CF 加速）：${APK_PORTAL_URL}"
   fi
-  echo "  2. 日常在终端中使用：运行 iflyterm run 启动可同步到手机的终端"
+  echo "  2. 日常在终端中使用：运行 iflyterm run 启动可同步到浏览器与手机的终端"
   echo
   if [[ "${INSTALL_SERVICE}" == "1" ]]; then
     echo "  后台服务管理（已静默在后台运行，关掉当前终端也不会停服务）："
+    echo "    查看链接/打开： iflyterm url  /  iflyterm url --open"
     echo "    查看状态：      iflyterm web-daemon status"
     if [[ "${OS}" == "Darwin" ]]; then
       echo "    停止/关闭服务： launchctl bootout gui/\$(id -u)/io.qzz.ifly.term"

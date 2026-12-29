@@ -577,6 +577,10 @@ func runPairInfo(args []string) int {
 		fmt.Printf("局域网 IP      : %s\n", info.SelectedIP)
 		fmt.Printf("监听端口       : %d\n", info.Port)
 		fmt.Printf("手机直连地址   : %s\n", info.DirectURL)
+		fmt.Printf("浏览器对话地址 : %s/（同局域网电脑/平板/手机浏览器直开即对话）\n", strings.TrimRight(info.DirectURL, "/"))
+		if ws.Running && !ws.NoAuth {
+			fmt.Println("                 （已启用 Token 鉴权，运行 iflyterm url 获取带 Token 的完整链接）")
+		}
 		if len(info.Candidates) > 1 {
 			fmt.Println("其他可选网卡 IP:")
 			for _, c := range info.Candidates {
@@ -630,6 +634,12 @@ func runPairInfo(args []string) int {
 		fmt.Println("==========================================")
 		return 0
 	}
+	ws := readRunningWebStatus()
+	if !ws.Running {
+		fmt.Fprintf(os.Stderr, "[警告] 未检测到运行中的 iFlyTerm Web 服务，请先启动：\n  iflyterm web-daemon start --port %d --no-auth\n", info.Port)
+	} else if isListeningLoopbackOnly(ws.Addrs) {
+		fmt.Fprintf(os.Stderr, "[警告] 当前服务仅监听本机 127.0.0.1（Tailscale 无法直连），请重启服务：\n  iflyterm web-daemon stop && iflyterm web-daemon start --port %d --no-auth\n", info.Port)
+	}
 	fmt.Printf("Tailscale 状态 : %s\n", info.TailscaleState)
 	fmt.Printf("Tailscale IP   : %s\n", info.TailscaleIP)
 	if info.MagicDNS != "" {
@@ -637,7 +647,10 @@ func runPairInfo(args []string) int {
 	}
 	fmt.Printf("传输协议       : %s（外层已由 Tailscale WireGuard 端到端加密）\n", strings.ToUpper(info.Scheme))
 	fmt.Printf("目标地址       : %s\n", info.TargetAddr)
-	fmt.Printf("网页直连地址   : %s\n", info.DirectURL)
+	fmt.Printf("浏览器对话地址 : %s/（已连 Tailscale 的电脑/平板/手机浏览器直开即对话）\n", strings.TrimRight(info.DirectURL, "/"))
+	if ws.Running && !ws.NoAuth {
+		fmt.Println("                 （已启用 Token 鉴权，运行 iflyterm url 获取带 Token 的完整链接）")
+	}
 	if info.PairURI != "" {
 		if !noQR {
 			if qr, qerr := renderTerminalQR(info.PairURI); qerr == nil {
