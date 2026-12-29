@@ -136,11 +136,16 @@ class TerminalActivity : AppCompatActivity() {
         binding.btnTermAuthCancel.setOnClickListener {
             val prompt = currentAuthPrompt
             if (prompt != null && prompt.kind == "tui_confirm" && prompt.options.any { it.key == "exit" }) {
-                submitTermTuiConfirmOption(prompt, "exit")
+                confirmTermTuiExitOption(prompt)
             } else {
                 cancelTermAuthPrompt()
             }
         }
+        val showTermAuthDetail = View.OnClickListener {
+            currentAuthPrompt?.let { showTermAuthPromptDetailDialog(it) }
+        }
+        binding.cardTermAuthPrompt.setOnClickListener(showTermAuthDetail)
+        binding.tvTermAuthHint.setOnClickListener(showTermAuthDetail)
         setupShortcutKeyBar()
 
         app.addHostSwitchListener(hostSwitchListener)
@@ -839,6 +844,60 @@ class TerminalActivity : AppCompatActivity() {
         binding.btnTermAuthCancel.isEnabled = true
         binding.btnTermAuthAction.text = if (prompt.kind == "oauth_handoff") "去授权" else "去输入"
         binding.btnTermAuthAction.isEnabled = true
+    }
+
+    private fun showTermAuthPromptDetailDialog(prompt: PendingAuthPrompt) {
+        if (isFinishing || isDestroyed) return
+        val detail = buildString {
+            val hint = prompt.sourceHint.trim()
+            if (hint.isNotEmpty()) {
+                append(hint)
+            } else {
+                append(binding.tvTermAuthHint.text?.toString().orEmpty())
+            }
+            if (prompt.processName.isNotBlank()) {
+                if (isNotEmpty()) append("\n\n")
+                append("进程：").append(prompt.processName)
+            }
+            if (prompt.wtPid > 0L) {
+                if (isNotEmpty()) append("\n")
+                append("终端 PID：").append(prompt.wtPid)
+            }
+        }.ifBlank { "暂无更多详情" }
+        ThemeHelper.showTextViewerSheet(
+            context = this,
+            title = prompt.title.ifBlank {
+                if (prompt.kind == "tui_confirm") "目录信任确认详情" else "认证提示详情"
+            },
+            text = detail,
+            monospace = false,
+            primaryActionText = "复制详情",
+            onPrimaryAction = {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(android.content.ClipData.newPlainText("auth_prompt_detail", detail))
+                Toast.makeText(this, "已复制详情", Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+
+    private fun confirmTermTuiExitOption(prompt: PendingAuthPrompt) {
+        if (isFinishing || isDestroyed) return
+        if (tuiConfirmSubmittingPromptId == prompt.promptId) return
+        ThemeHelper.showConfirmSheet(
+            context = this,
+            title = "确认拒绝并退出？",
+            subtitle = "拒绝目录信任将直接终止当前终端 CLI 进程",
+            message = prompt.sourceHint.ifBlank { "终端正在等待目录信任确认" },
+            positiveText = "确认拒绝并退出",
+            negativeText = "取消",
+            isDangerous = true,
+            onPositive = {
+                val latest = currentAuthPrompt
+                if (latest != null && latest.promptId == prompt.promptId) {
+                    submitTermTuiConfirmOption(latest, "exit")
+                }
+            }
+        )
     }
 
     private fun submitTermTuiConfirmOption(prompt: PendingAuthPrompt, optionKey: String) {

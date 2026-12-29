@@ -41,6 +41,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
@@ -49,7 +51,10 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.charset.StandardCharsets
+import java.util.Collections
 import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 
 class FilePreviewActivity : AppCompatActivity() {
     companion object {
@@ -65,13 +70,23 @@ class FilePreviewActivity : AppCompatActivity() {
         const val EXTRA_GALLERY_INDEX = "gallery_index"
         private const val STATE_GALLERY_INDEX = "state_gallery_index"
         private const val MAX_GALLERY_ITEMS = 24
-        private const val MAX_GALLERY_CACHE_PAGES = 3
+        private const val MAX_GALLERY_PREFETCH_DISTANCE = 1
         private const val MAX_TEXT_PREVIEW_BYTES = 1024 * 1024 // 1 MB cap for smooth mobile rendering
         private const val MAX_IMAGE_PREVIEW_BYTES = 12 * 1024 * 1024 // 12 MB cap for safe image decoding
-        private const val MAX_IMAGE_EDGE_PX = 3072
+        private const val MAX_SINGLE_IMAGE_EDGE_PX = 2560
+        private const val MAX_GALLERY_IMAGE_EDGE_PX = 2048
+        private const val MAX_GALLERY_IMAGE_PIXELS = 4_200_000
+        private const val PREVIEW_TMP_DIR = "preview_tmp"
+        private val previewCleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     }
 
     private data class ReadResult(val bytes: ByteArray, val truncated: Boolean)
+
+    private data class TempFileDownloadResult(
+        val file: File,
+        val byteSize: Long,
+        val truncated: Boolean
+    )
 
     private data class GalleryItem(
         val remotePath: String = "",
@@ -85,7 +100,7 @@ class FilePreviewActivity : AppCompatActivity() {
             val bitmap: android.graphics.Bitmap,
             val resolvedName: String,
             val byteSize: Long,
-            val rawBytes: ByteArray?
+            val tempFile: File?
         ) : GalleryPageState()
         data class Error(val message: String) : GalleryPageState()
     }
@@ -95,7 +110,9 @@ class FilePreviewActivity : AppCompatActivity() {
         val remotePath: String,
         val localUriStr: String,
         val loadedBytes: ByteArray?,
-        val loadedTruncated: Boolean
+        val loadedTruncated: Boolean,
+        val tempFile: File? = null,
+        val knownByteSize: Long = -1L
     )
 
     private lateinit var binding: ActivityFilePreviewBinding
@@ -124,6 +141,15 @@ class FilePreviewActivity : AppCompatActivity() {
     private var galleryAdapter: ImageGalleryAdapter? = null
     private val galleryStates = HashMap<Int, GalleryPageState>()
     private val galleryLoadJobs = HashMap<Int, Job>()
+    private val previewTempFiles = Collections.synchronizedSet(LinkedHashSet<File>())
+
+    private fun deleteTempFileAsync(file: File?) {
+        if (file == null) return
+        previewTempFiles.remove(file)
+        previewCleanupScope.launch {
+            runCatching { file.delete() }
+        }
+    }
 
     private fun hasRemoteSource(): Boolean =
         remotePath.isNotBlank() || galleryItems.any { it.remotePath.isNotBlank() }
@@ -263,6 +289,16 @@ class FilePreviewActivity : AppCompatActivity() {
         galleryLoadJobs.values.forEach { it.cancel() }
         galleryLoadJobs.clear()
         galleryStates.clear()
+        val filesToDelete = synchronized(previewTempFiles) {
+            val copy = previewTempFiles.toList()
+            previewTempFiles.clear()
+            copy
+        }
+        if (filesToDelete.isNotEmpty()) {
+            previewCleanupScope.launch {
+                filesToDelete.forEach { f -> runCatching { f.delete() } }
+            }
+        }
         AgyChatApp.instance.removeHostSwitchListener(hostSwitchListener)
         super.onDestroy()
         scope.cancel()
@@ -444,8 +480,7 @@ class FilePreviewActivity : AppCompatActivity() {
         fileName = item.displayName
         isMarkdownFile = false
 
-        val state = galleryStates[index]
-        loadedBytes = (state as? GalleryPageState.Ready)?.rawBytes
+        loadedBytes = null
         loadedTruncated = false
 
         binding.tvPreviewTitle.text = fileName
@@ -485,16 +520,19 @@ class FilePreviewActivity : AppCompatActivity() {
     }
 
     private fun evictDistantGalleryCache(activeIdx: Int) {
-        val readyIndices = galleryStates.entries
-            .filter { it.value is GalleryPageState.Ready }
+        val distantJobs = galleryLoadJobs.keys.filter { abs(it - activeIdx) > MAX_GALLERY_PREFETCH_DISTANCE }
+        for (idx in distantJobs) {
+            galleryLoadJobs.remove(idx)?.cancel()
+            if (galleryStates[idx] is GalleryPageState.Loading) {
+                galleryStates.remove(idx)
+            }
+        }
+        val distantReady = galleryStates.entries
+            .filter { it.value is GalleryPageState.Ready && abs(it.key - activeIdx) > MAX_GALLERY_PREFETCH_DISTANCE }
             .map { it.key }
-        if (readyIndices.size <= MAX_GALLERY_CACHE_PAGES) return
-        val toEvict = readyIndices
-            .filter { it != activeIdx && abs(it - activeIdx) > 1 }
-            .sortedByDescending { abs(it - activeIdx) }
-            .take(readyIndices.size - MAX_GALLERY_CACHE_PAGES)
-        for (idx in toEvict) {
-            galleryStates.remove(idx)
+        for (idx in distantReady) {
+            val removed = galleryStates.remove(idx) as? GalleryPageState.Ready
+            deleteTempFileAsync(removed?.tempFile)
         }
     }
 
@@ -509,6 +547,9 @@ class FilePreviewActivity : AppCompatActivity() {
             return
         }
         galleryLoadJobs[index]?.cancel()
+        if (existing is GalleryPageState.Ready) {
+            deleteTempFileAsync(existing.tempFile)
+        }
         galleryStates[index] = GalleryPageState.Loading
         if (notifyLoading) {
             safeNotifyGalleryItemChanged(index)
@@ -520,6 +561,7 @@ class FilePreviewActivity : AppCompatActivity() {
         val item = galleryItems[index]
         var job: Job? = null
         job = scope.launch {
+            var downloadedTempFile: File? = null
             try {
                 val ready: GalleryPageState.Ready = if (item.localUriStr.isNotBlank()) {
                     val uri = Uri.parse(item.localUriStr)
@@ -533,40 +575,64 @@ class FilePreviewActivity : AppCompatActivity() {
                         val bmp = ChatImageHelper.decodeOrientedBitmapFromUri(
                             this@FilePreviewActivity,
                             uri,
-                            MAX_IMAGE_EDGE_PX
+                            MAX_GALLERY_IMAGE_EDGE_PX,
+                            MAX_GALLERY_IMAGE_PIXELS
                         ) ?: throw IOException("无法解码该本地图片")
                         GalleryPageState.Ready(bmp, resolvedName, sz, null)
                     }
                 } else {
-                    val readRes = withContext(Dispatchers.IO) {
-                        readFileBytesCappedForSource(item.remotePath, "", MAX_IMAGE_PREVIEW_BYTES)
+                    val dlRes = withContext(Dispatchers.IO) {
+                        downloadRemoteImageToTempFile(item.remotePath, MAX_IMAGE_PREVIEW_BYTES)
                     }
-                    if (readRes.truncated) {
+                    downloadedTempFile = dlRes.file
+                    if (dlRes.truncated) {
+                        deleteTempFileAsync(dlRes.file)
+                        downloadedTempFile = null
                         throw IOException("图片超过 12 MB，请点击右上角下载保存后查看")
                     }
                     val bmp = withContext(Dispatchers.Default) {
-                        ChatImageHelper.decodeOrientedBitmap(readRes.bytes, MAX_IMAGE_EDGE_PX)
-                    } ?: throw IOException("无法解码该图片格式")
-                    GalleryPageState.Ready(bmp, item.displayName, readRes.bytes.size.toLong(), readRes.bytes)
+                        ChatImageHelper.decodeOrientedBitmapFromUri(
+                            this@FilePreviewActivity,
+                            Uri.fromFile(dlRes.file),
+                            MAX_GALLERY_IMAGE_EDGE_PX,
+                            MAX_GALLERY_IMAGE_PIXELS
+                        )
+                    }
+                    if (bmp == null) {
+                        deleteTempFileAsync(dlRes.file)
+                        downloadedTempFile = null
+                        throw IOException("无法解码该图片格式")
+                    }
+                    GalleryPageState.Ready(bmp, item.displayName, dlRes.byteSize, dlRes.file)
                 }
 
-                if (isFinishing || isDestroyed) return@launch
+                if (isFinishing || isDestroyed || abs(index - currentGalleryIndex) > MAX_GALLERY_PREFETCH_DISTANCE) {
+                    deleteTempFileAsync(ready.tempFile)
+                    return@launch
+                }
                 if (ready.resolvedName.isNotBlank()) {
                     item.displayName = ready.resolvedName
                 }
+                val prev = galleryStates[index] as? GalleryPageState.Ready
+                if (prev != null && prev.tempFile != ready.tempFile) {
+                    deleteTempFileAsync(prev.tempFile)
+                }
                 galleryStates[index] = ready
+                downloadedTempFile = null
                 safeNotifyGalleryItemChanged(index)
                 if (index == currentGalleryIndex) {
                     fileName = item.displayName
-                    loadedBytes = ready.rawBytes
+                    loadedBytes = null
                     loadedTruncated = false
                     binding.tvPreviewTitle.text = fileName
                     updateGalleryHeaderMeta(index, 1f)
                 }
                 evictDistantGalleryCache(currentGalleryIndex)
             } catch (e: CancellationException) {
+                deleteTempFileAsync(downloadedTempFile)
                 throw e
             } catch (t: Throwable) {
+                deleteTempFileAsync(downloadedTempFile)
                 if (isFinishing || isDestroyed || t is HostSwitchingException) return@launch
                 galleryStates[index] = GalleryPageState.Error(t.message.orEmpty().ifBlank { "图片加载失败" })
                 safeNotifyGalleryItemChanged(index)
@@ -728,7 +794,7 @@ class FilePreviewActivity : AppCompatActivity() {
                         val decoded = ChatImageHelper.decodeOrientedBitmapFromUri(
                             this@FilePreviewActivity,
                             uri,
-                            MAX_IMAGE_EDGE_PX
+                            MAX_SINGLE_IMAGE_EDGE_PX
                         )
                         Triple(name, sz, decoded)
                     }
@@ -756,7 +822,7 @@ class FilePreviewActivity : AppCompatActivity() {
                         throw IOException("图片体积超过 12 MB，请点击右上角下载保存后使用系统相册查看")
                     }
                     val bmp = withContext(Dispatchers.Default) {
-                        ChatImageHelper.decodeOrientedBitmap(bytes, MAX_IMAGE_EDGE_PX)
+                        ChatImageHelper.decodeOrientedBitmap(bytes, MAX_SINGLE_IMAGE_EDGE_PX)
                     }
                     if (bmp != null) {
                         showImageBitmap(bmp, bytes.size.toLong())
@@ -815,10 +881,101 @@ class FilePreviewActivity : AppCompatActivity() {
         binding.ivPreviewImage.setImageBitmap(bmp)
     }
 
-    private fun readFileBytesCapped(maxBytes: Int): ReadResult =
+    private suspend fun readFileBytesCapped(maxBytes: Int): ReadResult =
         readFileBytesCappedForSource(remotePath, localUriStr, maxBytes)
 
-    private fun readFileBytesCappedForSource(
+    private suspend fun downloadRemoteCappedToStream(
+        srcRemotePath: String,
+        maxBytes: Int,
+        targetOut: java.io.OutputStream
+    ): Pair<Long, Boolean> {
+        val parentJob = currentCoroutineContext()[Job]
+        val activeCallRef = AtomicReference<okhttp3.Call?>(null)
+        val cancelHandle = parentJob?.invokeOnCompletion {
+            activeCallRef.get()?.cancel()
+        }
+        var truncated = false
+        var written = 0L
+        val cappedOut = object : java.io.OutputStream() {
+            override fun write(b: Int) {
+                if (parentJob?.isActive == false) {
+                    activeCallRef.get()?.cancel()
+                    throw CancellationException("preview_download_cancelled")
+                }
+                if (written >= maxBytes) {
+                    truncated = true
+                    activeCallRef.get()?.cancel()
+                    throw PreviewCapReachedException()
+                }
+                targetOut.write(b)
+                written++
+            }
+
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                if (parentJob?.isActive == false) {
+                    activeCallRef.get()?.cancel()
+                    throw CancellationException("preview_download_cancelled")
+                }
+                val remaining = (maxBytes.toLong() - written).toInt()
+                if (len > remaining) {
+                    if (remaining > 0) {
+                        targetOut.write(b, off, remaining)
+                        written += remaining
+                    }
+                    truncated = true
+                    activeCallRef.get()?.cancel()
+                    throw PreviewCapReachedException()
+                }
+                targetOut.write(b, off, len)
+                written += len
+            }
+        }
+        try {
+            AgyChatApp.instance.api.downloadFile(
+                remotePath = srcRemotePath,
+                outputFactory = { _, _ -> cappedOut },
+                onProgress = { _, _ -> },
+                onCallCreated = { call ->
+                    activeCallRef.set(call)
+                    if (parentJob?.isActive == false) {
+                        call.cancel()
+                    }
+                },
+                hostTag = HostTag(boundHostId, boundEpoch)
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: PreviewCapReachedException) {
+            // Intentionally stopped early once preview cap reached.
+        } catch (t: Throwable) {
+            currentCoroutineContext().ensureActive()
+            if (!truncated) throw t
+        } finally {
+            cancelHandle?.dispose()
+        }
+        return written to truncated
+    }
+
+    private suspend fun downloadRemoteImageToTempFile(
+        srcRemotePath: String,
+        maxBytes: Int
+    ): TempFileDownloadResult {
+        val tmpDir = File(cacheDir, PREVIEW_TMP_DIR).apply { mkdirs() }
+        val tmpFile = File(tmpDir, "gal_${UUID.randomUUID().toString().replace("-", "")}.tmp")
+        previewTempFiles.add(tmpFile)
+        try {
+            val (written, truncated) = FileOutputStream(tmpFile).use { fos ->
+                downloadRemoteCappedToStream(srcRemotePath, maxBytes, fos)
+            }
+            return TempFileDownloadResult(tmpFile, written, truncated)
+        } catch (t: Throwable) {
+            previewTempFiles.remove(tmpFile)
+            runCatching { tmpFile.delete() }
+            throw t
+        }
+    }
+
+    private suspend fun readFileBytesCappedForSource(
         srcRemotePath: String,
         srcLocalUriStr: String,
         maxBytes: Int
@@ -831,6 +988,7 @@ class FilePreviewActivity : AppCompatActivity() {
                 var total = 0
                 var truncated = false
                 while (true) {
+                    currentCoroutineContext().ensureActive()
                     val n = input.read(buf)
                     if (n <= 0) break
                     val remaining = maxBytes - total
@@ -847,47 +1005,7 @@ class FilePreviewActivity : AppCompatActivity() {
         }
         if (srcRemotePath.isNotBlank()) {
             val baos = ByteArrayOutputStream()
-            var activeCall: okhttp3.Call? = null
-            var truncated = false
-            val cappedOut = object : java.io.OutputStream() {
-                private var written = 0
-                override fun write(b: Int) {
-                    if (written >= maxBytes) {
-                        truncated = true
-                        activeCall?.cancel()
-                        throw PreviewCapReachedException()
-                    }
-                    baos.write(b)
-                    written++
-                }
-                override fun write(b: ByteArray, off: Int, len: Int) {
-                    val remaining = maxBytes - written
-                    if (len > remaining) {
-                        if (remaining > 0) {
-                            baos.write(b, off, remaining)
-                            written += remaining
-                        }
-                        truncated = true
-                        activeCall?.cancel()
-                        throw PreviewCapReachedException()
-                    }
-                    baos.write(b, off, len)
-                    written += len
-                }
-            }
-            try {
-                AgyChatApp.instance.api.downloadFile(
-                    remotePath = srcRemotePath,
-                    outputFactory = { _, _ -> cappedOut },
-                    onProgress = { _, _ -> },
-                    onCallCreated = { activeCall = it },
-                    hostTag = HostTag(boundHostId, boundEpoch)
-                )
-            } catch (_: PreviewCapReachedException) {
-                // Intentionally stopped early once preview cap reached.
-            } catch (t: Throwable) {
-                if (!truncated) throw t
-            }
+            val (_, truncated) = downloadRemoteCappedToStream(srcRemotePath, maxBytes, baos)
             return ReadResult(baos.toByteArray(), truncated)
         }
         throw IOException("未指定文件路径")
@@ -1037,26 +1155,39 @@ class FilePreviewActivity : AppCompatActivity() {
     private fun captureCurrentSnapshot(): ShareFileSnapshot {
         if (galleryItems.size > 1) {
             binding.rvImagePager.stopScroll()
+            val ready = galleryStates[currentGalleryIndex] as? GalleryPageState.Ready
+            return ShareFileSnapshot(
+                fileName = fileName,
+                remotePath = remotePath,
+                localUriStr = localUriStr,
+                loadedBytes = null,
+                loadedTruncated = false,
+                tempFile = ready?.tempFile,
+                knownByteSize = ready?.byteSize ?: -1L
+            )
         }
         return ShareFileSnapshot(
             fileName = fileName,
             remotePath = remotePath,
             localUriStr = localUriStr,
             loadedBytes = loadedBytes,
-            loadedTruncated = loadedTruncated
+            loadedTruncated = loadedTruncated,
+            tempFile = null,
+            knownByteSize = loadedBytes?.size?.toLong() ?: -1L
         )
     }
 
     private fun shareCurrentFile(explicitSnap: ShareFileSnapshot? = null) {
         if (isSharing) return
         val snap = explicitSnap ?: captureCurrentSnapshot()
-        if (snap.loadedBytes == null && snap.localUriStr.isBlank() && snap.remotePath.isBlank()) {
+        if (snap.loadedBytes == null && snap.tempFile == null && snap.localUriStr.isBlank() && snap.remotePath.isBlank()) {
             Toast.makeText(this, "文件尚未加载完成", Toast.LENGTH_SHORT).show()
             return
         }
         isSharing = true
         binding.btnPreviewShare.isEnabled = false
-        val needFullDownload = snap.loadedTruncated || snap.loadedBytes == null
+        val hasReadyCache = !snap.loadedTruncated && (snap.loadedBytes != null || snap.tempFile?.isFile == true)
+        val needFullDownload = !hasReadyCache
         if (needFullDownload && snap.remotePath.isNotBlank()) {
             Toast.makeText(this, "正在准备完整文件用于分享...", Toast.LENGTH_SHORT).show()
         }
@@ -1119,6 +1250,13 @@ class FilePreviewActivity : AppCompatActivity() {
         val outFile = File(sharedDir, safeName)
         if (!outFile.canonicalPath.startsWith(sharedDir.canonicalPath + File.separator)) {
             throw IOException("非法文件名")
+        }
+        val tempCached = snap.tempFile
+        if (!needFullDownload && tempCached != null && tempCached.isFile) {
+            tempCached.inputStream().use { input ->
+                FileOutputStream(outFile).use { output -> input.copyTo(output) }
+            }
+            return outFile
         }
         val cached = snap.loadedBytes
         if (!needFullDownload && cached != null) {
@@ -1222,6 +1360,8 @@ class FilePreviewActivity : AppCompatActivity() {
         val snap = explicitSnap ?: captureCurrentSnapshot()
         if (snap.remotePath.isBlank()) return
         val knownBytes = when {
+            !snap.loadedTruncated && snap.knownByteSize > 0L -> snap.knownByteSize
+            !snap.loadedTruncated && snap.tempFile?.isFile == true -> snap.tempFile.length()
             !snap.loadedTruncated && snap.loadedBytes != null -> snap.loadedBytes.size.toLong()
             else -> AgyChatApp.instance.api.getCachedFileSize(boundHostId, snap.remotePath)?.takeIf { it > 0L } ?: -1L
         }

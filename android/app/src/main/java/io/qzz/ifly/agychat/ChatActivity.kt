@@ -401,11 +401,16 @@ class ChatActivity : AppCompatActivity() {
         binding.btnAuthPromptCancel.setOnClickListener {
             val prompt = currentAuthPrompt
             if (prompt != null && prompt.kind == "tui_confirm" && prompt.options.any { it.key == "exit" }) {
-                submitTuiConfirmOption(prompt, "exit")
+                confirmTuiExitOption(prompt)
             } else {
                 cancelCurrentAuthPrompt()
             }
         }
+        val showAuthDetail = View.OnClickListener {
+            currentAuthPrompt?.let { showAuthPromptDetailDialog(it) }
+        }
+        binding.cardPendingAuthPrompt.setOnClickListener(showAuthDetail)
+        binding.tvAuthPromptHint.setOnClickListener(showAuthDetail)
         binding.btnSend.setOnClickListener { onPrimaryActionClicked() }
         binding.btnSteerSend.setOnClickListener { onSteerSendClicked() }
         binding.btnSend.setOnLongClickListener {
@@ -649,6 +654,7 @@ class ChatActivity : AppCompatActivity() {
             neutralText = "放回编辑",
             negativeText = negativeText,
             onPositive = {
+                if (isTuiConfirmBlocking()) return@showConfirmSheet
                 ChatSessionStore.retryOptimistic(warmSession, opt.id)
             },
             onNeutral = {
@@ -3068,6 +3074,59 @@ class ChatActivity : AppCompatActivity() {
         return true
     }
 
+    private fun showAuthPromptDetailDialog(prompt: PendingAuthPrompt) {
+        if (isFinishing || isDestroyed) return
+        val detail = buildString {
+            val hint = prompt.sourceHint.trim()
+            if (hint.isNotEmpty()) {
+                append(hint)
+            } else {
+                append(binding.tvAuthPromptHint.text?.toString().orEmpty())
+            }
+            if (prompt.processName.isNotBlank()) {
+                if (isNotEmpty()) append("\n\n")
+                append("进程：").append(prompt.processName)
+            }
+            if (prompt.wtPid > 0L) {
+                if (isNotEmpty()) append("\n")
+                append("终端 PID：").append(prompt.wtPid)
+            }
+        }.ifBlank { "暂无更多详情" }
+        ThemeHelper.showTextViewerSheet(
+            context = this,
+            title = prompt.title.ifBlank {
+                if (prompt.kind == "tui_confirm") "目录信任确认详情" else "认证提示详情"
+            },
+            text = detail,
+            monospace = false,
+            primaryActionText = "复制详情",
+            onPrimaryAction = {
+                copyToClipboard(detail)
+                Toast.makeText(this, "已复制详情", Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+
+    private fun confirmTuiExitOption(prompt: PendingAuthPrompt) {
+        if (isFinishing || isDestroyed) return
+        if (tuiConfirmSubmittingPromptId == prompt.promptId) return
+        ThemeHelper.showConfirmSheet(
+            context = this,
+            title = "确认拒绝并退出？",
+            subtitle = "拒绝目录信任将直接终止当前终端 CLI 进程",
+            message = prompt.sourceHint.ifBlank { "终端正在等待目录信任确认" },
+            positiveText = "确认拒绝并退出",
+            negativeText = "取消",
+            isDangerous = true,
+            onPositive = {
+                val latest = currentAuthPrompt
+                if (latest != null && latest.promptId == prompt.promptId) {
+                    submitTuiConfirmOption(latest, "exit")
+                }
+            }
+        )
+    }
+
     private fun submitTuiConfirmOption(prompt: PendingAuthPrompt, optionKey: String) {
         if (isFinishing || isDestroyed) return
         if (tuiConfirmSubmittingPromptId == prompt.promptId) return
@@ -3714,6 +3773,7 @@ class ChatActivity : AppCompatActivity() {
 
     private fun sendWithOptionalImages(text: String, steer: Boolean, enqueue: Boolean) {
         if (isSending || inFlightPastedImages > 0) return
+        if (isTuiConfirmBlocking()) return
         if (pendingImageUris.isEmpty()) {
             if (text.isEmpty()) return
             if (enqueue) enqueueText(text) else dispatchTextNow(text, steer = steer)
@@ -3747,6 +3807,10 @@ class ChatActivity : AppCompatActivity() {
                     uploadedPaths.add(uploaded.path)
                 }
                 if (isFinishing || isDestroyed || AgyChatApp.instance.currentHostEpoch() != reqTag.epoch) {
+                    return@launch
+                }
+                if (isTuiConfirmBlocking()) {
+                    isSending = false
                     return@launch
                 }
                 val finalPrompt = ChatImageHelper.buildPromptWithImages(uploadedPaths, text)
@@ -4251,9 +4315,9 @@ class ChatActivity : AppCompatActivity() {
                 GlobalMoreSheetHelper.MenuItem.QuickKeyChips(
                     keys = listOf(
                         "Ctrl+C" to { sendControl("ctrl_c", "已发送 Ctrl+C") },
-                        "允许 y" to { sendControl("yes", "已发送 y") },
-                        "拒绝 n" to { sendControl("no", "已发送 n") },
-                        "回车" to { sendControl("enter", "已发送回车") },
+                        "允许 y" to { if (!isTuiConfirmBlocking()) sendControl("yes", "已发送 y") },
+                        "拒绝 n" to { if (!isTuiConfirmBlocking()) sendControl("no", "已发送 n") },
+                        "回车" to { if (!isTuiConfirmBlocking()) sendControl("enter", "已发送回车") },
                         "Esc" to { sendControl("esc", "已发送 Esc") }
                     )
                 )

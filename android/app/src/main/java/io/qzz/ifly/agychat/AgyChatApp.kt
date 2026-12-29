@@ -30,6 +30,10 @@ import java.util.concurrent.ConcurrentHashMap
 import io.qzz.ifly.agychat.tsnet.RelayPairResult
 import io.qzz.ifly.agychat.tsnet.TsnetBridge
 import io.qzz.ifly.agychat.tsnet.TsnetStatus
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import okhttp3.Interceptor
 import java.io.File
 import java.io.IOException
@@ -108,6 +112,8 @@ class AgyChatApp : Application() {
     private val directorySyncExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "relay-dir-sync").apply { isDaemon = true }
     }
+
+    private val appIoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val pairSeq = AtomicLong(0L)
     private val hostSwitchListeners = CopyOnWriteArraySet<HostSwitchListener>()
@@ -219,6 +225,35 @@ class AgyChatApp : Application() {
         }
         syncRelayDirectoryAsync(force = true)
         triggerRelayAutoRenew()
+        cleanupTransientCachesAsync()
+    }
+
+    fun cleanupTransientCachesAsync(
+        maxAgeMs: Long = 60L * 60L * 1000L,
+        purgePreviewTmp: Boolean = false
+    ) {
+        val baseCache = cacheDir
+        appIoScope.launch {
+            val now = System.currentTimeMillis()
+            val sharedDir = File(baseCache, "shared")
+            if (sharedDir.isDirectory) {
+                val cutoff = now - maxAgeMs
+                sharedDir.listFiles()?.forEach { f ->
+                    if (f.isFile && f.lastModified() < cutoff) {
+                        runCatching { f.delete() }
+                    }
+                }
+            }
+            val previewTmpDir = File(baseCache, "preview_tmp")
+            if (previewTmpDir.isDirectory) {
+                val cutoff = if (purgePreviewTmp) Long.MAX_VALUE else (now - maxAgeMs)
+                previewTmpDir.listFiles()?.forEach { f ->
+                    if (f.isFile && f.lastModified() < cutoff) {
+                        runCatching { f.delete() }
+                    }
+                }
+            }
+        }
     }
 
     fun syncRelayDirectoryAsync(force: Boolean = false) {
@@ -651,6 +686,7 @@ class AgyChatApp : Application() {
         SoundEffectManager.clearHostCache(hostId)
         ServerUpgradeManager.clearHost(hostId)
         DiagLogStore.clearHostOfflineErrors(hostId)
+        cleanupTransientCachesAsync(purgePreviewTmp = wasActive)
         DiagLogStore.log("HostStore", "deleted host=$hostId wasActive=$wasActive nextActive=$nextActiveId")
         if (wasActive) {
             switchActiveHost(nextActiveId, forceRestart = true)
@@ -1189,11 +1225,60 @@ class AgyChatApp : Application() {
             return !u.host.isNullOrBlank()
         }
 
+        private fun formatHostForAuthority(host: String): String {
+            val trimmed = host.trim()
+            return if (trimmed.contains(':') && !trimmed.startsWith("[") && !trimmed.endsWith("]")) {
+                "[$trimmed]"
+            } else {
+                trimmed
+            }
+        }
+
+        private fun parseEndpointUri(raw: String, defaultScheme: String): android.net.Uri? {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return null
+            if (trimmed.contains('\\') || trimmed.any { it.code <= 0x20 || it.code == 0x7F }) {
+                return null
+            }
+            val hasHttpScheme = trimmed.startsWith("http://", ignoreCase = true) ||
+                trimmed.startsWith("https://", ignoreCase = true)
+            val candidate = when {
+                hasHttpScheme -> trimmed
+                trimmed.contains("://") -> return null
+                else -> {
+                    val slashIdx = trimmed.indexOf('/')
+                    val authorityPart = if (slashIdx >= 0) trimmed.substring(0, slashIdx) else trimmed
+                    val pathPart = if (slashIdx >= 0) trimmed.substring(slashIdx) else ""
+                    val colonCount = authorityPart.count { it == ':' }
+                    val normalizedAuthority = if (colonCount >= 2 && !authorityPart.startsWith("[")) {
+                        "[$authorityPart]"
+                    } else {
+                        authorityPart
+                    }
+                    "$defaultScheme://$normalizedAuthority$pathPart"
+                }
+            }
+            if (!isValidHttpOrHttpsUrl(candidate)) return null
+            return runCatching { android.net.Uri.parse(candidate) }.getOrNull()
+        }
+
+        private fun buildAuthorityUrl(scheme: String, host: String, port: Int): String {
+            val cleanScheme = scheme.lowercase(Locale.US)
+            val formattedHost = formatHostForAuthority(host)
+            val isDefaultPort = (cleanScheme == "https" && port == 443) || (cleanScheme == "http" && port == 80)
+            return if (port > 0 && !isDefaultPort) {
+                "$cleanScheme://$formattedHost:$port"
+            } else {
+                "$cleanScheme://$formattedHost"
+            }
+        }
+
         /**
          * Resolves a browser-accessible base URL for the given host.
          * - RELAY always returns null (never reuses stale directUrl or exposes internal 127.0.0.1 proxy).
          * - DIRECT returns validated host.directUrl.
-         * - TSNET returns validated directUrl or normalized tsTargetAddr/tsTargetHost with requiresSystemTailscale=true.
+         * - TSNET treats tsTargetAddr/tsTargetHost as the authoritative source (falling back to
+         *   directUrl only when both are blank) with requiresSystemTailscale=true.
          */
         fun resolveWebBrowserTarget(host: HostProfile?): WebBrowserTarget? {
             if (host == null) return null
@@ -1206,23 +1291,42 @@ class AgyChatApp : Application() {
                     } else null
                 }
                 ConnectionMode.TSNET -> {
-                    val direct = host.directUrl.trim()
-                    val resolved = if (direct.isNotBlank() && isValidHttpOrHttpsUrl(direct)) {
-                        direct
+                    val addr = host.tsTargetAddr.trim()
+                    val tsHost = host.tsTargetHost.trim()
+                    val resolved = if (addr.isBlank() && tsHost.isBlank()) {
+                        val direct = host.directUrl.trim()
+                        if (isValidHttpOrHttpsUrl(direct)) direct else ""
                     } else {
-                        val addr = host.tsTargetAddr.trim()
-                        val tsHost = host.tsTargetHost.trim()
-                        val cleanAddrNoScheme = addr.removePrefix("http://").removePrefix("https://")
+                        val addrHadScheme = addr.startsWith("http://", ignoreCase = true) ||
+                            addr.startsWith("https://", ignoreCase = true)
+                        val addrUri = if (addr.isNotBlank()) parseEndpointUri(addr, "http") else null
+                        val addrScheme = if (addrHadScheme) addrUri?.scheme?.lowercase(Locale.US) else null
+                        val addrPort = addrUri?.port ?: -1
+
+                        val tsHostHadScheme = tsHost.startsWith("http://", ignoreCase = true) ||
+                            tsHost.startsWith("https://", ignoreCase = true)
+                        val tsHostUri = if (tsHost.isNotBlank()) {
+                            parseEndpointUri(tsHost, addrScheme ?: "https")
+                        } else null
+
                         when {
-                            addr.startsWith("http://", ignoreCase = true) ||
-                                addr.startsWith("https://", ignoreCase = true) -> addr
-                            tsHost.isNotBlank() -> {
-                                val portPart = cleanAddrNoScheme.substringAfter(':', "7681")
-                                    .substringBefore('/')
-                                    .ifBlank { "7681" }
-                                "https://$tsHost:$portPart"
+                            tsHostUri != null && !tsHostUri.host.isNullOrBlank() -> {
+                                val scheme = when {
+                                    tsHostHadScheme -> tsHostUri.scheme!!.lowercase(Locale.US)
+                                    addrScheme != null -> addrScheme
+                                    else -> "https"
+                                }
+                                val port = when {
+                                    tsHostUri.port > 0 -> tsHostUri.port
+                                    addrPort > 0 -> addrPort
+                                    else -> -1
+                                }
+                                buildAuthorityUrl(scheme, tsHostUri.host!!, port)
                             }
-                            cleanAddrNoScheme.isNotBlank() -> "http://$cleanAddrNoScheme"
+                            addrUri != null && !addrUri.host.isNullOrBlank() -> {
+                                val scheme = addrUri.scheme!!.lowercase(Locale.US)
+                                buildAuthorityUrl(scheme, addrUri.host!!, addrPort)
+                            }
                             else -> ""
                         }
                     }

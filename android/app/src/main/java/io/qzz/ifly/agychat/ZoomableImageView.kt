@@ -167,6 +167,13 @@ class ZoomableImageView @JvmOverloads constructor(
                 suppMatrix.postTranslate(-distanceX, -distanceY)
                 clampSuppMatrix(centerOnly = false)
                 applyMatrix()
+                if (computeDisplayRect()) {
+                    val vw = contentWidth()
+                    if (displayRect.width() > vw + 0.5f) {
+                        if (displayRect.left < -1f) allowEdgeHandoffLeft = false
+                        if (displayRect.right > vw + 1f) allowEdgeHandoffRight = false
+                    }
+                }
                 return true
             }
 

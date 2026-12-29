@@ -1,6 +1,7 @@
 package io.qzz.ifly.agychat
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.content.ClipData
 import android.content.ContentValues
 import android.content.Context
@@ -53,6 +54,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
@@ -64,7 +67,6 @@ import java.util.Date
 import java.util.EnumMap
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
-import kotlin.math.ceil
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -107,6 +109,9 @@ object MessageShareHelper {
         RegexOption.IGNORE_CASE
     )
     private val SENTENCE_SPLIT_RE = Regex("""(?<=[。！？!?；;])\s*|(?<=\.)\s+(?=[A-Z\u4E00-\u9FFF])""")
+    private val SENSITIVE_SECRET_RE = Regex(
+        """-----BEGIN [^\r\n]*PRIVATE KEY-----|(?i)\bBearer\s+\S+|\bsk-[A-Za-z0-9_-]{4,}|\bghp_[A-Za-z0-9]{4,}|\bgithub_pat_[A-Za-z0-9_]{4,}|\bAKIA[0-9A-Z]{16}\b|(?i)\b(?:password|token)\s*=\s*\S+"""
+    )
 
     private val shareFileSeq = AtomicInteger(0)
 
@@ -278,15 +283,19 @@ object MessageShareHelper {
         }
         val hasQuestion = normalized.questionText.isNotEmpty()
         val hasTitle = normalized.sessionTitle.isNotEmpty()
-        val digest = buildDigestMarkdown(normalized.answerMarkdown)
-        val autoDigest = digest.wasCompacted && isLongReply(normalized.answerMarkdown)
+        var digest = DigestResult(
+            markdown = normalized.answerMarkdown,
+            originalChars = normalized.answerMarkdown.length,
+            digestChars = normalized.answerMarkdown.length,
+            wasCompacted = false
+        )
         val options = ShareOptions(
             theme = defaultTheme,
             includeQuestion = hasQuestion && prefs.getBoolean(PREF_KEY_INCLUDE_QUESTION, false),
             showTitle = hasTitle && prefs.getBoolean(PREF_KEY_SHOW_TITLE, true),
             showFooter = prefs.getBoolean(PREF_KEY_SHOW_FOOTER, true),
-            contentMode = if (autoDigest) ContentMode.DIGEST else ContentMode.FULL,
-            digestNote = if (digest.wasCompacted) "已智能摘取核心要点 · 原文 ${digest.originalChars} 字" else ""
+            contentMode = ContentMode.FULL,
+            digestNote = ""
         )
 
         fun resolveActivePayload(): SharePayload {
@@ -299,6 +308,7 @@ object MessageShareHelper {
         }
 
         val dp = activity.resources.displayMetrics.density
+        val isNightUi = ThemeHelper.isNightMode(activity)
         val (sheet, root) = ThemeHelper.createStyledSheet(activity)
         root.addView(
             ThemeHelper.createSheetHeader(
@@ -306,6 +316,53 @@ object MessageShareHelper {
                 "分享消息卡片",
                 "生成高清长图（带官网二维码）或纯文本"
             )
+        )
+
+        // Amber sensitive-credential warning banner (shown only when background regex scan hits)
+        val secretBanner = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable().apply {
+                setColor(if (isNightUi) Color.argb(46, 245, 158, 11) else Color.parseColor("#FEF3C7"))
+                cornerRadius = 11f * dp
+                setStroke(
+                    (1 * dp).toInt().coerceAtLeast(1),
+                    if (isNightUi) Color.argb(120, 251, 191, 36) else Color.parseColor("#F59E0B")
+                )
+            }
+            setPadding((11 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
+            visibility = View.GONE
+        }
+        val tvSecretWarn = TextView(activity).apply {
+            text = "⚠ 检测到可能含密钥/Token，建议先脱敏再分享"
+            textSize = 12f
+            setTextColor(if (isNightUi) Color.parseColor("#FCD34D") else Color.parseColor("#B45309"))
+        }
+        val btnSecretRedact = TextView(activity).apply {
+            text = "去脱敏"
+            textSize = 11.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(if (isNightUi) Color.parseColor("#FEF3C7") else Color.parseColor("#92400E"))
+            background = GradientDrawable().apply {
+                setColor(if (isNightUi) Color.argb(72, 245, 158, 11) else Color.argb(45, 217, 119, 6))
+                cornerRadius = 8f * dp
+            }
+            setPadding((9 * dp).toInt(), (4 * dp).toInt(), (9 * dp).toInt(), (4 * dp).toInt())
+            isClickable = true
+            isFocusable = true
+        }
+        secretBanner.addView(
+            tvSecretWarn,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = (8 * dp).toInt()
+            }
+        )
+        secretBanner.addView(btnSecretRedact)
+        root.addView(
+            secretBanner,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = (8 * dp).toInt()
+            }
         )
 
         // Preview frame sized snugly up to maxPreviewH
@@ -316,6 +373,7 @@ object MessageShareHelper {
                 setStroke((1 * dp).toInt().coerceAtLeast(1), ContextCompat.getColor(activity, R.color.border_subtle))
             }
             clipToOutline = true
+            minimumHeight = (160 * dp).toInt()
         }
         val maxPreviewH = (activity.resources.displayMetrics.heightPixels * 0.44f).toInt()
             .coerceIn((220 * dp).toInt(), (420 * dp).toInt())
@@ -334,19 +392,22 @@ object MessageShareHelper {
                 )
             )
         }
+        val normalMetaBgColor = Color.argb(175, 15, 23, 42)
+        val warnMetaBgColor = Color.argb(220, 180, 83, 9)
         val tvPreviewMeta = TextView(activity).apply {
             textSize = 11f
             setTextColor(Color.WHITE)
             background = GradientDrawable().apply {
-                setColor(Color.argb(175, 15, 23, 42))
+                setColor(normalMetaBgColor)
                 cornerRadius = 10f * dp
             }
             setPadding((9 * dp).toInt(), (4 * dp).toInt(), (9 * dp).toInt(), (4 * dp).toInt())
-            visibility = View.GONE
+            text = "正在生成预览..."
+            visibility = View.VISIBLE
         }
         val pbWorking = ProgressBar(activity).apply {
             isIndeterminate = true
-            visibility = View.GONE
+            visibility = View.VISIBLE
         }
         previewFrame.addView(
             previewScroll,
@@ -415,7 +476,7 @@ object MessageShareHelper {
             )
         }
 
-        val chipDigest = if (digest.wasCompacted) makeChip("精简要点") else null
+        val chipDigest = makeChip("精简要点").apply { visibility = View.GONE }
         val chipExcerpt = makeChip("节选/编辑")
         val chipLight = makeChip("浅色")
         val chipDark = makeChip("深色")
@@ -423,7 +484,7 @@ object MessageShareHelper {
         val chipTitle = if (hasTitle) makeChip("显示标题") else null
         val chipFooter = makeChip("官网二维码")
 
-        chipDigest?.let { addChipView(it) }
+        addChipView(chipDigest)
         addChipView(chipExcerpt)
         addChipView(chipLight)
         addChipView(chipDark)
@@ -431,128 +492,187 @@ object MessageShareHelper {
         chipTitle?.let { addChipView(it) }
         addChipView(chipFooter)
 
+        var isReady = false
         var isExporting = false
         var sheetDismissed = false
+        var openingExcerptSheet = false
+        var initJob: Job? = null
+        var previewJob: Job? = null
         var exportJob: Job? = null
         var excerptSelectedIds: MutableSet<Int>? = null
         var activeExcerptSheet: BottomSheetDialog? = null
 
-        fun refreshChipsAndPreview() {
-            if (sheetDismissed || activity.isFinishing || activity.isDestroyed) return
-            chipDigest?.let { styleChip(it, options.contentMode == ContentMode.DIGEST) }
+        fun updateChipStyles() {
+            styleChip(chipDigest, options.contentMode == ContentMode.DIGEST)
             styleChip(chipExcerpt, options.contentMode == ContentMode.CUSTOM)
             styleChip(chipLight, options.theme == CardTheme.LIGHT)
             styleChip(chipDark, options.theme == CardTheme.DARK)
             chipQuestion?.let { styleChip(it, options.includeQuestion) }
             chipTitle?.let { styleChip(it, options.showTitle) }
             styleChip(chipFooter, options.showFooter)
+        }
 
-            val activePayload = resolveActivePayload()
-            val rendered = runCatching {
-                renderPreviewBitmap(activity, activePayload, options)
-            }.onFailure { err ->
-                Toast.makeText(activity, "生成预览失败：${err.message ?: "渲染异常"}", Toast.LENGTH_SHORT).show()
-            }.getOrNull()
-            if (rendered != null) {
-                // Disconnect previous reference cleanly and let GC/NativeAllocationRegistry reclaim it
-                // instead of synchronous recycle(), avoiding hardware RenderThread draw races.
-                ivPreview.setImageBitmap(rendered.bitmap)
-                previewScroll.scrollTo(0, 0)
-                val metaLabel = when {
-                    rendered.pageCount > 1 && options.contentMode == ContentMode.DIGEST ->
-                        "已摘取要点 · 导出 ${rendered.pageCount} 张"
-                    rendered.pageCount > 1 && digest.wasCompacted ->
-                        "较长内容 · 导出分页 ${rendered.pageCount} 张（可切精简要点）"
-                    rendered.pageCount > 1 ->
-                        "较长内容 · 导出自动分页 ${rendered.pageCount} 张"
-                    options.contentMode == ContentMode.DIGEST && digest.wasCompacted ->
-                        "已摘取要点 · 原文 ${digest.originalChars} 字"
-                    options.contentMode == ContentMode.CUSTOM ->
-                        "已自选节选内容"
-                    rendered.truncatedForPreview ->
-                        "预览已截取前段 · 导出为完整长图"
-                    else -> ""
-                }
-                if (metaLabel.isNotEmpty()) {
-                    tvPreviewMeta.text = metaLabel
-                    tvPreviewMeta.visibility = View.VISIBLE
-                } else {
-                    tvPreviewMeta.visibility = View.GONE
+        fun schedulePreviewRender(debounceMs: Long = 0L) {
+            if (sheetDismissed || activity.isFinishing || activity.isDestroyed) return
+            updateChipStyles()
+            previewJob?.cancel()
+            previewJob = scope.launch {
+                try {
+                    if (debounceMs > 0L) {
+                        delay(debounceMs)
+                    }
+                    if (sheetDismissed || activity.isFinishing || activity.isDestroyed || isExporting) return@launch
+                    pbWorking.visibility = View.VISIBLE
+                    val activePayload = resolveActivePayload()
+                    val snapOptions = options.copy()
+                    val (segments, qrBmp, hasSecret) = withContext(Dispatchers.Default) {
+                        val segs = MarkdownRichSegmenter.splitSegments(activePayload.answerMarkdown)
+                        val qr = if (snapOptions.showFooter) getOrCreateOfficialQrBitmap() else null
+                        val secret = containsSensitiveSecret(activePayload, snapOptions.includeQuestion)
+                        Triple(segs, qr, secret)
+                    }
+                    if (sheetDismissed || activity.isFinishing || activity.isDestroyed || isExporting) return@launch
+                    secretBanner.visibility = if (hasSecret) View.VISIBLE else View.GONE
+                    val rendered = runCatching {
+                        renderPreviewBitmap(activity, activePayload, snapOptions, segments, qrBmp)
+                    }.onFailure { err ->
+                        Toast.makeText(activity, "生成预览失败：${err.message ?: "渲染异常"}", Toast.LENGTH_SHORT).show()
+                    }.getOrNull()
+                    if (rendered != null && !sheetDismissed && !activity.isFinishing && !activity.isDestroyed && !isExporting) {
+                        // Disconnect previous reference cleanly and let GC/NativeAllocationRegistry reclaim it
+                        // instead of synchronous recycle(), avoiding hardware RenderThread draw races.
+                        ivPreview.setImageBitmap(rendered.bitmap)
+                        previewScroll.scrollTo(0, 0)
+                        val metaLabel = when {
+                            rendered.truncatedForExport ->
+                                "超长将截断至前 ${rendered.maxPages} 页，建议改用精简要点或分享文本"
+                            rendered.pageCount > 1 && snapOptions.contentMode == ContentMode.DIGEST ->
+                                "已摘取要点 · 导出 ${rendered.pageCount} 张"
+                            rendered.pageCount > 1 && digest.wasCompacted ->
+                                "较长内容 · 导出分页 ${rendered.pageCount} 张（可切精简要点）"
+                            rendered.pageCount > 1 ->
+                                "较长内容 · 导出自动分页 ${rendered.pageCount} 张"
+                            snapOptions.contentMode == ContentMode.DIGEST && digest.wasCompacted ->
+                                "已摘取要点 · 原文 ${digest.originalChars} 字"
+                            snapOptions.contentMode == ContentMode.CUSTOM ->
+                                "已自选节选内容"
+                            rendered.truncatedForPreview ->
+                                "预览已截取前段 · 导出为完整长图"
+                            else -> ""
+                        }
+                        if (metaLabel.isNotEmpty()) {
+                            (tvPreviewMeta.background as? GradientDrawable)?.setColor(
+                                if (rendered.truncatedForExport) warnMetaBgColor else normalMetaBgColor
+                            )
+                            tvPreviewMeta.text = metaLabel
+                            tvPreviewMeta.visibility = View.VISIBLE
+                        } else {
+                            tvPreviewMeta.visibility = View.GONE
+                        }
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } finally {
+                    if (!isExporting && !sheetDismissed && !activity.isFinishing && !activity.isDestroyed) {
+                        pbWorking.visibility = View.GONE
+                    }
                 }
             }
         }
 
-        chipDigest?.setOnClickListener {
-            if (!isExporting) {
+        fun openExcerptEditor(openInFreeEditTab: Boolean) {
+            if (!isReady || isExporting || sheetDismissed || openingExcerptSheet || activeExcerptSheet?.isShowing == true) {
+                return
+            }
+            openingExcerptSheet = true
+            val fromDigest = options.contentMode == ContentMode.DIGEST
+            val isCustomFreeText = options.contentMode == ContentMode.CUSTOM && excerptSelectedIds == null
+            val currentMd = resolveActivePayload().answerMarkdown
+            scope.launch {
+                try {
+                    val blocks = withContext(Dispatchers.Default) {
+                        parseSelectableBlocks(normalized.answerMarkdown)
+                    }
+                    if (sheetDismissed || activity.isFinishing || activity.isDestroyed) return@launch
+                    activeExcerptSheet = showExcerptEditorSheet(
+                        activity = activity,
+                        blocks = blocks,
+                        currentMarkdown = currentMd,
+                        initialSelectedIds = excerptSelectedIds,
+                        isCustomFreeText = isCustomFreeText,
+                        fromDigestMode = fromDigest,
+                        openInFreeEditTab = openInFreeEditTab,
+                        onApply = { selectedText, selectedIds ->
+                            excerptSelectedIds = selectedIds
+                            options.customMarkdown = selectedText
+                            options.contentMode = ContentMode.CUSTOM
+                            schedulePreviewRender(debounceMs = 0L)
+                        },
+                        onResetFull = {
+                            excerptSelectedIds = null
+                            options.customMarkdown = ""
+                            options.contentMode = ContentMode.FULL
+                            schedulePreviewRender(debounceMs = 0L)
+                        },
+                        onDismissed = {
+                            activeExcerptSheet = null
+                        }
+                    )
+                } finally {
+                    openingExcerptSheet = false
+                }
+            }
+        }
+
+        btnSecretRedact.setOnClickListener { openExcerptEditor(openInFreeEditTab = true) }
+
+        chipDigest.setOnClickListener {
+            if (isReady && !isExporting && digest.wasCompacted) {
                 options.contentMode = if (options.contentMode == ContentMode.DIGEST) {
                     ContentMode.FULL
                 } else {
                     ContentMode.DIGEST
                 }
-                refreshChipsAndPreview()
+                schedulePreviewRender(debounceMs = 80L)
             }
         }
         chipExcerpt.setOnClickListener {
-            if (!isExporting && !sheetDismissed && activeExcerptSheet?.isShowing != true) {
-                val isCustomFreeText = options.contentMode == ContentMode.CUSTOM && excerptSelectedIds == null
-                activeExcerptSheet = showExcerptEditorSheet(
-                    activity = activity,
-                    fullMarkdown = normalized.answerMarkdown,
-                    currentMarkdown = resolveActivePayload().answerMarkdown,
-                    initialSelectedIds = excerptSelectedIds,
-                    isCustomFreeText = isCustomFreeText,
-                    onApply = { selectedText, selectedIds ->
-                        excerptSelectedIds = selectedIds
-                        options.customMarkdown = selectedText
-                        options.contentMode = ContentMode.CUSTOM
-                        refreshChipsAndPreview()
-                    },
-                    onResetFull = {
-                        excerptSelectedIds = null
-                        options.customMarkdown = ""
-                        options.contentMode = ContentMode.FULL
-                        refreshChipsAndPreview()
-                    },
-                    onDismissed = {
-                        activeExcerptSheet = null
-                    }
-                )
-            }
+            openExcerptEditor(openInFreeEditTab = false)
         }
 
         chipLight.setOnClickListener {
-            if (options.theme != CardTheme.LIGHT && !isExporting) {
+            if (isReady && options.theme != CardTheme.LIGHT && !isExporting) {
                 options.theme = CardTheme.LIGHT
                 prefs.edit().putString(PREF_KEY_CARD_THEME, CardTheme.LIGHT.prefValue).apply()
-                refreshChipsAndPreview()
+                schedulePreviewRender(debounceMs = 80L)
             }
         }
         chipDark.setOnClickListener {
-            if (options.theme != CardTheme.DARK && !isExporting) {
+            if (isReady && options.theme != CardTheme.DARK && !isExporting) {
                 options.theme = CardTheme.DARK
                 prefs.edit().putString(PREF_KEY_CARD_THEME, CardTheme.DARK.prefValue).apply()
-                refreshChipsAndPreview()
+                schedulePreviewRender(debounceMs = 80L)
             }
         }
         chipQuestion?.setOnClickListener {
-            if (!isExporting) {
+            if (isReady && !isExporting) {
                 options.includeQuestion = !options.includeQuestion
                 prefs.edit().putBoolean(PREF_KEY_INCLUDE_QUESTION, options.includeQuestion).apply()
-                refreshChipsAndPreview()
+                schedulePreviewRender(debounceMs = 80L)
             }
         }
         chipTitle?.setOnClickListener {
-            if (!isExporting) {
+            if (isReady && !isExporting) {
                 options.showTitle = !options.showTitle
                 prefs.edit().putBoolean(PREF_KEY_SHOW_TITLE, options.showTitle).apply()
-                refreshChipsAndPreview()
+                schedulePreviewRender(debounceMs = 80L)
             }
         }
         chipFooter.setOnClickListener {
-            if (!isExporting) {
+            if (isReady && !isExporting) {
                 options.showFooter = !options.showFooter
                 prefs.edit().putBoolean(PREF_KEY_SHOW_FOOTER, options.showFooter).apply()
-                refreshChipsAndPreview()
+                schedulePreviewRender(debounceMs = 80L)
             }
         }
 
@@ -576,17 +696,25 @@ object MessageShareHelper {
         btnShareImg = MaterialButton(activity).apply {
             text = "分享图片"
             textSize = 13f
+            isEnabled = false
             setOnClickListener {
-                if (isExporting) return@setOnClickListener
+                if (!isReady || isExporting) return@setOnClickListener
                 isExporting = true
+                previewJob?.cancel()
+                previewJob = null
+                ivPreview.setImageDrawable(null)
                 setButtonsEnabled(false)
                 exportJob = scope.launch {
+                    var succeeded = false
                     try {
-                        // Allow the loading indicator to render before measuring/drawing off-screen views.
+                        // Allow the loading indicator to render and GC to reclaim preview bitmap before full export.
                         yield()
                         if (sheetDismissed || activity.isFinishing || activity.isDestroyed) return@launch
-                        val uris = renderAndWriteShareCacheStreaming(activity, resolveActivePayload(), options)
+                        val activePayload = resolveActivePayload()
+                        val snapOptions = options.copy()
+                        val uris = renderAndWriteShareCacheStreaming(activity, activePayload, snapOptions)
                         if (sheetDismissed || activity.isFinishing || activity.isDestroyed) return@launch
+                        succeeded = true
                         launchImageShareIntent(activity, uris)
                         sheet.dismiss()
                     } catch (ce: CancellationException) {
@@ -598,8 +726,9 @@ object MessageShareHelper {
                     } finally {
                         isExporting = false
                         exportJob = null
-                        if (!sheetDismissed && !activity.isFinishing && !activity.isDestroyed) {
+                        if (!succeeded && !sheetDismissed && !activity.isFinishing && !activity.isDestroyed) {
                             setButtonsEnabled(true)
+                            schedulePreviewRender(debounceMs = 0L)
                         }
                     }
                 }
@@ -611,16 +740,24 @@ object MessageShareHelper {
         ).apply {
             text = "存相册"
             textSize = 12.5f
+            isEnabled = false
             setOnClickListener {
-                if (isExporting) return@setOnClickListener
+                if (!isReady || isExporting) return@setOnClickListener
                 isExporting = true
+                previewJob?.cancel()
+                previewJob = null
+                ivPreview.setImageDrawable(null)
                 setButtonsEnabled(false)
                 exportJob = scope.launch {
+                    var succeeded = false
                     try {
                         yield()
                         if (sheetDismissed || activity.isFinishing || activity.isDestroyed) return@launch
-                        val savedDesc = renderAndSaveToGalleryStreaming(activity, resolveActivePayload(), options)
+                        val activePayload = resolveActivePayload()
+                        val snapOptions = options.copy()
+                        val savedDesc = renderAndSaveToGalleryStreaming(activity, activePayload, snapOptions)
                         if (!sheetDismissed && !activity.isFinishing && !activity.isDestroyed) {
+                            succeeded = true
                             Toast.makeText(activity, savedDesc, Toast.LENGTH_LONG).show()
                             sheet.dismiss()
                         }
@@ -633,8 +770,9 @@ object MessageShareHelper {
                     } finally {
                         isExporting = false
                         exportJob = null
-                        if (!sheetDismissed && !activity.isFinishing && !activity.isDestroyed) {
+                        if (!succeeded && !sheetDismissed && !activity.isFinishing && !activity.isDestroyed) {
                             setButtonsEnabled(true)
+                            schedulePreviewRender(debounceMs = 0L)
                         }
                     }
                 }
@@ -646,8 +784,9 @@ object MessageShareHelper {
         ).apply {
             text = "分享文本"
             textSize = 12.5f
+            isEnabled = false
             setOnClickListener {
-                if (isExporting) return@setOnClickListener
+                if (!isReady || isExporting) return@setOnClickListener
                 val textBody = buildSharePlainText(resolveActivePayload(), options)
                 val intent = Intent(Intent.ACTION_SEND).apply {
                     type = "text/plain"
@@ -687,6 +826,8 @@ object MessageShareHelper {
         val destroyObserver = object : DefaultLifecycleObserver {
             override fun onDestroy(owner: LifecycleOwner) {
                 sheetDismissed = true
+                initJob?.cancel()
+                previewJob?.cancel()
                 exportJob?.cancel()
                 activeExcerptSheet?.let { sub ->
                     if (sub.isShowing) runCatching { sub.dismiss() }
@@ -701,6 +842,10 @@ object MessageShareHelper {
 
         sheet.setOnDismissListener {
             sheetDismissed = true
+            initJob?.cancel()
+            initJob = null
+            previewJob?.cancel()
+            previewJob = null
             exportJob?.cancel()
             exportJob = null
             activeExcerptSheet?.let { sub ->
@@ -710,9 +855,41 @@ object MessageShareHelper {
             lifecycleOwner?.lifecycle?.removeObserver(destroyObserver)
             ivPreview.setImageDrawable(null)
         }
+        updateChipStyles()
         sheet.setContentView(root)
         sheet.show()
-        refreshChipsAndPreview()
+
+        // Compute digest, long-reply check, QR pre-warm, and sensitive-secret scan off the Main thread.
+        initJob = scope.launch {
+            val (computedDigest, autoDigest) = withContext(Dispatchers.Default) {
+                val d = buildDigestMarkdown(normalized.answerMarkdown)
+                val auto = d.wasCompacted && isLongReply(normalized.answerMarkdown)
+                if (options.showFooter) {
+                    getOrCreateOfficialQrBitmap()
+                }
+                d to auto
+            }
+            if (sheetDismissed || activity.isFinishing || activity.isDestroyed) return@launch
+            digest = computedDigest
+            options.contentMode = if (autoDigest) ContentMode.DIGEST else ContentMode.FULL
+            options.digestNote = if (computedDigest.wasCompacted) {
+                "已智能摘取核心要点 · 原文 ${computedDigest.originalChars} 字"
+            } else {
+                ""
+            }
+            chipDigest.visibility = if (computedDigest.wasCompacted) View.VISIBLE else View.GONE
+            isReady = true
+            setButtonsEnabled(true)
+            schedulePreviewRender(debounceMs = 0L)
+        }
+    }
+
+    private fun containsSensitiveSecret(payload: SharePayload, includeQuestion: Boolean): Boolean {
+        if (SENSITIVE_SECRET_RE.containsMatchIn(payload.answerMarkdown)) return true
+        if (includeQuestion && payload.questionText.isNotBlank() &&
+            SENSITIVE_SECRET_RE.containsMatchIn(payload.questionText)
+        ) return true
+        return false
     }
 
     private fun buildSharePlainText(payload: SharePayload, options: ShareOptions): String = buildString {
@@ -735,71 +912,158 @@ object MessageShareHelper {
     private data class PreviewRenderResult(
         val bitmap: Bitmap,
         val pageCount: Int,
-        val truncatedForPreview: Boolean
+        val truncatedForPreview: Boolean,
+        val truncatedForExport: Boolean,
+        val maxPages: Int
     )
 
     private data class MeasuredCard(
         val view: View,
         val palette: CardPalette,
         val totalHeight: Int,
-        val pageCount: Int,
-        val effectiveTotalHeight: Int,
+        val pageSlices: List<Pair<Int, Int>>,
+        val maxPages: Int,
         val truncated: Boolean
-    )
+    ) {
+        val pageCount: Int get() = pageSlices.size
+    }
 
     private fun u(logicalDp: Float): Int = (logicalDp * UNIT_PX).roundToInt()
+
+    private fun effectiveMaxPages(context: Context): Int {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val memClassMb = am?.memoryClass ?: 256
+        return when {
+            memClassMb <= 128 -> 3
+            memClassMb <= 192 -> 4
+            else -> MAX_PAGES
+        }
+    }
+
+    private fun collectSafeCutYPositions(root: View, totalHeight: Int): IntArray {
+        val cuts = ArrayList<Int>(64)
+        fun walk(v: View, offsetY: Int, depth: Int) {
+            val topY = offsetY + v.top
+            val bottomY = offsetY + v.bottom
+            if (depth in 1..4) {
+                if (topY in 1 until totalHeight) cuts.add(topY)
+                if (bottomY in 1 until totalHeight) cuts.add(bottomY)
+            }
+            if (v is TextView) {
+                val layout = v.layout
+                if (layout != null && layout.lineCount > 1) {
+                    val contentTop = topY + v.totalPaddingTop
+                    for (line in 0 until layout.lineCount) {
+                        val lt = contentTop + layout.getLineTop(line)
+                        val lb = contentTop + layout.getLineBottom(line)
+                        if (lt in 1 until totalHeight) cuts.add(lt)
+                        if (lb in 1 until totalHeight) cuts.add(lb)
+                    }
+                }
+            } else if (v is ViewGroup) {
+                for (i in 0 until v.childCount) {
+                    walk(v.getChildAt(i), topY, depth + 1)
+                }
+            }
+        }
+        walk(root, 0, 0)
+        cuts.sort()
+        val dedup = ArrayList<Int>(cuts.size)
+        var prev = -1
+        for (y in cuts) {
+            if (y != prev) {
+                dedup.add(y)
+                prev = y
+            }
+        }
+        return dedup.toIntArray()
+    }
+
+    private fun computeSmartPageSlices(
+        root: View,
+        totalHeight: Int,
+        maxPages: Int
+    ): Pair<List<Pair<Int, Int>>, Boolean> {
+        if (totalHeight <= MAX_SINGLE_HEIGHT_PX) {
+            return listOf(0 to totalHeight) to false
+        }
+        val candidates = collectSafeCutYPositions(root, totalHeight)
+        val minStep = (PAGE_SLICE_HEIGHT_PX * 0.45f).roundToInt()
+        val slices = ArrayList<Pair<Int, Int>>(maxPages)
+        var cursor = 0
+        while (cursor < totalHeight && slices.size < maxPages) {
+            val remaining = totalHeight - cursor
+            if (remaining <= PAGE_SLICE_HEIGHT_PX) {
+                slices.add(cursor to totalHeight)
+                cursor = totalHeight
+                break
+            }
+            val idealCut = cursor + PAGE_SLICE_HEIGHT_PX
+            val minAcceptable = cursor + minStep
+            var bestCut = -1
+            // Binary search for largest candidate <= idealCut
+            var lo = 0
+            var hi = candidates.size - 1
+            while (lo <= hi) {
+                val mid = (lo + hi) ushr 1
+                val v = candidates[mid]
+                if (v <= idealCut) {
+                    bestCut = v
+                    lo = mid + 1
+                } else {
+                    hi = mid - 1
+                }
+            }
+            val nextCut = if (bestCut >= minAcceptable) bestCut else idealCut
+            slices.add(cursor to nextCut)
+            cursor = nextCut
+        }
+        return slices to (cursor < totalHeight)
+    }
 
     private fun buildMeasuredCard(
         context: Context,
         payload: SharePayload,
-        options: ShareOptions
+        options: ShareOptions,
+        preSplitSegments: List<MarkdownRichSegmenter.Segment>,
+        prebuiltQr: Bitmap?
     ): MeasuredCard {
         val palette = if (options.theme == CardTheme.DARK) DARK_PALETTE else LIGHT_PALETTE
-        val root = buildCardView(context, payload, options, palette)
+        val root = buildCardView(context, payload, options, palette, preSplitSegments, prebuiltQr)
         val widthSpec = View.MeasureSpec.makeMeasureSpec(CARD_WIDTH_PX, View.MeasureSpec.EXACTLY)
         val heightSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
         root.measure(widthSpec, heightSpec)
         val totalH = root.measuredHeight.coerceAtLeast(u(220f))
         root.layout(0, 0, CARD_WIDTH_PX, totalH)
 
-        if (totalH <= MAX_SINGLE_HEIGHT_PX) {
-            return MeasuredCard(
-                view = root,
-                palette = palette,
-                totalHeight = totalH,
-                pageCount = 1,
-                effectiveTotalHeight = totalH,
-                truncated = false
-            )
-        }
-        val maxRenderH = MAX_PAGES * PAGE_SLICE_HEIGHT_PX
-        val effectiveH = min(totalH, maxRenderH)
-        val pageCount = ceil(effectiveH.toDouble() / PAGE_SLICE_HEIGHT_PX.toDouble())
-            .toInt()
-            .coerceIn(2, MAX_PAGES)
+        val maxPages = effectiveMaxPages(context)
+        val (slices, truncated) = computeSmartPageSlices(root, totalH, maxPages)
         return MeasuredCard(
             view = root,
             palette = palette,
             totalHeight = totalH,
-            pageCount = pageCount,
-            effectiveTotalHeight = effectiveH,
-            truncated = totalH > maxRenderH
+            pageSlices = slices,
+            maxPages = maxPages,
+            truncated = truncated
         )
     }
 
     private fun renderPreviewBitmap(
         context: Context,
         payload: SharePayload,
-        options: ShareOptions
+        options: ShareOptions,
+        preSplitSegments: List<MarkdownRichSegmenter.Segment>,
+        prebuiltQr: Bitmap?
     ): PreviewRenderResult {
-        val measured = buildMeasuredCard(context, payload, options)
+        val measured = buildMeasuredCard(context, payload, options, preSplitSegments, prebuiltQr)
         val previewH = min(measured.totalHeight, MAX_PREVIEW_HEIGHT_PX)
         val scale = 0.65f // ~702px wide preview: crisp on phone yet lightweight in memory
         val outW = (CARD_WIDTH_PX * scale).roundToInt().coerceAtLeast(1)
         val outH = (previewH * scale).roundToInt().coerceAtLeast(1)
-        val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.RGB_565)
         try {
             val canvas = Canvas(bmp)
+            canvas.drawColor(measured.palette.canvasBgTop)
             canvas.scale(scale, scale)
             measured.view.draw(canvas)
         } catch (t: Throwable) {
@@ -809,19 +1073,22 @@ object MessageShareHelper {
         return PreviewRenderResult(
             bitmap = bmp,
             pageCount = measured.pageCount,
-            truncatedForPreview = measured.totalHeight > MAX_PREVIEW_HEIGHT_PX
+            truncatedForPreview = measured.totalHeight > MAX_PREVIEW_HEIGHT_PX,
+            truncatedForExport = measured.truncated,
+            maxPages = measured.maxPages
         )
     }
 
     /**
-     * Renders a single page slice on the Main thread so callers can compress & write one page
-     * at a time and immediately recycle it, capping peak memory to a single page (~28 MB).
+     * Renders a single page slice on the Main thread using RGB_565 (half memory, opaque card canvas)
+     * so callers can compress & write one page at a time and immediately recycle it (~14 MB peak).
      */
     private fun drawPageBitmap(measured: MeasuredCard, pageIdx: Int): Bitmap {
         if (measured.pageCount <= 1) {
-            val bmp = Bitmap.createBitmap(CARD_WIDTH_PX, measured.totalHeight, Bitmap.Config.ARGB_8888)
+            val bmp = Bitmap.createBitmap(CARD_WIDTH_PX, measured.totalHeight, Bitmap.Config.RGB_565)
             try {
                 val canvas = Canvas(bmp)
+                canvas.drawColor(measured.palette.canvasBgTop)
                 measured.view.draw(canvas)
                 return bmp
             } catch (t: Throwable) {
@@ -830,13 +1097,13 @@ object MessageShareHelper {
             }
         }
 
-        val sliceTop = pageIdx * PAGE_SLICE_HEIGHT_PX
-        val sliceH = min(PAGE_SLICE_HEIGHT_PX, measured.effectiveTotalHeight - sliceTop).coerceAtLeast(1)
+        val (sliceTop, sliceBottom) = measured.pageSlices[pageIdx]
+        val sliceH = (sliceBottom - sliceTop).coerceAtLeast(1)
         val topPad = if (pageIdx > 0) u(18f) else 0
         val bottomPad = u(16f)
         val footerBarH = u(28f)
         val outH = topPad + sliceH + bottomPad + footerBarH
-        val bmp = Bitmap.createBitmap(CARD_WIDTH_PX, outH, Bitmap.Config.ARGB_8888)
+        val bmp = Bitmap.createBitmap(CARD_WIDTH_PX, outH, Bitmap.Config.RGB_565)
         try {
             val canvas = Canvas(bmp)
             canvas.drawColor(measured.palette.canvasBgBottom)
@@ -898,7 +1165,9 @@ object MessageShareHelper {
         context: Context,
         payload: SharePayload,
         options: ShareOptions,
-        palette: CardPalette
+        palette: CardPalette,
+        segments: List<MarkdownRichSegmenter.Segment>,
+        prebuiltQr: Bitmap?
     ): View {
         val outer = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -1077,9 +1346,8 @@ object MessageShareHelper {
             )
         }
 
-        // Answer Markdown segments
+        // Answer Markdown segments (pre-split on Dispatchers.Default)
         val cardMarkwon = buildCardMarkwon(context, palette)
-        val segments = MarkdownRichSegmenter.splitSegments(payload.answerMarkdown)
         segments.forEachIndexed { idx, seg ->
             val topGap = if (idx == 0) 0 else u(10f)
             when (seg) {
@@ -1150,7 +1418,7 @@ object MessageShareHelper {
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, u(1.5f).coerceAtLeast(1))
             )
             card.addView(
-                buildFooterView(context, palette),
+                buildFooterView(context, palette, prebuiltQr),
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             )
         }
@@ -1332,7 +1600,7 @@ object MessageShareHelper {
         return box
     }
 
-    private fun buildFooterView(context: Context, palette: CardPalette): View {
+    private fun buildFooterView(context: Context, palette: CardPalette, prebuiltQr: Bitmap?): View {
         val footer = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1401,7 +1669,7 @@ object MessageShareHelper {
         )
 
         // Right: crisp scannable QR code on white rounded pad with generous quiet zone
-        val qrBitmap = getOrCreateOfficialQrBitmap()
+        val qrBitmap = prebuiltQr ?: cachedOfficialQr?.takeIf { !it.isRecycled }
         if (qrBitmap != null) {
             val qrPad = FrameLayout(context).apply {
                 background = GradientDrawable().apply {
@@ -1578,13 +1846,18 @@ object MessageShareHelper {
         payload: SharePayload,
         options: ShareOptions
     ): List<Uri> {
-        val measured = buildMeasuredCard(context, payload, options)
+        val (segments, qrBmp) = withContext(Dispatchers.Default) {
+            val segs = MarkdownRichSegmenter.splitSegments(payload.answerMarkdown)
+            val qr = if (options.showFooter) getOrCreateOfficialQrBitmap() else null
+            segs to qr
+        }
+        val measured = buildMeasuredCard(context, payload, options, segments, qrBmp)
         val stamp = nextUniqueStamp()
         val authority = "${context.packageName}.fileprovider"
         val sharedDir = withContext(Dispatchers.IO) {
             File(context.cacheDir, "shared").apply {
                 mkdirs()
-                val cutoff = System.currentTimeMillis() - 2L * 3600L * 1000L
+                val cutoff = System.currentTimeMillis() - 60L * 60L * 1000L
                 listFiles()?.forEach { f ->
                     if (f.isFile && f.name.startsWith("iflyterm_share_") && f.lastModified() < cutoff) {
                         runCatching { f.delete() }
@@ -1596,6 +1869,7 @@ object MessageShareHelper {
         val uris = ArrayList<Uri>(measured.pageCount)
         try {
             for (idx in 0 until measured.pageCount) {
+                if (idx > 0) yield()
                 val bmp = drawPageBitmap(measured, idx)
                 try {
                     val suffix = if (measured.pageCount > 1) "_p${idx + 1}" else ""
@@ -1615,7 +1889,9 @@ object MessageShareHelper {
             }
             return uris
         } catch (t: Throwable) {
-            writtenFiles.forEach { f -> runCatching { f.delete() } }
+            withContext(Dispatchers.IO + NonCancellable) {
+                writtenFiles.forEach { f -> runCatching { f.delete() } }
+            }
             throw t
         }
     }
@@ -1654,7 +1930,12 @@ object MessageShareHelper {
         payload: SharePayload,
         options: ShareOptions
     ): String {
-        val measured = buildMeasuredCard(context, payload, options)
+        val (segments, qrBmp) = withContext(Dispatchers.Default) {
+            val segs = MarkdownRichSegmenter.splitSegments(payload.answerMarkdown)
+            val qr = if (options.showFooter) getOrCreateOfficialQrBitmap() else null
+            segs to qr
+        }
+        val measured = buildMeasuredCard(context, payload, options, segments, qrBmp)
         val stamp = nextUniqueStamp()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -1662,6 +1943,7 @@ object MessageShareHelper {
             val insertedUris = ArrayList<Uri>(measured.pageCount)
             try {
                 for (idx in 0 until measured.pageCount) {
+                    if (idx > 0) yield()
                     val bmp = drawPageBitmap(measured, idx)
                     try {
                         val suffix = if (measured.pageCount > 1) "_p${idx + 1}" else ""
@@ -1702,7 +1984,9 @@ object MessageShareHelper {
                     "已保存到相册 Pictures/iFlyTerm"
                 }
             } catch (t: Throwable) {
-                insertedUris.forEach { u -> runCatching { resolver.delete(u, null, null) } }
+                withContext(Dispatchers.IO + NonCancellable) {
+                    insertedUris.forEach { u -> runCatching { resolver.delete(u, null, null) } }
+                }
                 throw t
             }
         }
@@ -1716,6 +2000,7 @@ object MessageShareHelper {
         val writtenFiles = ArrayList<File>(measured.pageCount)
         try {
             for (idx in 0 until measured.pageCount) {
+                if (idx > 0) yield()
                 val bmp = drawPageBitmap(measured, idx)
                 try {
                     val suffix = if (measured.pageCount > 1) "_p${idx + 1}" else ""
@@ -1740,7 +2025,9 @@ object MessageShareHelper {
                 "已保存图片到应用目录 ${writtenFiles[0].absolutePath}"
             }
         } catch (t: Throwable) {
-            writtenFiles.forEach { f -> runCatching { f.delete() } }
+            withContext(Dispatchers.IO + NonCancellable) {
+                writtenFiles.forEach { f -> runCatching { f.delete() } }
+            }
             throw t
         }
     }
@@ -2145,16 +2432,17 @@ object MessageShareHelper {
 
     private fun showExcerptEditorSheet(
         activity: Activity,
-        fullMarkdown: String,
+        blocks: List<SelectableBlock>,
         currentMarkdown: String,
         initialSelectedIds: Set<Int>?,
         isCustomFreeText: Boolean,
+        fromDigestMode: Boolean = false,
+        openInFreeEditTab: Boolean = false,
         onApply: (selectedMarkdown: String, selectedIds: MutableSet<Int>?) -> Unit,
         onResetFull: () -> Unit,
         onDismissed: () -> Unit
     ): BottomSheetDialog? {
         if (activity.isFinishing || activity.isDestroyed) return null
-        val blocks = parseSelectableBlocks(fullMarkdown)
         val dp = activity.resources.displayMetrics.density
         val (sheet, root) = ThemeHelper.createStyledSheet(activity)
 
@@ -2167,14 +2455,24 @@ object MessageShareHelper {
         )
 
         // Two-mode switcher: 按段落勾选 | 自由编辑文字
-        var isEditTextMode = isCustomFreeText || blocks.size <= 1
+        var isEditTextMode = openInFreeEditTab || isCustomFreeText || blocks.size <= 1
         var userEditedText = isCustomFreeText
+        var userTouchedBlockSelection = false
         var syncingEditorText = false
         val selectedIds = LinkedHashSet<Int>().apply {
-            if (initialSelectedIds != null) {
-                addAll(initialSelectedIds.filter { id -> blocks.any { it.id == id } })
-            } else {
-                blocks.forEach { add(it.id) }
+            when {
+                initialSelectedIds != null -> {
+                    addAll(initialSelectedIds.filter { id -> blocks.any { it.id == id } })
+                }
+                fromDigestMode -> {
+                    blocks.filter { it.isKeyPoint }.forEach { add(it.id) }
+                    if (isEmpty() && blocks.isNotEmpty()) {
+                        add(blocks.first().id)
+                    }
+                }
+                else -> {
+                    blocks.forEach { add(it.id) }
+                }
             }
         }
 
@@ -2334,6 +2632,7 @@ object MessageShareHelper {
             card.addView(infoCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             card.setOnClickListener {
                 if (blk.id in selectedIds) selectedIds.remove(blk.id) else selectedIds.add(blk.id)
+                userTouchedBlockSelection = true
                 userEditedText = false
                 updateBlocksUi()
             }
@@ -2349,6 +2648,7 @@ object MessageShareHelper {
         btnAll.setOnClickListener {
             selectedIds.clear()
             blocks.forEach { selectedIds.add(it.id) }
+            userTouchedBlockSelection = true
             userEditedText = false
             updateBlocksUi()
         }
@@ -2358,11 +2658,13 @@ object MessageShareHelper {
             if (selectedIds.isEmpty() && blocks.isNotEmpty()) {
                 selectedIds.add(blocks.first().id)
             }
+            userTouchedBlockSelection = true
             userEditedText = false
             updateBlocksUi()
         }
         btnNone.setOnClickListener {
             selectedIds.clear()
+            userTouchedBlockSelection = true
             userEditedText = false
             updateBlocksUi()
         }
@@ -2396,7 +2698,11 @@ object MessageShareHelper {
                 hideIme()
                 updateBlocksUi()
             } else if (!userEditedText) {
-                val synced = buildSelectedBlocksMarkdown().ifBlank { currentMarkdown }
+                val synced = if (!userTouchedBlockSelection && (fromDigestMode || openInFreeEditTab)) {
+                    currentMarkdown.ifBlank { buildSelectedBlocksMarkdown() }
+                } else {
+                    buildSelectedBlocksMarkdown().ifBlank { currentMarkdown }
+                }
                 setEditorTextSilently(synced)
             }
         }
