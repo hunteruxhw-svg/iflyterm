@@ -33,10 +33,44 @@ func readFirstTokenFromFile(path string) (string, error) {
 	return "", fmt.Errorf("令牌文件 %s 中没有有效令牌", path)
 }
 
-func readSingleLineFromStdin() (string, error) {
-	raw, err := io.ReadAll(io.LimitReader(os.Stdin, 16*1024))
+const maxStdinSecretBytes = 16 * 1024
+
+func isStdinTTY() bool {
+	fi, err := os.Stdin.Stat()
+	if err != nil {
+		return false
+	}
+	return (fi.Mode() & os.ModeCharDevice) != 0
+}
+
+func readSingleLineFromReader(r io.Reader, errOut io.Writer, isTTY bool, prompt string) (string, error) {
+	if r == nil {
+		return "", errors.New("标准输入不可用")
+	}
+	if isTTY {
+		if errOut != nil && prompt != "" {
+			_, _ = fmt.Fprint(errOut, prompt)
+		}
+		br := bufio.NewReader(io.LimitReader(r, maxStdinSecretBytes+1))
+		line, err := br.ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return "", err
+		}
+		if len(line) > maxStdinSecretBytes {
+			return "", errors.New("标准输入内容过长（超过 16KB）")
+		}
+		line = strings.TrimSpace(line)
+		if line == "" {
+			return "", errors.New("标准输入为空")
+		}
+		return line, nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(r, maxStdinSecretBytes+1))
 	if err != nil {
 		return "", err
+	}
+	if len(raw) > maxStdinSecretBytes {
+		return "", errors.New("标准输入内容过长（超过 16KB）")
 	}
 	for _, line := range strings.Split(string(raw), "\n") {
 		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
@@ -47,9 +81,17 @@ func readSingleLineFromStdin() (string, error) {
 	return "", errors.New("标准输入为空")
 }
 
+func readSingleLineFromStdinWithPrompt(prompt string) (string, error) {
+	return readSingleLineFromReader(os.Stdin, os.Stderr, isStdinTTY(), prompt)
+}
+
+func readSingleLineFromStdin() (string, error) {
+	return readSingleLineFromStdinWithPrompt("请粘贴内容后按回车: ")
+}
+
 func resolveRelayTokenInput(explicitToken, tokenFile string, tokenStdin, prompt bool) (string, error) {
 	if tokenStdin {
-		return readSingleLineFromStdin()
+		return readSingleLineFromStdinWithPrompt("请粘贴中转通行证后按回车: ")
 	}
 	if tokenFile != "" {
 		return readFirstTokenFromFile(tokenFile)
@@ -176,20 +218,28 @@ func printBoundHostsGuidance(relayURL, token string) {
 	fmt.Fprintln(os.Stderr, "  iflyterm pair --relay --wait")
 }
 
-func runRelayPairCLI(args []string) int {
-	var (
-		relayURL    string
-		relayToken  string
-		tokenFile   string
-		tokenStdin  bool
-		inviteCode  string
-		inviteStdin bool
-		authURL     string
-		ttl         = 5 * time.Minute
-		waitPair    bool
-		asJSON      bool
-		promptTok   bool
-	)
+type relayPairOptions struct {
+	ShowHelp    bool
+	RelayURL    string
+	RelayToken  string
+	TokenFile   string
+	TokenStdin  bool
+	InviteCode  string
+	InviteStdin bool
+	AuthURL     string
+	TTL         time.Duration
+	WaitPair    bool
+	AsJSON      bool
+	PromptTok   bool
+}
+
+func parseRelayPairArgs(args []string, errOut io.Writer) (relayPairOptions, int) {
+	if errOut == nil {
+		errOut = io.Discard
+	}
+	opts := relayPairOptions{
+		TTL: 5 * time.Minute,
+	}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		val := ""
@@ -207,18 +257,18 @@ func runRelayPairCLI(args []string) int {
 				raw = strings.TrimSpace(val)
 			} else {
 				if i+1 >= len(args) {
-					fmt.Fprintf(os.Stderr, "错误：%s 缺少参数值\n", flagName)
+					fmt.Fprintf(errOut, "错误：%s 缺少参数值\n", flagName)
 					return "", false
 				}
 				if rejectDashPrefix && strings.HasPrefix(args[i+1], "-") {
-					fmt.Fprintf(os.Stderr, "错误：%s 缺少参数值（紧跟参数 %q；如值确实以 '-' 开头请使用 %s=<值>）\n", flagName, args[i+1], flagName)
+					fmt.Fprintf(errOut, "错误：%s 缺少参数值（紧跟参数 %q；如值确实以 '-' 开头请使用 %s=<值>）\n", flagName, sanitizeCLIArgForError(args[i+1]), flagName)
 					return "", false
 				}
 				i++
 				raw = strings.TrimSpace(args[i])
 			}
 			if raw == "" {
-				fmt.Fprintf(os.Stderr, "错误：%s 缺少参数值\n", flagName)
+				fmt.Fprintf(errOut, "错误：%s 缺少参数值\n", flagName)
 				return "", false
 			}
 			return raw, true
@@ -226,95 +276,132 @@ func runRelayPairCLI(args []string) int {
 		switch arg {
 		case "-h", "--help":
 			if hasEq {
-				fmt.Fprintf(os.Stderr, "错误：参数 %s 不接受赋值: %q\n", arg, args[i])
-				return 2
+				fmt.Fprintf(errOut, "错误：%s 不接受等号赋值\n", arg)
+				return relayPairOptions{}, 2
 			}
-			fmt.Println("用法: iflyterm pair --relay [--invite <邀请码>|--invite-stdin] [--relay-url wss://...] [--auth-url https://...] [--relay-token <令牌>|--relay-token-file <路径>|--token-stdin|--prompt-token] [--ttl 5m] [--wait|-w] [--json]")
-			return 0
+			opts.ShowHelp = true
+			return opts, 0
 		case "--relay":
 			if hasEq {
-				fmt.Fprintf(os.Stderr, "错误：参数 --relay 不接受赋值: %q\n", args[i])
-				return 2
+				fmt.Fprintln(errOut, "错误：--relay 不接受等号赋值")
+				return relayPairOptions{}, 2
 			}
 		case "--json":
 			if hasEq {
-				fmt.Fprintf(os.Stderr, "错误：参数 --json 不接受赋值: %q\n", args[i])
-				return 2
+				fmt.Fprintln(errOut, "错误：--json 不接受等号赋值")
+				return relayPairOptions{}, 2
 			}
-			asJSON = true
+			opts.AsJSON = true
 		case "--wait", "-w":
 			if hasEq {
-				fmt.Fprintf(os.Stderr, "错误：参数 %s 不接受赋值: %q\n", arg, args[i])
-				return 2
+				fmt.Fprintf(errOut, "错误：%s 不接受等号赋值\n", arg)
+				return relayPairOptions{}, 2
 			}
-			waitPair = true
+			opts.WaitPair = true
 		case "--prompt-token":
 			if hasEq {
-				fmt.Fprintf(os.Stderr, "错误：参数 --prompt-token 不接受赋值: %q\n", args[i])
-				return 2
+				fmt.Fprintln(errOut, "错误：--prompt-token 不接受等号赋值")
+				return relayPairOptions{}, 2
 			}
-			promptTok = true
+			opts.PromptTok = true
 		case "--token-stdin":
 			if hasEq {
-				fmt.Fprintf(os.Stderr, "错误：参数 --token-stdin 不接受赋值: %q\n", args[i])
-				return 2
+				printTokenStdinUsageHint(errOut, "iflyterm pair --relay", "参数 --token-stdin 不接受等号赋值。")
+				return relayPairOptions{}, 2
 			}
-			tokenStdin = true
+			opts.TokenStdin = true
 		case "--invite-stdin":
 			if hasEq {
-				fmt.Fprintf(os.Stderr, "错误：参数 --invite-stdin 不接受赋值: %q\n", args[i])
-				return 2
+				printSecretStdinUsageHint(errOut, "iflyterm pair --relay", "--invite-stdin", "邀请码", "--invite")
+				return relayPairOptions{}, 2
 			}
-			inviteStdin = true
+			opts.InviteStdin = true
 		case "--relay-url":
 			v, ok := nextVal("--relay-url", true)
 			if !ok {
-				return 2
+				return relayPairOptions{}, 2
 			}
-			relayURL = v
+			opts.RelayURL = v
 		case "--auth-url":
 			v, ok := nextVal("--auth-url", true)
 			if !ok {
-				return 2
+				return relayPairOptions{}, 2
 			}
-			authURL = strings.TrimRight(v, "/")
+			opts.AuthURL = strings.TrimRight(v, "/")
 		case "--relay-token":
 			v, ok := nextVal("--relay-token", false)
 			if !ok {
-				return 2
+				return relayPairOptions{}, 2
 			}
-			relayToken = v
+			opts.RelayToken = v
 		case "--relay-token-file":
 			v, ok := nextVal("--relay-token-file", false)
 			if !ok {
-				return 2
+				return relayPairOptions{}, 2
 			}
-			tokenFile = v
+			opts.TokenFile = v
 		case "--invite":
 			v, ok := nextVal("--invite", true)
 			if !ok {
-				return 2
+				return relayPairOptions{}, 2
 			}
-			inviteCode = v
+			opts.InviteCode = v
 		case "--ttl":
 			v, ok := nextVal("--ttl", true)
 			if !ok {
-				return 2
+				return relayPairOptions{}, 2
 			}
 			d, err := time.ParseDuration(v)
 			if err != nil || d < 30*time.Second || d > 30*time.Minute {
-				fmt.Fprintf(os.Stderr, "错误：--ttl 必须为 30s..30m 之间的时长（收到: %q）\n", v)
-				return 2
+				fmt.Fprintf(errOut, "错误：--ttl 必须为 30s..30m 之间的时长（收到: %q）\n", sanitizeCLIArgForError(v))
+				return relayPairOptions{}, 2
 			}
-			ttl = d
+			opts.TTL = d
 		default:
-			fmt.Fprintf(os.Stderr, "错误：未知参数: %q（请检查拼写，或运行 iflyterm pair --relay --help 查看可用参数）\n", args[i])
-			return 2
+			isPositional := !strings.HasPrefix(args[i], "-")
+			if isPositional {
+				if opts.TokenStdin || hasFlagArg(args[i+1:], "--token-stdin") || looksLikePassportArg(args[i]) {
+					printTokenStdinUsageHint(errOut, "iflyterm pair --relay", "检测到多余的位置参数（请勿将通行证/令牌直接作为命令参数传入）。")
+					return relayPairOptions{}, 2
+				}
+				if opts.InviteStdin || hasFlagArg(args[i+1:], "--invite-stdin") {
+					printSecretStdinUsageHint(errOut, "iflyterm pair --relay", "--invite-stdin", "邀请码", "--invite")
+					return relayPairOptions{}, 2
+				}
+				fmt.Fprintln(errOut, "错误：pair --relay 不接受位置参数（请勿将令牌/邀请码直接作为命令参数传入，运行 iflyterm pair --relay --help 查看用法）")
+				return relayPairOptions{}, 2
+			}
+			fmt.Fprintf(errOut, "错误：未知参数: %q（请检查拼写，或运行 iflyterm pair --relay --help 查看可用参数）\n", sanitizeCLIArgForError(args[i]))
+			return relayPairOptions{}, 2
 		}
 	}
+	return opts, 0
+}
+
+func runRelayPairCLI(args []string) int {
+	opts, rc := parseRelayPairArgs(args, os.Stderr)
+	if rc != 0 {
+		return rc
+	}
+	if opts.ShowHelp {
+		fmt.Println("用法: iflyterm pair --relay [--invite <邀请码>|--invite-stdin] [--relay-url wss://...] [--auth-url https://...] [--relay-token <令牌>|--relay-token-file <路径>|--token-stdin|--prompt-token] [--ttl 5m] [--wait|-w] [--json]")
+		return 0
+	}
+
+	relayURL := opts.RelayURL
+	relayToken := opts.RelayToken
+	tokenFile := opts.TokenFile
+	tokenStdin := opts.TokenStdin
+	inviteCode := opts.InviteCode
+	inviteStdin := opts.InviteStdin
+	authURL := opts.AuthURL
+	ttl := opts.TTL
+	waitPair := opts.WaitPair
+	asJSON := opts.AsJSON
+	promptTok := opts.PromptTok
 
 	if inviteStdin {
-		c, err := readSingleLineFromStdin()
+		c, err := readSingleLineFromStdinWithPrompt("请粘贴邀请码后按回车: ")
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "读取邀请码失败: %v\n", err)
 			return 1
@@ -678,126 +765,7 @@ func runRelayCLI(args []string) int {
 		return 0
 
 	case "login":
-		var (
-			inviteCode    string
-			inviteStdin   bool
-			transferCode  string
-			transferStdin bool
-			tokenFile     string
-			tokenStdin    bool
-			relayURL      string
-			authURL       string
-		)
-		for i := 1; i < len(args); i++ {
-			switch args[i] {
-			case "--invite-stdin":
-				inviteStdin = true
-			case "--transfer-stdin":
-				transferStdin = true
-			case "--token-stdin":
-				tokenStdin = true
-			case "--invite":
-				if i+1 < len(args) {
-					inviteCode = strings.TrimSpace(args[i+1])
-					i++
-				}
-			case "--transfer":
-				if i+1 < len(args) {
-					transferCode = strings.TrimSpace(args[i+1])
-					i++
-				}
-			case "--token-file":
-				if i+1 < len(args) {
-					tokenFile = strings.TrimSpace(args[i+1])
-					i++
-				}
-			case "--url", "--relay-url":
-				if i+1 < len(args) {
-					relayURL = strings.TrimSpace(args[i+1])
-					i++
-				}
-			case "--auth-url":
-				if i+1 < len(args) {
-					authURL = strings.TrimRight(strings.TrimSpace(args[i+1]), "/")
-					i++
-				}
-			}
-		}
-		cfg, _ := loadRelayConfig()
-		if authURL != "" {
-			cfg.AuthURL = authURL
-		}
-		effAuth := cfg.EffectiveAuthURL()
-		var newTok string
-		var err error
-		switch {
-		case tokenStdin:
-			newTok, err = readSingleLineFromStdin()
-		case tokenFile != "":
-			newTok, err = readFirstTokenFromFile(tokenFile)
-		case inviteStdin || inviteCode != "":
-			if inviteStdin {
-				inviteCode, err = readSingleLineFromStdin()
-			}
-			if err == nil {
-				ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-				resp, rerr := newRelayAuthClient(effAuth, nil).RedeemInvite(ctx, inviteCode)
-				cancel()
-				if rerr != nil {
-					err = rerr
-				} else if fp, perr := relayproto.ParseFullPassport(resp.Passport); perr != nil || fp.Payload.Scope != relayproto.ScopeFull || time.Now().Unix() >= fp.Payload.EXP {
-					err = errors.New("服务端返回的通行证无效或已过期")
-				} else {
-					newTok = resp.Passport
-					fmt.Printf("[OK] 邀请码兑换成功（账号=%s, 等级=%s）\n", resp.Sub, resp.Tier)
-				}
-			}
-		case transferStdin || transferCode != "":
-			if transferStdin {
-				transferCode, err = readSingleLineFromStdin()
-			}
-			if err == nil {
-				ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-				resp, rerr := newRelayAuthClient(effAuth, nil).RedeemTransfer(ctx, transferCode)
-				cancel()
-				if rerr != nil {
-					err = rerr
-				} else if fp, perr := relayproto.ParseFullPassport(resp.Passport); perr != nil || fp.Payload.Scope != relayproto.ScopeFull || time.Now().Unix() >= fp.Payload.EXP {
-					err = errors.New("服务端返回的通行证无效或已过期")
-				} else {
-					newTok = resp.Passport
-					fmt.Printf("[OK] 转移码登录成功（账号=%s, 等级=%s）\n", resp.Sub, resp.Tier)
-				}
-			}
-		default:
-			polled, derr := runInteractiveDeviceAuth(context.Background(), effAuth)
-			if derr != nil {
-				err = derr
-			} else {
-				newTok = polled.Passport
-			}
-		}
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "登录失败: %v\n", err)
-			return 1
-		}
-		if relayproto.IsPassportToken(newTok) {
-			dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_, _ = newRelayAuthClient(effAuth, nil).SyncDirectory(dctx)
-			dcancel()
-		}
-		cfg.Enabled = true
-		cfg.RelayToken = newTok
-		if relayURL != "" {
-			cfg.RelayURL = relayURL
-		} else if cfg.RelayURL == "" || (relayproto.IsPassportToken(newTok) && !IsOfficialRelayURL(cfg.RelayURL)) {
-			cfg.RelayURL = relaydir.DefaultOfficialRelayURL
-		}
-		if err := allowPassportForRelayURL(cfg.RelayURL, cfg.RelayToken); err != nil {
-			fmt.Fprintf(os.Stderr, "配置被拒绝: %v\n", err)
-			return 1
-		}
-		return applyRelayConfigUpdate(cfg, true)
+		return runRelayLoginCLI(args[1:], os.Stdout, os.Stderr)
 
 	case "hosts":
 		asJSON := len(args) > 1 && args[1] == "--json"
@@ -1013,4 +981,378 @@ func shortFingerprint(fp string, head, tail int) string {
 		return fp
 	}
 	return fp[:head] + "..." + fp[len(fp)-tail:]
+}
+
+type relayLoginOptions struct {
+	ShowHelp      bool
+	InviteCode    string
+	InviteStdin   bool
+	TransferCode  string
+	TransferStdin bool
+	TokenFile     string
+	TokenStdin    bool
+	RelayURL      string
+	AuthURL       string
+}
+
+func looksLikePassportArg(s string) bool {
+	lower := strings.ToLower(strings.TrimSpace(s))
+	return strings.Contains(lower, "ift1.")
+}
+
+func looksLikeSensitiveToken(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.Contains(lower, "ift1.") || strings.Contains(lower, "ift_") {
+		return true
+	}
+	if !strings.HasPrefix(trimmed, "-") && len(trimmed) >= 12 {
+		return true
+	}
+	return false
+}
+
+func sanitizeCLIArgForError(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return raw
+	}
+	if strings.HasPrefix(trimmed, "-") {
+		if eq := strings.IndexByte(trimmed, '='); eq > 0 {
+			flagPart := trimmed[:eq]
+			if looksLikeSensitiveToken(flagPart) {
+				return "<token>"
+			}
+			return flagPart + "=<redacted>"
+		}
+		if looksLikeSensitiveToken(trimmed) {
+			return "<token>"
+		}
+		return raw
+	}
+	if looksLikeSensitiveToken(trimmed) {
+		return "<token>"
+	}
+	return raw
+}
+
+func hasFlagArg(args []string, name string) bool {
+	prefix := name + "="
+	for _, a := range args {
+		if a == name || strings.HasPrefix(a, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func printRelayLoginHelp(out io.Writer) {
+	if out == nil {
+		return
+	}
+	fmt.Fprintln(out, "用法:")
+	fmt.Fprintln(out, "  iflyterm relay login [选项]")
+	fmt.Fprintln(out, "")
+	fmt.Fprintln(out, "说明:")
+	fmt.Fprintln(out, "  登录或切换官方公网中转通行证。不带参数直接运行将启动交互式设备授权（推荐）。")
+	fmt.Fprintln(out, "")
+	fmt.Fprintln(out, "可用选项:")
+	fmt.Fprintln(out, "  --token-stdin                  从标准输入读取中转通行证（按回车立即提交，支持管道）")
+	fmt.Fprintln(out, "  --token-file <路径>            从本地文件读取首个有效通行证")
+	fmt.Fprintln(out, "  --invite <邀请码>              使用邀请码兑换官方通行证")
+	fmt.Fprintln(out, "  --invite-stdin                 从标准输入读取邀请码")
+	fmt.Fprintln(out, "  --transfer <转移码>            使用跨机转移码登录")
+	fmt.Fprintln(out, "  --transfer-stdin               从标准输入读取转移码")
+	fmt.Fprintln(out, "  --url, --relay-url <wss://...> 指定中转服务器地址")
+	fmt.Fprintln(out, "  --auth-url <https://...>       指定认证服务地址")
+	fmt.Fprintln(out, "  -h, --help                     显示本帮助信息")
+	fmt.Fprintln(out, "")
+	fmt.Fprintln(out, "示例:")
+	fmt.Fprintln(out, "  # 推荐：无参交互式设备授权（扫码或浏览器授权）")
+	fmt.Fprintln(out, "  iflyterm relay login")
+	fmt.Fprintln(out, "")
+	fmt.Fprintln(out, "  # 通过剪贴板管道传入通行证（避免通行证残留命令历史）")
+	fmt.Fprintln(out, "  # Windows PowerShell:")
+	fmt.Fprintln(out, "  Get-Clipboard | iflyterm relay login --token-stdin")
+	fmt.Fprintln(out, "  # macOS:")
+	fmt.Fprintln(out, "  pbpaste | iflyterm relay login --token-stdin")
+	fmt.Fprintln(out, "")
+	fmt.Fprintln(out, "  # 使用单引号管道传入通行证")
+	_, _ = io.WriteString(out, "  printf '%s\\n' '<通行证>' | iflyterm relay login --token-stdin\n")
+	fmt.Fprintln(out, "")
+	fmt.Fprintln(out, "  # 交互式粘贴通行证（提示后粘贴并按回车即可）")
+	fmt.Fprintln(out, "  iflyterm relay login --token-stdin")
+}
+
+func printTokenStdinUsageHint(errOut io.Writer, cmdPrefix, reason string) {
+	if errOut == nil {
+		return
+	}
+	fmt.Fprintf(errOut, "错误：%s\n", reason)
+	fmt.Fprintln(errOut, "--token-stdin 仅从标准输入读取，请不要把通行证拼在命令参数里以免残留命令历史。")
+	fmt.Fprintln(errOut, "请改用以下方式之一：")
+	fmt.Fprintf(errOut, "  1) 推荐无参交互授权：%s\n", cmdPrefix)
+	fmt.Fprintf(errOut, "  2) 交互式粘贴（提示后粘贴并按回车）：%s --token-stdin\n", cmdPrefix)
+	fmt.Fprintf(errOut, "  3) Windows PowerShell 剪贴板管道：Get-Clipboard | %s --token-stdin\n", cmdPrefix)
+	fmt.Fprintf(errOut, "  4) macOS 剪贴板管道：pbpaste | %s --token-stdin\n", cmdPrefix)
+	_, _ = io.WriteString(errOut, "  5) 单引号管道：printf '%s\\n' '<通行证>' | "+cmdPrefix+" --token-stdin\n")
+}
+
+func printSecretStdinUsageHint(errOut io.Writer, cmdPrefix, flagName, secretLabel, valueFlag string) {
+	if errOut == nil {
+		return
+	}
+	fmt.Fprintf(errOut, "错误：%s 不接受等号赋值或额外位置参数。\n", flagName)
+	fmt.Fprintf(errOut, "%s 仅从标准输入读取%s，请不要把%s直接拼在命令参数里以免残留命令历史。\n", flagName, secretLabel, secretLabel)
+	fmt.Fprintln(errOut, "请改用以下方式之一：")
+	fmt.Fprintf(errOut, "  1) 交互式粘贴（提示后粘贴并按回车）：%s %s\n", cmdPrefix, flagName)
+	fmt.Fprintf(errOut, "  2) Windows PowerShell 剪贴板管道：Get-Clipboard | %s %s\n", cmdPrefix, flagName)
+	fmt.Fprintf(errOut, "  3) macOS 剪贴板管道：pbpaste | %s %s\n", cmdPrefix, flagName)
+	fmt.Fprintf(errOut, "  4) 或显式传参：%s %s <%s>\n", cmdPrefix, valueFlag, secretLabel)
+}
+
+func parseRelayLoginArgs(args []string, errOut io.Writer) (relayLoginOptions, int) {
+	if errOut == nil {
+		errOut = io.Discard
+	}
+	var opts relayLoginOptions
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		val := ""
+		hasEq := false
+		if strings.HasPrefix(arg, "--") {
+			if eq := strings.IndexByte(arg, '='); eq > 0 {
+				val = arg[eq+1:]
+				arg = arg[:eq]
+				hasEq = true
+			}
+		}
+		nextVal := func(flagName string, rejectDashPrefix bool) (string, bool) {
+			var raw string
+			if hasEq {
+				raw = strings.TrimSpace(val)
+			} else {
+				if i+1 >= len(args) {
+					fmt.Fprintf(errOut, "错误：%s 缺少参数值\n", flagName)
+					return "", false
+				}
+				if rejectDashPrefix && strings.HasPrefix(args[i+1], "-") {
+					fmt.Fprintf(errOut, "错误：%s 缺少参数值（紧跟参数 %q；如值确实以 '-' 开头请使用 %s=<值>）\n", flagName, sanitizeCLIArgForError(args[i+1]), flagName)
+					return "", false
+				}
+				i++
+				raw = strings.TrimSpace(args[i])
+			}
+			if raw == "" {
+				fmt.Fprintf(errOut, "错误：%s 缺少参数值\n", flagName)
+				return "", false
+			}
+			return raw, true
+		}
+
+		switch arg {
+		case "-h", "--help":
+			if hasEq {
+				fmt.Fprintf(errOut, "错误：%s 不接受等号赋值\n", arg)
+				return relayLoginOptions{}, 2
+			}
+			opts.ShowHelp = true
+			return opts, 0
+		case "--token-stdin":
+			if hasEq {
+				printTokenStdinUsageHint(errOut, "iflyterm relay login", "参数 --token-stdin 不接受等号赋值。")
+				return relayLoginOptions{}, 2
+			}
+			opts.TokenStdin = true
+		case "--token", "--relay-token":
+			printTokenStdinUsageHint(errOut, "iflyterm relay login", fmt.Sprintf("不支持通过 %s 参数直接传入通行证。", arg))
+			return relayLoginOptions{}, 2
+		case "--invite-stdin":
+			if hasEq {
+				printSecretStdinUsageHint(errOut, "iflyterm relay login", "--invite-stdin", "邀请码", "--invite")
+				return relayLoginOptions{}, 2
+			}
+			opts.InviteStdin = true
+		case "--transfer-stdin":
+			if hasEq {
+				printSecretStdinUsageHint(errOut, "iflyterm relay login", "--transfer-stdin", "转移码", "--transfer")
+				return relayLoginOptions{}, 2
+			}
+			opts.TransferStdin = true
+		case "--invite":
+			v, ok := nextVal("--invite", true)
+			if !ok {
+				return relayLoginOptions{}, 2
+			}
+			opts.InviteCode = v
+		case "--transfer":
+			v, ok := nextVal("--transfer", true)
+			if !ok {
+				return relayLoginOptions{}, 2
+			}
+			opts.TransferCode = v
+		case "--token-file":
+			v, ok := nextVal("--token-file", false)
+			if !ok {
+				return relayLoginOptions{}, 2
+			}
+			opts.TokenFile = v
+		case "--url", "--relay-url":
+			v, ok := nextVal(arg, true)
+			if !ok {
+				return relayLoginOptions{}, 2
+			}
+			opts.RelayURL = v
+		case "--auth-url":
+			v, ok := nextVal("--auth-url", true)
+			if !ok {
+				return relayLoginOptions{}, 2
+			}
+			opts.AuthURL = strings.TrimRight(v, "/")
+		default:
+			isPositional := !strings.HasPrefix(args[i], "-")
+			if isPositional {
+				if opts.TokenStdin || hasFlagArg(args[i+1:], "--token-stdin") || looksLikePassportArg(args[i]) {
+					printTokenStdinUsageHint(errOut, "iflyterm relay login", "检测到多余的位置参数（请勿将通行证直接作为命令参数传入）。")
+					return relayLoginOptions{}, 2
+				}
+				if opts.InviteStdin || hasFlagArg(args[i+1:], "--invite-stdin") {
+					printSecretStdinUsageHint(errOut, "iflyterm relay login", "--invite-stdin", "邀请码", "--invite")
+					return relayLoginOptions{}, 2
+				}
+				if opts.TransferStdin || hasFlagArg(args[i+1:], "--transfer-stdin") {
+					printSecretStdinUsageHint(errOut, "iflyterm relay login", "--transfer-stdin", "转移码", "--transfer")
+					return relayLoginOptions{}, 2
+				}
+				fmt.Fprintln(errOut, "错误：relay login 不接受位置参数（请勿将通行证/邀请码直接作为命令参数传入，运行 iflyterm relay login --help 查看用法）")
+				return relayLoginOptions{}, 2
+			}
+			fmt.Fprintf(errOut, "错误：未知参数: %q（请检查拼写，或运行 iflyterm relay login --help 查看可用参数）\n", sanitizeCLIArgForError(args[i]))
+			return relayLoginOptions{}, 2
+		}
+	}
+
+	sources := 0
+	if opts.TokenStdin {
+		sources++
+	}
+	if opts.TokenFile != "" {
+		sources++
+	}
+	if opts.InviteStdin {
+		sources++
+	}
+	if opts.InviteCode != "" {
+		sources++
+	}
+	if opts.TransferStdin {
+		sources++
+	}
+	if opts.TransferCode != "" {
+		sources++
+	}
+	if sources > 1 {
+		fmt.Fprintln(errOut, "错误：每次登录只能指定一种凭证来源（--token-stdin / --token-file / --invite / --invite-stdin / --transfer / --transfer-stdin），请勿混用。")
+		return relayLoginOptions{}, 2
+	}
+
+	return opts, 0
+}
+
+func runRelayLoginCLI(args []string, out, errOut io.Writer) int {
+	if out == nil {
+		out = os.Stdout
+	}
+	if errOut == nil {
+		errOut = os.Stderr
+	}
+	opts, rc := parseRelayLoginArgs(args, errOut)
+	if rc != 0 {
+		return rc
+	}
+	if opts.ShowHelp {
+		printRelayLoginHelp(out)
+		return 0
+	}
+
+	cfg, _ := loadRelayConfig()
+	if opts.AuthURL != "" {
+		cfg.AuthURL = opts.AuthURL
+	}
+	effAuth := cfg.EffectiveAuthURL()
+	var newTok string
+	var err error
+	inviteCode := opts.InviteCode
+	transferCode := opts.TransferCode
+	switch {
+	case opts.TokenStdin:
+		newTok, err = readSingleLineFromStdinWithPrompt("请粘贴中转通行证后按回车: ")
+	case opts.TokenFile != "":
+		newTok, err = readFirstTokenFromFile(opts.TokenFile)
+	case opts.InviteStdin || inviteCode != "":
+		if opts.InviteStdin {
+			inviteCode, err = readSingleLineFromStdinWithPrompt("请粘贴邀请码后按回车: ")
+		}
+		if err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			resp, rerr := newRelayAuthClient(effAuth, nil).RedeemInvite(ctx, inviteCode)
+			cancel()
+			if rerr != nil {
+				err = rerr
+			} else if fp, perr := relayproto.ParseFullPassport(resp.Passport); perr != nil || fp.Payload.Scope != relayproto.ScopeFull || time.Now().Unix() >= fp.Payload.EXP {
+				err = errors.New("服务端返回的通行证无效或已过期")
+			} else {
+				newTok = resp.Passport
+				fmt.Fprintf(out, "[OK] 邀请码兑换成功（账号=%s, 等级=%s）\n", resp.Sub, resp.Tier)
+			}
+		}
+	case opts.TransferStdin || transferCode != "":
+		if opts.TransferStdin {
+			transferCode, err = readSingleLineFromStdinWithPrompt("请粘贴转移码后按回车: ")
+		}
+		if err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			resp, rerr := newRelayAuthClient(effAuth, nil).RedeemTransfer(ctx, transferCode)
+			cancel()
+			if rerr != nil {
+				err = rerr
+			} else if fp, perr := relayproto.ParseFullPassport(resp.Passport); perr != nil || fp.Payload.Scope != relayproto.ScopeFull || time.Now().Unix() >= fp.Payload.EXP {
+				err = errors.New("服务端返回的通行证无效或已过期")
+			} else {
+				newTok = resp.Passport
+				fmt.Fprintf(out, "[OK] 转移码登录成功（账号=%s, 等级=%s）\n", resp.Sub, resp.Tier)
+			}
+		}
+	default:
+		polled, derr := runInteractiveDeviceAuth(context.Background(), effAuth)
+		if derr != nil {
+			err = derr
+		} else {
+			newTok = polled.Passport
+		}
+	}
+	if err != nil {
+		fmt.Fprintf(errOut, "登录失败: %v\n", err)
+		return 1
+	}
+	if relayproto.IsPassportToken(newTok) {
+		dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, _ = newRelayAuthClient(effAuth, nil).SyncDirectory(dctx)
+		dcancel()
+	}
+	cfg.Enabled = true
+	cfg.RelayToken = newTok
+	if opts.RelayURL != "" {
+		cfg.RelayURL = opts.RelayURL
+	} else if cfg.RelayURL == "" || (relayproto.IsPassportToken(newTok) && !IsOfficialRelayURL(cfg.RelayURL)) {
+		cfg.RelayURL = relaydir.DefaultOfficialRelayURL
+	}
+	if err := allowPassportForRelayURL(cfg.RelayURL, cfg.RelayToken); err != nil {
+		fmt.Fprintf(errOut, "配置被拒绝: %v\n", err)
+		return 1
+	}
+	return applyRelayConfigUpdate(cfg, true)
 }
