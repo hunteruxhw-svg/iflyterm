@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.util.Log
 import android.view.View
 import android.widget.Toast
 import androidx.core.content.FileProvider
@@ -21,13 +22,18 @@ import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.ssl.SSLException
 
 data class ReleaseUpdateInfo(
     val versionTag: String,
@@ -62,14 +68,22 @@ object AppUpdateManager {
         "https://ghfast.top/"
     )
 
+    private const val TAG = "AppUpdateManager"
     private const val PREF_NAME = "iflyterm_update_prefs"
     private const val KEY_LAST_CHECK_MS = "last_check_ms"
     private const val KEY_SKIPPED_VERSION = "skipped_version"
     private const val KEY_CUSTOM_PROXY = "custom_gh_proxy"
     private const val AUTO_CHECK_INTERVAL_MS = 6L * 3600L * 1000L
+    private const val MAX_CHECKSUMS_SIZE = 256L * 1024L
+    private const val MAX_RELEASE_METADATA_SIZE = 2L * 1024L * 1024L
+    private const val MAX_ERROR_BODY_PREVIEW_BYTES = 4L * 1024L
+    private const val METADATA_ENRICH_BUDGET_MS = 3_000L
+    private const val METADATA_ENRICH_MIN_REMAINING_MS = 400L
 
     private val safeApkNameRe = Regex("""^[A-Za-z0-9._-]+\.apk$""")
-    private val apkVersionRe = Regex("""iFlyTerm-(v\d+\.\d+\.\d+)-arm64-release\.apk""", RegexOption.IGNORE_CASE)
+    private val safeReleaseTagRe = Regex("""^v?\d+\.\d+\.\d+$""")
+    private val apkVersionExactRe = Regex("""^iFlyTerm-(v\d+\.\d+\.\d+)-arm64-release\.apk$""", RegexOption.IGNORE_CASE)
+    private val whitespaceRe = Regex("""\s+""")
 
     private val isChecking = AtomicBoolean(false)
 
@@ -152,6 +166,28 @@ object AppUpdateManager {
     internal fun isSafeApkName(name: String): Boolean =
         safeApkNameRe.matches(name) && !name.contains("..")
 
+    internal fun isSafeReleaseTag(tag: String): Boolean =
+        safeReleaseTagRe.matches(tag.trim())
+
+    internal fun isValidHexSha256(sha: String): Boolean =
+        sha.length == 64 && sha.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+
+    internal fun isValidReleaseAssetUrl(rawUrl: String, tag: String, assetName: String): Boolean {
+        val cleanTag = tag.trim()
+        val cleanAsset = assetName.trim()
+        if (!isSafeReleaseTag(cleanTag) || cleanAsset.isEmpty()) return false
+        if (cleanAsset.contains('/') || cleanAsset.contains('\\') || cleanAsset.contains("..")) return false
+        if (rawUrl.contains("..") || rawUrl.any { it == '\r' || it == '\n' || it == '\u0000' || it == '\\' }) {
+            return false
+        }
+        val parsed = rawUrl.toHttpUrlOrNull() ?: return false
+        if (!parsed.isHttps || !parsed.host.equals("github.com", ignoreCase = true)) return false
+        if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) return false
+        if (parsed.query != null || parsed.fragment != null) return false
+        val expected = "$ALLOWED_DOWNLOAD_PREFIX$cleanTag/$cleanAsset"
+        return rawUrl == expected && parsed.toString() == expected
+    }
+
     fun isNewerVersion(remoteTag: String, currentVersion: String): Boolean {
         val r = parseSemver(remoteTag) ?: return false
         val c = parseSemver(currentVersion) ?: return false
@@ -162,7 +198,9 @@ object AppUpdateManager {
     }
 
     private fun parseSemver(raw: String): IntArray? {
-        val cleaned = raw.trim().removePrefix("v").removePrefix("V").substringBefore('-').substringBefore('+')
+        val trimmed = raw.trim()
+        if (trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..")) return null
+        val cleaned = trimmed.removePrefix("v").removePrefix("V").substringBefore('-').substringBefore('+')
         val parts = cleaned.split('.')
         if (parts.size != 3) return null
         val nums = IntArray(3)
@@ -172,6 +210,17 @@ object AppUpdateManager {
             nums[i] = v
         }
         return nums
+    }
+
+    private sealed class ReleaseFetchResult {
+        data class Success(val info: ReleaseUpdateInfo) : ReleaseFetchResult()
+        data class Failure(val userMessage: String) : ReleaseFetchResult()
+    }
+
+    private sealed class BoundedReadResult {
+        data class Ok(val text: String) : BoundedReadResult()
+        object TooLarge : BoundedReadResult()
+        data class Failed(val reason: String) : BoundedReadResult()
     }
 
     fun checkAndPromptIfNeeded(
@@ -194,38 +243,46 @@ object AppUpdateManager {
             Toast.makeText(activity, "正在检查新版本...", Toast.LENGTH_SHORT).show()
         }
 
+        val currentVer = BuildConfig.VERSION_NAME
+        val skippedForAuto = if (manual) "" else p.getString(KEY_SKIPPED_VERSION, "").orEmpty()
+
         scope.launch {
             try {
-                val result = withContext(Dispatchers.IO) { fetchLatestRelease(appCtx) }
-                if (result != null) {
+                val outcome = withContext(Dispatchers.IO) {
+                    fetchLatestRelease(appCtx, currentVer, skippedForAuto)
+                }
+                if (outcome is ReleaseFetchResult.Success) {
                     p.edit().putLong(KEY_LAST_CHECK_MS, System.currentTimeMillis()).apply()
                 }
                 if (activity.isFinishing || activity.isDestroyed) return@launch
-                if (result == null) {
-                    if (manual) {
-                        Toast.makeText(activity, "检查更新失败，请稍后重试", Toast.LENGTH_SHORT).show()
+                when (outcome) {
+                    is ReleaseFetchResult.Failure -> {
+                        if (manual) {
+                            Toast.makeText(activity, outcome.userMessage, Toast.LENGTH_LONG).show()
+                        }
+                        return@launch
                     }
-                    return@launch
-                }
+                    is ReleaseFetchResult.Success -> {
+                        val result = outcome.info
+                        if (!isNewerVersion(result.versionTag, currentVer)) {
+                            if (manual) {
+                                Toast.makeText(
+                                    activity,
+                                    "当前已是最新版本 (v$currentVer)",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                            return@launch
+                        }
 
-                val currentVer = BuildConfig.VERSION_NAME
-                if (!isNewerVersion(result.versionTag, currentVer)) {
-                    if (manual) {
-                        Toast.makeText(
-                            activity,
-                            "当前已是最新版本 (v$currentVer)",
-                            Toast.LENGTH_SHORT
-                        ).show()
+                        val skipped = p.getString(KEY_SKIPPED_VERSION, "").orEmpty()
+                        if (!manual && skipped.equals(result.versionTag, ignoreCase = true)) {
+                            return@launch
+                        }
+
+                        showUpdateDialog(activity, scope, result)
                     }
-                    return@launch
                 }
-
-                val skipped = p.getString(KEY_SKIPPED_VERSION, "").orEmpty()
-                if (!manual && skipped.equals(result.versionTag, ignoreCase = true)) {
-                    return@launch
-                }
-
-                showUpdateDialog(activity, scope, result)
             } catch (ce: CancellationException) {
                 throw ce
             } finally {
@@ -237,111 +294,352 @@ object AppUpdateManager {
     /**
      * Fetch release metadata ONLY via trusted tiers (primary CF proxy -> direct GitHub)
      * so an untrusted public proxy can never forge both version metadata and SHA-256 digests.
+     *
+     * Probe order (zero-rate-limit first):
+     * 1. Trusted tiers -> releases/latest/download/SHA256SUMS.txt (zero GitHub API rate limit).
+     * 2. If a newer non-skipped release is found, best-effort 3s-capped API call to enrich releaseNotes & apkSizeBytes.
+     * 3. Fallback to api.github.com ONLY if all trusted tiers fail on SHA256SUMS.txt.
      */
-    private fun fetchLatestRelease(context: Context): ReleaseUpdateInfo? {
+    private fun fetchLatestRelease(
+        context: Context,
+        currentVersion: String = BuildConfig.VERSION_NAME,
+        skippedVersion: String = ""
+    ): ReleaseFetchResult {
         val trustedTiers = buildProxyTiers(context).filter { it.trustedForMetadata }
-        val apiRawUrl = "https://api.github.com/repos/$REPO_SLUG/releases/latest"
+        if (trustedTiers.isEmpty()) {
+            return ReleaseFetchResult.Failure(
+                userMessage = "检查更新失败：未配置可信 HTTPS 更新通道"
+            )
+        }
         val ua = "iFlyTerm-Android/${BuildConfig.VERSION_NAME}"
+        val failureReasons = mutableListOf<String>()
+        var hitRateLimit = false
 
+        // 1. Primary channel (zero GitHub API rate limit): SHA256SUMS.txt via trusted tiers (CF -> Direct GitHub).
+        val sumsRawUrl = "https://github.com/$REPO_SLUG/releases/latest/download/SHA256SUMS.txt"
         for (tier in trustedTiers) {
+            val reqUrl = buildTierUrl(tier.prefix, sumsRawUrl)
+            if (reqUrl.toHttpUrlOrNull()?.isHttps != true) {
+                failureReasons.add("${tier.label} 校验清单 URL 非 HTTPS")
+                continue
+            }
             try {
                 val req = Request.Builder()
-                    .url(buildTierUrl(tier.prefix, apiRawUrl))
+                    .url(reqUrl)
+                    .header("User-Agent", ua)
+                    .build()
+                checkClient.newCall(req).execute().use { resp ->
+                    if (isHttpsDowngradeRedirect(resp) || hasNonHttpsHop(resp)) {
+                        failureReasons.add("${tier.label} 校验清单拒绝非 HTTPS 重定向 (HTTP ${resp.code})")
+                        return@use
+                    }
+                    if (!resp.isSuccessful) {
+                        val preview = readErrorPreviewIfNeeded(resp)
+                        if (isRateLimitResponse(resp, preview)) hitRateLimit = true
+                        failureReasons.add(describeHttpFailure(tier.label, "校验清单", resp, preview))
+                        return@use
+                    }
+                    when (val readRes = readBodyTextBounded(resp, MAX_CHECKSUMS_SIZE)) {
+                        BoundedReadResult.TooLarge -> {
+                            failureReasons.add("${tier.label} 校验清单超过安全大小上限")
+                            return@use
+                        }
+                        is BoundedReadResult.Failed -> {
+                            failureReasons.add("${tier.label} 校验清单读取失败：${readRes.reason}")
+                            return@use
+                        }
+                        is BoundedReadResult.Ok -> {
+                            val parsed = parseFromSha256Sums(readRes.text, tier.label)
+                            if (parsed != null) {
+                                DiagLogStore.log("Update", "SHA256SUMS check succeeded via ${tier.label}: ${parsed.versionTag}")
+                                val needsEnrich = isNewerVersion(parsed.versionTag, currentVersion) &&
+                                    !skippedVersion.equals(parsed.versionTag, ignoreCase = true)
+                                val finalInfo = if (needsEnrich) {
+                                    enrichReleaseMetadataBestEffort(trustedTiers, ua, parsed)
+                                } else {
+                                    parsed
+                                }
+                                return ReleaseFetchResult.Success(finalInfo)
+                            }
+                            failureReasons.add("${tier.label} 校验清单未包含有效安装包条目")
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                failureReasons.add("${tier.label} 校验清单失败：${describeThrowable(t)}")
+            }
+        }
+
+        // 2. Last-resort fallback: GitHub Releases API via trusted tiers ONLY when SHA256SUMS.txt failed everywhere.
+        val apiRawUrl = "https://api.github.com/repos/$REPO_SLUG/releases/latest"
+        for (tier in trustedTiers) {
+            val reqUrl = buildTierUrl(tier.prefix, apiRawUrl)
+            if (reqUrl.toHttpUrlOrNull()?.isHttps != true) {
+                failureReasons.add("${tier.label} GitHub API URL 非 HTTPS")
+                continue
+            }
+            try {
+                val req = Request.Builder()
+                    .url(reqUrl)
                     .header("User-Agent", ua)
                     .header("Accept", "application/vnd.github+json")
                     .build()
                 checkClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful || !resp.request.url.isHttps) return@use
-                    val bodyStr = resp.body?.string().orEmpty()
-                    if (bodyStr.isBlank()) return@use
-                    val parsed = parseReleaseApiJson(bodyStr, tier.label)
-                    if (parsed != null) return parsed
+                    if (isHttpsDowngradeRedirect(resp) || hasNonHttpsHop(resp)) {
+                        failureReasons.add("${tier.label} GitHub API 拒绝非 HTTPS 重定向 (HTTP ${resp.code})")
+                        return@use
+                    }
+                    if (!resp.isSuccessful) {
+                        val preview = readErrorPreviewIfNeeded(resp)
+                        if (isRateLimitResponse(resp, preview)) hitRateLimit = true
+                        failureReasons.add(describeHttpFailure(tier.label, "GitHub API", resp, preview))
+                        return@use
+                    }
+                    when (val readRes = readBodyTextBounded(resp, MAX_RELEASE_METADATA_SIZE)) {
+                        BoundedReadResult.TooLarge -> {
+                            failureReasons.add("${tier.label} GitHub API 元数据超过安全大小上限")
+                            return@use
+                        }
+                        is BoundedReadResult.Failed -> {
+                            failureReasons.add("${tier.label} GitHub API 读取失败：${readRes.reason}")
+                            return@use
+                        }
+                        is BoundedReadResult.Ok -> {
+                            if (readRes.text.isBlank()) {
+                                failureReasons.add("${tier.label} GitHub API 返回空响应")
+                                return@use
+                            }
+                            val parsed = parseReleaseApiJson(readRes.text, tier.label)
+                            if (parsed != null) {
+                                DiagLogStore.log("Update", "Fallback API check succeeded via ${tier.label}: ${parsed.versionTag}")
+                                return ReleaseFetchResult.Success(parsed)
+                            }
+                            failureReasons.add("${tier.label} GitHub API 元数据校验未通过")
+                        }
+                    }
                 }
-            } catch (_: Throwable) {
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                failureReasons.add("${tier.label} GitHub API 失败：${describeThrowable(t)}")
             }
         }
 
-        // Fallback: fetch SHA256SUMS.txt from latest release (zero GitHub API rate limit).
-        val sumsRawUrl = "https://github.com/$REPO_SLUG/releases/latest/download/SHA256SUMS.txt"
+        val detailSummary = if (failureReasons.isNotEmpty()) {
+            failureReasons.joinToString("；")
+        } else {
+            "所有可信通道均未返回有效版本信息"
+        }
+        Log.w(TAG, "检查更新失败，全部可信通道均不可用：$detailSummary")
+        DiagLogStore.log("Update", "All update check channels failed: $detailSummary")
+
+        val compactSummary = summarizeFailuresForUser(failureReasons)
+        val userMessage = if (hitRateLimit) {
+            if (compactSummary.isNotBlank()) {
+                "检查更新失败：GitHub API 触发频率限制 (HTTP 403/429)（$compactSummary）"
+            } else {
+                "检查更新失败：校验清单获取失败且 GitHub API 触发频率限制 (HTTP 403/429)，请稍后重试"
+            }
+        } else if (compactSummary.isNotBlank()) {
+            "检查更新失败：$compactSummary"
+        } else {
+            "检查更新失败，请稍后重试"
+        }
+        return ReleaseFetchResult.Failure(userMessage = userMessage)
+    }
+
+    /**
+     * Best-effort enrichment of releaseNotes and apkSizeBytes for a fixed release tag within a strict 3s total budget.
+     * Any HTTP 403 rate limit, 429, timeout, or parse error silently degrades to [baseInfo] without failing the check
+     * or altering the locked tag, download URLs, or expectedSha256.
+     */
+    private fun enrichReleaseMetadataBestEffort(
+        trustedTiers: List<ProxyTier>,
+        ua: String,
+        baseInfo: ReleaseUpdateInfo
+    ): ReleaseUpdateInfo {
+        if (!isSafeReleaseTag(baseInfo.versionTag)) return baseInfo
+        val tagApiRawUrl = "https://api.github.com/repos/$REPO_SLUG/releases/tags/${baseInfo.versionTag}"
+        val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(METADATA_ENRICH_BUDGET_MS)
+
         for (tier in trustedTiers) {
+            val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
+            if (remainingMs < METADATA_ENRICH_MIN_REMAINING_MS) break
+            val reqUrl = buildTierUrl(tier.prefix, tagApiRawUrl)
+            if (reqUrl.toHttpUrlOrNull()?.isHttps != true) continue
             try {
-                val req = Request.Builder()
-                    .url(buildTierUrl(tier.prefix, sumsRawUrl))
-                    .header("User-Agent", ua)
+                val shortClient = checkClient.newBuilder()
+                    .connectTimeout(remainingMs, TimeUnit.MILLISECONDS)
+                    .readTimeout(remainingMs, TimeUnit.MILLISECONDS)
+                    .callTimeout(remainingMs, TimeUnit.MILLISECONDS)
+                    .followRedirects(true)
+                    .followSslRedirects(false)
                     .build()
-                checkClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful || !resp.request.url.isHttps) return@use
-                    val text = resp.body?.string().orEmpty()
-                    val parsed = parseFromSha256Sums(text, tier.label)
-                    if (parsed != null) return parsed
+                val req = Request.Builder()
+                    .url(reqUrl)
+                    .header("User-Agent", ua)
+                    .header("Accept", "application/vnd.github+json")
+                    .build()
+                shortClient.newCall(req).execute().use { resp ->
+                    if (isHttpsDowngradeRedirect(resp) || hasNonHttpsHop(resp)) return@use
+                    if (!resp.isSuccessful) {
+                        val preview = readErrorPreviewIfNeeded(resp)
+                        if (isRateLimitResponse(resp, preview)) {
+                            DiagLogStore.log("Update", "Metadata enrich rate-limited on ${tier.label} (HTTP ${resp.code}), degrading silently")
+                        }
+                        return@use
+                    }
+                    val readRes = readBodyTextBounded(resp, MAX_RELEASE_METADATA_SIZE)
+                    if (readRes !is BoundedReadResult.Ok || readRes.text.isBlank()) return@use
+                    val enriched = parseMetadataSupplementFromApiJson(readRes.text, baseInfo)
+                    if (enriched != null) {
+                        DiagLogStore.log("Update", "Enriched release metadata via ${tier.label} for ${baseInfo.versionTag}")
+                        return enriched
+                    }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (_: Throwable) {
+                // Silent degradation: never slow down or fail update check due to optional metadata enrichment.
             }
         }
-        return null
+        return baseInfo
+    }
+
+    private fun parseMetadataSupplementFromApiJson(
+        bodyStr: String,
+        baseInfo: ReleaseUpdateInfo
+    ): ReleaseUpdateInfo? {
+        return try {
+            val root = JSONObject(bodyStr)
+            val tag = root.optString("tag_name").trim()
+            if (!isSafeReleaseTag(tag) || !tag.equals(baseInfo.versionTag, ignoreCase = true)) return null
+            val notes = root.optString("body").trim()
+            var matchedSize = baseInfo.apkSizeBytes
+            val assets = root.optJSONArray("assets")
+            if (assets != null) {
+                for (i in 0 until assets.length()) {
+                    val a = assets.optJSONObject(i) ?: continue
+                    val name = a.optString("name").trim()
+                    val dl = a.optString("browser_download_url").trim()
+                    if (name.equals(baseInfo.apkName, ignoreCase = true) &&
+                        isValidReleaseAssetUrl(dl, baseInfo.versionTag, name)
+                    ) {
+                        val sz = a.optLong("size", 0L)
+                        if (sz > 0L) matchedSize = sz
+                        break
+                    }
+                }
+            }
+            baseInfo.copy(
+                releaseNotes = notes.ifBlank { baseInfo.releaseNotes },
+                apkSizeBytes = matchedSize
+            )
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private fun parseReleaseApiJson(bodyStr: String, checkedVia: String): ReleaseUpdateInfo? {
-        val root = JSONObject(bodyStr)
-        val tag = root.optString("tag_name").trim()
-        if (parseSemver(tag) == null) return null
-        val notes = root.optString("body").trim()
-        // Always pin release page URL to the canonical GitHub repo tag URL.
-        val canonicalReleasePage = "https://github.com/$REPO_SLUG/releases/tag/$tag"
-        val assets = root.optJSONArray("assets") ?: return null
-        var apkName = ""
-        var apkUrl = ""
-        var apkSize = 0L
-        var shaUrl = ""
-        for (i in 0 until assets.length()) {
-            val a = assets.optJSONObject(i) ?: continue
-            val name = a.optString("name").trim()
-            val dl = a.optString("browser_download_url").trim()
-            if (!dl.startsWith(ALLOWED_DOWNLOAD_PREFIX)) continue
-            if (name.equals("SHA256SUMS.txt", ignoreCase = true)) {
-                shaUrl = dl
+        return try {
+            val root = JSONObject(bodyStr)
+            val tag = root.optString("tag_name").trim()
+            if (!isSafeReleaseTag(tag) || parseSemver(tag) == null) return null
+            val notes = root.optString("body").trim()
+            // Always pin release page URL to the canonical GitHub repo tag URL.
+            val canonicalReleasePage = "https://github.com/$REPO_SLUG/releases/tag/$tag"
+            val assets = root.optJSONArray("assets") ?: return null
+
+            var preferredApkName = ""
+            var preferredApkUrl = ""
+            var preferredApkSize = 0L
+            var fallbackApkName = ""
+            var fallbackApkUrl = ""
+            var fallbackApkSize = 0L
+            var shaUrl = ""
+
+            for (i in 0 until assets.length()) {
+                val a = assets.optJSONObject(i) ?: continue
+                val name = a.optString("name").trim()
+                val dl = a.optString("browser_download_url").trim()
+                if (name == "SHA256SUMS.txt" &&
+                    isValidReleaseAssetUrl(dl, tag, "SHA256SUMS.txt")
+                ) {
+                    shaUrl = dl
+                }
+                if (isSafeApkName(name) &&
+                    !name.contains("unsigned", ignoreCase = true) &&
+                    !name.contains("debug", ignoreCase = true) &&
+                    isValidReleaseAssetUrl(dl, tag, name)
+                ) {
+                    val match = apkVersionExactRe.matchEntire(name)
+                    if (match != null && match.groupValues[1].equals(tag, ignoreCase = true)) {
+                        preferredApkName = name
+                        preferredApkUrl = dl
+                        preferredApkSize = a.optLong("size", 0L).coerceAtLeast(0L)
+                    } else if (fallbackApkName.isBlank()) {
+                        fallbackApkName = name
+                        fallbackApkUrl = dl
+                        fallbackApkSize = a.optLong("size", 0L).coerceAtLeast(0L)
+                    }
+                }
             }
-            if (isSafeApkName(name) &&
-                !name.contains("unsigned", ignoreCase = true) &&
-                !name.contains("debug", ignoreCase = true)
-            ) {
-                apkName = name
-                apkUrl = dl
-                apkSize = a.optLong("size", 0L)
-            }
+
+            val apkName = preferredApkName.ifBlank { fallbackApkName }
+            val apkUrl = preferredApkUrl.ifBlank { fallbackApkUrl }
+            val apkSize = if (preferredApkName.isNotBlank()) preferredApkSize else fallbackApkSize
+            if (apkName.isBlank() || apkUrl.isBlank()) return null
+
+            val canonicalShaUrl = "$ALLOWED_DOWNLOAD_PREFIX$tag/SHA256SUMS.txt"
+            if (!isValidReleaseAssetUrl(canonicalShaUrl, tag, "SHA256SUMS.txt")) return null
+
+            ReleaseUpdateInfo(
+                versionTag = tag,
+                releaseNotes = notes,
+                apkName = apkName,
+                apkRawUrl = apkUrl,
+                apkSizeBytes = apkSize,
+                sha256RawUrl = shaUrl.ifBlank { canonicalShaUrl },
+                expectedSha256 = "",
+                releasePageUrl = canonicalReleasePage,
+                checkedVia = checkedVia
+            )
+        } catch (_: Throwable) {
+            null
         }
-        if (apkName.isBlank() || apkUrl.isBlank()) return null
-        return ReleaseUpdateInfo(
-            versionTag = tag,
-            releaseNotes = notes,
-            apkName = apkName,
-            apkRawUrl = apkUrl,
-            apkSizeBytes = apkSize,
-            sha256RawUrl = shaUrl.ifBlank { "$ALLOWED_DOWNLOAD_PREFIX$tag/SHA256SUMS.txt" },
-            expectedSha256 = "",
-            releasePageUrl = canonicalReleasePage,
-            checkedVia = checkedVia
-        )
     }
 
     private fun parseFromSha256Sums(text: String, checkedVia: String): ReleaseUpdateInfo? {
         for (rawLine in text.lineSequence()) {
             val line = rawLine.trim()
-            val match = apkVersionRe.find(line) ?: continue
-            val sha = line.substringBefore(' ').trim().lowercase(Locale.ROOT)
-            val tag = match.groupValues[1]
+            if (line.isEmpty() || line.startsWith("#")) continue
+            val parts = line.split(whitespaceRe, limit = 2)
+            if (parts.size != 2) continue
+            val sha = parts[0].trim().lowercase(Locale.ROOT)
+            if (!isValidHexSha256(sha)) continue
+            val targetName = parts[1].trim()
+                .removePrefix("*")
+                .replace('\\', '/')
+                .substringAfterLast('/')
+            val match = apkVersionExactRe.matchEntire(targetName) ?: continue
+            val tag = match.groupValues[1].trim()
             val apkName = match.value
+            if (!isSafeReleaseTag(tag) || parseSemver(tag) == null) continue
             if (!isSafeApkName(apkName)) continue
-            val validSha = if (sha.length == 64 && sha.all { it in '0'..'9' || it in 'a'..'f' }) sha else ""
-            if (validSha.isEmpty()) continue
+            val apkRawUrl = "$ALLOWED_DOWNLOAD_PREFIX$tag/$apkName"
+            val sha256RawUrl = "$ALLOWED_DOWNLOAD_PREFIX$tag/SHA256SUMS.txt"
+            if (!isValidReleaseAssetUrl(apkRawUrl, tag, apkName)) continue
+            if (!isValidReleaseAssetUrl(sha256RawUrl, tag, "SHA256SUMS.txt")) continue
             return ReleaseUpdateInfo(
                 versionTag = tag,
                 releaseNotes = "",
                 apkName = apkName,
-                apkRawUrl = "$ALLOWED_DOWNLOAD_PREFIX$tag/$apkName",
+                apkRawUrl = apkRawUrl,
                 apkSizeBytes = 0L,
-                sha256RawUrl = "$ALLOWED_DOWNLOAD_PREFIX$tag/SHA256SUMS.txt",
-                expectedSha256 = validSha,
+                sha256RawUrl = sha256RawUrl,
+                expectedSha256 = sha,
                 releasePageUrl = "https://github.com/$REPO_SLUG/releases/tag/$tag",
                 checkedVia = checkedVia
             )
@@ -349,30 +647,131 @@ object AppUpdateManager {
         return null
     }
 
+    private fun isHttpsDowngradeRedirect(resp: Response): Boolean {
+        if (!resp.isRedirect) return false
+        val loc = resp.header("Location")?.trim().orEmpty()
+        return loc.startsWith("http://", ignoreCase = true)
+    }
+
+    private fun hasNonHttpsHop(resp: Response): Boolean {
+        var cur: Response? = resp
+        while (cur != null) {
+            if (!cur.request.url.isHttps) return true
+            cur = cur.priorResponse
+        }
+        return false
+    }
+
+    private fun readBodyTextBounded(resp: Response, maxBytes: Long): BoundedReadResult {
+        val body = resp.body ?: return BoundedReadResult.Ok("")
+        val declaredLen = body.contentLength()
+        if (declaredLen > maxBytes) {
+            return BoundedReadResult.TooLarge
+        }
+        return try {
+            body.byteStream().use { input ->
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(8 * 1024)
+                var total = 0L
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    total += n
+                    if (total > maxBytes) {
+                        return BoundedReadResult.TooLarge
+                    }
+                    out.write(buf, 0, n)
+                }
+                BoundedReadResult.Ok(String(out.toByteArray(), Charsets.UTF_8))
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            BoundedReadResult.Failed(describeThrowable(t))
+        }
+    }
+
+    private fun readErrorPreviewIfNeeded(resp: Response): String {
+        if (resp.code != 403 && resp.code != 429) return ""
+        return when (val r = readBodyTextBounded(resp, MAX_ERROR_BODY_PREVIEW_BYTES)) {
+            is BoundedReadResult.Ok -> r.text
+            else -> ""
+        }
+    }
+
+    private fun isRateLimitResponse(resp: Response, bodyPreview: String): Boolean {
+        if (resp.code == 429) return true
+        if (resp.code != 403) return false
+        val remaining = resp.header("X-RateLimit-Remaining")?.trim()
+        if (remaining == "0") return true
+        return bodyPreview.contains("rate limit", ignoreCase = true)
+    }
+
+    private fun describeHttpFailure(
+        tierLabel: String,
+        channelLabel: String,
+        resp: Response,
+        bodyPreview: String
+    ): String {
+        return when {
+            resp.code == 429 -> "$tierLabel $channelLabel 触发限流 (HTTP 429)"
+            resp.code == 403 && isRateLimitResponse(resp, bodyPreview) ->
+                "$tierLabel $channelLabel 触发频率限制 (HTTP 403)"
+            resp.code == 403 -> "$tierLabel $channelLabel 访问被拒绝 (HTTP 403)"
+            else -> "$tierLabel $channelLabel 返回 HTTP ${resp.code}"
+        }
+    }
+
+    private fun describeThrowable(t: Throwable): String {
+        return when (t) {
+            is SocketTimeoutException -> "请求超时"
+            is UnknownHostException -> "域名解析失败"
+            is SSLException -> "HTTPS/TLS 校验失败"
+            else -> t.message?.take(60)?.ifBlank { t.javaClass.simpleName } ?: t.javaClass.simpleName
+        }
+    }
+
+    private fun summarizeFailuresForUser(reasons: List<String>): String {
+        if (reasons.isEmpty()) return ""
+        return reasons.joinToString("；").take(140)
+    }
+
     /** Fetch authoritative SHA-256 ONLY from trusted tiers (primary proxy or direct GitHub). */
     internal fun fetchExpectedSha256(context: Context, info: ReleaseUpdateInfo): String {
-        if (info.expectedSha256.length == 64) return info.expectedSha256
-        if (!info.sha256RawUrl.startsWith(ALLOWED_DOWNLOAD_PREFIX)) return ""
+        val prefilled = info.expectedSha256.trim().lowercase(Locale.ROOT)
+        if (isValidHexSha256(prefilled)) return prefilled
+        if (!isSafeReleaseTag(info.versionTag) || !isSafeApkName(info.apkName)) return ""
+        if (!isValidReleaseAssetUrl(info.sha256RawUrl, info.versionTag, "SHA256SUMS.txt")) return ""
         val ua = "iFlyTerm-Android/${BuildConfig.VERSION_NAME}"
         for (tier in buildProxyTiers(context).filter { it.trustedForMetadata }) {
+            val reqUrl = buildTierUrl(tier.prefix, info.sha256RawUrl)
+            if (reqUrl.toHttpUrlOrNull()?.isHttps != true) continue
             try {
                 val req = Request.Builder()
-                    .url(buildTierUrl(tier.prefix, info.sha256RawUrl))
+                    .url(reqUrl)
                     .header("User-Agent", ua)
                     .build()
                 checkClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful || !resp.request.url.isHttps) return@use
-                    val text = resp.body?.string().orEmpty()
-                    for (line in text.lineSequence()) {
-                        val trimmed = line.trim()
-                        if (trimmed.endsWith(info.apkName, ignoreCase = true)) {
-                            val hex = trimmed.substringBefore(' ').trim().lowercase(Locale.ROOT)
-                            if (hex.length == 64 && hex.all { it in '0'..'9' || it in 'a'..'f' }) {
-                                return hex
-                            }
+                    if (!resp.isSuccessful || isHttpsDowngradeRedirect(resp) || hasNonHttpsHop(resp)) return@use
+                    val readRes = readBodyTextBounded(resp, MAX_CHECKSUMS_SIZE)
+                    if (readRes !is BoundedReadResult.Ok) return@use
+                    for (rawLine in readRes.text.lineSequence()) {
+                        val trimmed = rawLine.trim()
+                        if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+                        val parts = trimmed.split(whitespaceRe, limit = 2)
+                        if (parts.size != 2) continue
+                        val hex = parts[0].trim().lowercase(Locale.ROOT)
+                        val fileName = parts[1].trim()
+                            .removePrefix("*")
+                            .replace('\\', '/')
+                            .substringAfterLast('/')
+                        if (fileName.equals(info.apkName, ignoreCase = true) && isValidHexSha256(hex)) {
+                            return hex
                         }
                     }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (_: Throwable) {
             }
         }
@@ -432,7 +831,10 @@ object AppUpdateManager {
         scope: CoroutineScope,
         info: ReleaseUpdateInfo
     ) {
-        if (!isSafeApkName(info.apkName) || !info.apkRawUrl.startsWith(ALLOWED_DOWNLOAD_PREFIX)) {
+        if (!isSafeReleaseTag(info.versionTag) ||
+            !isSafeApkName(info.apkName) ||
+            !isValidReleaseAssetUrl(info.apkRawUrl, info.versionTag, info.apkName)
+        ) {
             Toast.makeText(activity, "更新包元信息校验失败，已中止下载", Toast.LENGTH_LONG).show()
             return
         }
