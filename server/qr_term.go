@@ -1,8 +1,21 @@
 package main
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
+	"fmt"
+	"html"
+	"io"
+	"net"
+	"net/http"
+	"os"
 	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/term"
 )
 
 // Pure-Go zero-dependency ISO/IEC 18004 QR Code generator (Byte mode, ECC Level L,
@@ -500,16 +513,24 @@ func encodeQRMatrix(text string) ([][]byte, error) {
 	return best, nil
 }
 
-// renderTerminalQR renders text as a compact UTF-8 half-block QR code suitable for
-// dark-background terminals (light foreground blocks represent white modules and
-// spaces represent dark modules, with a 2-module white quiet zone for reliable phone scanning).
-func renderTerminalQR(text string) (string, error) {
-	grid, err := encodeQRMatrix(text)
-	if err != nil {
-		return "", err
+// qrQuietZoneForSize picks a 2-module quiet zone for compact QR matrices and
+// tightens to 1 module for larger matrices (Version 6+, n >= 41) to save 2 rows
+// and 2 columns on smaller terminal screens while keeping crisp edge contrast.
+func qrQuietZoneForSize(n int) int {
+	if n >= 41 {
+		return 1
 	}
+	return 2
+}
+
+// renderTerminalQRMatrix renders a precomputed QR matrix with the specified quiet zone
+// using UTF-8 half-block characters, returning the rendered string along with its
+// terminal footprint in columns (including the 2-space left indent) and rows.
+func renderTerminalQRMatrix(grid [][]byte, qz int) (rendered string, cols, rows int) {
 	n := len(grid)
-	const qz = 2
+	if qz < 0 {
+		qz = 0
+	}
 	total := n + qz*2
 	isWhite := func(r, c int) bool {
 		mr, mc := r-qz, c-qz
@@ -539,6 +560,408 @@ func renderTerminalQR(text string) (string, error) {
 			}
 		}
 		sb.WriteByte('\n')
+		rows++
 	}
-	return sb.String(), nil
+	cols = total + 2
+	return sb.String(), cols, rows
+}
+
+func renderTerminalQRInfo(text string) (rendered string, grid [][]byte, cols, rows int, err error) {
+	grid, err = encodeQRMatrix(text)
+	if err != nil {
+		return "", nil, 0, 0, err
+	}
+	qz := qrQuietZoneForSize(len(grid))
+	rendered, cols, rows = renderTerminalQRMatrix(grid, qz)
+	return rendered, grid, cols, rows, nil
+}
+
+// renderTerminalQR renders text as a compact UTF-8 half-block QR code suitable for
+// dark-background terminals (light foreground blocks represent white modules and
+// spaces represent dark modules, with an adaptive white quiet zone for phone scanning).
+func renderTerminalQR(text string) (string, error) {
+	rendered, _, _, _, err := renderTerminalQRInfo(text)
+	return rendered, err
+}
+
+// detectTerminalSize returns the current interactive terminal dimensions in (cols, rows).
+// It probes stdout, stderr, and the OS console/tty fallback so dimensions are still detected
+// when stdout is piped (e.g. PowerShell `iflyterm pair | Out-Host`).
+func detectTerminalSize() (cols, rows int, ok bool) {
+	for _, f := range []*os.File{os.Stdout, os.Stderr} {
+		if f == nil {
+			continue
+		}
+		c, r, err := term.GetSize(int(f.Fd()))
+		if err == nil && c > 0 && r > 0 {
+			return c, r, true
+		}
+	}
+	return detectTerminalSizeFallback()
+}
+
+// qrFitsTerminal reports whether a terminal QR of size (qrCols, qrRows) fits inside
+// (termCols, termRows) with reserveRows left for header/status lines.
+// Unknown terminal dimensions (<= 0) are treated as fitting to avoid unexpected
+// browser launches in headless/non-TTY pipelines.
+func qrFitsTerminal(qrCols, qrRows, termCols, termRows, reserveRows int) bool {
+	if termCols <= 0 || termRows <= 0 {
+		return true
+	}
+	if reserveRows < 0 {
+		reserveRows = 0
+	}
+	return qrCols <= termCols && (qrRows+reserveRows) <= termRows
+}
+
+// renderQRSVG renders a QR matrix as a crisp standalone inline SVG with a standard
+// 4-module white quiet zone. Consecutive dark modules on each row are merged into
+// horizontal SVG path spans to keep the markup compact.
+func renderQRSVG(grid [][]byte) string {
+	n := len(grid)
+	const qz = 4
+	total := n + qz*2
+	var path strings.Builder
+	for r := 0; r < n; r++ {
+		c := 0
+		for c < n {
+			if grid[r][c] == 0 {
+				c++
+				continue
+			}
+			start := c
+			for c < n && grid[r][c] != 0 {
+				c++
+			}
+			run := c - start
+			fmt.Fprintf(&path, "M%d %dh%dv1h-%dz", start+qz, r+qz, run, run)
+		}
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" shape-rendering="crispEdges" role="img" aria-label="iFlyTerm QR Code">`, total, total)
+	sb.WriteString(`<rect width="100%" height="100%" fill="#ffffff"/>`)
+	sb.WriteString(`<path fill="#111827" d="`)
+	sb.WriteString(path.String())
+	sb.WriteString(`"/></svg>`)
+	return sb.String()
+}
+
+type browserQRPageOptions struct {
+	Title          string
+	Subtitle       string
+	HighlightLabel string
+	HighlightValue string
+	DisplayLink    string
+}
+
+func renderBrowserQRHTML(grid [][]byte, opts browserQRPageOptions) string {
+	title := strings.TrimSpace(opts.Title)
+	if title == "" {
+		title = "iFlyTerm 扫码配对"
+	}
+	subtitle := strings.TrimSpace(opts.Subtitle)
+	svg := renderQRSVG(grid)
+
+	var sb strings.Builder
+	sb.WriteString("<!DOCTYPE html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n")
+	sb.WriteString("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")
+	sb.WriteString("<meta name=\"referrer\" content=\"no-referrer\">\n")
+	sb.WriteString("<title>")
+	sb.WriteString(html.EscapeString(title))
+	sb.WriteString("</title>\n<style>\n")
+	sb.WriteString(`*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;background:#0f172a;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+.card{width:100%;max-width:460px;background:#1e293b;border:1px solid rgba(148,163,184,.22);border-radius:18px;padding:24px 24px 20px;box-shadow:0 20px 50px rgba(0,0,0,.45);text-align:center}
+.badge{display:inline-block;padding:4px 10px;border-radius:999px;background:rgba(56,189,248,.16);color:#7dd3fc;font-size:12px;font-weight:600;letter-spacing:.3px;margin-bottom:10px}
+h1{margin:0 0 8px;font-size:20px;line-height:1.35;color:#f8fafc}
+.sub{margin:0 0 16px;font-size:13px;line-height:1.6;color:#cbd5e1}
+.hl{display:inline-flex;align-items:center;gap:8px;margin:0 0 14px;padding:8px 14px;border-radius:10px;background:rgba(15,23,42,.65);border:1px solid rgba(125,211,252,.28);font-size:13px;color:#cbd5e1}
+.hl strong{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:18px;letter-spacing:1.5px;color:#38bdf8}
+.qr-wrap{margin:0 auto 14px;padding:10px;background:#ffffff;border-radius:14px;width:min(74vw,62vh,340px);max-width:100%;box-shadow:0 8px 24px rgba(0,0,0,.28)}
+.qr-wrap svg{display:block;width:100%;height:auto}
+.link-box{margin:0 0 12px;padding:10px 12px;border-radius:10px;background:#0f172a;border:1px solid rgba(148,163,184,.2);text-align:left;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;line-height:1.45;color:#94a3b8;word-break:break-all;user-select:all;max-height:84px;overflow:auto}
+.foot{margin:0;font-size:12px;line-height:1.5;color:#94a3b8}
+`)
+	sb.WriteString("</style>\n</head>\n<body>\n<main class=\"card\">\n")
+	sb.WriteString("<div class=\"badge\">iFlyTerm 高清二维码</div>\n")
+	sb.WriteString("<h1>")
+	sb.WriteString(html.EscapeString(title))
+	sb.WriteString("</h1>\n")
+	if subtitle != "" {
+		sb.WriteString("<p class=\"sub\">")
+		sb.WriteString(html.EscapeString(subtitle))
+		sb.WriteString("</p>\n")
+	}
+	if strings.TrimSpace(opts.HighlightValue) != "" {
+		sb.WriteString("<div class=\"hl\">")
+		if strings.TrimSpace(opts.HighlightLabel) != "" {
+			sb.WriteString("<span>")
+			sb.WriteString(html.EscapeString(strings.TrimSpace(opts.HighlightLabel)))
+			sb.WriteString("</span>")
+		}
+		sb.WriteString("<strong>")
+		sb.WriteString(html.EscapeString(strings.TrimSpace(opts.HighlightValue)))
+		sb.WriteString("</strong></div>\n")
+	}
+	sb.WriteString("<div class=\"qr-wrap\">")
+	sb.WriteString(svg)
+	sb.WriteString("</div>\n")
+	if strings.TrimSpace(opts.DisplayLink) != "" {
+		sb.WriteString("<div class=\"link-box\" title=\"点击全选复制\">")
+		sb.WriteString(html.EscapeString(strings.TrimSpace(opts.DisplayLink)))
+		sb.WriteString("</div>\n")
+	}
+	sb.WriteString("<p class=\"foot\">本页面仅在 127.0.0.1 内存中一次性生成，不写入磁盘；扫码完成后可直接关闭此标签页。</p>\n")
+	sb.WriteString("</main>\n</body>\n</html>\n")
+	return sb.String()
+}
+
+type ephemeralQRServer struct {
+	URL       string
+	ln        net.Listener
+	srv       *http.Server
+	fetchedCh chan struct{}
+	fetchOnce sync.Once
+	closeOnce sync.Once
+}
+
+func startEphemeralQRServer(htmlDoc string) (*ephemeralQRServer, error) {
+	var rnd [16]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return nil, fmt.Errorf("生成临时二维码路径失败: %w", err)
+	}
+	routePath := "/qr/" + hex.EncodeToString(rnd[:])
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, fmt.Errorf("监听本机临时二维码端口失败: %w", err)
+	}
+	payloadBytes := []byte(htmlDoc)
+	s := &ephemeralQRServer{
+		URL:       "http://" + ln.Addr().String() + routePath,
+		ln:        ln,
+		fetchedCh: make(chan struct{}),
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc(routePath, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+		w.Header().Set("Pragma", "no-cache")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src 'none'; form-action 'none'; frame-ancestors 'none'")
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			_, _ = w.Write(payloadBytes)
+			s.fetchOnce.Do(func() { close(s.fetchedCh) })
+		}
+	})
+	mux.HandleFunc("/favicon.ico", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+	s.srv = &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       15 * time.Second,
+	}
+	go func() {
+		_ = s.srv.Serve(ln)
+	}()
+	return s, nil
+}
+
+func (s *ephemeralQRServer) WaitFetched(ctx context.Context, timeout, grace time.Duration) bool {
+	if s == nil {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-s.fetchedCh:
+		if grace > 0 {
+			gTimer := time.NewTimer(grace)
+			defer gTimer.Stop()
+			select {
+			case <-gTimer.C:
+			case <-ctx.Done():
+			}
+		}
+		return true
+	case <-timer.C:
+		return false
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (s *ephemeralQRServer) Close() {
+	if s == nil {
+		return
+	}
+	s.closeOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+		defer cancel()
+		if err := s.srv.Shutdown(ctx); err != nil {
+			_ = s.srv.Close()
+		}
+		_ = s.ln.Close()
+	})
+}
+
+type qrDisplayMode int
+
+const (
+	qrModeAuto qrDisplayMode = iota
+	qrModeBrowser
+	qrModeTerm
+	qrModeNone
+)
+
+type qrPresentationOptions struct {
+	Out            io.Writer
+	ErrOut         io.Writer
+	Mode           qrDisplayMode
+	Payload        string
+	Title          string
+	Subtitle       string
+	HighlightLabel string
+	HighlightValue string
+	DisplayLink    string
+	TermIntro      string
+	ReserveRows    int
+	KeepAlive      bool
+	Ctx            context.Context
+
+	// Test hooks (optional; nil uses production defaults).
+	detectTermSizeFn func() (int, int, bool)
+	hasDesktopEnvFn  func() bool
+	openBrowserFn    func(string) error
+	fetchTimeout     time.Duration
+	fetchGrace       time.Duration
+}
+
+// presentPairingQR renders the pairing/auth QR code adaptively:
+//   - If the terminal is large enough (or --term-qr is forced), it prints the compact
+//     half-block QR in the terminal.
+//   - If the terminal is too small on a local desktop (or --browser-qr is forced),
+//     it serves a crisp pure-memory SVG QR page on 127.0.0.1 and opens it in the browser.
+//   - If the terminal is too narrow in a headless/SSH session, it avoids dumping broken
+//     wrapped half-blocks and prints actionable instructions.
+//
+// Callers should always defer the returned cleanup function.
+func presentPairingQR(opts qrPresentationOptions) func() {
+	noop := func() {}
+	if opts.Mode == qrModeNone || strings.TrimSpace(opts.Payload) == "" {
+		return noop
+	}
+	out := opts.Out
+	if out == nil {
+		out = os.Stdout
+	}
+	errOut := opts.ErrOut
+	if errOut == nil {
+		errOut = os.Stderr
+	}
+	reserveRows := opts.ReserveRows
+	if reserveRows <= 0 {
+		reserveRows = 4
+	}
+	detectFn := opts.detectTermSizeFn
+	if detectFn == nil {
+		detectFn = detectTerminalSize
+	}
+	desktopFn := opts.hasDesktopEnvFn
+	if desktopFn == nil {
+		desktopFn = hasDesktopBrowserEnv
+	}
+	openFn := opts.openBrowserFn
+	if openFn == nil {
+		openFn = openURLInDefaultBrowser
+	}
+	fetchTimeout := opts.fetchTimeout
+	if fetchTimeout <= 0 {
+		fetchTimeout = 8 * time.Second
+	}
+	fetchGrace := opts.fetchGrace
+	if fetchGrace == 0 {
+		fetchGrace = 1500 * time.Millisecond
+	}
+
+	rendered, grid, qrCols, qrRows, err := renderTerminalQRInfo(opts.Payload)
+	if err != nil {
+		fmt.Fprintf(errOut, "[提示] 终端二维码渲染失败（%v），请直接复制上方链接或添加 --no-qr。\n", err)
+		return noop
+	}
+
+	termCols, termRows, termOK := detectFn()
+	overflow := termOK && !qrFitsTerminal(qrCols, qrRows, termCols, termRows, reserveRows)
+
+	wantBrowser := opts.Mode == qrModeBrowser || (opts.Mode == qrModeAuto && overflow && desktopFn())
+	if wantBrowser {
+		htmlDoc := renderBrowserQRHTML(grid, browserQRPageOptions{
+			Title:          opts.Title,
+			Subtitle:       opts.Subtitle,
+			HighlightLabel: opts.HighlightLabel,
+			HighlightValue: opts.HighlightValue,
+			DisplayLink:    opts.DisplayLink,
+		})
+		srv, serr := startEphemeralQRServer(htmlDoc)
+		if serr == nil {
+			if oerr := openFn(srv.URL); oerr == nil {
+				if overflow && opts.Mode == qrModeAuto {
+					fmt.Fprintf(out, "\n[小屏自适应] 当前终端窗口（%d 列 × %d 行）不足以一屏完整显示二维码（需 %d 列 × %d 行），已在浏览器打开高清二维码。\n",
+						termCols, termRows, qrCols, qrRows)
+				} else {
+					fmt.Fprintln(out, "\n[浏览器二维码] 已在默认浏览器打开高清二维码页面。")
+				}
+				if opts.KeepAlive {
+					fmt.Fprintf(out, "  二维码页面: %s（等待完成后自动关闭；如需终端显示可追加 --term-qr）\n", srv.URL)
+					return srv.Close
+				}
+				fmt.Fprintln(out, "  正在等待浏览器加载二维码页面（加载完成后即可直接扫码；如需终端显示可追加 --term-qr）...")
+				if srv.WaitFetched(opts.Ctx, fetchTimeout, fetchGrace) {
+					srv.Close()
+					return noop
+				}
+				srv.Close()
+				fmt.Fprintln(errOut, "[提示] 浏览器未能及时加载临时二维码页面，已自动回退到终端显示。")
+			} else {
+				srv.Close()
+				fmt.Fprintf(errOut, "[提示] 自动打开浏览器二维码失败（%v），已回退到终端显示。\n", oerr)
+			}
+		} else {
+			fmt.Fprintf(errOut, "[提示] 启动临时浏览器二维码服务失败（%v），已回退到终端显示。\n", serr)
+		}
+	}
+
+	if opts.Mode != qrModeTerm && termOK && qrCols > termCols {
+		fmt.Fprintf(out, "\n[提示] 当前终端宽度不足（需要 %d 列，当前 %d 列），终端二维码会自动换行导致无法扫描。\n", qrCols, termCols)
+		fmt.Fprintln(out, "       请拉宽终端窗口、按 Ctrl+- 缩小字体，或直接复制上方配对链接粘贴到 App（本地桌面可用 --browser-qr，强制终端显示可用 --term-qr）。")
+		return noop
+	}
+
+	if strings.TrimSpace(opts.TermIntro) != "" {
+		fmt.Fprintln(out)
+		fmt.Fprintln(out, opts.TermIntro)
+	} else {
+		fmt.Fprintln(out)
+	}
+	fmt.Fprint(out, rendered)
+	if overflow && opts.Mode != qrModeTerm {
+		fmt.Fprintf(out, "提示：当前终端高度仅 %d 行（二维码 %d 行），如显示不全请按 Ctrl+- 缩小字体或最大化窗口，也可加 --browser-qr 在浏览器扫码。\n", termRows, qrRows)
+	}
+	return noop
 }

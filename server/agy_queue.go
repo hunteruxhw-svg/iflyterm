@@ -544,9 +544,13 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 		}
 
 		liveTitle := mgr.liveTitle(bpid, getCachedTitle)
+		_, hookReason := mgr.hookStateReasonForBinding(bpid, cid)
 		curTotalItems := 0
 		hasTranscript := false
-		transcriptState := "idle"
+		transcriptState := stateIdle
+		transcriptReason := ""
+		stateSeq := 0
+		var transcriptSize int64
 		if isValidConvID(cid) {
 			parsed, err := mgr.getParsedTranscript(cid)
 			if err != nil {
@@ -557,6 +561,9 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 				hasTranscript = true
 				curTotalItems = len(parsed.items)
 				transcriptState = parsed.runState
+				transcriptReason = parsed.stateReason
+				stateSeq = parsed.stateSeq
+				transcriptSize = parsed.size
 				if findPendingQuestion(parsed.items) != nil {
 					// Never inject a queued prompt while an interactive ask_question picker is open.
 					continue
@@ -568,12 +575,13 @@ func (s *agyQueueStore) DrainOnce(mgr *agyManager, getCachedTitle func(uint32) s
 				}
 			}
 		}
-		effRunState := resolveEffectiveRunState(transcriptState, hookRun, liveTitle)
-		if effRunState == "idle" && mgr.telemetry != nil && isValidConvID(cid) {
-			rt, rs := mgr.telemetry.getActivityCounts(cid)
-			effRunState = promoteRunStateForActivity(effRunState, rt, rs)
+		rt, rs, wt := 0, 0, 0
+		if mgr.telemetry != nil && isValidConvID(cid) {
+			rt, rs, wt = mgr.telemetry.getActivityCountsWithTimers(cid)
 		}
-		if effRunState != "idle" {
+		sv := mgr.resolveUnifiedSessionStateWithSize(cid, bpid, transcriptState, transcriptReason, stateSeq, transcriptSize, hookRun, hookReason, liveTitle, rt, rs, wt)
+		// Only auto-drain when genuinely idle; never send during running / needs_review / error / waiting.
+		if sv.State != stateIdle {
 			continue
 		}
 		// Blank tab / not-yet-written transcript: also respect queueDispatchGrace to avoid double-sending.

@@ -7,6 +7,16 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      build_android:
+        description: 'Android build mode (auto: version-gated on tags / android diff on CI; always: force build; skip: skip on non-tag runs)'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - always
+          - skip
 
 permissions:
   contents: read
@@ -16,6 +26,148 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  plan:
+    name: Plan Release Scope (Server / Android)
+    runs-on: ubuntu-latest
+    outputs:
+      build_android: ${{ steps.detect.outputs.build_android }}
+      reuse_apk_tag: ${{ steps.detect.outputs.reuse_apk_tag }}
+      reuse_apk_name: ${{ steps.detect.outputs.reuse_apk_name }}
+      reuse_apk_version: ${{ steps.detect.outputs.reuse_apk_version }}
+      is_prerelease: ${{ steps.detect.outputs.is_prerelease }}
+    steps:
+      - name: Checkout repository (with history & tags)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect whether Android rebuild is required
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          FULL_REF: ${{ github.ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          BASE_REF: ${{ github.base_ref }}
+          DISPATCH_ANDROID: ${{ inputs.build_android || 'auto' }}
+        run: |
+          set -euo pipefail
+
+          IS_PRERELEASE="false"
+          if [[ "$FULL_REF" == refs/tags/v* ]] && [[ "$REF_NAME" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          emit_outputs() {
+            echo "build_android=$1" >> "$GITHUB_OUTPUT"
+            echo "reuse_apk_tag=$2" >> "$GITHUB_OUTPUT"
+            echo "reuse_apk_name=$3" >> "$GITHUB_OUTPUT"
+            echo "reuse_apk_version=$4" >> "$GITHUB_OUTPUT"
+            echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+          }
+
+          # Manual override for workflow_dispatch
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$DISPATCH_ANDROID" = "always" ]; then
+              if [[ "$FULL_REF" == refs/tags/v* ]]; then
+                REF_BASE="${REF_NAME%%-*}"
+                GRADLE_VER_RAW=$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p; T; q' android/app/build.gradle.kts)
+                GRADLE_VER="${GRADLE_VER_RAW:+v${GRADLE_VER_RAW#v}}"
+                if [ "$GRADLE_VER" != "$REF_BASE" ]; then
+                  echo "ERROR: cannot force Android tag release $REF_NAME when android/app/build.gradle.kts versionName ($GRADLE_VER) != $REF_BASE." >&2
+                  exit 1
+                fi
+              fi
+              emit_outputs "true" "" "" ""
+              echo "Dispatch requested forced Android build."
+              exit 0
+            elif [ "$DISPATCH_ANDROID" = "skip" ]; then
+              if [[ "$FULL_REF" == refs/tags/v* ]]; then
+                echo "Dispatch build_android=skip is not allowed on tag releases; falling back to auto detection."
+              else
+                emit_outputs "false" "" "" ""
+                echo "Dispatch requested skipping Android build on non-tag ref."
+                exit 0
+              fi
+            fi
+          fi
+
+          # Release tag path: version-gated by android/app/build.gradle.kts versionName.
+          # - When versionName still matches the previous ancestor stable release's signed APK version
+          #   (and differs from this tag's base SemVer), skip Android build and carry forward that
+          #   cryptographically verified APK unchanged — even if main has unreleased android/ commits
+          #   queued for a future dual-end release.
+          # - When versionName matches this tag's base SemVer, build and sign the new Android APK.
+          # - Fail closed on any other version mismatch so an APK filename/versionName mismatch can
+          #   never be published.
+          if [[ "$FULL_REF" == refs/tags/v* ]]; then
+            REF_BASE="${REF_NAME%%-*}"
+            GRADLE_VER_RAW=$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p; T; q' android/app/build.gradle.kts)
+            GRADLE_VER="${GRADLE_VER_RAW:+v${GRADLE_VER_RAW#v}}"
+            if [ -z "$GRADLE_VER" ]; then
+              echo "ERROR: failed to read versionName from android/app/build.gradle.kts" >&2
+              exit 1
+            fi
+
+            if [ "$GRADLE_VER" != "$REF_BASE" ]; then
+              RELEASES_JSON=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 30 --json tagName 2>/dev/null || echo '[]')
+              CANDIDATE_TAGS=$(printf '%s' "$RELEASES_JSON" | jq -r --arg ref "$REF_NAME" \
+                '.[] | .tagName | select(. != $ref) | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))' 2>/dev/null || true)
+
+              PREV_TAG=""
+              while IFS= read -r t; do
+                [ -z "$t" ] && continue
+                if git rev-parse --verify "refs/tags/$t^{commit}" >/dev/null 2>&1 && \
+                   git merge-base --is-ancestor "refs/tags/$t" "$GITHUB_SHA" 2>/dev/null; then
+                  PREV_TAG="$t"
+                  break
+                fi
+              done <<< "$CANDIDATE_TAGS"
+
+              if [ -n "$PREV_TAG" ]; then
+                ASSETS_JSON=$(gh release view "$PREV_TAG" --repo "$GITHUB_REPOSITORY" --json assets 2>/dev/null || echo '{}')
+                PREV_APK=$(printf '%s' "$ASSETS_JSON" | jq -r \
+                  '[.assets[]?.name | select(test("^iFlyTerm-v[0-9]+\\.[0-9]+\\.[0-9]+-arm64-release\\.apk$"))][0] // ""' 2>/dev/null || true)
+                PREV_APK_VER=$(printf '%s' "$PREV_APK" | sed -nE 's/^iFlyTerm-(v[0-9]+\.[0-9]+\.[0-9]+)-arm64-release\.apk$/\1/p')
+                HAS_SUMS=$(printf '%s' "$ASSETS_JSON" | jq -r \
+                  '[.assets[]?.name | select(. == "SHA256SUMS.txt")] | length' 2>/dev/null || echo 0)
+                HAS_SIG=$(printf '%s' "$ASSETS_JSON" | jq -r \
+                  '[.assets[]?.name | select(. == "SHA256SUMS.txt.sig")] | length' 2>/dev/null || echo 0)
+                if [ -n "$PREV_APK" ] && [ -n "$PREV_APK_VER" ] && [ "$GRADLE_VER" = "$PREV_APK_VER" ] && [ "$HAS_SUMS" -ge 1 ] && [ "$HAS_SIG" -ge 1 ]; then
+                  emit_outputs "false" "$PREV_TAG" "$PREV_APK" "$PREV_APK_VER"
+                  echo "android/app/build.gradle.kts versionName ($GRADLE_VER) matches carried APK $PREV_APK_VER (!= $REF_BASE) -> server-only release, skipping Android build and carrying forward $PREV_APK from $PREV_TAG."
+                  exit 0
+                fi
+              fi
+              echo "ERROR: tag $REF_NAME (base=$REF_BASE) does not match android/app/build.gradle.kts versionName ($GRADLE_VER), and no verified carry-forward APK matching $GRADLE_VER was found in previous release '$PREV_TAG'. Bump build.gradle.kts for a dual-end release or verify previous release assets." >&2
+              exit 1
+            fi
+
+            echo "android/app/build.gradle.kts versionName ($GRADLE_VER) matches release tag $REF_BASE -> building Android APK."
+            emit_outputs "true" "" "" ""
+            exit 0
+          fi
+
+          # Non-tag CI (push main / pull_request / workflow_dispatch auto): build Android only if android/ changed.
+          BASE_COMMIT=""
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_REF" ]; then
+            git fetch --no-tags origin "$BASE_REF" >/dev/null 2>&1 || true
+            BASE_COMMIT=$(git merge-base "origin/$BASE_REF" HEAD 2>/dev/null || true)
+          elif [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            if git cat-file -e "$BEFORE_SHA^{commit}" 2>/dev/null; then
+              BASE_COMMIT="$BEFORE_SHA"
+            fi
+          fi
+
+          if [ -n "$BASE_COMMIT" ] && git diff --quiet "$BASE_COMMIT" "$GITHUB_SHA" -- android/; then
+            emit_outputs "false" "" "" ""
+            echo "No android/ changes in $BASE_COMMIT..$GITHUB_SHA -> skipping Android CI build."
+          else
+            emit_outputs "true" "" "" ""
+            echo "android/ changed (or base unavailable) -> running Android CI build."
+          fi
+
   server-windows:
     name: Build & Test Server (Windows)
     runs-on: windows-latest
@@ -187,6 +339,8 @@ jobs:
 
   android-build:
     name: Build & Sign Official Android APK (arm64-v8a)
+    needs: [plan]
+    if: needs.plan.outputs.build_android == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -308,8 +462,15 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [server-windows, server-linux, server-macos, android-build]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [plan, server-windows, server-linux, server-macos, android-build]
+    if: |
+      !cancelled() &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.plan.result == 'success' &&
+      needs.server-windows.result == 'success' &&
+      needs.server-linux.result == 'success' &&
+      needs.server-macos.result == 'success' &&
+      (needs.android-build.result == 'success' || (needs.plan.outputs.build_android != 'true' && needs.android-build.result == 'skipped'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -328,6 +489,65 @@ jobs:
         with:
           path: release-files
           merge-multiple: true
+
+      - name: Carry forward verified Android APK (server-only release)
+        if: needs.plan.outputs.build_android != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          PREV_TAG: ${{ needs.plan.outputs.reuse_apk_tag }}
+          PREV_APK: ${{ needs.plan.outputs.reuse_apk_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "$PREV_TAG" ] || [ -z "$PREV_APK" ]; then
+            echo "ERROR: build_android=false on tag release without reuse_apk_tag/reuse_apk_name" >&2
+            exit 1
+          fi
+          TMP_PREV=$(mktemp -d)
+          trap 'rm -rf "$TMP_PREV"' EXIT
+          gh release download "$PREV_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "$PREV_APK" \
+            --pattern "SHA256SUMS.txt" \
+            --pattern "SHA256SUMS.txt.sig" \
+            --dir "$TMP_PREV"
+
+          # Verify previous release SHA256SUMS.txt Ed25519 signature BEFORE trusting any checksum (fail-closed)
+          (cd server && go run ./cmd/sign-release -verify "$TMP_PREV/SHA256SUMS.txt" "$TMP_PREV/SHA256SUMS.txt.sig")
+
+          # Verify carried-forward APK integrity against the signed SHA256SUMS.txt (fail-closed)
+          EXPECTED_SHA=$(awk -v f="$PREV_APK" '{
+            sub(/\r$/, "");
+            name=$2; sub(/^\*/, "", name);
+            if (name == f) { print tolower($1); exit }
+          }' "$TMP_PREV/SHA256SUMS.txt")
+          if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "ERROR: valid SHA-256 for $PREV_APK not found in signed $PREV_TAG SHA256SUMS.txt" >&2
+            exit 1
+          fi
+          ACTUAL_SHA=$(sha256sum "$TMP_PREV/$PREV_APK" | awk '{print tolower($1)}')
+          if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+            echo "ERROR: SHA-256 mismatch for carried-forward $PREV_APK ($ACTUAL_SHA != $EXPECTED_SHA)" >&2
+            exit 1
+          fi
+
+          cp "$TMP_PREV/$PREV_APK" "release-files/$PREV_APK"
+          echo "Verified Ed25519 signature and carried forward $PREV_APK (sha256=$ACTUAL_SHA) from $PREV_TAG."
+
+      - name: Prepare release notes header
+        id: notes
+        env:
+          BUILD_ANDROID: ${{ needs.plan.outputs.build_android }}
+          PREV_TAG: ${{ needs.plan.outputs.reuse_apk_tag }}
+          PREV_APK: ${{ needs.plan.outputs.reuse_apk_name }}
+          APK_VER: ${{ needs.plan.outputs.reuse_apk_version }}
+        run: |
+          if [ "$BUILD_ANDROID" != "true" ] && [ -n "$PREV_TAG" ] && [ -n "$PREV_APK" ] && [ -n "$APK_VER" ]; then
+            printf '> **Server-only release**: Android version remains `%s`, so signed `%s` is carried forward from `%s` unchanged. Existing `%s` Android users do not need to reinstall.\n' \
+              "$APK_VER" "$PREV_APK" "$PREV_TAG" "$APK_VER" > release-body.md
+          else
+            : > release-body.md
+          fi
 
       - name: Generate SHA256SUMS.txt
         working-directory: release-files
@@ -348,5 +568,8 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          body_path: release-body.md
           generate_release_notes: true
+          prerelease: ${{ needs.plan.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ needs.plan.outputs.is_prerelease == 'true' && 'false' || 'true' }}
           files: release-files/*

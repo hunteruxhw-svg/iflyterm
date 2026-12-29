@@ -41,6 +41,26 @@ func TestSemverAndDevComparison(t *testing.T) {
 	if isNewerSemver("v0.5.2", "dev") {
 		t.Fatalf("dev version must not trigger auto-semver newer")
 	}
+	// SemVer prerelease local builds (e.g. 0.8.0-dev) must upgrade to v0.8.0 and newer,
+	// while never downgrading to v0.7.3 or looping against 0.8.0-dev.
+	if !isNewerSemver("v0.8.0", "0.8.0-dev") {
+		t.Fatalf("expected v0.8.0 > 0.8.0-dev")
+	}
+	if !isNewerSemver("v0.8.1", "0.8.0-dev") {
+		t.Fatalf("expected v0.8.1 > 0.8.0-dev")
+	}
+	if isNewerSemver("v0.7.3", "0.8.0-dev") {
+		t.Fatalf("older release v0.7.3 must not be newer than 0.8.0-dev")
+	}
+	if isNewerSemver("0.8.0-dev", "v0.8.0") {
+		t.Fatalf("prerelease 0.8.0-dev must not be newer than release v0.8.0")
+	}
+	if isNewerSemver("0.8.0-dev", "0.8.0-dev") {
+		t.Fatalf("identical prerelease must not be newer")
+	}
+	if isDevVersion("0.8.0-dev") || isDevVersion("v0.8.0-dev") {
+		t.Fatalf("SemVer prerelease 0.8.0-dev must not be treated as non-upgradeable bare dev")
+	}
 	if isSafeReleaseTag("v9.9.9-../../../../evil") || isSafeReleaseTag("v0.5.2/../../x") {
 		t.Fatalf("path traversal tag must be rejected")
 	}
@@ -725,6 +745,14 @@ func TestTriggerRemoteServerUpgradeAndStateNormalization(t *testing.T) {
 	if status, _, cur, _ := triggerRemoteServerUpgrade(false); status != "dev_skipped" || cur != "dev-abc1234" || spawnCount != 0 {
 		t.Fatalf("dev build expected dev_skipped without spawn, got status=%q cur=%q spawns=%d", status, cur, spawnCount)
 	}
+
+	// 1b. SemVer prerelease local builds (e.g. 0.8.0-dev) MUST participate in auto-upgrade.
+	buildVersion = "0.8.0-dev"
+	if status, errMsg, cur, _ := triggerRemoteServerUpgrade(false); status != "started" || errMsg != "" || cur != "0.8.0-dev" || spawnCount != 1 {
+		t.Fatalf("0.8.0-dev expected started, got status=%q err=%q cur=%q spawns=%d", status, errMsg, cur, spawnCount)
+	}
+	_ = os.Remove(remoteUpgradeStatePathReadOnly())
+	spawnCount = 0
 
 	// 2. Disabled auto-update rejects automatic trigger, allows manual trigger.
 	buildVersion = "v0.5.3"

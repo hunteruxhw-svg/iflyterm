@@ -1,0 +1,958 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func setupIsolatedBrainEnv(t *testing.T) string {
+	t.Helper()
+	tmp := t.TempDir()
+	appDir := filepath.Join(tmp, "app-data")
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", appDir)
+	t.Setenv("WT_MIRROR_STATE_DIR", filepath.Join(tmp, "state"))
+	invalidateDiscoverCache()
+	t.Cleanup(invalidateDiscoverCache)
+	return appDir
+}
+
+func writeTestAgyTranscript(t *testing.T, convID string, lines []string, modTime time.Time) string {
+	t.Helper()
+	tp := agyTranscriptPath(convID)
+	if err := os.MkdirAll(filepath.Dir(tp), 0o700); err != nil {
+		t.Fatalf("mkdir transcript dir: %v", err)
+	}
+	content := strings.Join(lines, "\n") + "\n"
+	if err := os.WriteFile(tp, []byte(content), 0o600); err != nil {
+		t.Fatalf("write transcript: %v", err)
+	}
+	if !modTime.IsZero() {
+		if err := os.Chtimes(tp, modTime, modTime); err != nil {
+			t.Fatalf("chtimes transcript: %v", err)
+		}
+	}
+	return tp
+}
+
+func TestNaturalLanguageNeedsReviewPrecision(t *testing.T) {
+	cases := []struct {
+		name string
+		text string
+		want bool
+	}{
+		// Positive cases (explicit option enumeration + consultation cue)
+		{
+			name: "cn_plan_ab_confirm",
+			text: "目前有两种实现思路：\n方案 A：在服务端统一做 5 态融合\n方案 B：仅在前端补丁处理\n\n请确认你倾向选哪个方案？",
+			want: true,
+		},
+		{
+			name: "cn_option_12_decide",
+			text: "关于缓存策略：\n选项 1：仅放内存 LRU\n选项 2：落盘 JSON 持久化\n请拍板怎么选。",
+			want: true,
+		},
+		{
+			name: "cn_numbered_list_ask",
+			text: "迁移前有两条路径可选：\n1) 保留旧接口做双写兼容\n2) 直接切换到新版协议\n你倾向采用哪种方式？",
+			want: true,
+		},
+		{
+			name: "en_option_ab_confirm",
+			text: "We have two options:\nOption A: Keep backward-compatible field names\nOption B: Introduce a new v2 schema\nPlease confirm which option you prefer.",
+			want: true,
+		},
+		{
+			name: "en_numbered_proceed",
+			text: "Next steps:\n1) Run migration on staging first\n2) Apply directly to default workspace\nShould I proceed with option 1 or 2?",
+			want: true,
+		},
+		// Positive cases (trailing question mark + strong blocking confirmation cue)
+		{
+			name: "cn_blocking_after_confirm",
+			text: "本次改动会清理旧配置字段，确认后我再开始修改，可以吗？",
+			want: true,
+		},
+		{
+			name: "cn_blocking_need_provide",
+			text: "部署脚本缺少目标环境变量，需要你提供对应的测试地址，方便发一下吗？",
+			want: true,
+		},
+		{
+			name: "cn_blocking_waiting_decision",
+			text: "这个接口是否允许匿名访问需要你决定，是否按白名单策略落地？",
+			want: true,
+		},
+		{
+			name: "en_blocking_before_proceed",
+			text: "This will rewrite the build manifest; please confirm before I proceed?",
+			want: true,
+		},
+		{
+			name: "en_blocking_need_provide",
+			text: "I need you to provide the target staging endpoint before I proceed — could you share it?",
+			want: true,
+		},
+		// Negative cases (polite closing red-line filter & non-decision text)
+		{
+			name: "neg_cn_polite_anything_else",
+			text: "已修复该缺陷并通过全部单元测试。还需要我做别的吗？",
+			want: false,
+		},
+		{
+			name: "neg_cn_polite_any_question",
+			text: "所有文件已更新完毕，如有其他问题请随时告诉我。",
+			want: false,
+		},
+		{
+			name: "neg_cn_polite_help_you",
+			text: "构建产物已经生成。还有什么我可以帮你的吗？",
+			want: false,
+		},
+		{
+			name: "neg_en_polite_anything_else",
+			text: "All checks passed cleanly. Anything else I can help you with?",
+			want: false,
+		},
+		{
+			name: "neg_en_polite_let_me_know",
+			text: "The refactor is complete. Let me know if you need anything else!",
+			want: false,
+		},
+		{
+			name: "neg_en_polite_feel_free",
+			text: "Done! Feel free to ask if you have any questions.",
+			want: false,
+		},
+		{
+			name: "neg_completed_numbered_summary",
+			text: "本次已完成以下三项修改：\n1) 修复了缓存一致性问题\n2) 补充了异常解析\n3) 增加了单元测试\n全部测试已通过。",
+			want: false,
+		},
+		{
+			name: "neg_fenced_code_block_options",
+			text: "已更新注释示例：\n```text\n方案 A：内存\n方案 B：落盘\n请确认怎么选？\n```\n以上示例已写入文档。",
+			want: false,
+		},
+		{
+			name: "neg_quoted_block_ignored",
+			text: "> 方案 A 还是方案 B，请确认你倾向哪个？\n\n已按之前的约定完成方案 A 的代码提交。",
+			want: false,
+		},
+		{
+			name: "neg_mid_sentence_rhetorical_question",
+			text: "为什么之前会出现状态不一致？因为缓存层写入了旧值。现在已经统一改为写入 richRunState 并验证通过。",
+			want: false,
+		},
+		// Regression cases for tightened NL rules (Go P1-5 & P2-4)
+		{
+			name: "neg_cn_version_numbers_not_options",
+			text: "已确认兼容版本 10 与版本 20，请确认上线记录无误。",
+			want: false,
+		},
+		{
+			name: "neg_en_prose_plan_a_fix_approach_between",
+			text: "We can plan a fix and coordinate the approach between services; please confirm when you have reviewed the commit.",
+			want: false,
+		},
+		{
+			name: "neg_cn_declarative_lean_toward_completed",
+			text: "已完成以下改动：\n1. 修复了缓存字段\n2. 补充了回归测试\n本次实现倾向于最小改动，已全部通过校验。",
+			want: false,
+		},
+		{
+			name: "pos_decision_with_polite_signoff_line",
+			text: "目前有两个实现思路：\n方案 A：内存 LRU 缓存\n方案 B：持久化存储\n请确认你倾向选哪个方案？\n如有其他问题请随时告诉我。",
+			want: true,
+		},
+		{
+			name: "pos_very_long_reply_tail_window_bounded",
+			text: strings.Repeat("这是一段很长的背景分析日志内容。\n", 1200) + "\n方案 A：保守兼容\n方案 B：重构接口\n请确认你更倾向哪个？",
+			want: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := detectNaturalLanguageNeedsReview(tc.text)
+			if got != tc.want {
+				t.Fatalf("detectNaturalLanguageNeedsReview(%q) = %v, want %v", tc.text, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGetParsedTranscriptUsesRichRunStateAnd24hCutoff(t *testing.T) {
+	setupIsolatedBrainEnv(t)
+	mgr := newAgyManager()
+
+	convID := "11111111-2222-3333-4444-555555555555"
+	twoHoursAgo := time.Now().Add(-2 * time.Hour)
+	writeTestAgyTranscript(t, convID, []string{
+		`{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"帮我评估缓存方案"}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"有两个可选方案：\n方案 A：纯内存 LRU\n方案 B：落盘缓存\n\n请确认你倾向哪个方案？"}`,
+	}, twoHoursAgo)
+
+	// First parse (cache miss) must return needs_review + 方案拍板 even after 2h (within 24h cutoff).
+	parsed1, err := mgr.getParsedTranscript(convID)
+	if err != nil {
+		t.Fatalf("getParsedTranscript #1 failed: %v", err)
+	}
+	if parsed1.runState != stateNeedsReview || parsed1.stateReason != reasonDecisionPending || parsed1.stateSeq != 2 {
+		t.Fatalf("parse #1 got (%q, %q, seq=%d), want (needs_review, 方案拍板, seq=2)", parsed1.runState, parsed1.stateReason, parsed1.stateSeq)
+	}
+
+	// Second call (cache hit) must stay 100% consistent with cache miss.
+	parsed2, err := mgr.getParsedTranscript(convID)
+	if err != nil {
+		t.Fatalf("getParsedTranscript #2 failed: %v", err)
+	}
+	if parsed2.runState != stateNeedsReview || parsed2.stateReason != reasonDecisionPending || parsed2.stateSeq != 2 {
+		t.Fatalf("cache hit got (%q, %q, seq=%d), want (needs_review, 方案拍板, seq=2)", parsed2.runState, parsed2.stateReason, parsed2.stateSeq)
+	}
+
+	// Older than 24h must fall back to idle.
+	expiredTime := time.Now().Add(-25 * time.Hour)
+	if err := os.Chtimes(agyTranscriptPath(convID), expiredTime, expiredTime); err != nil {
+		t.Fatalf("chtimes expired: %v", err)
+	}
+	parsed3, err := mgr.getParsedTranscript(convID)
+	if err != nil {
+		t.Fatalf("getParsedTranscript #3 failed: %v", err)
+	}
+	if parsed3.runState != stateIdle || parsed3.stateReason != "" {
+		t.Fatalf("after 25h expected (idle, \"\"), got (%q, %q)", parsed3.runState, parsed3.stateReason)
+	}
+}
+
+func TestAuthPromptHardBlockPromotionAndOverride(t *testing.T) {
+	setupIsolatedBrainEnv(t)
+	mgr := newAgyManager()
+
+	cases := []struct {
+		kind       string
+		wantReason string
+	}{
+		{"tui_confirm", reasonDirTrust},
+		{"askpass", reasonCredentialAuth},
+		{"pty_secret", reasonCredentialAuth},
+		{"oauth_handoff", reasonOAuthAuth},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.kind, func(t *testing.T) {
+			sv := resolveSessionState(sessionStateInputs{
+				ConvID:          "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+				WTPID:           9001,
+				TranscriptState: stateIdle,
+				AuthPrompt:      &PendingAuthPrompt{Kind: tc.kind},
+				Dismissed:       true, // Hard block MUST ignore dismiss.
+			})
+			if sv.State != stateNeedsReview || sv.Reason != tc.wantReason {
+				t.Fatalf("auth prompt %q got (%q, %q), want (needs_review, %q)", tc.kind, sv.State, sv.Reason, tc.wantReason)
+			}
+		})
+	}
+
+	// Verify live authPrompts.OpenBrokerEvent integrates with mgr.resolveUnifiedSessionState.
+	mgr.authPrompts.OpenBrokerEvent(4242, PendingAuthPrompt{
+		Kind:       "pty_secret",
+		Title:      "请输入密码",
+		SourceHint: "Password:",
+		EchoState:  "disabled",
+	})
+	mgr.dismissSessionState("", 4242, 0)
+	sv := mgr.resolveUnifiedSessionState("", 4242, stateIdle, "", 0, "", "", "", 0, 0, 0)
+	if sv.State != stateNeedsReview || sv.Reason != reasonCredentialAuth {
+		t.Fatalf("active broker authPrompt should promote to needs_review/凭据验证, got (%q, %q)", sv.State, sv.Reason)
+	}
+}
+
+func TestClaudePermissionAndNotificationHooks(t *testing.T) {
+	setupIsolatedBrainEnv(t)
+
+	// 1. mergeHooksJSON installs PermissionRequest & Notification while preserving user hooks, and uninstalls cleanly.
+	settingsPath := filepath.Join(t.TempDir(), "settings.json")
+	initial := `{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo custom"}]}]}}`
+	if err := os.WriteFile(settingsPath, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := mergeHooksJSON(settingsPath, `"iflyterm" hook notify --cli claude --port 7681 --event `, true); err != nil {
+		t.Fatalf("mergeHooksJSON install failed: %v", err)
+	}
+	rawInstalled, _ := os.ReadFile(settingsPath)
+	var doc map[string]any
+	if err := json.Unmarshal(rawInstalled, &doc); err != nil {
+		t.Fatalf("unmarshal settings.json: %v", err)
+	}
+	hooksMap, _ := doc["hooks"].(map[string]any)
+	for _, ev := range []string{"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest", "Notification", "Stop"} {
+		if _, ok := hooksMap[ev]; !ok {
+			t.Fatalf("expected hook event %q in Claude settings.json", ev)
+		}
+	}
+	if !strings.Contains(string(rawInstalled), "echo custom") {
+		t.Fatalf("existing user hook command should be preserved")
+	}
+	if err := mergeHooksJSON(settingsPath, "", false); err != nil {
+		t.Fatalf("mergeHooksJSON uninstall failed: %v", err)
+	}
+	rawUninstalled, _ := os.ReadFile(settingsPath)
+	if strings.Contains(string(rawUninstalled), "hook notify") {
+		t.Fatalf("expected all iflyterm hooks to be removed on uninstall")
+	}
+	if !strings.Contains(string(rawUninstalled), "echo custom") {
+		t.Fatalf("existing user hook command should remain after uninstall")
+	}
+
+	// 2. parseHookStdinBytes parses notification_type from Claude Notification stdin.
+	info := parseHookStdinBytes([]byte(`{"session_id":"abc12345","notification_type":"permission_prompt","cwd":"/workspace/demo"}`))
+	if info.ConvID != "claude:abc12345" || info.NotificationType != "permission_prompt" {
+		t.Fatalf("parseHookStdinBytes got %+v", info)
+	}
+
+	// 3. updateHookStateWithMeta maps PermissionRequest / permission_prompt / elicitation_dialog -> needs_review + 权限审批.
+	mgr := newAgyManager()
+	cid := "claude:12345678-1234-1234-1234-123456789abc"
+	for _, tc := range []struct {
+		ev, nt, wantSt, wantReason string
+	}{
+		{"PermissionRequest", "", stateNeedsReview, reasonPermissionReview},
+		{"PostToolUse", "", stateRunning, ""},
+		{"Notification", "permission_prompt", stateNeedsReview, reasonPermissionReview},
+		{"PostToolUseFailure", "", stateRunning, ""},
+		{"Notification", "elicitation_dialog", stateNeedsReview, reasonPermissionReview},
+		{"permission_prompt", "", stateNeedsReview, reasonPermissionReview},
+		{"elicitation_dialog", "", stateNeedsReview, reasonPermissionReview},
+		{"Stop", "", stateIdle, ""},
+	} {
+		mgr.updateHookStateWithMeta(7777, 0, cid, tc.ev, tc.nt)
+		st, reason := mgr.hookStateReasonForBinding(7777, cid)
+		if st != tc.wantSt || reason != tc.wantReason {
+			t.Fatalf("hook (%q, %q) -> (%q, %q), want (%q, %q)", tc.ev, tc.nt, st, reason, tc.wantSt, tc.wantReason)
+		}
+	}
+
+	// Benign notification_type like idle_prompt must NOT flip idle to needs_review.
+	mgr.updateHookStateWithMeta(7777, 0, cid, "Notification", "idle_prompt")
+	st, reason := mgr.hookStateReasonForBinding(7777, cid)
+	if st != stateIdle || reason != "" {
+		t.Fatalf("benign Notification idle_prompt should stay idle, got (%q, %q)", st, reason)
+	}
+}
+
+func TestFourCLIErrorParsingAndAutoRetryExhausted(t *testing.T) {
+	setupIsolatedBrainEnv(t)
+	tmp := t.TempDir()
+
+	// 1. Agy: ERROR_MESSAGE & status=ERROR & object error field
+	agyConv1 := "22222222-2222-3333-4444-555555555551"
+	writeTestAgyTranscript(t, agyConv1, []string{
+		`{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"run build"}`,
+		`{"step_index":2,"type":"ERROR_MESSAGE","status":"ERROR","error":{"message":"request failed: 503 upstream timeout"}}`,
+	}, time.Now())
+	items, baseSt, _, err := parseAgyTranscript(agyConv1, 0)
+	if err != nil {
+		t.Fatalf("parseAgyTranscript failed: %v", err)
+	}
+	st, reason := deriveRichRunStateWithReason(items, baseSt, time.Now())
+	if st != stateError || reason != reasonRequestFailed {
+		t.Fatalf("agy error got (%q, %q), want (error, 请求失败)", st, reason)
+	}
+
+	agyConv2 := "22222222-2222-3333-4444-555555555552"
+	writeTestAgyTranscript(t, agyConv2, []string{
+		`{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"test"}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","status":"ERROR","error":"command crashed"}`,
+	}, time.Now())
+	items2, baseSt2, _, err := parseAgyTranscript(agyConv2, 0)
+	if err != nil {
+		t.Fatalf("parseAgyTranscript #2 failed: %v", err)
+	}
+	st2, reason2 := deriveRichRunStateWithReason(items2, baseSt2, time.Now())
+	if st2 != stateError || reason2 != reasonExecError {
+		t.Fatalf("agy status=ERROR got (%q, %q), want (error, 执行出错)", st2, reason2)
+	}
+
+	// 2. Pi: stopReason=="error" and non-empty errorMessage (even with empty content array)
+	piPath := filepath.Join(tmp, "pi-error.jsonl")
+	piRaw := strings.Join([]string{
+		`{"type":"message","timestamp":"2026-12-29T08:00:00Z","message":{"role":"user","content":"check status"}}`,
+		`{"type":"message","timestamp":"2026-12-29T08:00:02Z","message":{"role":"assistant","stopReason":"error","errorMessage":"429 rate limit exceeded","content":[]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(piPath, []byte(piRaw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	piItems, piBase, _, _, err := parsePiJSONL(piPath, 0)
+	if err != nil {
+		t.Fatalf("parsePiJSONL failed: %v", err)
+	}
+	piSt, piReason := deriveRichRunStateWithReason(piItems, piBase, time.Now())
+	if piSt != stateError || piReason != reasonRequestFailed {
+		t.Fatalf("pi error got (%q, %q), want (error, 请求失败)", piSt, piReason)
+	}
+	piTail := quickExtractTailMeta(providerPi, []byte(piRaw))
+	if piTail.state != stateError || piTail.reason != reasonRequestFailed {
+		t.Fatalf("pi quickExtractTailMeta got (%q, %q), want (error, 请求失败)", piTail.state, piTail.reason)
+	}
+
+	// 3. Codex: event_msg error & task_failed
+	codexPath := filepath.Join(tmp, "codex-failed.jsonl")
+	codexRaw := strings.Join([]string{
+		`{"timestamp":"2026-12-29T08:00:00Z","type":"event_msg","payload":{"type":"user_message","message":"run tests"}}`,
+		`{"timestamp":"2026-12-29T08:00:05Z","type":"event_msg","payload":{"type":"task_failed","message":"sandbox execution failed"}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(codexPath, []byte(codexRaw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cxItems, cxBase, _, _, err := parseCodexJSONL(codexPath, 0)
+	if err != nil {
+		t.Fatalf("parseCodexJSONL failed: %v", err)
+	}
+	cxSt, cxReason := deriveRichRunStateWithReason(cxItems, cxBase, time.Now())
+	if cxSt != stateError || cxReason != reasonExecError {
+		t.Fatalf("codex task_failed got (%q, %q), want (error, 执行出错)", cxSt, cxReason)
+	}
+
+	// 4. Auto-Retry exhausted -> error + 重试耗尽 (unless actively running)
+	mgr := newAgyManager()
+	mgr.setRetryExhausted(8888, true)
+	svExhausted := mgr.resolveUnifiedSessionState("", 8888, stateIdle, "", 1, "", "", "", 0, 0, 0)
+	if svExhausted.State != stateError || svExhausted.Reason != reasonRetryExhausted {
+		t.Fatalf("auto-retry exhausted got (%q, %q), want (error, 重试耗尽)", svExhausted.State, svExhausted.Reason)
+	}
+	svRunning := mgr.resolveUnifiedSessionState("", 8888, stateRunning, "", 1, "", "", "", 0, 0, 0)
+	if svRunning.State != stateRunning {
+		t.Fatalf("running session should not be overridden by stale retry exhausted, got %q", svRunning.State)
+	}
+}
+
+func TestScheduleTimerWaitingAndSilentNotifications(t *testing.T) {
+	setupIsolatedBrainEnv(t)
+	ts := newTelemetryStore()
+	mgr := newAgyManager()
+	mgr.telemetry = ts
+
+	convID := "33333333-2222-3333-4444-555555555555"
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+	writeTestAgyTranscript(t, convID, []string{
+		`{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"` + nowISO + `","content":"5分钟后帮我巡检一次"}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + nowISO + `","tool_calls":[{"name":"schedule","args":{"DurationSeconds":300,"Prompt":"巡检后台构建"}}]}`,
+		`{"step_index":3,"type":"GENERIC","source":"MODEL","status":"DONE","created_at":"` + nowISO + `","content":"Tool is running as a background task with task id: ` + convID + `/task-1\nTask Description: 巡检后台构建"}`,
+		`{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + nowISO + `","content":"已设置 5 分钟后的巡检定时器。"}`,
+	}, time.Now())
+
+	rt, rs, wt := ts.getActivityCountsWithTimers(convID)
+	if rt != 0 || rs != 0 || wt != 1 {
+		t.Fatalf("expected runningTasks=0, runningSubagents=0, waitingTimers=1; got (%d, %d, %d)", rt, rs, wt)
+	}
+
+	parsed, err := mgr.getParsedTranscript(convID)
+	if err != nil {
+		t.Fatalf("getParsedTranscript failed: %v", err)
+	}
+	sv := mgr.resolveUnifiedSessionState(convID, 0, parsed.runState, parsed.stateReason, parsed.stateSeq, "", "", "", rt, rs, wt)
+	if sv.State != stateWaiting || sv.Reason != reasonTimerWaiting {
+		t.Fatalf("schedule-only session should be waiting/定时等待, got (%q, %q)", sv.State, sv.Reason)
+	}
+
+	// Verify diag_hub never pushes disruptive notifications for waiting state.
+	if ev := classifySessionNotificationEvent(stateRunning, stateWaiting); ev != "" {
+		t.Fatalf("running -> waiting must be silent, got event %q", ev)
+	}
+	if ev := classifySessionNotificationEvent(stateIdle, stateWaiting); ev != "" {
+		t.Fatalf("idle -> waiting must be silent, got event %q", ev)
+	}
+	if ev := classifySessionNotificationEvent(stateWaiting, stateIdle); ev != "" {
+		t.Fatalf("waiting -> idle must be silent, got event %q", ev)
+	}
+	if ev := classifySessionNotificationEvent(stateRunning, stateNeedsReview); ev != "needs_review" {
+		t.Fatalf("running -> needs_review want needs_review, got %q", ev)
+	}
+	if ev := classifySessionNotificationEvent(stateRunning, stateError); ev != "error" {
+		t.Fatalf("running -> error want error, got %q", ev)
+	}
+	if ev := classifySessionNotificationEvent(stateRunning, stateIdle); ev != "completed" {
+		t.Fatalf("running -> idle want completed, got %q", ev)
+	}
+}
+
+func TestDismissEndpointAndNewSeqReappearance(t *testing.T) {
+	setupIsolatedBrainEnv(t)
+
+	convID := "44444444-2222-3333-4444-555555555555"
+	writeTestAgyTranscript(t, convID, []string{
+		`{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"选方案"}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"提供两种方案：\n方案 A：轻量改动\n方案 B：全面重构\n\n请确认你倾向选哪个？"}`,
+	}, time.Now())
+
+	mux := http.NewServeMux()
+	mgr := registerAgyChatRoutes(t.Context(), mux, func(w http.ResponseWriter, r *http.Request) bool {
+		return true
+	}, func(uint32) string { return "" })
+	_ = mgr
+
+	// 1. Before dismiss, /api/agy/chat reports needs_review + 方案拍板.
+	rec1 := httptest.NewRecorder()
+	req1 := httptest.NewRequest(http.MethodGet, "/api/agy/chat?conversation_id="+convID, nil)
+	mux.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("/api/agy/chat before dismiss status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+	var chat1 struct {
+		RunState    string `json:"run_state"`
+		StateReason string `json:"state_reason"`
+		StateSeq    int    `json:"state_seq"`
+	}
+	if err := json.Unmarshal(rec1.Body.Bytes(), &chat1); err != nil {
+		t.Fatalf("unmarshal chat1: %v", err)
+	}
+	if chat1.RunState != stateNeedsReview || chat1.StateReason != reasonDecisionPending || chat1.StateSeq != 2 {
+		t.Fatalf("before dismiss got %+v, want needs_review/方案拍板/seq=2", chat1)
+	}
+
+	// 2. Call POST /api/agy/state/dismiss.
+	bodyBytes, _ := json.Marshal(map[string]any{
+		"conversation_id": convID,
+		"seq":             chat1.StateSeq,
+	})
+	recDismiss := httptest.NewRecorder()
+	reqDismiss := httptest.NewRequest(http.MethodPost, "/api/agy/state/dismiss", bytes.NewReader(bodyBytes))
+	mux.ServeHTTP(recDismiss, reqDismiss)
+	if recDismiss.Code != http.StatusOK {
+		t.Fatalf("/api/agy/state/dismiss status=%d body=%s", recDismiss.Code, recDismiss.Body.String())
+	}
+	if cc := recDismiss.Header().Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+		t.Fatalf("dismiss endpoint must set Cache-Control: no-store, got %q", cc)
+	}
+	var dismissResp struct {
+		OK       bool   `json:"ok"`
+		RunState string `json:"run_state"`
+	}
+	if err := json.Unmarshal(recDismiss.Body.Bytes(), &dismissResp); err != nil {
+		t.Fatalf("unmarshal dismissResp: %v", err)
+	}
+	if !dismissResp.OK || dismissResp.RunState != stateIdle {
+		t.Fatalf("dismiss response = %+v, want ok=true, run_state=idle", dismissResp)
+	}
+
+	// 3. Re-querying /api/agy/chat must stay idle and NOT bounce back to needs_review.
+	rec2 := httptest.NewRecorder()
+	mux.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/api/agy/chat?conversation_id="+convID, nil))
+	var chat2 struct {
+		RunState    string `json:"run_state"`
+		StateReason string `json:"state_reason"`
+	}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &chat2); err != nil {
+		t.Fatalf("unmarshal chat2: %v", err)
+	}
+	if chat2.RunState != stateIdle || chat2.StateReason != "" {
+		t.Fatalf("after dismiss expected idle, got %+v", chat2)
+	}
+
+	// 4. Appending a newer reply (seq=4 > dismissed seq=2) automatically invalidates dismiss and surfaces needs_review again.
+	writeTestAgyTranscript(t, convID, []string{
+		`{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"选方案"}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"提供两种方案：\n方案 A：轻量改动\n方案 B：全面重构\n\n请确认你倾向选哪个？"}`,
+		`{"step_index":3,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"继续下一步"}`,
+		`{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","content":"发布前还有两个选项：\n选项 1：仅灰发测试环境\n选项 2：全量发布\n请确认怎么选？"}`,
+	}, time.Now().Add(2*time.Second))
+
+	rec3 := httptest.NewRecorder()
+	mux.ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "/api/agy/chat?conversation_id="+convID, nil))
+	var chat3 struct {
+		RunState    string `json:"run_state"`
+		StateReason string `json:"state_reason"`
+		StateSeq    int    `json:"state_seq"`
+	}
+	if err := json.Unmarshal(rec3.Body.Bytes(), &chat3); err != nil {
+		t.Fatalf("unmarshal chat3: %v", err)
+	}
+	if chat3.RunState != stateNeedsReview || chat3.StateReason != reasonDecisionPending || chat3.StateSeq != 4 {
+		t.Fatalf("after newer seq expected needs_review/方案拍板/seq=4, got %+v", chat3)
+	}
+}
+
+func TestQueueDrainBlockedInReviewErrorAndWaitingStates(t *testing.T) {
+	setupIsolatedBrainEnv(t)
+
+	origSend := queueSendPromptFn
+	var sent []string
+	queueSendPromptFn = func(wtPID uint32, text string, steer bool) error {
+		sent = append(sent, text)
+		return nil
+	}
+	t.Cleanup(func() { queueSendPromptFn = origSend })
+
+	selfPID := uint32(os.Getpid())
+	now := time.Now()
+	if _, err := writeSessionFile(SessionFile{
+		PID:       selfPID,
+		Addr:      "127.0.0.1:0",
+		Title:     "test-tab",
+		Shell:     "pwsh",
+		Cwd:       t.TempDir(),
+		StartedAt: now,
+	}); err != nil {
+		t.Fatalf("writeSessionFile: %v", err)
+	}
+
+	// Case A: needs_review (方案拍板) -> queue MUST NOT drain until dismissed.
+	convReview := "55555555-2222-3333-4444-555555555551"
+	writeTestAgyTranscript(t, convReview, []string{
+		`{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"评估"}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"选项 1：方案甲\n选项 2：方案乙\n请确认怎么选？"}`,
+	}, now)
+
+	mgr := newAgyManager()
+	mgr.telemetry = newTelemetryStore()
+	mgr.setBinding(agyBinding{
+		WTPID:            selfPID,
+		SessionStartedAt: now,
+		Provider:         providerAgy,
+		ConversationID:   convReview,
+		Source:           "hook",
+		RunState:         stateIdle,
+		UpdatedAt:        now,
+	})
+
+	qs := newAgyQueueStore(filepath.Join(t.TempDir(), "queues.json"))
+	if _, _, err := qs.Enqueue(convReview, selfPID, "排队消息A", "q-1"); err != nil {
+		t.Fatalf("Enqueue failed: %v", err)
+	}
+	if n := qs.DrainOnce(mgr, nil); n != 0 || len(sent) != 0 {
+		t.Fatalf("queue must NOT drain during needs_review, dispatched=%d sent=%v", n, sent)
+	}
+
+	// Case B: error (auto-retry exhausted) -> queue MUST NOT drain.
+	mgr.dismissSessionState(convReview, selfPID, 2)
+	mgr.setRetryExhausted(selfPID, true)
+	if n := qs.DrainOnce(mgr, nil); n != 0 || len(sent) != 0 {
+		t.Fatalf("queue must NOT drain during error (retry exhausted), dispatched=%d sent=%v", n, sent)
+	}
+	mgr.setRetryExhausted(selfPID, false)
+
+	// Case C: waiting (schedule timer active) -> queue MUST NOT drain.
+	convWait := "55555555-2222-3333-4444-555555555552"
+	nowISO := now.UTC().Format(time.RFC3339)
+	writeTestAgyTranscript(t, convWait, []string{
+		`{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"设个定时器"}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + nowISO + `","tool_calls":[{"name":"schedule","args":{"DurationSeconds":300,"Prompt":"巡检"}}]}`,
+		`{"step_index":3,"type":"GENERIC","source":"MODEL","status":"DONE","created_at":"` + nowISO + `","content":"Tool is running as a background task with task id: ` + convWait + `/task-1\nTask Description: 巡检"}`,
+		`{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + nowISO + `","content":"已挂起定时器。"}`,
+	}, now)
+	mgr.setBinding(agyBinding{
+		WTPID:            selfPID,
+		SessionStartedAt: now,
+		Provider:         providerAgy,
+		ConversationID:   convWait,
+		Source:           "hook",
+		RunState:         stateIdle,
+		UpdatedAt:        now,
+	})
+	if _, _, err := qs.Enqueue(convWait, selfPID, "排队消息W", "q-w"); err != nil {
+		t.Fatalf("Enqueue wait failed: %v", err)
+	}
+	if n := qs.DrainOnce(mgr, nil); n != 0 || len(sent) != 0 {
+		t.Fatalf("queue must NOT drain during waiting (schedule timer), dispatched=%d sent=%v", n, sent)
+	}
+
+	// Case D: Switch back to dismissed convReview (now genuinely idle) -> queue MUST drain!
+	mgr.setBinding(agyBinding{
+		WTPID:            selfPID,
+		SessionStartedAt: now,
+		Provider:         providerAgy,
+		ConversationID:   convReview,
+		Source:           "hook",
+		RunState:         stateIdle,
+		UpdatedAt:        now,
+	})
+	if n := qs.DrainOnce(mgr, nil); n != 1 || len(sent) != 1 || sent[0] != "排队消息A" {
+		t.Fatalf("queue should drain once dismissed & idle, dispatched=%d sent=%v", n, sent)
+	}
+}
+
+func TestDismissedStateStoreBoundedLRU(t *testing.T) {
+	st := newDismissedStateStore(3)
+	st.Dismiss("conv-1", 0, 1)
+	st.Dismiss("conv-2", 0, 1)
+	st.Dismiss("conv-3", 0, 1)
+	// Touch conv-1 so conv-2 becomes oldest.
+	if !st.IsDismissed("conv-1", 0, 1) {
+		t.Fatalf("conv-1 should be dismissed")
+	}
+	st.Dismiss("conv-4", 0, 1)
+	if st.IsDismissed("conv-2", 0, 1) {
+		t.Fatalf("oldest entry conv-2 should have been evicted by LRU")
+	}
+	if !st.IsDismissed("conv-1", 0, 1) || !st.IsDismissed("conv-3", 0, 1) || !st.IsDismissed("conv-4", 0, 1) {
+		t.Fatalf("recent entries should remain in LRU store")
+	}
+	// Newer seq auto-invalidates entry.
+	if st.IsDismissed("conv-4", 0, 2) {
+		t.Fatalf("newer seq must invalidate prior dismiss")
+	}
+	// Large-file fast-scan fallback: curSeq == 0 with grown fileSize invalidates dismiss.
+	st.DismissWithSize("claude:big-conv-1234", 0, 0, 600_000)
+	if !st.IsDismissedWithSize("claude:big-conv-1234", 0, 0, 600_000) {
+		t.Fatalf("unchanged large file size should stay dismissed")
+	}
+	if st.IsDismissedWithSize("claude:big-conv-1234", 0, 0, 600_512) {
+		t.Fatalf("grown large file size must auto-invalidate dismiss even when tail seq is 0")
+	}
+}
+
+func TestDismissRejectsMaliciousHugeClientSeq(t *testing.T) {
+	setupIsolatedBrainEnv(t)
+
+	convID := "66666666-2222-3333-4444-555555555555"
+	writeTestAgyTranscript(t, convID, []string{
+		`{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"选方案"}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"方案 A：快\n方案 B：稳\n请确认你倾向哪个？"}`,
+	}, time.Now())
+
+	mux := http.NewServeMux()
+	registerAgyChatRoutes(t.Context(), mux, func(w http.ResponseWriter, r *http.Request) bool { return true }, func(uint32) string { return "" })
+
+	// Send malicious MaxInt32 seq in dismiss request.
+	bodyBytes, _ := json.Marshal(map[string]any{
+		"conversation_id": convID,
+		"seq":             2147483647,
+	})
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/agy/state/dismiss", bytes.NewReader(bodyBytes)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dismiss status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		DismissedSeq int    `json:"dismissed_seq"`
+		RunState     string `json:"run_state"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.DismissedSeq != 2 || resp.RunState != stateIdle {
+		t.Fatalf("server must use authoritative seq=2 (not 2147483647), got %+v", resp)
+	}
+
+	// Next reply (seq=4) MUST resurface needs_review.
+	writeTestAgyTranscript(t, convID, []string{
+		`{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"选方案"}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"方案 A：快\n方案 B：稳\n请确认你倾向哪个？"}`,
+		`{"step_index":3,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"继续"}`,
+		`{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","content":"选项 1：发布\n选项 2：回滚\n请确认怎么选？"}`,
+	}, time.Now().Add(2*time.Second))
+
+	recChat := httptest.NewRecorder()
+	mux.ServeHTTP(recChat, httptest.NewRequest(http.MethodGet, "/api/agy/chat?conversation_id="+convID, nil))
+	var chat struct {
+		RunState string `json:"run_state"`
+		StateSeq int    `json:"state_seq"`
+	}
+	if err := json.Unmarshal(recChat.Body.Bytes(), &chat); err != nil {
+		t.Fatal(err)
+	}
+	if chat.RunState != stateNeedsReview || chat.StateSeq != 4 {
+		t.Fatalf("new seq=4 must resurface needs_review after huge client seq dismiss, got %+v", chat)
+	}
+}
+
+func TestLargeClaudeTranscriptDismissReappearsOnGrowth(t *testing.T) {
+	setupIsolatedBrainEnv(t)
+	claudeRoot := filepath.Join(t.TempDir(), "claude-proj")
+	t.Setenv("CLAUDE_PROJECTS_DIR", claudeRoot)
+	invalidateDiscoverCache()
+
+	rawID := "77777777-2222-3333-4444-555555555555"
+	convID := providerClaude + ":" + rawID
+	projDir := filepath.Join(claudeRoot, "demo-project")
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	jsonlPath := filepath.Join(projDir, rawID+".jsonl")
+	// Pad beyond 512 KiB so summarizeConversationMetaFastWithToolState uses tail fast-scan (StateSeq=0).
+	padLine := `{"type":"assistant","timestamp":"2026-12-29T08:00:00Z","message":{"role":"assistant","content":[{"type":"text","text":"` + strings.Repeat("padding-log-entry-", 32) + `"}]}}`
+	var sb strings.Builder
+	sb.WriteString(`{"type":"user","timestamp":"2026-12-29T08:00:00Z","message":{"role":"user","content":"开始分析"}}` + "\n")
+	for sb.Len() < 540*1024 {
+		sb.WriteString(padLine + "\n")
+	}
+	sb.WriteString(`{"type":"assistant","timestamp":"2026-12-29T08:05:00Z","message":{"role":"assistant","content":[{"type":"text","text":"方案 A：保守\n方案 B：激进\n请确认你倾向选哪个？"}]}}` + "\n")
+	if err := os.WriteFile(jsonlPath, []byte(sb.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	mux := http.NewServeMux()
+	mgr := registerAgyChatRoutes(t.Context(), mux, func(w http.ResponseWriter, r *http.Request) bool { return true }, func(uint32) string { return "" })
+
+	// Dismiss via HTTP endpoint (records authoritative seq & fileSize).
+	body, _ := json.Marshal(map[string]any{"conversation_id": convID})
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/agy/state/dismiss", bytes.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dismiss large claude conv failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Simulate cache eviction and verify fast-scan stays idle while file size is unchanged.
+	mgr.mu.Lock()
+	delete(mgr.metaCache, convID)
+	mgr.mu.Unlock()
+	invalidateDiscoverCache()
+	_, convs1 := mgr.listConversationsAndTabs(nil)
+	found1 := false
+	for _, c := range convs1 {
+		if c.ConversationID == convID {
+			found1 = true
+			if c.RunState != stateIdle {
+				t.Fatalf("unchanged >512KB claude conv after dismiss should be idle, got %q", c.RunState)
+			}
+		}
+	}
+	if !found1 {
+		t.Fatalf("large claude conv not discovered")
+	}
+
+	// Append a brand new needs_review message to the >512KB file; file size grows -> must resurface needs_review in list!
+	f, err := os.OpenFile(jsonlPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(`{"type":"user","timestamp":"2026-12-29T08:06:00Z","message":{"role":"user","content":"继续下一阶段"}}` + "\n")
+	_, _ = f.WriteString(`{"type":"assistant","timestamp":"2026-12-29T08:06:05Z","message":{"role":"assistant","content":[{"type":"text","text":"选项 1：发布测试\n选项 2：发布生产\n请确认怎么选？"}]}}` + "\n")
+	_ = f.Close()
+
+	invalidateDiscoverCache()
+	_, convs2 := mgr.listConversationsAndTabs(nil)
+	for _, c := range convs2 {
+		if c.ConversationID == convID {
+			if c.RunState != stateNeedsReview || c.StateReason != reasonDecisionPending {
+				t.Fatalf("grown >512KB claude conv must resurface needs_review/方案拍板, got (%q, %q)", c.RunState, c.StateReason)
+			}
+		}
+	}
+}
+
+func TestOnDemandRetryExhaustedSyncForQueueAndChat(t *testing.T) {
+	setupIsolatedBrainEnv(t)
+
+	origProbe := querySessionInfoForRetryFn
+	origSend := queueSendPromptFn
+	var probeCalls int
+	exhaustedFlag := true
+	querySessionInfoForRetryFn = func(sf SessionFile) (SessionInfo, error) {
+		probeCalls++
+		var ar *AutoRetryState
+		if exhaustedFlag {
+			ar = &AutoRetryState{Status: "exhausted", Attempt: 3, MaxAttempts: 3}
+		}
+		return SessionInfo{
+			PID:              sf.PID,
+			AutoRetryCapable: true,
+			AutoRetry:        ar,
+		}, nil
+	}
+	var sent []string
+	queueSendPromptFn = func(wtPID uint32, text string, steer bool) error {
+		sent = append(sent, text)
+		return nil
+	}
+	t.Cleanup(func() {
+		querySessionInfoForRetryFn = origProbe
+		queueSendPromptFn = origSend
+	})
+
+	selfPID := uint32(os.Getpid())
+	now := time.Now()
+	if _, err := writeSessionFile(SessionFile{
+		PID:       selfPID,
+		Addr:      "127.0.0.1:19999",
+		Token:     "test-tok",
+		Title:     "retry-tab",
+		Shell:     "pwsh",
+		Cwd:       t.TempDir(),
+		StartedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	convID := "88888888-2222-3333-4444-555555555555"
+	writeTestAgyTranscript(t, convID, []string{
+		`{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"hello"}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"已完成。"}`,
+	}, now)
+
+	// Fresh manager without ever calling listConversationsAndTabs():
+	// DrainOnce and resolveUnifiedSessionState must still detect exhausted via on-demand probe!
+	mgr := newAgyManager()
+	mgr.setBinding(agyBinding{
+		WTPID:            selfPID,
+		SessionStartedAt: now,
+		Provider:         providerAgy,
+		ConversationID:   convID,
+		Source:           "hook",
+		RunState:         stateIdle,
+		UpdatedAt:        now,
+	})
+	qs := newAgyQueueStore(filepath.Join(t.TempDir(), "q.json"))
+	_, _, _ = qs.Enqueue(convID, selfPID, "离线排队指令", "q-retry")
+
+	if n := qs.DrainOnce(mgr, nil); n != 0 || len(sent) != 0 {
+		t.Fatalf("DrainOnce must block on on-demand probed retry exhausted, dispatched=%d sent=%v", n, sent)
+	}
+	if probeCalls == 0 {
+		t.Fatalf("expected on-demand broker probe to be called")
+	}
+
+	// Clearing tab via markTabCleared must clean cached retryExhausted and dismissed state.
+	mgr.dismissSessionState(convID, selfPID, 2)
+	exhaustedFlag = false
+	mgr.markTabCleared(selfPID)
+	mgr.mu.RLock()
+	stillEx := mgr.retryExhaustedByWT[selfPID]
+	mgr.mu.RUnlock()
+	if stillEx {
+		t.Fatalf("markTabCleared must clear retryExhaustedByWT")
+	}
+	if mgr.dismissed.IsDismissed(convID, selfPID, 2) {
+		t.Fatalf("markTabCleared must clear dismissed state for prevConv and wtPID")
+	}
+}
+
+func TestMonitorOutOfOrderRunCommandAndSchedulePreservesTimer(t *testing.T) {
+	setupIsolatedBrainEnv(t)
+	ts := newTelemetryStore()
+	convID := "99999999-2222-3333-4444-555555555555"
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+	// Same PLANNER_RESPONSE launches a synchronous run_command AND a schedule timer,
+	// and the schedule GENERIC output appears FIRST (out-of-order relative to FIFO).
+	writeTestAgyTranscript(t, convID, []string{
+		`{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"` + nowISO + `","content":"并行执行并设定时"}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + nowISO + `","tool_calls":[{"name":"run_command","args":{"toolSummary":"Build project"}},{"name":"schedule","args":{"DurationSeconds":300,"Prompt":"巡检部署结果"}}]}`,
+		`{"step_index":3,"type":"GENERIC","source":"MODEL","status":"DONE","created_at":"` + nowISO + `","content":"Tool is running as a background task with task id: ` + convID + `/task-1\nTask Description: 巡检部署结果"}`,
+		`{"step_index":4,"type":"GENERIC","source":"MODEL","status":"DONE","created_at":"` + nowISO + `","content":"Command exited with code 0."}`,
+		`{"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + nowISO + `","content":"已提交构建并挂起巡检定时器。"}`,
+	}, time.Now())
+
+	rt, rs, wt := ts.getActivityCountsWithTimers(convID)
+	if rt != 0 || rs != 0 || wt != 1 {
+		t.Fatalf("out-of-order schedule must still be recognized as timer (rt=0, rs=0, wt=1), got (%d, %d, %d)", rt, rs, wt)
+	}
+}
+
+func TestQuickExtractTailAgyGenericErrorDoesNotFlipWholeSessionError(t *testing.T) {
+	chunk := strings.Join([]string{
+		`{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"check"}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"false"}}]}`,
+		`{"step_index":3,"type":"GENERIC","source":"MODEL","status":"ERROR","content":"exit status 1"}`,
+	}, "\n") + "\n"
+	meta := quickExtractTailMeta(providerAgy, []byte(chunk))
+	if meta.state == stateError {
+		t.Fatalf("GENERIC tool step with status=ERROR should keep session running (model will inspect output), not flip to error")
+	}
+}

@@ -146,8 +146,30 @@ func TestParsePairArgsStrictValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !opts.DirectMode || opts.ExplicitIP != "192.168.10.9" || opts.Port != 8080 || !opts.NoQR {
+	if !opts.DirectMode || opts.ExplicitIP != "192.168.10.9" || opts.Port != 8080 || !opts.NoQR || opts.qrMode() != qrModeNone {
 		t.Fatalf("unexpected parsed opts: %+v", opts)
+	}
+
+	// QR display mode flags (--browser-qr / --web-qr / --term-qr) and conflict validation.
+	if bOpts, err := parsePairArgs([]string{"--direct", "--browser-qr"}); err != nil || bOpts.qrMode() != qrModeBrowser {
+		t.Fatalf("expected --browser-qr to set qrModeBrowser, got %+v err=%v", bOpts, err)
+	}
+	if wOpts, err := parsePairArgs([]string{"--web-qr"}); err != nil || wOpts.qrMode() != qrModeBrowser {
+		t.Fatalf("expected --web-qr alias to set qrModeBrowser, got %+v err=%v", wOpts, err)
+	}
+	if tOpts, err := parsePairArgs([]string{"--term-qr"}); err != nil || tOpts.qrMode() != qrModeTerm {
+		t.Fatalf("expected --term-qr to set qrModeTerm, got %+v err=%v", tOpts, err)
+	}
+	for _, conflict := range [][]string{
+		{"--no-qr", "--browser-qr"},
+		{"--no-qr", "--term-qr"},
+		{"--browser-qr", "--term-qr"},
+		{"--browser-qr=true"},
+		{"--term-qr=1"},
+	} {
+		if _, err := parsePairArgs(conflict); err == nil {
+			t.Fatalf("expected parsePairArgs(%v) to fail", conflict)
+		}
 	}
 
 	// Strict rejection in relay pair CLI too.
@@ -165,10 +187,27 @@ func TestParsePairArgsStrictValidation(t *testing.T) {
 		{"--relay", "--help=foo"},
 		{"--relay=true"},
 		{"--help=foo"},
+		{"--relay", "--no-qr", "--browser-qr"},
+		{"--relay", "--browser-qr", "--term-qr"},
+		{"--relay", "--no-qr=true"},
+		{"--relay", "--browser-qr=1"},
+		{"--relay", "--web-qr=1"},
 	} {
 		if rc := runPairInfo(bad); rc != 2 {
 			t.Fatalf("expected runPairInfo(%v) to exit 2, got %d", bad, rc)
 		}
+	}
+	if rOpts, rc := parseRelayPairArgs([]string{"--relay", "--browser-qr"}, nil); rc != 0 || rOpts.qrMode() != qrModeBrowser {
+		t.Fatalf("expected relay --browser-qr to set qrModeBrowser, got %+v rc=%d", rOpts, rc)
+	}
+	if rOpts, rc := parseRelayPairArgs([]string{"--relay", "--web-qr"}, nil); rc != 0 || rOpts.qrMode() != qrModeBrowser {
+		t.Fatalf("expected relay --web-qr to set qrModeBrowser, got %+v rc=%d", rOpts, rc)
+	}
+	if rOpts, rc := parseRelayPairArgs([]string{"--relay", "--term-qr"}, nil); rc != 0 || rOpts.qrMode() != qrModeTerm {
+		t.Fatalf("expected relay --term-qr to set qrModeTerm, got %+v rc=%d", rOpts, rc)
+	}
+	if rOpts, rc := parseRelayPairArgs([]string{"--relay", "--no-qr"}, nil); rc != 0 || rOpts.qrMode() != qrModeNone {
+		t.Fatalf("expected relay --no-qr to set qrModeNone, got %+v rc=%d", rOpts, rc)
 	}
 	if rc := runPairInfo([]string{"--help"}); rc != 0 {
 		t.Fatalf("expected runPairInfo(--help) to exit 0, got %d", rc)

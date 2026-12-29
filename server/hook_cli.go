@@ -156,12 +156,13 @@ func runHookCLI(args []string) int {
 }
 
 type hookStdinInfo struct {
-	ConvID        string
-	InvocationNum int
-	ParsedJSON    bool
-	Cwd           string
-	WorkspacePath string
-	DetectedCLI   string // "agy" | "claude" | ""
+	ConvID           string
+	InvocationNum    int
+	ParsedJSON       bool
+	Cwd              string
+	WorkspacePath    string
+	DetectedCLI      string // "agy" | "claude" | ""
+	NotificationType string // Claude Code Notification hook notification_type (e.g. "permission_prompt", "elicitation_dialog")
 }
 
 func resolveHookConvAndCLI(cliFlag, envAgyConvID string, info hookStdinInfo) (convID, cliKind string) {
@@ -230,13 +231,14 @@ func runHookNotify(args []string) int {
 		if raw, err := os.ReadFile(tokPath); err == nil {
 			hookTok = strings.TrimSpace(string(raw))
 		}
-		_ = postHookNotification(
+		_ = postHookNotificationWithMeta(
 			fmt.Sprintf("http://127.0.0.1:%d/api/agy/hook", notifyPort),
 			hookTok,
 			wtPID,
 			uint32(os.Getpid()),
 			convID,
 			event,
+			info.NotificationType,
 		)
 	}
 
@@ -277,12 +279,14 @@ func parseHookStdinBytes(raw []byte) hookStdinInfo {
 		InvocationNum       int      `json:"invocationNum"`
 		Cwd                 string   `json:"cwd"`
 		WorkspacePaths      []string `json:"workspacePaths"`
+		NotificationType    string   `json:"notification_type"`
 	}
 	if err := json.Unmarshal(raw, &payload); err == nil {
 		out := hookStdinInfo{
-			ParsedJSON:    true,
-			InvocationNum: payload.InvocationNum,
-			Cwd:           strings.TrimSpace(payload.Cwd),
+			ParsedJSON:       true,
+			InvocationNum:    payload.InvocationNum,
+			Cwd:              strings.TrimSpace(payload.Cwd),
+			NotificationType: strings.TrimSpace(payload.NotificationType),
 		}
 		if len(payload.WorkspacePaths) > 0 {
 			out.WorkspacePath = strings.TrimSpace(payload.WorkspacePaths[0])
@@ -566,12 +570,20 @@ func emitWorkspacePeerNoticeIfChanged(
 }
 
 func postHookNotification(endpoint, hookTok string, wtPID, agyPID uint32, convID, event string) error {
-	body, err := json.Marshal(map[string]any{
+	return postHookNotificationWithMeta(endpoint, hookTok, wtPID, agyPID, convID, event, "")
+}
+
+func postHookNotificationWithMeta(endpoint, hookTok string, wtPID, agyPID uint32, convID, event, notificationType string) error {
+	payload := map[string]any{
 		"wt_pid":          wtPID,
 		"agy_pid":         agyPID,
 		"conversation_id": convID,
 		"event":           event,
-	})
+	}
+	if nt := strings.TrimSpace(notificationType); nt != "" {
+		payload["notification_type"] = nt
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
@@ -695,7 +707,7 @@ func mergeHooksJSON(hooksPath, cmdPrefix string, install bool) error {
 		root["hooks"] = hooksMap
 	}
 
-	events := []string{"SessionStart", "UserPromptSubmit", "PreToolUse", "Stop"}
+	events := []string{"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest", "Notification", "Stop"}
 	if !install {
 		seen := make(map[string]bool, len(events)+len(hooksMap))
 		for _, ev := range events {

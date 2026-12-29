@@ -1,6 +1,7 @@
 // Desktop Right Workbench (3-Tab Monitor + Safe In-App File/Log Previewer) & Ctrl+K Command Palette (M2).
 
 import { fetchMonitor, headFile, fileDownloadUrl, fetchFileBlob } from './api.js';
+import { runStateBadge } from './components.js';
 import { escapeHtml, renderMarkdown, formatFileSize, shortConvId, isImageFilePath, isBinaryFilePath } from './markdown.js';
 
 const MAX_PREVIEW_BYTES = 1024 * 1024; // 1 MiB strict cap to prevent large-log OOM
@@ -396,11 +397,14 @@ export class MonitorPanelController {
       } else {
         html += sessions.map(s => {
           const isCur = activeCid && s.conversation_id === activeCid;
+          const stCls = s.status === 'running' ? 'running' : (s.status === 'error' ? 'error' : (s.status === 'waiting' ? 'waiting' : (s.status === 'needs_review' ? 'needs_review' : 'idle')));
           return '<button type="button" class="mon-card' + (isCur ? ' current' : '') + '" data-sub-cid="' + escapeHtml(s.conversation_id)
             + '" data-sub-kind="' + escapeHtml(s.kind) + '" data-sub-title="' + escapeHtml(s.title || s.role || s.kind) + '">'
             + '<div class="mon-card-top"><span>' + (s.kind === 'main' ? '🏠 主会话 · ' : (s.kind === 'btw' ? '💬 /btw · ' : '🤖 '))
             + escapeHtml(s.title || s.role || shortConvId(s.conversation_id)) + '</span>'
-            + '<span class="status-badge ' + escapeHtml(s.status || 'done') + '">' + (isCur ? '当前 · ' : '') + escapeHtml(s.status || 'done') + '</span></div>'
+            + '<span class="status-badge ' + stCls + '">'
+            + '<span class="badge-dot" aria-hidden="true"></span>'
+            + '<span>' + (isCur ? '当前 · ' : '') + escapeHtml(s.status || 'done') + '</span></span></div>'
             + (s.preview ? '<div class="mon-card-sub">' + escapeHtml(s.preview) + '</div>' : '')
             + '<div class="mon-card-meta">' + escapeHtml([shortConvId(s.conversation_id), s.role, s.model, s.step_count ? (s.step_count + ' 步') : ''].filter(Boolean).join(' · ')) + '</div>'
             + '</button>';
@@ -411,22 +415,25 @@ export class MonitorPanelController {
       if (!tasks.length) {
         html += '<div class="empty-hint" style="padding:14px">当前会话暂无后台任务</div>';
       } else {
-        html += tasks.map(tk =>
-          '<div class="mon-card" style="cursor:default">'
-          + '<div class="mon-card-top"><span>' + escapeHtml(tk.description || tk.task_id) + '</span>'
-          + '<span class="status-badge ' + (tk.status === 'failed' ? 'error' : (tk.status === 'running' ? 'running' : 'idle')) + '">' + escapeHtml(tk.status || '') + '</span></div>'
-          + '<div class="mon-card-meta">'
-          + '<span>' + escapeHtml([tk.duration, tk.log_bytes ? formatFileSize(tk.log_bytes) : ''].filter(Boolean).join(' · ')) + '</span>'
-          + (tk.log_path ? ' <button type="button" class="mini-btn" data-log-path="' + escapeHtml(tk.log_path) + '">查看日志</button>' : '')
-          + '</div></div>'
-        ).join('');
+        html += tasks.map(tk => {
+          const tkCls = tk.status === 'failed' ? 'error' : (tk.status === 'running' ? (tk.is_timer ? 'waiting' : 'running') : 'idle');
+          return '<div class="mon-card" style="cursor:default">'
+            + '<div class="mon-card-top"><span>' + escapeHtml(tk.description || tk.task_id) + '</span>'
+            + '<span class="status-badge ' + tkCls + '">'
+            + '<span class="badge-dot" aria-hidden="true"></span>'
+            + '<span>' + escapeHtml(tk.status || '') + '</span></span></div>'
+            + '<div class="mon-card-meta">'
+            + '<span>' + escapeHtml([tk.duration, tk.log_bytes ? formatFileSize(tk.log_bytes) : ''].filter(Boolean).join(' · ')) + '</span>'
+            + (tk.log_path ? ' <button type="button" class="mini-btn" data-log-path="' + escapeHtml(tk.log_path) + '">查看日志</button>' : '')
+            + '</div></div>';
+        }).join('');
       }
 
       if (localBuilds.length > 0) {
         html += '<div class="section-header"><span>本机构建进程 (' + localBuilds.length + ')</span></div>';
         html += localBuilds.map(lb =>
           '<div class="mon-card" style="cursor:default"><div class="mon-card-top"><span>⚙ ' + escapeHtml(lb.name || lb.kind || 'build') + '</span>'
-          + '<span class="status-badge running">PID ' + Number(lb.pid || 0) + '</span></div></div>'
+          + '<span class="status-badge running"><span class="badge-dot" aria-hidden="true"></span><span>PID ' + Number(lb.pid || 0) + '</span></span></div></div>'
         ).join('');
       }
 
@@ -524,11 +531,14 @@ export function openCommandPalette({ rootEl, store, actions }) {
 
     for (const t of store.stabilizer.sortTabs(store.tabs, store.prefs.dynamicSort)) {
       const sc = shortConvId(t.conversation_id);
+      const b = runStateBadge(t.run_state, !!t.has_agy, false);
+      const fullBadge = b.isFiveState && t.state_reason ? (b.label + ' · ' + t.state_reason) : b.label;
       list.push({
         kind: t.has_agy ? 'tab' : 'term',
         label: (t.pinned ? '📌 ' : '') + (t.title || ('终端 #' + t.wt_pid)),
         desc: [sc, t.provider, t.cwd].filter(Boolean).join(' · '),
-        badge: t.has_agy ? (t.run_state || 'idle') : '终端',
+        badge: fullBadge,
+        badgeCls: b.isFiveState ? b.cls : '',
         run: () => actions.openTab(t)
       });
     }
@@ -567,7 +577,11 @@ export function openCommandPalette({ rootEl, store, actions }) {
       '<button type="button" class="suggest-item' + (idx === activeIdx ? ' active' : '') + '" data-pal-idx="' + idx + '">'
       + '<div class="suggest-main"><div class="suggest-name">' + escapeHtml(it.label) + '</div>'
       + (it.desc ? '<div class="suggest-desc">' + escapeHtml(it.desc) + '</div>' : '')
-      + '</div><span class="suggest-cat">' + escapeHtml(it.badge) + '</span></button>'
+      + '</div>'
+      + (it.badgeCls
+        ? ('<span class="status-badge ' + it.badgeCls + '"><span class="badge-dot" aria-hidden="true"></span><span>' + escapeHtml(it.badge) + '</span></span>')
+        : ('<span class="suggest-cat">' + escapeHtml(it.badge) + '</span>'))
+      + '</button>'
     ).join('');
     box.querySelectorAll('[data-pal-idx]').forEach(btn => {
       btn.onclick = () => {

@@ -349,6 +349,181 @@ func TestParseClaudePiCodexJSONL(t *testing.T) {
 	if cxItems[1].Role != "tool" || cxItems[1].Tools[0].OutputPreview != "diff --git a/a.go" || cxStats.Model != "gpt-5-codex" {
 		t.Fatalf("codex bad tool/stats: tool=%+v stats=%+v", cxItems[1], cxStats)
 	}
+	if clStats.ContextLimit != 200_000 {
+		t.Fatalf("expected standard claude-sonnet-4 limit=200000, got %d", clStats.ContextLimit)
+	}
+	if cxStats.ContextLimit != 200_000 {
+		t.Fatalf("expected gpt-5-codex fallback limit=200000, got %d", cxStats.ContextLimit)
+	}
+}
+
+func TestClaudeAndModelContextWindowDetection(t *testing.T) {
+	cases := []struct {
+		model string
+		want  int
+	}{
+		{"deepseek-v4.1-flash[1m]", 1_000_000},
+		{"deepseek-v4.1-flash", 1_000_000},
+		{"claude-opus-4-6[1m]", 1_000_000},
+		{"claude-sonnet-4", 200_000},
+		{"group/smart-split[1m]", 1_000_000},
+		{"custom-model[200k]", 200_000},
+		{"custom-model(2m)", 2_000_000},
+		{"gpt-5-codex", 200_000},
+		{"gpt-4.1", 1_000_000},
+		{"gemini-2.5-pro", 1_000_000},
+	}
+	for _, tc := range cases {
+		if got := estimateModelContextLimit(tc.model); got != tc.want {
+			t.Fatalf("estimateModelContextLimit(%q) = %d, want %d", tc.model, got, tc.want)
+		}
+	}
+
+	tmp := t.TempDir()
+	t.Setenv("USERPROFILE", tmp)
+	t.Setenv("HOME", tmp)
+
+	// 1) Claude Code with context-1m beta + cost-state modelUsage (mirrors real Claude JSONL where message.model strips [1m]).
+	cl1mPath := filepath.Join(tmp, "claude-1m.jsonl")
+	cl1mData := `{"type":"api-request","params":{"model":"claude-sonnet-4","betas":["claude-code-20250219","context-1m-2025-08-07"]}}
+{"type":"assistant","timestamp":"2026-12-29T00:00:01Z","message":{"role":"assistant","model":"claude-sonnet-4","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":839800,"cache_read_input_tokens":0,"output_tokens":50}}}
+{"type":"cost-state","modelUsage":{"claude-sonnet-4[1m]":{"inputTokens":839800}}}
+`
+	if err := os.WriteFile(cl1mPath, []byte(cl1mData), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, st1m, err := parseClaudeJSONL(cl1mPath, 0)
+	if err != nil {
+		t.Fatalf("parseClaudeJSONL(1m) failed: %v", err)
+	}
+	if st1m.ContextLimit != 1_000_000 || st1m.Model != "claude-sonnet-4[1m]" {
+		t.Fatalf("expected 1M context limit and [1m] model, got limit=%d model=%q pct=%.2f", st1m.ContextLimit, st1m.Model, st1m.ContextPercent)
+	}
+	if st1m.ContextPercent < 83.9 || st1m.ContextPercent > 84.1 {
+		t.Fatalf("expected ~83.98%% context percent, got %.2f", st1m.ContextPercent)
+	}
+
+	// 2) Claude Code with deepseek-v4.1-flash (without betas/cost-state) must still resolve 1M, not hardcoded 200K.
+	clDSPath := filepath.Join(tmp, "claude-ds.jsonl")
+	clDSData := `{"type":"assistant","timestamp":"2026-12-29T00:00:01Z","message":{"role":"assistant","model":"deepseek-v4.1-flash","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":400000,"cache_read_input_tokens":439800,"output_tokens":50}}}
+`
+	if err := os.WriteFile(clDSPath, []byte(clDSData), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, stDS, err := parseClaudeJSONL(clDSPath, 0)
+	if err != nil {
+		t.Fatalf("parseClaudeJSONL(deepseek) failed: %v", err)
+	}
+	if stDS.ContextLimit != 1_000_000 {
+		t.Fatalf("expected deepseek-v4.1-flash limit=1000000, got %d", stDS.ContextLimit)
+	}
+
+	// 3) Physical reality guard: unannotated 200K-named model with 839.8K actual input promotes to 1M.
+	clOverflowPath := filepath.Join(tmp, "claude-overflow.jsonl")
+	clOverflowData := `{"type":"assistant","timestamp":"2026-12-29T00:00:01Z","message":{"role":"assistant","model":"claude-sonnet-4","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":839800,"cache_read_input_tokens":0,"output_tokens":50}}}
+`
+	if err := os.WriteFile(clOverflowPath, []byte(clOverflowData), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, stOverflow, err := parseClaudeJSONL(clOverflowPath, 0)
+	if err != nil {
+		t.Fatalf("parseClaudeJSONL(overflow) failed: %v", err)
+	}
+	if stOverflow.ContextLimit != 1_000_000 {
+		t.Fatalf("expected physical reality guard to promote 839.8K usage to 1M, got %d", stOverflow.ContextLimit)
+	}
+
+	// 4) True 200K model with slight tokenizer overage (205K) must NOT falsely jump to 1M.
+	clNearCapPath := filepath.Join(tmp, "claude-near-cap.jsonl")
+	clNearCapData := `{"type":"assistant","timestamp":"2026-12-29T00:00:01Z","message":{"role":"assistant","model":"claude-sonnet-4","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":205000,"cache_read_input_tokens":0,"output_tokens":50}}}
+`
+	if err := os.WriteFile(clNearCapPath, []byte(clNearCapData), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, stNearCap, err := parseClaudeJSONL(clNearCapPath, 0)
+	if err != nil {
+		t.Fatalf("parseClaudeJSONL(near-cap) failed: %v", err)
+	}
+	if stNearCap.ContextLimit != 200_000 {
+		t.Fatalf("expected 205K overage on claude-sonnet-4 to stay at 200000, got %d", stNearCap.ContextLimit)
+	}
+
+	// 5) Claude settings.json fallback when JSONL lacks api-request/cost-state but settings explicitly configure [1m] for this model.
+	claudeDir := filepath.Join(tmp, ".claude")
+	if err := os.MkdirAll(claudeDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(claudeDir, "settings.json"), []byte(`{"model":"claude-sonnet-4[1m]"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, stSettings, err := parseClaudeJSONL(clNearCapPath, 0)
+	if err != nil {
+		t.Fatalf("parseClaudeJSONL(settings fallback) failed: %v", err)
+	}
+	if stSettings.ContextLimit != 1_000_000 || stSettings.Model != "claude-sonnet-4[1m]" {
+		t.Fatalf("expected settings.json [1m] annotation to yield 1M limit, got limit=%d model=%q", stSettings.ContextLimit, stSettings.Model)
+	}
+
+	// 6) pi Agent reads contextWindow from ~/.pi/agent/models.json instead of hardcoded 200K.
+	piDir := filepath.Join(tmp, ".pi", "agent")
+	if err := os.MkdirAll(piDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	piModels := `{"providers":{"custom":{"models":[{"id":"deepseek-v4.1-flash","contextWindow":1048576}]}}}`
+	if err := os.WriteFile(filepath.Join(piDir, "models.json"), []byte(piModels), 0644); err != nil {
+		t.Fatal(err)
+	}
+	pi1mPath := filepath.Join(tmp, "pi-1m.jsonl")
+	pi1mData := `{"type":"model_change","provider":"custom","modelId":"deepseek-v4.1-flash","timestamp":"2026-12-29T00:00:00Z"}
+{"type":"message","timestamp":"2026-12-29T00:00:01Z","message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"usage":{"input":500000,"cacheRead":0,"output":20}}}
+`
+	if err := os.WriteFile(pi1mPath, []byte(pi1mData), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, stPi1m, err := parsePiJSONL(pi1mPath, 0)
+	if err != nil {
+		t.Fatalf("parsePiJSONL(1m) failed: %v", err)
+	}
+	if stPi1m.ContextLimit != 1_048_576 {
+		t.Fatalf("expected pi models.json contextWindow=1048576, got %d", stPi1m.ContextLimit)
+	}
+
+	// 7) Model switch cross-talk protection (1M -> 200K across different models without new api-request).
+	clSwitchCrossPath := filepath.Join(tmp, "claude-switch-cross.jsonl")
+	clSwitchCrossData := `{"type":"api-request","params":{"model":"claude-sonnet-4","betas":["claude-code-20250219","context-1m-2025-08-07"]}}
+{"type":"assistant","timestamp":"2026-12-29T00:00:01Z","message":{"role":"assistant","model":"claude-sonnet-4","content":[{"type":"text","text":"t1"}],"usage":{"input_tokens":50000,"cache_read_input_tokens":0,"output_tokens":20}}}
+{"type":"assistant","timestamp":"2026-12-29T00:00:02Z","message":{"role":"assistant","model":"claude-haiku-4-5","content":[{"type":"text","text":"t2"}],"usage":{"input_tokens":30000,"cache_read_input_tokens":0,"output_tokens":20}}}
+{"type":"cost-state","modelUsage":{"claude-sonnet-4[1m]":{"inputTokens":50000},"claude-haiku-4-5":{"inputTokens":30000}}}
+`
+	if err := os.WriteFile(clSwitchCrossPath, []byte(clSwitchCrossData), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, stCross, err := parseClaudeJSONL(clSwitchCrossPath, 0)
+	if err != nil {
+		t.Fatalf("parseClaudeJSONL(switch cross) failed: %v", err)
+	}
+	if stCross.ContextLimit != 200_000 || stCross.Model != "claude-haiku-4-5" {
+		t.Fatalf("expected switched claude-haiku-4-5 to use 200K limit, got limit=%d model=%q", stCross.ContextLimit, stCross.Model)
+	}
+
+	// 8) Same-model downgrade (1M -> 200K) must NOT be re-upgraded by cumulative cost-state or global settings.json [1m].
+	clDowngradePath := filepath.Join(tmp, "claude-downgrade.jsonl")
+	clDowngradeData := `{"type":"api-request","params":{"model":"claude-sonnet-4","betas":["claude-code-20250219","context-1m-2025-08-07"]}}
+{"type":"assistant","timestamp":"2026-12-29T00:00:01Z","message":{"role":"assistant","model":"claude-sonnet-4","content":[{"type":"text","text":"t1"}],"usage":{"input_tokens":50000,"cache_read_input_tokens":0,"output_tokens":20}}}
+{"type":"api-request","params":{"model":"claude-sonnet-4","betas":["claude-code-20250219"]}}
+{"type":"assistant","timestamp":"2026-12-29T00:00:02Z","message":{"role":"assistant","model":"claude-sonnet-4","content":[{"type":"text","text":"t2"}],"usage":{"input_tokens":40000,"cache_read_input_tokens":0,"output_tokens":20}}}
+{"type":"cost-state","modelUsage":{"claude-sonnet-4[1m]":{"inputTokens":50000},"claude-sonnet-4":{"inputTokens":40000}}}
+`
+	if err := os.WriteFile(clDowngradePath, []byte(clDowngradeData), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, stDown, err := parseClaudeJSONL(clDowngradePath, 0)
+	if err != nil {
+		t.Fatalf("parseClaudeJSONL(downgrade) failed: %v", err)
+	}
+	if stDown.ContextLimit != 200_000 || stDown.Model != "claude-sonnet-4" {
+		t.Fatalf("expected downgraded claude-sonnet-4 to stay at 200K (not upgraded by cost-state or settings.json), got limit=%d model=%q", stDown.ContextLimit, stDown.Model)
+	}
 }
 
 func TestTermResetSniffer(t *testing.T) {

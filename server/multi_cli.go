@@ -1328,9 +1328,247 @@ func summarizeGenericToolInput(name string, input map[string]any) (summary, prev
 // Claude Code JSONL Parser (~/.claude/projects/<slug>/<uuid>.jsonl)
 // ============================================================================
 
+type claudeModelUsageEntry struct {
+	ContextWindow int `json:"contextWindow"`
+}
+
+func claudeBetaContextLimit(betas []string) int {
+	best := 0
+	for _, b := range betas {
+		lower := strings.ToLower(strings.TrimSpace(b))
+		switch {
+		case strings.Contains(lower, "context-2m"):
+			if best < 2_000_000 {
+				best = 2_000_000
+			}
+		case strings.Contains(lower, "context-1m"):
+			if best < 1_000_000 {
+				best = 1_000_000
+			}
+		}
+	}
+	return best
+}
+
+func modelKeyMatchesBase(candidate, base string) bool {
+	cand := strings.ToLower(strings.TrimSpace(candidate))
+	b := strings.ToLower(strings.TrimSpace(base))
+	if cand == "" || b == "" {
+		return false
+	}
+	if cand == b {
+		return true
+	}
+	if strings.HasPrefix(cand, b) {
+		rest := cand[len(b):]
+		return strings.HasPrefix(rest, "[") || strings.HasPrefix(rest, "(")
+	}
+	return false
+}
+
+func matchClaudeCostStateContext(modelUsage map[string]claudeModelUsageEntry, currentModel string, allowSuffixUpgrade bool, betaConfirmed1M bool) (matchedModel string, contextLimit int) {
+	if len(modelUsage) == 0 {
+		return "", 0
+	}
+	keys := make([]string, 0, len(modelUsage))
+	for k := range modelUsage {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	pick := func(k string, entry claudeModelUsageEntry) (string, int) {
+		if entry.ContextWindow > 0 {
+			return k, entry.ContextWindow
+		}
+		if explicit := parseExplicitModelContextSuffix(k); explicit > 0 {
+			return k, explicit
+		}
+		return k, 0
+	}
+
+	cur := strings.TrimSpace(currentModel)
+	if cur != "" {
+		lowerCur := strings.ToLower(cur)
+		exactKey := ""
+		var exactEntry claudeModelUsageEntry
+		for _, k := range keys {
+			if strings.ToLower(strings.TrimSpace(k)) == lowerCur {
+				exactKey = k
+				exactEntry = modelUsage[k]
+				break
+			}
+		}
+		if exactKey != "" {
+			mk, lim := pick(exactKey, exactEntry)
+			if lim > 0 {
+				return mk, lim
+			}
+			// Both an exact unsuffixed key and a suffixed variant (e.g. "claude-sonnet-4"
+			// and "claude-sonnet-4[1m]") coexist after switching modes in the same session:
+			// only upgrade to the suffixed variant if the latest api-request confirmed 1M beta.
+			if !betaConfirmed1M || !allowSuffixUpgrade {
+				return exactKey, 0
+			}
+		}
+		if allowSuffixUpgrade {
+			for _, k := range keys {
+				if !modelKeyMatchesBase(k, cur) {
+					continue
+				}
+				mk, lim := pick(k, modelUsage[k])
+				if lim > 0 {
+					return mk, lim
+				}
+			}
+		}
+		return exactKey, 0
+	}
+	if len(keys) == 1 {
+		return pick(keys[0], modelUsage[keys[0]])
+	}
+	return "", 0
+}
+
+var (
+	claudeSettingsCtxMu      sync.Mutex
+	claudeSettingsCtxPath    string
+	claudeSettingsCtxModTime time.Time
+	claudeSettingsCtxSize    int64
+	claudeSettingsCtxModels  []string
+
+	piModelsCtxMu      sync.Mutex
+	piModelsCtxPath    string
+	piModelsCtxModTime time.Time
+	piModelsCtxSize    int64
+	piModelsCtxByKey   map[string]int
+	piModelsCtxByID    map[string]int
+)
+
+func lookupClaudeSettingsModelContext(baseModel string) (string, int) {
+	if strings.TrimSpace(baseModel) == "" {
+		return "", 0
+	}
+	settingsPath := filepath.Join(homeDirSafe(), ".claude", "settings.json")
+	fi, err := os.Stat(settingsPath)
+	if err != nil {
+		return "", 0
+	}
+
+	claudeSettingsCtxMu.Lock()
+	var models []string
+	if claudeSettingsCtxPath == settingsPath && claudeSettingsCtxModTime.Equal(fi.ModTime()) && claudeSettingsCtxSize == fi.Size() {
+		models = claudeSettingsCtxModels
+	} else {
+		var parsed []string
+		ok := false
+		if raw, rerr := os.ReadFile(settingsPath); rerr == nil {
+			var cfg struct {
+				Model string `json:"model"`
+				Env   struct {
+					AnthropicModel string `json:"ANTHROPIC_MODEL"`
+				} `json:"env"`
+			}
+			if json.Unmarshal(raw, &cfg) == nil {
+				ok = true
+				if m := strings.TrimSpace(cfg.Model); m != "" {
+					parsed = append(parsed, m)
+				}
+				if m := strings.TrimSpace(cfg.Env.AnthropicModel); m != "" {
+					parsed = append(parsed, m)
+				}
+			}
+		}
+		if ok {
+			claudeSettingsCtxPath = settingsPath
+			claudeSettingsCtxModTime = fi.ModTime()
+			claudeSettingsCtxSize = fi.Size()
+			claudeSettingsCtxModels = parsed
+			models = parsed
+		} else if claudeSettingsCtxPath == settingsPath {
+			models = claudeSettingsCtxModels
+		}
+	}
+	claudeSettingsCtxMu.Unlock()
+
+	for _, cand := range models {
+		if modelKeyMatchesBase(cand, baseModel) {
+			if lim := parseExplicitModelContextSuffix(cand); lim > 0 {
+				return cand, lim
+			}
+		}
+	}
+	return "", 0
+}
+
+func lookupPiModelContextWindow(provider, modelID string) int {
+	id := strings.ToLower(strings.TrimSpace(modelID))
+	if id == "" {
+		return 0
+	}
+	prov := strings.ToLower(strings.TrimSpace(provider))
+	modelsPath := filepath.Join(homeDirSafe(), ".pi", "agent", "models.json")
+	fi, err := os.Stat(modelsPath)
+	if err != nil {
+		return 0
+	}
+
+	piModelsCtxMu.Lock()
+	defer piModelsCtxMu.Unlock()
+	byKey := piModelsCtxByKey
+	byID := piModelsCtxByID
+	if piModelsCtxPath != modelsPath || !piModelsCtxModTime.Equal(fi.ModTime()) || piModelsCtxSize != fi.Size() {
+		nextByKey := make(map[string]int)
+		nextByID := make(map[string]int)
+		ok := false
+		if raw, rerr := os.ReadFile(modelsPath); rerr == nil {
+			var cfg struct {
+				Providers map[string]struct {
+					Models []struct {
+						ID            string `json:"id"`
+						ContextWindow int    `json:"contextWindow"`
+					} `json:"models"`
+				} `json:"providers"`
+			}
+			if json.Unmarshal(raw, &cfg) == nil {
+				ok = true
+				for pName, pCfg := range cfg.Providers {
+					lp := strings.ToLower(strings.TrimSpace(pName))
+					for _, m := range pCfg.Models {
+						lid := strings.ToLower(strings.TrimSpace(m.ID))
+						if lid == "" || m.ContextWindow <= 0 {
+							continue
+						}
+						nextByKey[lp+"/"+lid] = m.ContextWindow
+						if prev, exists := nextByID[lid]; !exists || m.ContextWindow > prev {
+							nextByID[lid] = m.ContextWindow
+						}
+					}
+				}
+			}
+		}
+		if ok {
+			piModelsCtxPath = modelsPath
+			piModelsCtxModTime = fi.ModTime()
+			piModelsCtxSize = fi.Size()
+			piModelsCtxByKey = nextByKey
+			piModelsCtxByID = nextByID
+			byKey = nextByKey
+			byID = nextByID
+		} else if piModelsCtxPath != modelsPath {
+			return 0
+		}
+	}
+
+	if prov != "" {
+		if lim := byKey[prov+"/"+id]; lim > 0 {
+			return lim
+		}
+	}
+	return byID[id]
+}
+
 func parseClaudeJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyContextStats, error) {
 	var stats AgyContextStats
-	stats.ContextLimit = 200_000
 
 	f, err := os.Open(path)
 	if err != nil {
@@ -1342,6 +1580,10 @@ func parseClaudeJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyCo
 	toolCardByUseID := make(map[string]struct{ itemIdx, toolIdx int })
 	runState := "idle"
 	seq := 0
+	lastReqModel := ""
+	lastReqHasBetas := false
+	betaContextLimit := 0
+	var lastCostModelUsage map[string]claudeModelUsageEntry
 
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 64*1024), 12*1024*1024)
@@ -1352,11 +1594,18 @@ func parseClaudeJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyCo
 			continue
 		}
 		var rec struct {
-			Type        string `json:"type"`
-			Subtype     string `json:"subtype"`
-			IsSidechain bool   `json:"isSidechain"`
-			Timestamp   string `json:"timestamp"`
-			Message     *struct {
+			Type        string          `json:"type"`
+			Subtype     string          `json:"subtype"`
+			IsSidechain bool            `json:"isSidechain"`
+			IsError     bool            `json:"isError"`
+			Error       json.RawMessage `json:"error"`
+			Timestamp   string          `json:"timestamp"`
+			Params      *struct {
+				Model string   `json:"model"`
+				Betas []string `json:"betas"`
+			} `json:"params"`
+			ModelUsage map[string]claudeModelUsageEntry `json:"modelUsage"`
+			Message    *struct {
 				Role       string          `json:"role"`
 				Model      string          `json:"model"`
 				StopReason string          `json:"stop_reason"`
@@ -1374,12 +1623,43 @@ func parseClaudeJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyCo
 		}
 		if rec.Message == nil {
 			switch rec.Type {
-			case "api-request", "call-started":
+			case "api-request":
 				runState = "running"
+				if rec.Params != nil {
+					if m := strings.TrimSpace(rec.Params.Model); m != "" {
+						lastReqModel = m
+					}
+					lastReqHasBetas = len(rec.Params.Betas) > 0
+					betaContextLimit = claudeBetaContextLimit(rec.Params.Betas)
+				}
+			case "call-started":
+				runState = "running"
+			case "cost-state":
+				if len(rec.ModelUsage) > 0 {
+					lastCostModelUsage = rec.ModelUsage
+				}
 			case "system":
 				if rec.Subtype == "turn_duration" || rec.Subtype == "stop_hook_summary" {
 					runState = "idle"
 				}
+			case "error":
+				seq++
+				errMsg := extractRawErrorMessage(rec.Error)
+				if errMsg == "" {
+					errMsg = "执行出错"
+				}
+				items = append(items, AgyChatItem{
+					Seq:       seq,
+					ID:        fmt.Sprintf("cl-%d", seq),
+					Role:      "system",
+					Content:   errMsg,
+					Status:    "error",
+					CreatedAt: rec.Timestamp,
+				})
+				runState = "error"
+			}
+			if rec.IsError {
+				runState = "error"
 			}
 			continue
 		}
@@ -1539,6 +1819,54 @@ func parseClaudeJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyCo
 				runState = "running"
 			}
 		}
+		if rec.IsError {
+			if len(items) > 0 && items[len(items)-1].Seq == seq {
+				items[len(items)-1].Status = "error"
+			} else {
+				errMsg := extractRawErrorMessage(rec.Error)
+				if errMsg == "" {
+					errMsg = "执行出错"
+				}
+				items = append(items, AgyChatItem{
+					Seq:       seq,
+					ID:        fmt.Sprintf("cl-%d", seq),
+					Role:      "system",
+					Content:   errMsg,
+					Status:    "error",
+					CreatedAt: rec.Timestamp,
+				})
+			}
+			runState = "error"
+		}
+	}
+
+	if stats.Model == "" && lastReqModel != "" {
+		stats.Model = lastReqModel
+	}
+	reqMatchesModel := lastReqModel == "" || modelKeyMatchesBase(lastReqModel, stats.Model) || modelKeyMatchesBase(stats.Model, lastReqModel)
+	betaConfirmed1M := reqMatchesModel && betaContextLimit > 0
+	explicitNon1M := reqMatchesModel && lastReqHasBetas && betaContextLimit == 0
+
+	if matchedModel, costLimit := matchClaudeCostStateContext(lastCostModelUsage, stats.Model, !explicitNon1M, betaConfirmed1M); matchedModel != "" {
+		if parseExplicitModelContextSuffix(stats.Model) == 0 && parseExplicitModelContextSuffix(matchedModel) > 0 {
+			stats.Model = matchedModel
+		}
+		if costLimit > 0 {
+			stats.ContextLimit = costLimit
+		}
+	}
+	if stats.ContextLimit <= 0 && betaConfirmed1M {
+		stats.ContextLimit = betaContextLimit
+	}
+	if stats.ContextLimit <= 0 {
+		if explicit := parseExplicitModelContextSuffix(stats.Model); explicit > 0 {
+			stats.ContextLimit = explicit
+		} else if !explicitNon1M {
+			if settingsModel, settingsLimit := lookupClaudeSettingsModelContext(stats.Model); settingsLimit > 0 {
+				stats.Model = settingsModel
+				stats.ContextLimit = settingsLimit
+			}
+		}
 	}
 
 	finalizeProviderRunStateAndStats(path, items, &runState, &stats)
@@ -1554,7 +1882,6 @@ func parseClaudeJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyCo
 
 func parsePiJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyContextStats, error) {
 	var stats AgyContextStats
-	stats.ContextLimit = 200_000
 
 	f, err := os.Open(path)
 	if err != nil {
@@ -1566,6 +1893,7 @@ func parsePiJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyContex
 	toolCardByCallID := make(map[string]struct{ itemIdx, toolIdx int })
 	runState := "idle"
 	seq := 0
+	lastProvider := ""
 
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 64*1024), 12*1024*1024)
@@ -1578,15 +1906,18 @@ func parsePiJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyContex
 		var rec struct {
 			Type      string `json:"type"`
 			Timestamp string `json:"timestamp"`
+			Provider  string `json:"provider"`
 			ModelID   string `json:"modelId"`
 			Message   *struct {
-				Role       string          `json:"role"`
-				Model      string          `json:"model"`
-				ToolCallID string          `json:"toolCallId"`
-				ToolName   string          `json:"toolName"`
-				IsError    bool            `json:"isError"`
-				Content    json.RawMessage `json:"content"`
-				Usage      *struct {
+				Role         string          `json:"role"`
+				Model        string          `json:"model"`
+				ToolCallID   string          `json:"toolCallId"`
+				ToolName     string          `json:"toolName"`
+				IsError      bool            `json:"isError"`
+				StopReason   string          `json:"stopReason"`
+				ErrorMessage string          `json:"errorMessage"`
+				Content      json.RawMessage `json:"content"`
+				Usage        *struct {
 					Input       int `json:"input"`
 					Output      int `json:"output"`
 					CacheRead   int `json:"cacheRead"`
@@ -1603,6 +1934,9 @@ func parsePiJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyContex
 
 		if rec.Type == "model_change" && rec.ModelID != "" {
 			stats.Model = rec.ModelID
+			if rec.Provider != "" {
+				lastProvider = rec.Provider
+			}
 			continue
 		}
 		if rec.Type != "message" || rec.Message == nil {
@@ -1639,6 +1973,8 @@ func parsePiJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyContex
 				}
 				stats.ContextUsed = used
 			}
+			isPiError := strings.EqualFold(strings.TrimSpace(rec.Message.StopReason), "error") ||
+				strings.TrimSpace(rec.Message.ErrorMessage) != ""
 			var blocks []struct {
 				Type      string         `json:"type"`
 				Text      string         `json:"text"`
@@ -1647,35 +1983,57 @@ func parsePiJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyContex
 				Name      string         `json:"name"`
 				Arguments map[string]any `json:"arguments"`
 			}
-			if json.Unmarshal(rec.Message.Content, &blocks) != nil {
+			blocksErr := json.Unmarshal(rec.Message.Content, &blocks)
+			if blocksErr != nil && !isPiError {
 				continue
 			}
 			var thinkParts, textParts []string
 			var tools []AgyChatTool
 			var callIDs []string
-			for _, b := range blocks {
-				switch b.Type {
-				case "thinking":
-					if s := strings.TrimSpace(b.Thinking); s != "" {
-						thinkParts = append(thinkParts, s)
+			if blocksErr == nil {
+				for _, b := range blocks {
+					switch b.Type {
+					case "thinking":
+						if s := strings.TrimSpace(b.Thinking); s != "" {
+							thinkParts = append(thinkParts, s)
+						}
+					case "text":
+						if s := strings.TrimSpace(b.Text); s != "" {
+							textParts = append(textParts, s)
+						}
+					case "toolCall", "tool_use":
+						sum, prev := summarizeGenericToolInput(b.Name, b.Arguments)
+						tools = append(tools, AgyChatTool{
+							Name:        b.Name,
+							Summary:     sum,
+							ArgsPreview: prev,
+							Status:      "running",
+						})
+						callIDs = append(callIDs, b.ID)
 					}
-				case "text":
-					if s := strings.TrimSpace(b.Text); s != "" {
-						textParts = append(textParts, s)
-					}
-				case "toolCall", "tool_use":
-					sum, prev := summarizeGenericToolInput(b.Name, b.Arguments)
-					tools = append(tools, AgyChatTool{
-						Name:        b.Name,
-						Summary:     sum,
-						ArgsPreview: prev,
-						Status:      "running",
-					})
-					callIDs = append(callIDs, b.ID)
 				}
 			}
 			thinking := truncateRunes(strings.Join(thinkParts, "\n"), 1200)
-			if len(tools) > 0 {
+			if isPiError {
+				errBody := strings.TrimSpace(rec.Message.ErrorMessage)
+				if errBody == "" && len(textParts) > 0 {
+					errBody = strings.Join(textParts, "\n\n")
+				}
+				if errBody == "" {
+					errBody = "请求失败"
+				}
+				items = append(items, AgyChatItem{
+					Seq:       seq,
+					ID:        fmt.Sprintf("pi-%d", seq),
+					Role:      "assistant",
+					Content:   errBody,
+					Thinking:  thinking,
+					Status:    "error",
+					CreatedAt: rec.Timestamp,
+					Model:     stats.Model,
+				})
+				runState = "error"
+			} else if len(tools) > 0 {
 				items = append(items, AgyChatItem{
 					Seq:       seq,
 					ID:        fmt.Sprintf("pi-%d", seq),
@@ -1728,6 +2086,12 @@ func parsePiJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyContex
 		}
 	}
 
+	if stats.ContextLimit <= 0 {
+		if lim := lookupPiModelContextWindow(lastProvider, stats.Model); lim > 0 {
+			stats.ContextLimit = lim
+		}
+	}
+
 	finalizeProviderRunStateAndStats(path, items, &runState, &stats)
 	if limit > 0 && len(items) > limit {
 		items = items[len(items)-limit:]
@@ -1741,7 +2105,6 @@ func parsePiJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyContex
 
 func parseCodexJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyContextStats, error) {
 	var stats AgyContextStats
-	stats.ContextLimit = 200_000
 
 	f, err := os.Open(path)
 	if err != nil {
@@ -1777,8 +2140,9 @@ func parseCodexJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyCon
 		switch rec.Type {
 		case "event_msg":
 			var ev struct {
-				Type           string `json:"type"`
-				Message        string `json:"message"`
+				Type           string          `json:"type"`
+				Message        string          `json:"message"`
+				Error          json.RawMessage `json:"error"`
 				ThreadSettings *struct {
 					Model string `json:"model"`
 				} `json:"thread_settings"`
@@ -1867,7 +2231,31 @@ func parseCodexJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyCon
 				}
 			case "task_complete", "turn_aborted":
 				runState = "idle"
+			case "error", "task_failed":
+				errMsg := strings.TrimSpace(ev.Message)
+				if errMsg == "" {
+					errMsg = extractRawErrorMessage(ev.Error)
+				}
+				if errMsg == "" {
+					errMsg = "执行出错"
+				}
+				items = append(items, AgyChatItem{
+					Seq: seq, ID: fmt.Sprintf("cx-%d", seq), Role: "system",
+					Content: errMsg, Status: "error", CreatedAt: rec.Timestamp, Model: stats.Model,
+				})
+				runState = "error"
 			}
+
+		case "error", "task_failed":
+			errMsg := extractRawErrorMessage(rec.Payload)
+			if errMsg == "" {
+				errMsg = "执行出错"
+			}
+			items = append(items, AgyChatItem{
+				Seq: seq, ID: fmt.Sprintf("cx-%d", seq), Role: "system",
+				Content: errMsg, Status: "error", CreatedAt: rec.Timestamp, Model: stats.Model,
+			})
+			runState = "error"
 
 		case "response_item":
 			var ri struct {
@@ -1995,6 +2383,17 @@ func finalizeProviderRunStateAndStats(path string, items []AgyChatItem, runState
 	if stats.ContextLimit <= 0 {
 		stats.ContextLimit = estimateModelContextLimit(stats.Model)
 	}
+	// Physical reality guard: if actual prompt usage exceeds the estimated/default window
+	// by more than 20% (e.g. 839.8K tokens on an unannotated 1M model previously capped at 200K),
+	// promote the window to the next standard tier rather than showing an impossible >100% ratio.
+	if stats.ContextLimit > 0 && stats.ContextUsed > stats.ContextLimit+stats.ContextLimit/5 {
+		switch {
+		case stats.ContextUsed <= 1_000_000 && stats.ContextLimit < 1_000_000:
+			stats.ContextLimit = 1_000_000
+		case stats.ContextUsed <= 2_000_000 && stats.ContextLimit < 2_000_000:
+			stats.ContextLimit = 2_000_000
+		}
+	}
 	if stats.ContextLimit > 0 && stats.ContextUsed > 0 {
 		stats.ContextPercent = float64(stats.ContextUsed) * 100.0 / float64(stats.ContextLimit)
 		stats.CacheHitPercent = float64(stats.CacheReadTokens) * 100.0 / float64(stats.ContextUsed)
@@ -2022,12 +2421,13 @@ func summarizeConversationMetaFastWithToolState(convID string, fi os.FileInfo) (
 		return s, false
 	}
 	if fi.Size() <= 512*1024 {
-		items, runState, _, err := parseTranscriptByConvID(convID, 0)
+		items, runState, lastSeq, err := parseTranscriptByConvID(convID, 0)
 		if err != nil {
 			return s, false
 		}
 		runningTool := hasActiveRunningTool(items)
-		s.RunState = deriveRichRunState(items, runState, fi.ModTime())
+		s.RunState, s.StateReason = deriveRichRunStateWithReason(items, runState, fi.ModTime())
+		s.StateSeq = lastSeq
 		s.MessageCount = len(items)
 		s.Title, s.Preview = deriveTitleAndPreview(convID, items)
 		return s, runningTool
@@ -2063,31 +2463,25 @@ func summarizeConversationMetaFastWithToolState(convID string, fi os.FileInfo) (
 			tailBuf = tailBuf[idx+1:]
 		}
 	}
-	preview, tailState, tailRunningTool := quickExtractTailPreviewWithTool(prov, tailBuf)
-	if preview != "" {
-		s.Preview = preview
+	tailMeta := quickExtractTailMeta(prov, tailBuf)
+	if tailMeta.preview != "" {
+		s.Preview = tailMeta.preview
 	}
-	switch tailState {
-	case "needs_review":
-		if time.Since(fi.ModTime()) <= 30*time.Minute {
-			s.RunState = "needs_review"
+	if tailMeta.state == stateIdle && tailMeta.lastAssistantText != "" && time.Since(fi.ModTime()) <= richStateStaleCutoff {
+		if detectNaturalLanguageNeedsReview(tailMeta.lastAssistantText) {
+			tailMeta.state = stateNeedsReview
+			tailMeta.reason = reasonDecisionPending
 		}
-	case "error":
-		if time.Since(fi.ModTime()) <= 30*time.Minute {
-			s.RunState = "error"
-		}
-	case "running":
-		s.RunState = applyTranscriptIdleCutoff("running", fi.ModTime(), tailRunningTool)
-	default:
-		s.RunState = "idle"
 	}
+	s.RunState, s.StateReason = applyRichStateCutoff(tailMeta.state, tailMeta.reason, fi.ModTime(), tailMeta.runningTool)
+	s.StateSeq = tailMeta.lastSeq
 	// Estimate message count roughly from file size so UI shows a sensible non-zero count.
 	est := int(fi.Size() / 4096)
 	if est < 10 {
 		est = 10
 	}
 	s.MessageCount = est
-	return s, tailRunningTool
+	return s, tailMeta.runningTool
 }
 
 func quickExtractFirstUserText(prov string, chunk []byte) string {
@@ -2168,27 +2562,17 @@ func isReviewToolName(name string) bool {
 }
 
 func deriveRichRunState(items []AgyChatItem, baseState string, modTime time.Time) string {
-	if len(items) == 0 {
-		return "idle"
-	}
-	if findPendingQuestion(items) != nil && time.Since(modTime) <= 30*time.Minute {
-		return "needs_review"
-	}
-	last := items[len(items)-1]
-	if last.Role == "tool" {
-		for _, t := range last.Tools {
-			if isReviewToolName(t.Name) && (last.Status == "running" || baseState == "running") && time.Since(modTime) <= 30*time.Minute {
-				return "needs_review"
-			}
-		}
-		if last.Status == "error" && baseState != "running" && time.Since(modTime) <= 30*time.Minute {
-			return "error"
-		}
-	}
-	if baseState == "running" {
-		return applyTranscriptIdleCutoff("running", modTime, hasActiveRunningTool(items))
-	}
-	return "idle"
+	st, _ := deriveRichRunStateWithReason(items, baseState, modTime)
+	return st
+}
+
+type quickTailMeta struct {
+	preview           string
+	state             string
+	reason            string
+	runningTool       bool
+	lastAssistantText string
+	lastSeq           int
 }
 
 func quickExtractTailPreview(prov string, chunk []byte) (preview string, state string) {
@@ -2197,7 +2581,12 @@ func quickExtractTailPreview(prov string, chunk []byte) (preview string, state s
 }
 
 func quickExtractTailPreviewWithTool(prov string, chunk []byte) (preview string, state string, runningTool bool) {
-	state = "idle"
+	m := quickExtractTailMeta(prov, chunk)
+	return m.preview, m.state, m.runningTool
+}
+
+func quickExtractTailMeta(prov string, chunk []byte) quickTailMeta {
+	res := quickTailMeta{state: stateIdle}
 	sc := bufio.NewScanner(bytes.NewReader(chunk))
 	sc.Buffer(make([]byte, 32*1024), 2*1024*1024)
 	for sc.Scan() {
@@ -2209,54 +2598,93 @@ func quickExtractTailPreviewWithTool(prov string, chunk []byte) (preview string,
 		case providerAgy, providerAgyDesktop:
 			var st rawAgyStep
 			if json.Unmarshal(line, &st) == nil {
+				if st.StepIndex > res.lastSeq {
+					res.lastSeq = st.StepIndex
+				}
 				stUp := strings.ToUpper(strings.TrimSpace(st.Status))
-				if stUp == "ERROR" || stUp == "FAILED" {
-					state = "error"
-					runningTool = false
-					if strings.TrimSpace(st.Content) != "" {
-						preview = "出错: " + truncateRunes(strings.ReplaceAll(strings.TrimSpace(st.Content), "\n", " "), 64)
+				errDetail := extractRawErrorMessage(st.Error)
+				if st.Type == "ERROR_MESSAGE" || (st.Type != "GENERIC" && (stUp == "ERROR" || stUp == "FAILED" || errDetail != "")) {
+					res.state = stateError
+					res.runningTool = false
+					res.lastAssistantText = ""
+					msg := errDetail
+					if msg == "" {
+						msg = strings.TrimSpace(st.Content)
+					}
+					res.reason = classifyErrorReason(msg)
+					if msg != "" {
+						res.preview = "出错: " + truncateRunes(strings.ReplaceAll(msg, "\n", " "), 64)
 					}
 					continue
 				}
 				if st.Type == "PLANNER_RESPONSE" && strings.TrimSpace(st.Content) != "" && len(st.ToolCalls) == 0 {
-					preview = truncateRunes(strings.ReplaceAll(strings.TrimSpace(st.Content), "\n", " "), 72)
-					runningTool = false
+					trimmedContent := strings.TrimSpace(st.Content)
+					res.preview = truncateRunes(strings.ReplaceAll(trimmedContent, "\n", " "), 72)
+					res.runningTool = false
 					if stUp == "RUNNING" {
-						state = "running"
+						res.state = stateRunning
+						res.reason = ""
+						res.lastAssistantText = ""
 					} else {
-						state = "idle"
+						res.state = stateIdle
+						res.reason = ""
+						res.lastAssistantText = trimmedContent
 					}
 				} else if st.Type == "USER_INPUT" && st.Source == "USER_EXPLICIT" {
 					if txt, isSum := cleanUserInputContent(st.Content); !isSum && txt != "" {
-						preview = truncateRunes("我: "+strings.ReplaceAll(txt, "\n", " "), 72)
-						state = "running"
-						runningTool = false
+						res.preview = truncateRunes("我: "+strings.ReplaceAll(txt, "\n", " "), 72)
+						res.state = stateRunning
+						res.reason = ""
+						res.runningTool = false
+						res.lastAssistantText = ""
 					}
 				} else if st.Type == "PLANNER_RESPONSE" && len(st.ToolCalls) > 0 {
+					res.lastAssistantText = ""
 					lastTool := st.ToolCalls[len(st.ToolCalls)-1].Name
-					if isReviewToolName(lastTool) {
-						preview = "等待确认: " + lastTool
-						state = "needs_review"
-						runningTool = false
+					allTimers := true
+					reviewName := ""
+					for _, tc := range st.ToolCalls {
+						if isReviewToolName(tc.Name) {
+							reviewName = tc.Name
+						}
+						if !isTimerToolName(tc.Name) {
+							allTimers = false
+						}
+					}
+					if reviewName != "" {
+						res.preview = "等待确认: " + reviewName
+						res.state = stateNeedsReview
+						res.reason = reviewToolReason(reviewName)
+						res.runningTool = false
+					} else if allTimers {
+						res.preview = "定时等待中"
+						res.state = stateWaiting
+						res.reason = reasonTimerWaiting
+						res.runningTool = false
 					} else {
-						preview = "正在执行: " + lastTool
-						state = "running"
-						runningTool = true
+						res.preview = "正在执行: " + lastTool
+						res.state = stateRunning
+						res.reason = ""
+						res.runningTool = true
 					}
 				} else if st.Type == "PLANNER_RESPONSE" && (stUp == "RUNNING" || strings.TrimSpace(st.Thinking) != "") {
-					state = "running"
-					runningTool = false
+					res.state = stateRunning
+					res.reason = ""
+					res.runningTool = false
+					res.lastAssistantText = ""
 				} else if st.Type == "SYSTEM_MESSAGE" || st.Type == "GENERIC" {
-					// Tool output returned or background/subagent wakeup arrived -> model is actively thinking next step.
-					state = "running"
-					runningTool = st.Type == "GENERIC" && stUp == "RUNNING"
+					res.lastAssistantText = ""
+					res.state = stateRunning
+					res.reason = ""
+					res.runningTool = st.Type == "GENERIC" && stUp == "RUNNING"
 				}
 			}
 		case providerClaude:
 			var rec struct {
-				Type    string `json:"type"`
-				Subtype string `json:"subtype"`
-				IsError bool   `json:"isError"`
+				Type    string          `json:"type"`
+				Subtype string          `json:"subtype"`
+				IsError bool            `json:"isError"`
+				Error   json.RawMessage `json:"error"`
 				Message *struct {
 					StopReason string          `json:"stop_reason"`
 					Content    json.RawMessage `json:"content"`
@@ -2266,93 +2694,148 @@ func quickExtractTailPreviewWithTool(prov string, chunk []byte) (preview string,
 				if rec.Message == nil {
 					switch rec.Type {
 					case "api-request", "call-started":
-						state = "running"
-						runningTool = false
+						res.state = stateRunning
+						res.reason = ""
+						res.runningTool = false
+						res.lastAssistantText = ""
 					case "system":
 						if rec.Subtype == "turn_duration" || rec.Subtype == "stop_hook_summary" {
-							state = "idle"
-							runningTool = false
+							res.state = stateIdle
+							res.reason = ""
+							res.runningTool = false
 						}
+					case "error":
+						res.state = stateError
+						res.reason = classifyErrorReason(extractRawErrorMessage(rec.Error))
+						res.runningTool = false
+						res.lastAssistantText = ""
+					}
+					if rec.IsError {
+						res.state = stateError
+						res.reason = classifyErrorReason(extractRawErrorMessage(rec.Error))
+						res.runningTool = false
+						res.lastAssistantText = ""
 					}
 					continue
 				}
 				rawStr := string(rec.Message.Content)
 				if rec.Type == "assistant" {
-					if strings.Contains(rawStr, `"ExitPlanMode"`) || strings.Contains(rawStr, `"AskUserQuestion"`) {
-						state = "needs_review"
-						runningTool = false
-						preview = "等待确认/审核..."
+					if strings.Contains(rawStr, `"ExitPlanMode"`) {
+						res.state = stateNeedsReview
+						res.reason = reasonPlanReview
+						res.runningTool = false
+						res.lastAssistantText = ""
+						res.preview = "等待确认: 计划审批"
+					} else if strings.Contains(rawStr, `"AskUserQuestion"`) {
+						res.state = stateNeedsReview
+						res.reason = reasonQuestionSelect
+						res.runningTool = false
+						res.lastAssistantText = ""
+						res.preview = "等待确认: 问题选择"
 					} else if strings.Contains(rawStr, `"tool_use"`) {
-						state = "running"
-						runningTool = true
+						res.state = stateRunning
+						res.reason = ""
+						res.runningTool = true
+						res.lastAssistantText = ""
 						if txt := strings.TrimSpace(extractFlexContentText(rec.Message.Content)); txt != "" {
-							preview = truncateRunes(strings.ReplaceAll(txt, "\n", " "), 72)
+							res.preview = truncateRunes(strings.ReplaceAll(txt, "\n", " "), 72)
 						} else {
-							preview = "正在调用工具..."
+							res.preview = "正在调用工具..."
 						}
 					} else if txt := strings.TrimSpace(extractFlexContentText(rec.Message.Content)); txt != "" {
-						preview = truncateRunes(strings.ReplaceAll(txt, "\n", " "), 72)
-						runningTool = false
+						res.preview = truncateRunes(strings.ReplaceAll(txt, "\n", " "), 72)
+						res.runningTool = false
 						if rec.Message.StopReason == "tool_use" {
-							state = "running"
+							res.state = stateRunning
+							res.reason = ""
+							res.lastAssistantText = ""
 						} else {
-							state = "idle"
+							res.state = stateIdle
+							res.reason = ""
+							res.lastAssistantText = txt
 						}
 					} else if strings.Contains(rawStr, `"thinking"`) {
-						state = "running"
-						runningTool = false
-						preview = "思考中..."
+						res.state = stateRunning
+						res.reason = ""
+						res.runningTool = false
+						res.lastAssistantText = ""
+						res.preview = "思考中..."
 					}
 				} else if rec.Type == "user" {
-					runningTool = false
+					res.runningTool = false
+					res.lastAssistantText = ""
 					if strings.Contains(rawStr, `"tool_result"`) {
-						state = "running"
+						res.state = stateRunning
+						res.reason = ""
 					} else if txt := strings.TrimSpace(extractFlexContentText(rec.Message.Content)); txt != "" {
-						preview = truncateRunes("我: "+strings.ReplaceAll(txt, "\n", " "), 72)
-						state = "running"
+						res.preview = truncateRunes("我: "+strings.ReplaceAll(txt, "\n", " "), 72)
+						res.state = stateRunning
+						res.reason = ""
 					}
 				}
 				if rec.IsError {
-					state = "error"
-					runningTool = false
+					res.state = stateError
+					res.reason = classifyErrorReason(extractRawErrorMessage(rec.Error))
+					res.runningTool = false
+					res.lastAssistantText = ""
 				}
 			}
 		case providerPi:
 			var rec struct {
 				Type    string `json:"type"`
 				Message *struct {
-					Role    string          `json:"role"`
-					Content json.RawMessage `json:"content"`
+					Role         string          `json:"role"`
+					StopReason   string          `json:"stopReason"`
+					ErrorMessage string          `json:"errorMessage"`
+					Content      json.RawMessage `json:"content"`
 				} `json:"message"`
 			}
 			if json.Unmarshal(line, &rec) == nil && rec.Type == "message" && rec.Message != nil {
 				rawStr := string(rec.Message.Content)
 				if rec.Message.Role == "assistant" {
-					if strings.Contains(rawStr, `"toolCall"`) || strings.Contains(rawStr, `"tool_use"`) {
-						state = "running"
-						runningTool = true
+					if strings.EqualFold(strings.TrimSpace(rec.Message.StopReason), "error") || strings.TrimSpace(rec.Message.ErrorMessage) != "" {
+						res.state = stateError
+						res.reason = classifyErrorReason(rec.Message.ErrorMessage)
+						res.runningTool = false
+						res.lastAssistantText = ""
+						if msg := strings.TrimSpace(rec.Message.ErrorMessage); msg != "" {
+							res.preview = "出错: " + truncateRunes(strings.ReplaceAll(msg, "\n", " "), 64)
+						}
+					} else if strings.Contains(rawStr, `"toolCall"`) || strings.Contains(rawStr, `"tool_use"`) {
+						res.state = stateRunning
+						res.reason = ""
+						res.runningTool = true
+						res.lastAssistantText = ""
 						if txt := strings.TrimSpace(extractFlexContentText(rec.Message.Content)); txt != "" {
-							preview = truncateRunes(strings.ReplaceAll(txt, "\n", " "), 72)
+							res.preview = truncateRunes(strings.ReplaceAll(txt, "\n", " "), 72)
 						} else {
-							preview = "正在调用工具..."
+							res.preview = "正在调用工具..."
 						}
 					} else if txt := strings.TrimSpace(extractFlexContentText(rec.Message.Content)); txt != "" {
-						preview = truncateRunes(strings.ReplaceAll(txt, "\n", " "), 72)
-						state = "idle"
-						runningTool = false
+						res.preview = truncateRunes(strings.ReplaceAll(txt, "\n", " "), 72)
+						res.state = stateIdle
+						res.reason = ""
+						res.runningTool = false
+						res.lastAssistantText = txt
 					} else if strings.Contains(rawStr, `"thinking"`) {
-						state = "running"
-						runningTool = false
-						preview = "思考中..."
+						res.state = stateRunning
+						res.reason = ""
+						res.runningTool = false
+						res.lastAssistantText = ""
+						res.preview = "思考中..."
 					}
 				} else if rec.Message.Role == "toolResult" {
-					state = "running"
-					runningTool = false
+					res.state = stateRunning
+					res.reason = ""
+					res.runningTool = false
+					res.lastAssistantText = ""
 				} else if rec.Message.Role == "user" {
 					if txt := strings.TrimSpace(extractFlexContentText(rec.Message.Content)); txt != "" {
-						preview = truncateRunes("我: "+strings.ReplaceAll(txt, "\n", " "), 72)
-						state = "running"
-						runningTool = false
+						res.preview = truncateRunes("我: "+strings.ReplaceAll(txt, "\n", " "), 72)
+						res.state = stateRunning
+						res.reason = ""
+						res.runningTool = false
+						res.lastAssistantText = ""
 					}
 				}
 			}
@@ -2365,26 +2848,48 @@ func quickExtractTailPreviewWithTool(prov string, chunk []byte) (preview string,
 				switch rec.Type {
 				case "event_msg":
 					var ev struct {
-						Type    string `json:"type"`
-						Message string `json:"message"`
+						Type    string          `json:"type"`
+						Message string          `json:"message"`
+						Error   json.RawMessage `json:"error"`
 					}
 					if json.Unmarshal(rec.Payload, &ev) == nil {
 						if ev.Type == "agent_message" && strings.TrimSpace(ev.Message) != "" {
-							preview = truncateRunes(strings.ReplaceAll(ev.Message, "\n", " "), 72)
-							state = "idle"
-							runningTool = false
+							txt := strings.TrimSpace(ev.Message)
+							res.preview = truncateRunes(strings.ReplaceAll(txt, "\n", " "), 72)
+							res.state = stateIdle
+							res.reason = ""
+							res.runningTool = false
+							res.lastAssistantText = txt
 						} else if ev.Type == "user_message" && strings.TrimSpace(ev.Message) != "" {
-							preview = truncateRunes("我: "+strings.ReplaceAll(ev.Message, "\n", " "), 72)
-							state = "running"
-							runningTool = false
+							res.preview = truncateRunes("我: "+strings.ReplaceAll(ev.Message, "\n", " "), 72)
+							res.state = stateRunning
+							res.reason = ""
+							res.runningTool = false
+							res.lastAssistantText = ""
 						} else if ev.Type == "task_complete" || ev.Type == "turn_aborted" {
-							state = "idle"
-							runningTool = false
+							res.state = stateIdle
+							res.reason = ""
+							res.runningTool = false
 						} else if ev.Type == "error" || ev.Type == "task_failed" {
-							state = "error"
-							runningTool = false
+							errMsg := strings.TrimSpace(ev.Message)
+							if errMsg == "" {
+								errMsg = extractRawErrorMessage(ev.Error)
+							}
+							res.state = stateError
+							res.reason = classifyErrorReason(errMsg)
+							res.runningTool = false
+							res.lastAssistantText = ""
+							if errMsg != "" {
+								res.preview = "出错: " + truncateRunes(strings.ReplaceAll(errMsg, "\n", " "), 64)
+							}
 						}
 					}
+				case "error", "task_failed":
+					errMsg := extractRawErrorMessage(rec.Payload)
+					res.state = stateError
+					res.reason = classifyErrorReason(errMsg)
+					res.runningTool = false
+					res.lastAssistantText = ""
 				case "response_item":
 					var ri struct {
 						Type string `json:"type"`
@@ -2393,19 +2898,30 @@ func quickExtractTailPreviewWithTool(prov string, chunk []byte) (preview string,
 					if json.Unmarshal(rec.Payload, &ri) == nil {
 						switch ri.Type {
 						case "function_call", "custom_tool_call":
-							state = "running"
-							runningTool = true
-							if ri.Name != "" {
-								preview = "正在执行: " + ri.Name
+							res.lastAssistantText = ""
+							if isReviewToolName(ri.Name) {
+								res.state = stateNeedsReview
+								res.reason = reviewToolReason(ri.Name)
+								res.runningTool = false
+								res.preview = "等待确认: " + ri.Name
+							} else {
+								res.state = stateRunning
+								res.reason = ""
+								res.runningTool = true
+								if ri.Name != "" {
+									res.preview = "正在执行: " + ri.Name
+								}
 							}
 						case "function_call_output", "custom_tool_call_output", "reasoning":
-							state = "running"
-							runningTool = false
+							res.state = stateRunning
+							res.reason = ""
+							res.runningTool = false
+							res.lastAssistantText = ""
 						}
 					}
 				}
 			}
 		}
 	}
-	return preview, state, runningTool
+	return res
 }

@@ -50,6 +50,7 @@ const (
 	enableAutoPosition              = 0x0100
 	enableVirtualTerminalInput      = 0x0200
 	enableVirtualTerminalProcessing = 0x0004
+	disableNewlineAutoReturn        = 0x0008
 	consolePrivateInputModes        = enableInsertMode | enableQuickEditMode | enableExtendedFlags | enableAutoPosition
 )
 
@@ -482,6 +483,15 @@ func computeConsoleInputMode(origIn uint32, mouseEnabled bool) uint32 {
 	return baseRawIn
 }
 
+// computeConsoleOutputMode enables full VT output passthrough on the outer Windows
+// console, including DISABLE_NEWLINE_AUTO_RETURN (0x0008). ConPTY emits bare LF (\n)
+// after CSI <row>;<col>H cursor moves expecting standard VT semantics where LF moves
+// strictly down without resetting the column to 1; omitting DISABLE_NEWLINE_AUTO_RETURN
+// snaps bare LF back to column 1 and leaves 1-2 stale leftmost characters during TUI scroll.
+func computeConsoleOutputMode(origOut uint32) uint32 {
+	return origOut | windows.ENABLE_PROCESSED_OUTPUT | enableVirtualTerminalProcessing | disableNewlineAutoReturn
+}
+
 // enterRawConsole configures the current console for transparent 1:1 VT passthrough
 // without altering Windows Terminal's mouse selection, scrollback, or keybindings
 // (unless WT_MIRROR_MOUSE=always).
@@ -503,10 +513,12 @@ func enterRawConsole() *rawConsoleController {
 	policy := resolveMouseModePolicy()
 	initialMouse := policy == mousePolicyAlways
 	newIn := computeConsoleInputMode(origIn, initialMouse)
-	newOut := origOut | enableVirtualTerminalProcessing
+	newOut := computeConsoleOutputMode(origOut)
 
 	_ = windows.SetConsoleMode(inH, newIn)
-	_ = windows.SetConsoleMode(outH, newOut)
+	if err := windows.SetConsoleMode(outH, newOut); err != nil {
+		_ = windows.SetConsoleMode(outH, origOut|windows.ENABLE_PROCESSED_OUTPUT|enableVirtualTerminalProcessing)
+	}
 	procSetConsoleCP.Call(65001)
 	procSetConsoleOutCP.Call(65001)
 

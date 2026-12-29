@@ -408,16 +408,31 @@ type pairCLIOptions struct {
 	AsJSON     bool
 	DirectMode bool
 	NoQR       bool
+	BrowserQR  bool
+	TermQR     bool
 	ExplicitIP string
 	Scheme     string
 	ShowHelp   bool
 }
 
+func (o pairCLIOptions) qrMode() qrDisplayMode {
+	switch {
+	case o.NoQR:
+		return qrModeNone
+	case o.BrowserQR:
+		return qrModeBrowser
+	case o.TermQR:
+		return qrModeTerm
+	default:
+		return qrModeAuto
+	}
+}
+
 func printPairUsage(w *os.File) {
 	fmt.Fprintln(w, "用法:")
-	fmt.Fprintln(w, "  iflyterm pair [--port|-p 7681] [--http|--https] [--no-qr] [--json]")
-	fmt.Fprintln(w, "  iflyterm pair --direct|--lan [--ip <局域网IP>] [--port|-p 7681] [--http|--https] [--no-qr] [--json]")
-	fmt.Fprintln(w, "  iflyterm pair --relay [--invite <邀请码>|--invite-stdin] [--wait|-w] [--json]")
+	fmt.Fprintln(w, "  iflyterm pair [--port|-p 7681] [--http|--https] [--no-qr|--browser-qr|--term-qr] [--json]")
+	fmt.Fprintln(w, "  iflyterm pair --direct|--lan [--ip <局域网IP>] [--port|-p 7681] [--http|--https] [--no-qr|--browser-qr|--term-qr] [--json]")
+	fmt.Fprintln(w, "  iflyterm pair --relay [--invite <邀请码>|--invite-stdin] [--wait|-w] [--no-qr|--browser-qr|--term-qr] [--json]")
 }
 
 func parsePairArgs(args []string) (pairCLIOptions, error) {
@@ -455,6 +470,16 @@ func parsePairArgs(args []string) (pairCLIOptions, error) {
 				return opts, fmt.Errorf("参数 --no-qr 不接受赋值: %q", args[i])
 			}
 			opts.NoQR = true
+		case "--browser-qr", "--web-qr":
+			if hasEq {
+				return opts, fmt.Errorf("参数 %s 不接受赋值: %q", arg, args[i])
+			}
+			opts.BrowserQR = true
+		case "--term-qr":
+			if hasEq {
+				return opts, fmt.Errorf("参数 --term-qr 不接受赋值: %q", args[i])
+			}
+			opts.TermQR = true
 		case "--https":
 			if hasEq {
 				return opts, fmt.Errorf("参数 --https 不接受赋值: %q", args[i])
@@ -499,6 +524,9 @@ func parsePairArgs(args []string) (pairCLIOptions, error) {
 			return opts, fmt.Errorf("未知参数: %q（请检查拼写，或运行 iflyterm pair --help 查看可用参数）", args[i])
 		}
 	}
+	if (opts.NoQR && (opts.BrowserQR || opts.TermQR)) || (opts.BrowserQR && opts.TermQR) {
+		return opts, fmt.Errorf("--no-qr、--browser-qr 与 --term-qr 互斥，请仅指定其中一个")
+	}
 	return opts, nil
 }
 
@@ -521,7 +549,7 @@ func runPairInfo(args []string) int {
 	port := opts.Port
 	asJSON := opts.AsJSON
 	directMode := opts.DirectMode
-	noQR := opts.NoQR
+	qrMode := opts.qrMode()
 	explicitIP := opts.ExplicitIP
 	scheme := opts.Scheme
 
@@ -595,20 +623,24 @@ func runPairInfo(args []string) int {
 			}
 		}
 		if info.PairURI != "" {
-			if !noQR {
-				if qr, qerr := renderTerminalQR(info.PairURI); qerr == nil {
-					fmt.Println()
-					fmt.Println("打开手机 iFlyTerm App → 右上角「+」→「扫码添加/批准主机」扫描下方二维码：")
-					fmt.Print(qr)
-				} else {
-					fmt.Fprintf(os.Stderr, "[提示] 终端二维码渲染失败（%v），请直接复制下方链接或添加 --no-qr。\n", qerr)
-				}
-			}
-			fmt.Println()
-			fmt.Println("或复制下方配对链接，在 App「主机管理与切换 → 粘贴配对链接」一键配置：")
-			fmt.Printf("  %s\n", info.PairURI)
+			fmt.Println("配对链接       :", info.PairURI)
+			fmt.Println("（若无法扫码，可复制上方链接在 App「主机管理与切换 → 粘贴配对链接」一键配置）")
+			fmt.Println("提示：手机和电脑需连接同一 Wi-Fi / 局域网（仅建议在家庭或可信私网使用）。")
+			cleanupQR := presentPairingQR(qrPresentationOptions{
+				Out:         os.Stdout,
+				ErrOut:      os.Stderr,
+				Mode:        qrMode,
+				Payload:     info.PairURI,
+				Title:       "局域网直连扫码配对",
+				Subtitle:    fmt.Sprintf("打开手机 iFlyTerm App → 右上角「+」→「扫码添加主机」扫描下方二维码（%s:%d）", info.SelectedIP, info.Port),
+				DisplayLink: info.PairURI,
+				TermIntro:   "打开手机 iFlyTerm App → 右上角「+」→「扫码添加主机」扫描下方二维码：",
+				ReserveRows: 4,
+			})
+			defer cleanupQR()
+		} else {
+			fmt.Println("提示：手机和电脑需连接同一 Wi-Fi / 局域网（仅建议在家庭或可信私网使用）。")
 		}
-		fmt.Println("提示：手机和电脑需连接同一 Wi-Fi / 局域网（仅建议在家庭或可信私网使用）。")
 		fmt.Println("==========================================")
 		return 0
 	}
@@ -652,20 +684,24 @@ func runPairInfo(args []string) int {
 		fmt.Println("                 （已启用 Token 鉴权，运行 iflyterm url 获取带 Token 的完整链接）")
 	}
 	if info.PairURI != "" {
-		if !noQR {
-			if qr, qerr := renderTerminalQR(info.PairURI); qerr == nil {
-				fmt.Println()
-				fmt.Println("打开手机 iFlyTerm App → 右上角「+」→「扫码添加主机」扫描下方二维码：")
-				fmt.Print(qr)
-			} else {
-				fmt.Fprintf(os.Stderr, "[提示] 终端二维码渲染失败（%v），请直接复制下方链接或添加 --no-qr。\n", qerr)
-			}
-		}
-		fmt.Println()
-		fmt.Println("或复制下方配对链接，在 App「主机管理与切换 → 粘贴配对链接」一键配置：")
-		fmt.Printf("  %s\n", info.PairURI)
+		fmt.Println("配对链接       :", info.PairURI)
+		fmt.Println("（若无法扫码，可复制上方链接在 App「主机管理与切换 → 粘贴配对链接」一键配置）")
+		fmt.Println("提示：手机端已内置 Tailscale，扫码后按 App 提示登录同一 Tailscale 账号即可，无需手机另装 Tailscale。")
+		cleanupQR := presentPairingQR(qrPresentationOptions{
+			Out:         os.Stdout,
+			ErrOut:      os.Stderr,
+			Mode:        qrMode,
+			Payload:     info.PairURI,
+			Title:       "Tailscale 组网扫码配对",
+			Subtitle:    fmt.Sprintf("打开手机 iFlyTerm App → 右上角「+」→「扫码添加主机」扫描下方二维码（%s）", info.TargetAddr),
+			DisplayLink: info.PairURI,
+			TermIntro:   "打开手机 iFlyTerm App → 右上角「+」→「扫码添加主机」扫描下方二维码：",
+			ReserveRows: 4,
+		})
+		defer cleanupQR()
+	} else {
+		fmt.Println("提示：手机端已内置 Tailscale，扫码后按 App 提示登录同一 Tailscale 账号即可，无需手机另装 Tailscale。")
 	}
-	fmt.Println("提示：手机端已内置 Tailscale，扫码后按 App 提示登录同一 Tailscale 账号即可，无需手机另装 Tailscale。")
 	fmt.Println("==========================================")
 	return 0
 }

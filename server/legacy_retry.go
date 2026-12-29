@@ -4,8 +4,21 @@ import (
 	"encoding/json"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+var defaultLegacyRetryMgr atomic.Pointer[legacyRetryManager]
+
+func getLegacyRetryState(pid uint32) *AutoRetryState {
+	if pid == 0 {
+		return nil
+	}
+	if m := defaultLegacyRetryMgr.Load(); m != nil {
+		return m.State(pid)
+	}
+	return nil
+}
 
 // legacyRetryManager attaches a single server-side autoRetryWatcher per legacy
 // wt-mirror run session (AutoRetryCapable == false) so already-open tabs get
@@ -34,11 +47,13 @@ func newLegacyRetryManager() *legacyRetryManager {
 		subscribers: make(map[uint32]map[chan AutoRetryState]struct{}),
 		stopCh:      make(chan struct{}),
 	}
+	defaultLegacyRetryMgr.Store(m)
 	go m.syncLoop()
 	return m
 }
 
 func (m *legacyRetryManager) Close() {
+	defaultLegacyRetryMgr.CompareAndSwap(m, nil)
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()

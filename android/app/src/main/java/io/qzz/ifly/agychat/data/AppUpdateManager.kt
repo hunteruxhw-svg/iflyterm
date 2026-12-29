@@ -44,8 +44,11 @@ data class ReleaseUpdateInfo(
     val sha256RawUrl: String,
     val expectedSha256: String,
     val releasePageUrl: String,
-    val checkedVia: String
-)
+    val checkedVia: String,
+    val assetReleaseTag: String = ""
+) {
+    fun effectiveAssetTag(): String = assetReleaseTag.ifBlank { versionTag }
+}
 
 /**
  * GitHub Release auto-updater with 3-tier HTTPS download acceleration:
@@ -555,6 +558,9 @@ object AppUpdateManager {
             var preferredApkName = ""
             var preferredApkUrl = ""
             var preferredApkSize = 0L
+            var carriedApkName = ""
+            var carriedApkUrl = ""
+            var carriedApkSize = 0L
             var fallbackApkName = ""
             var fallbackApkUrl = ""
             var fallbackApkSize = 0L
@@ -579,6 +585,10 @@ object AppUpdateManager {
                         preferredApkName = name
                         preferredApkUrl = dl
                         preferredApkSize = a.optLong("size", 0L).coerceAtLeast(0L)
+                    } else if (match != null && carriedApkName.isBlank()) {
+                        carriedApkName = name
+                        carriedApkUrl = dl
+                        carriedApkSize = a.optLong("size", 0L).coerceAtLeast(0L)
                     } else if (fallbackApkName.isBlank()) {
                         fallbackApkName = name
                         fallbackApkUrl = dl
@@ -587,16 +597,26 @@ object AppUpdateManager {
                 }
             }
 
-            val apkName = preferredApkName.ifBlank { fallbackApkName }
-            val apkUrl = preferredApkUrl.ifBlank { fallbackApkUrl }
-            val apkSize = if (preferredApkName.isNotBlank()) preferredApkSize else fallbackApkSize
+            val (apkName, apkUrl, apkSize) = when {
+                preferredApkName.isNotBlank() -> Triple(preferredApkName, preferredApkUrl, preferredApkSize)
+                carriedApkName.isNotBlank() -> Triple(carriedApkName, carriedApkUrl, carriedApkSize)
+                else -> Triple(fallbackApkName, fallbackApkUrl, fallbackApkSize)
+            }
             if (apkName.isBlank() || apkUrl.isBlank()) return null
 
             val canonicalShaUrl = "$ALLOWED_DOWNLOAD_PREFIX$tag/SHA256SUMS.txt"
             if (!isValidReleaseAssetUrl(canonicalShaUrl, tag, "SHA256SUMS.txt")) return null
 
+            // Prefer the version embedded in the signed APK filename so server-only releases
+            // that carry forward an unchanged APK never prompt existing Android users to reinstall,
+            // while pinning asset URL verification to the host release tag (`assetReleaseTag`).
+            val effectiveApkTag = apkVersionExactRe.matchEntire(apkName)
+                ?.groupValues?.getOrNull(1)?.trim()
+                ?.takeIf { isSafeReleaseTag(it) && parseSemver(it) != null }
+                ?: tag
+
             ReleaseUpdateInfo(
-                versionTag = tag,
+                versionTag = effectiveApkTag,
                 releaseNotes = notes,
                 apkName = apkName,
                 apkRawUrl = apkUrl,
@@ -604,7 +624,8 @@ object AppUpdateManager {
                 sha256RawUrl = shaUrl.ifBlank { canonicalShaUrl },
                 expectedSha256 = "",
                 releasePageUrl = canonicalReleasePage,
-                checkedVia = checkedVia
+                checkedVia = checkedVia,
+                assetReleaseTag = tag
             )
         } catch (_: Throwable) {
             null
@@ -740,8 +761,9 @@ object AppUpdateManager {
     internal fun fetchExpectedSha256(context: Context, info: ReleaseUpdateInfo): String {
         val prefilled = info.expectedSha256.trim().lowercase(Locale.ROOT)
         if (isValidHexSha256(prefilled)) return prefilled
-        if (!isSafeReleaseTag(info.versionTag) || !isSafeApkName(info.apkName)) return ""
-        if (!isValidReleaseAssetUrl(info.sha256RawUrl, info.versionTag, "SHA256SUMS.txt")) return ""
+        val assetTag = info.effectiveAssetTag()
+        if (!isSafeReleaseTag(info.versionTag) || !isSafeReleaseTag(assetTag) || !isSafeApkName(info.apkName)) return ""
+        if (!isValidReleaseAssetUrl(info.sha256RawUrl, assetTag, "SHA256SUMS.txt")) return ""
         val ua = "iFlyTerm-Android/${BuildConfig.VERSION_NAME}"
         for (tier in buildProxyTiers(context).filter { it.trustedForMetadata }) {
             val reqUrl = buildTierUrl(tier.prefix, info.sha256RawUrl)
@@ -831,9 +853,11 @@ object AppUpdateManager {
         scope: CoroutineScope,
         info: ReleaseUpdateInfo
     ) {
+        val assetTag = info.effectiveAssetTag()
         if (!isSafeReleaseTag(info.versionTag) ||
+            !isSafeReleaseTag(assetTag) ||
             !isSafeApkName(info.apkName) ||
-            !isValidReleaseAssetUrl(info.apkRawUrl, info.versionTag, info.apkName)
+            !isValidReleaseAssetUrl(info.apkRawUrl, assetTag, info.apkName)
         ) {
             Toast.makeText(activity, "更新包元信息校验失败，已中止下载", Toast.LENGTH_LONG).show()
             return

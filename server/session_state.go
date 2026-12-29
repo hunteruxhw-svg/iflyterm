@@ -1,0 +1,942 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Unified 5-state session model shared across backend APIs, WebSocket streams,
+// server auto-drain queue, diagnostic push notifications, Web UI, and mobile clients.
+const (
+	stateNeedsReview = "needs_review" // 待确认
+	stateError       = "error"        // 出错
+	stateRunning     = "running"      // 运行中
+	stateWaiting     = "waiting"      // 等待中
+	stateIdle        = "idle"         // 空闲
+
+	reasonDirTrust         = "目录信任"
+	reasonPermissionReview = "权限审批"
+	reasonCredentialAuth   = "凭据验证"
+	reasonOAuthAuth        = "OAuth 授权"
+	reasonAuthConfirm      = "认证确认"
+	reasonQuestionSelect   = "问题选择"
+	reasonPlanReview       = "计划审批"
+	reasonDecisionPending  = "方案拍板"
+	reasonExecError        = "执行出错"
+	reasonRequestFailed    = "请求失败"
+	reasonRetryExhausted   = "重试耗尽"
+	reasonTimerWaiting     = "定时等待"
+
+	richStateStaleCutoff  = 24 * time.Hour
+	hookRichStateCutoff   = 24 * time.Hour
+	staleTimerTaskCutoff  = 24 * time.Hour
+	maxDismissedStateKeys = 512
+)
+
+// sessionStateView is the normalized output of the unified 5-state resolver.
+type sessionStateView struct {
+	State  string
+	Reason string
+	Seq    int
+}
+
+func authPromptStateReason(p *PendingAuthPrompt) string {
+	if p == nil {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(p.Kind)) {
+	case "tui_confirm":
+		return reasonDirTrust
+	case "askpass", "pty_secret":
+		return reasonCredentialAuth
+	case "oauth_handoff":
+		return reasonOAuthAuth
+	default:
+		return reasonAuthConfirm
+	}
+}
+
+func isTimerToolName(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	return low == "schedule" || low == "cron"
+}
+
+func reviewToolReason(name string) string {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "exitplanmode":
+		return reasonPlanReview
+	case "ask_question", "askuserquestion", "request_user_input":
+		return reasonQuestionSelect
+	default:
+		return ""
+	}
+}
+
+func defaultReasonForState(state string) string {
+	switch state {
+	case stateNeedsReview:
+		return reasonDecisionPending
+	case stateError:
+		return reasonExecError
+	case stateWaiting:
+		return reasonTimerWaiting
+	default:
+		return ""
+	}
+}
+
+// applyRichStateCutoff enforces TTL cutoffs consistently across cache hits and fresh parses:
+// - running: 5m thinking / 10m active tool
+// - needs_review / error / waiting: 24h fallback to idle
+func applyRichStateCutoff(runState, reason string, modTime time.Time, hasRunningTool bool) (string, string) {
+	if runState == "" || runState == stateIdle {
+		return stateIdle, ""
+	}
+	if modTime.IsZero() {
+		return runState, reason
+	}
+	switch runState {
+	case stateRunning:
+		st := applyTranscriptIdleCutoff(stateRunning, modTime, hasRunningTool)
+		if st == stateIdle {
+			return stateIdle, ""
+		}
+		return stateRunning, ""
+	case stateNeedsReview, stateError, stateWaiting:
+		if time.Since(modTime) > richStateStaleCutoff {
+			return stateIdle, ""
+		}
+		return runState, reason
+	default:
+		return runState, reason
+	}
+}
+
+func freshHookRunStateWithReason(runState, reason string, updatedAt time.Time) (string, string) {
+	if runState == "" {
+		return "", ""
+	}
+	if updatedAt.IsZero() {
+		return runState, reason
+	}
+	switch runState {
+	case stateRunning:
+		if time.Since(updatedAt) > hookRunningStaleCutoff {
+			return stateIdle, ""
+		}
+		return stateRunning, ""
+	case stateNeedsReview, stateError, stateWaiting:
+		if time.Since(updatedAt) > hookRichStateCutoff {
+			return stateIdle, ""
+		}
+		return runState, reason
+	default:
+		return runState, reason
+	}
+}
+
+// extractRawErrorMessage extracts a readable single-line message from either a JSON string
+// or a JSON object error payload (e.g. {"message":"..."} or {"error":"..."}).
+func extractRawErrorMessage(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if json.Unmarshal(trimmed, &s) == nil {
+			return strings.TrimSpace(s)
+		}
+		return ""
+	}
+	if trimmed[0] == '{' {
+		var obj struct {
+			Message string `json:"message"`
+			Error   string `json:"error"`
+			Detail  string `json:"detail"`
+			Code    any    `json:"code"`
+		}
+		if json.Unmarshal(trimmed, &obj) == nil {
+			for _, cand := range []string{obj.Message, obj.Error, obj.Detail} {
+				if s := strings.TrimSpace(cand); s != "" {
+					return s
+				}
+			}
+			if obj.Code != nil {
+				return fmt.Sprintf("error code: %v", obj.Code)
+			}
+		}
+	}
+	return ""
+}
+
+func classifyErrorReason(msg string) string {
+	low := strings.ToLower(strings.TrimSpace(msg))
+	if low == "" {
+		return reasonExecError
+	}
+	if strings.Contains(low, "request failed") ||
+		strings.Contains(low, "network") ||
+		strings.Contains(low, "timeout") ||
+		strings.Contains(low, "timed out") ||
+		strings.Contains(low, "rate limit") ||
+		strings.Contains(low, "429") ||
+		strings.Contains(low, "502") ||
+		strings.Contains(low, "503") ||
+		strings.Contains(low, "connection refused") ||
+		strings.Contains(low, "eof") ||
+		strings.Contains(low, "api error") ||
+		strings.Contains(low, "请求失败") {
+		return reasonRequestFailed
+	}
+	return reasonExecError
+}
+
+// hasActiveTimerOnlyTool returns true when the last item is an active tool call whose
+// running tools are exclusively timer/schedule tools (no active shell/edit/search tools).
+func hasActiveTimerOnlyTool(items []AgyChatItem) bool {
+	if len(items) == 0 {
+		return false
+	}
+	last := items[len(items)-1]
+	if last.Role != "tool" || len(last.Tools) == 0 {
+		return false
+	}
+	hasRunningTimer := false
+	for _, t := range last.Tools {
+		if t.Status == "running" {
+			if isTimerToolName(t.Name) {
+				hasRunningTimer = true
+			} else {
+				return false
+			}
+		}
+	}
+	return hasRunningTimer
+}
+
+// deriveRichRunStateWithReason computes the unified transcript-level state and short Chinese reason.
+func deriveRichRunStateWithReason(items []AgyChatItem, baseState string, modTime time.Time) (string, string) {
+	if len(items) == 0 {
+		if baseState == stateError {
+			return applyRichStateCutoff(stateError, reasonExecError, modTime, false)
+		}
+		if baseState == stateWaiting {
+			return applyRichStateCutoff(stateWaiting, reasonTimerWaiting, modTime, false)
+		}
+		if baseState == stateRunning {
+			return applyRichStateCutoff(stateRunning, "", modTime, false)
+		}
+		return stateIdle, ""
+	}
+	within24h := modTime.IsZero() || time.Since(modTime) <= richStateStaleCutoff
+
+	// 1. Structured interactive review tools (ask_question / AskUserQuestion / ExitPlanMode / request_user_input).
+	if findPendingQuestion(items) != nil && within24h {
+		return stateNeedsReview, reasonQuestionSelect
+	}
+	last := items[len(items)-1]
+	if last.Role == "tool" {
+		for _, t := range last.Tools {
+			if reason := reviewToolReason(t.Name); reason != "" && (last.Status == "running" || baseState == stateRunning) && within24h {
+				return stateNeedsReview, reason
+			}
+		}
+		// Pure schedule/timer tool waiting without any other running tool -> waiting, not running.
+		if hasActiveTimerOnlyTool(items) && within24h {
+			return stateWaiting, reasonTimerWaiting
+		}
+		if last.Status == "error" && baseState != stateRunning && within24h {
+			return stateError, reasonExecError
+		}
+	}
+
+	// 2. Explicit error state from parser (ERROR_MESSAGE / status=ERROR / pi stopReason=error / codex task_failed).
+	if baseState == stateError || (last.Status == "error" && baseState != stateRunning) {
+		if within24h {
+			return stateError, classifyErrorReason(last.Content)
+		}
+		return stateIdle, ""
+	}
+
+	// 3. Explicit waiting state from parser.
+	if baseState == stateWaiting {
+		if within24h {
+			return stateWaiting, reasonTimerWaiting
+		}
+		return stateIdle, ""
+	}
+
+	// 4. Active running state.
+	if baseState == stateRunning {
+		return applyRichStateCutoff(stateRunning, "", modTime, hasActiveRunningTool(items))
+	}
+
+	// 5. Conservative high-precision natural-language decision check:
+	// ONLY when not running / hard-blocked / error / waiting and the last message is assistant text.
+	if within24h && last.Role == "assistant" && last.Status != "running" && strings.TrimSpace(last.Content) != "" {
+		if detectNaturalLanguageNeedsReview(last.Content) {
+			return stateNeedsReview, reasonDecisionPending
+		}
+	}
+	return stateIdle, ""
+}
+
+// ============================================================================
+// Conservative Natural-Language "Needs Decision" (方案拍板) Detector
+// ============================================================================
+
+var (
+	// Explicit named options:
+	// - Chinese prefixes allow A-D / a-d / 1-4 / 一-四 with strict non-alphanumeric right boundary
+	//   so "版本 10" / "版本 20" never match.
+	// - English prefixes require digits 1-4 or UPPERCASE A-D with strict non-alphanumeric right boundary
+	//   so prose like "plan a fix" or "approach between" never match.
+	nlCNNamedOptionRe = regexp.MustCompile(`(?:方案|选项|路径|做法|版本|计划)\s*([A-Da-d1-4]|一|二|三|四)(?:$|[^A-Za-z0-9_])`)
+	nlENNamedOptionRe = regexp.MustCompile(`\b(?:[Oo]ption|[Aa]pproach|[Pp]lan|[Cc]hoice)\s*(?:([1-4])(?:$|[^A-Za-z0-9_])|([A-D])(?:$|[^A-Za-z0-9_]))`)
+	// Structured numbered or lettered list items at line start: "1) ", "1. ", "1、", "A) ", "A. ", "① ".
+	nlListMarkerRe = regexp.MustCompile(`^\s*(?:[-*]\s*)?(?:([1-4])[)\.、:：]|([A-D])[)\.、:：]|([①②③④]))\s+\S`)
+	// Trailing markdown emphasis / closing quotes to strip before checking ending ? / ？.
+	nlTrailingDecorRe = regexp.MustCompile(`[\s*_` + "`" + `"'”’」』】）\)]+$`)
+)
+
+const maxNLDecisionScanBytes = 16 * 1024
+
+// Polite closing formulas that MUST NEVER trigger needs_review (anti-false-positive red line).
+var nlPoliteClosingPhrases = []string{
+	"还需要我做别的吗",
+	"还需要做别的吗",
+	"还需要我做什么",
+	"还需要我帮忙",
+	"还需要帮忙吗",
+	"还需要其他帮助",
+	"还有什么我可以帮",
+	"还有什么能帮",
+	"还有其他需要",
+	"还有其他问题",
+	"如有其他问题",
+	"如果有其他问题",
+	"有任何问题随时",
+	"请随时告诉我",
+	"随时告诉我",
+	"随时联系我",
+	"随时叫我",
+	"如需进一步",
+	"希望这对你有帮助",
+	"希望能帮到你",
+	"祝你使用愉快",
+	"anything else i can help",
+	"anything else you need",
+	"anything else you'd like",
+	"anything else you would like",
+	"is there anything else",
+	"let me know if you need anything else",
+	"let me know if you have any questions",
+	"let me know if there's anything else",
+	"let me know if there is anything else",
+	"feel free to ask",
+	"feel free to reach out",
+	"happy to help",
+	"hope this helps",
+	"would you like me to help with anything else",
+}
+
+// Consultation cues paired with explicit multi-option enumerations.
+var nlOptionAskCues = []string{
+	"请确认",
+	"拍板",
+	"怎么选",
+	"选哪",
+	"你倾向",
+	"你更倾向",
+	"倾向于哪",
+	"更倾向哪",
+	"是否按此",
+	"请告知",
+	"请决定",
+	"请选择",
+	"采用哪种",
+	"按哪个",
+	"按哪种",
+	"用哪个",
+	"用哪种",
+	"which option",
+	"which approach",
+	"which one",
+	"please confirm",
+	"should i proceed",
+	"let me know which",
+	"do you prefer",
+	"would you prefer",
+}
+
+// Strong blocking confirmation cues paired with a trailing question mark (? / ？).
+var nlStrongBlockingCues = []string{
+	"确认后我再",
+	"确认后再",
+	"等你确认",
+	"等待你确认",
+	"待你确认",
+	"批准后",
+	"同意后我再",
+	"同意后再",
+	"拍板后",
+	"需要你决定",
+	"需要你确认",
+	"需要你提供",
+	"需要你拍板",
+	"请确认是否",
+	"请先确认",
+	"确认可以吗",
+	"是否按此方案",
+	"是否按这个方案",
+	"before i proceed",
+	"once you confirm",
+	"waiting for your confirmation",
+	"let me know which",
+	"please confirm before",
+	"need your confirmation",
+	"need you to confirm",
+	"need you to decide",
+	"need you to provide",
+	"should i proceed with",
+	"do you want me to proceed",
+}
+
+// stripFencedCodeAndQuotes removes fenced code blocks (``` / ~~~) and blockquote lines (> ...)
+// so code examples or quoted user messages never trigger natural-language decision detection.
+func stripFencedCodeAndQuotes(raw string) string {
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+	out := make([]string, 0, len(lines))
+	inFence := false
+	fenceChar := byte(0)
+	fenceLen := 0
+	for _, ln := range lines {
+		trimmed := strings.TrimLeft(ln, " \t")
+		if len(trimmed) >= 3 && (trimmed[0] == '`' || trimmed[0] == '~') {
+			ch := trimmed[0]
+			cnt := 0
+			for cnt < len(trimmed) && trimmed[cnt] == ch {
+				cnt++
+			}
+			if cnt >= 3 {
+				if !inFence {
+					inFence = true
+					fenceChar = ch
+					fenceLen = cnt
+					continue
+				}
+				if ch == fenceChar && cnt >= fenceLen && strings.TrimSpace(trimmed[cnt:]) == "" {
+					inFence = false
+					fenceChar = 0
+					fenceLen = 0
+					continue
+				}
+			}
+		}
+		if inFence {
+			continue
+		}
+		if strings.HasPrefix(trimmed, ">") {
+			continue
+		}
+		out = append(out, ln)
+	}
+	return strings.TrimSpace(strings.Join(out, "\n"))
+}
+
+func isPoliteClosingSentence(sentence string) bool {
+	low := strings.ToLower(strings.TrimSpace(sentence))
+	if low == "" {
+		return false
+	}
+	for _, phrase := range nlPoliteClosingPhrases {
+		if strings.Contains(low, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsAnySubstr(low string, cues []string) bool {
+	for _, c := range cues {
+		if strings.Contains(low, c) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasExplicitOptionEnumeration(text string) bool {
+	// Path A: >= 2 distinct named options (e.g. 方案 A + 方案 B, Option 1 + Option 2).
+	distinct := make(map[string]bool)
+	for _, m := range nlCNNamedOptionRe.FindAllStringSubmatch(text, -1) {
+		if len(m) >= 2 && m[1] != "" {
+			distinct[strings.ToUpper(m[1])] = true
+		}
+	}
+	for _, m := range nlENNamedOptionRe.FindAllStringSubmatch(text, -1) {
+		if len(m) >= 3 {
+			tok := m[1]
+			if tok == "" {
+				tok = m[2]
+			}
+			if tok != "" {
+				distinct[strings.ToUpper(tok)] = true
+			}
+		}
+	}
+	if len(distinct) >= 2 {
+		return true
+	}
+
+	// Path B: >= 2 structured numbered/lettered list items in the tail window.
+	lines := strings.Split(text, "\n")
+	listMarkers := make(map[string]bool)
+	for _, ln := range lines {
+		m := nlListMarkerRe.FindStringSubmatch(ln)
+		if len(m) == 4 {
+			key := m[1]
+			if key == "" {
+				key = strings.ToUpper(m[2])
+			}
+			if key == "" {
+				key = m[3]
+			}
+			if key != "" {
+				listMarkers[key] = true
+			}
+		}
+	}
+	return len(listMarkers) >= 2
+}
+
+func endsWithQuestionMark(line string) bool {
+	s := nlTrailingDecorRe.ReplaceAllString(strings.TrimSpace(line), "")
+	return strings.HasSuffix(s, "?") || strings.HasSuffix(s, "？")
+}
+
+func trimToTailBytes(raw string, maxBytes int) string {
+	if maxBytes <= 0 || len(raw) <= maxBytes {
+		return raw
+	}
+	tail := raw[len(raw)-maxBytes:]
+	if idx := strings.IndexByte(tail, '\n'); idx >= 0 && idx+1 < len(tail) {
+		return tail[idx+1:]
+	}
+	// Advance past any UTF-8 continuation bytes if no newline was found.
+	i := 0
+	for i < len(tail) && (tail[i]&0xC0) == 0x80 {
+		i++
+	}
+	return tail[i:]
+}
+
+// detectNaturalLanguageNeedsReview conservatively identifies assistant closing messages
+// that genuinely require a human decision before continuing, while rejecting polite
+// closing questions and informational summaries.
+func detectNaturalLanguageNeedsReview(raw string) bool {
+	if strings.TrimSpace(raw) == "" {
+		return false
+	}
+	bounded := trimToTailBytes(raw, maxNLDecisionScanBytes)
+	cleaned := stripFencedCodeAndQuotes(bounded)
+	if cleaned == "" {
+		return false
+	}
+
+	rawLines := strings.Split(cleaned, "\n")
+	nonEmpty := make([]string, 0, len(rawLines))
+	for _, ln := range rawLines {
+		if t := strings.TrimSpace(ln); t != "" {
+			nonEmpty = append(nonEmpty, t)
+		}
+	}
+	if len(nonEmpty) == 0 {
+		return false
+	}
+
+	// Strip up to 2 trailing pure polite closing lines first so a real decision prompt
+	// followed by a polite sign-off ("如有其他问题随时告诉我") is not lost, while a
+	// completed reply whose only question is a polite closing ("还需要我做别的吗？")
+	// cleanly falls through to idle.
+	for stripped := 0; stripped < 2 && len(nonEmpty) > 0; stripped++ {
+		if isPoliteClosingSentence(nonEmpty[len(nonEmpty)-1]) {
+			nonEmpty = nonEmpty[:len(nonEmpty)-1]
+			continue
+		}
+		break
+	}
+	if len(nonEmpty) == 0 {
+		return false
+	}
+
+	lastLine := nonEmpty[len(nonEmpty)-1]
+
+	// Inspect the trailing window (up to last 12 non-empty lines / ~1200 runes) for options,
+	// and the closing 3 lines for consultation / blocking confirmation phrasing.
+	winStart := len(nonEmpty) - 12
+	if winStart < 0 {
+		winStart = 0
+	}
+	tailWindow := strings.Join(nonEmpty[winStart:], "\n")
+	if r := []rune(tailWindow); len(r) > 1200 {
+		tailWindow = string(r[len(r)-1200:])
+	}
+
+	askStart := len(nonEmpty) - 3
+	if askStart < 0 {
+		askStart = 0
+	}
+	closingBlock := strings.Join(nonEmpty[askStart:], "\n")
+	closingLow := strings.ToLower(closingBlock)
+
+	// Path 1: explicit multi-option enumeration + consultation cue in the closing lines.
+	if hasExplicitOptionEnumeration(tailWindow) && containsAnySubstr(closingLow, nlOptionAskCues) {
+		return true
+	}
+
+	// Path 2: trailing question mark (? / ？) + strong blocking confirmation phrase in the closing lines.
+	if endsWithQuestionMark(lastLine) && containsAnySubstr(closingLow, nlStrongBlockingCues) {
+		return true
+	}
+
+	return false
+}
+
+// ============================================================================
+// Unified Effective RunState & Priority Fusion
+// ============================================================================
+
+func promoteRunStateForActivityWithTimers(runState, reason string, runningTasks, runningSubagents, waitingTimers int) (string, string) {
+	if runState != stateIdle {
+		return runState, reason
+	}
+	if runningTasks > 0 || runningSubagents > 0 {
+		return stateRunning, ""
+	}
+	if waitingTimers > 0 {
+		return stateWaiting, reasonTimerWaiting
+	}
+	return stateIdle, ""
+}
+
+func resolveEffectiveRunStateWithReason(transcriptState, transcriptReason, hookState, hookReason, liveTitle string) (string, string) {
+	switch {
+	case hookState == stateNeedsReview:
+		r := hookReason
+		if r == "" {
+			r = reasonPermissionReview
+		}
+		return stateNeedsReview, r
+	case transcriptState == stateNeedsReview:
+		r := transcriptReason
+		if r == "" {
+			r = reasonDecisionPending
+		}
+		return stateNeedsReview, r
+	case hookState == stateError:
+		r := hookReason
+		if r == "" {
+			r = reasonExecError
+		}
+		return stateError, r
+	case transcriptState == stateError:
+		r := transcriptReason
+		if r == "" {
+			r = reasonExecError
+		}
+		return stateError, r
+	case isRunningTitle(liveTitle):
+		return stateRunning, ""
+	case transcriptState == stateRunning:
+		if hookState == stateIdle && isIdleTitle(liveTitle) {
+			return stateIdle, ""
+		}
+		return stateRunning, ""
+	case hookState == stateRunning:
+		if isIdleTitle(liveTitle) && (transcriptState == stateIdle || transcriptState == stateWaiting) {
+			if transcriptState == stateWaiting {
+				return stateWaiting, transcriptReason
+			}
+			return stateIdle, ""
+		}
+		return stateRunning, ""
+	case transcriptState == stateWaiting:
+		r := transcriptReason
+		if r == "" {
+			r = reasonTimerWaiting
+		}
+		return stateWaiting, r
+	case hookState == stateWaiting:
+		r := hookReason
+		if r == "" {
+			r = reasonTimerWaiting
+		}
+		return stateWaiting, r
+	default:
+		return stateIdle, ""
+	}
+}
+
+type sessionStateInputs struct {
+	ConvID           string
+	WTPID            uint32
+	TranscriptState  string
+	TranscriptReason string
+	StateSeq         int
+	HookState        string
+	HookReason       string
+	LiveTitle        string
+	RunningTasks     int
+	RunningSubagents int
+	WaitingTimers    int
+	AuthPrompt       *PendingAuthPrompt
+	RetryExhausted   bool
+	Dismissed        bool
+}
+
+// resolveSessionState is the single authoritative 5-state resolver combining hard auth blocks,
+// hooks, parsed transcripts, auto-retry exhaustion, live titles, background tasks/timers, and dismisses.
+func resolveSessionState(in sessionStateInputs) sessionStateView {
+	// 1. Hard blocking auth / TUI confirmation prompt always takes top precedence and is never dismissed.
+	if in.AuthPrompt != nil {
+		return sessionStateView{
+			State:  stateNeedsReview,
+			Reason: authPromptStateReason(in.AuthPrompt),
+			Seq:    in.StateSeq,
+		}
+	}
+
+	// Apply user dismiss to soft/transcript needs_review (and dismissed hook needs_review) when seq hasn't advanced.
+	tState := in.TranscriptState
+	tReason := in.TranscriptReason
+	hState := in.HookState
+	hReason := in.HookReason
+	if in.Dismissed {
+		if tState == stateNeedsReview {
+			tState = stateIdle
+			tReason = ""
+		}
+		if hState == stateNeedsReview {
+			hState = stateIdle
+			hReason = ""
+		}
+	}
+
+	// 2. Hard review signals (hook PermissionRequest / structured ask_question / ExitPlanMode) beat everything below.
+	isStructuredReview := (tState == stateNeedsReview && tReason != reasonDecisionPending) || hState == stateNeedsReview
+	if isStructuredReview {
+		st, r := resolveEffectiveRunStateWithReason(tState, tReason, hState, hReason, in.LiveTitle)
+		return sessionStateView{State: st, Reason: r, Seq: in.StateSeq}
+	}
+
+	// 3. Auto-retry exhausted promotes non-running sessions to error ("重试耗尽").
+	if in.RetryExhausted {
+		// Check whether the session is actively running right now; if so, running wins (user resumed).
+		effCheck, _ := resolveEffectiveRunStateWithReason(
+			nonDecisionState(tState, tReason), "",
+			hState, hReason, in.LiveTitle,
+		)
+		effCheck, _ = promoteRunStateForActivityWithTimers(effCheck, "", in.RunningTasks, in.RunningSubagents, 0)
+		if effCheck != stateRunning {
+			return sessionStateView{
+				State:  stateError,
+				Reason: reasonRetryExhausted,
+				Seq:    in.StateSeq,
+			}
+		}
+	}
+
+	// 4. Standard fusion across error / running / waiting / decision needs_review / idle.
+	// Note: natural-language decision (方案拍板) ONLY applies when NOT running / error / waiting.
+	isNLDecision := tState == stateNeedsReview && tReason == reasonDecisionPending
+	baseTState := tState
+	baseTReason := tReason
+	if isNLDecision {
+		baseTState = stateIdle
+		baseTReason = ""
+	}
+	st, r := resolveEffectiveRunStateWithReason(baseTState, baseTReason, hState, hReason, in.LiveTitle)
+	st, r = promoteRunStateForActivityWithTimers(st, r, in.RunningTasks, in.RunningSubagents, in.WaitingTimers)
+
+	if st == stateIdle && isNLDecision {
+		return sessionStateView{
+			State:  stateNeedsReview,
+			Reason: reasonDecisionPending,
+			Seq:    in.StateSeq,
+		}
+	}
+	return sessionStateView{State: st, Reason: r, Seq: in.StateSeq}
+}
+
+func nonDecisionState(st, reason string) string {
+	if st == stateNeedsReview && reason == reasonDecisionPending {
+		return stateIdle
+	}
+	return st
+}
+
+// ============================================================================
+// Thread-safe Bounded LRU Store for Dismissed (Marked-Idle) States
+// ============================================================================
+
+type dismissedEntry struct {
+	seq      int
+	fileSize int64
+	markedAt time.Time
+	order    uint64
+}
+
+type dismissedStateStore struct {
+	mu      sync.Mutex
+	maxSize int
+	clock   uint64
+	rev     uint64
+	byKey   map[string]dismissedEntry
+}
+
+func newDismissedStateStore(maxSize int) *dismissedStateStore {
+	if maxSize <= 0 {
+		maxSize = maxDismissedStateKeys
+	}
+	return &dismissedStateStore{
+		maxSize: maxSize,
+		byKey:   make(map[string]dismissedEntry),
+	}
+}
+
+func dismissStateKey(convID string, wtPID uint32) string {
+	if cid := strings.TrimSpace(convID); cid != "" {
+		return "conv:" + cid
+	}
+	if wtPID != 0 {
+		return fmt.Sprintf("pid:%d", wtPID)
+	}
+	return ""
+}
+
+func (s *dismissedStateStore) Dismiss(convID string, wtPID uint32, seq int) {
+	s.DismissWithSize(convID, wtPID, seq, 0)
+}
+
+func (s *dismissedStateStore) DismissWithSize(convID string, wtPID uint32, seq int, fileSize int64) {
+	if s == nil {
+		return
+	}
+	key := dismissStateKey(convID, wtPID)
+	if key == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.clock++
+	s.rev++
+	s.byKey[key] = dismissedEntry{
+		seq:      seq,
+		fileSize: fileSize,
+		markedAt: time.Now(),
+		order:    s.clock,
+	}
+	if len(s.byKey) > s.maxSize {
+		var oldestKey string
+		var oldestOrder uint64
+		for k, v := range s.byKey {
+			if k == key {
+				continue
+			}
+			if oldestKey == "" || v.order < oldestOrder {
+				oldestKey = k
+				oldestOrder = v.order
+			}
+		}
+		if oldestKey != "" {
+			delete(s.byKey, oldestKey)
+		}
+	}
+}
+
+// IsDismissed returns true when (convID, wtPID) was dismissed at or after curSeq.
+func (s *dismissedStateStore) IsDismissed(convID string, wtPID uint32, curSeq int) bool {
+	return s.IsDismissedWithSize(convID, wtPID, curSeq, 0)
+}
+
+// IsDismissedWithSize returns true when (convID, wtPID) was dismissed at or after curSeq
+// and (for >512KB fast-scanned transcripts whose tail seq is 0) the transcript file has not grown.
+// Whenever a newer seq arrives or the file grows beyond the dismissed fileSize, the stale
+// dismiss entry is automatically invalidated.
+func (s *dismissedStateStore) IsDismissedWithSize(convID string, wtPID uint32, curSeq int, curFileSize int64) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	checkKey := func(key string) bool {
+		if key == "" {
+			return false
+		}
+		e, ok := s.byKey[key]
+		if !ok {
+			return false
+		}
+		if curSeq > e.seq || (curSeq == 0 && e.fileSize > 0 && curFileSize > e.fileSize) {
+			delete(s.byKey, key)
+			s.rev++
+			return false
+		}
+		s.clock++
+		e.order = s.clock
+		s.byKey[key] = e
+		return true
+	}
+
+	if convID != "" && checkKey("conv:"+strings.TrimSpace(convID)) {
+		return true
+	}
+	if wtPID != 0 && checkKey(fmt.Sprintf("pid:%d", wtPID)) {
+		return true
+	}
+	return false
+}
+
+func (s *dismissedStateStore) Clear(convID string, wtPID uint32) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := false
+	if convID != "" {
+		k := "conv:" + strings.TrimSpace(convID)
+		if _, ok := s.byKey[k]; ok {
+			delete(s.byKey, k)
+			changed = true
+		}
+	}
+	if wtPID != 0 {
+		k := fmt.Sprintf("pid:%d", wtPID)
+		if _, ok := s.byKey[k]; ok {
+			delete(s.byKey, k)
+			changed = true
+		}
+	}
+	if changed {
+		s.rev++
+	}
+}
+
+func (s *dismissedStateStore) Revision() uint64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rev
+}

@@ -30,7 +30,9 @@ import (
 
 var (
 	// buildVersion and buildCommit are injected at build time via -ldflags.
-	buildVersion = "dev"
+	// Local source builds default to a SemVer prerelease (e.g. 0.8.0-dev) instead of
+	// bare "dev" so they still participate in automatic upgrades to v0.8.0 and newer releases.
+	buildVersion = "0.8.0-dev"
 	buildCommit  = ""
 )
 
@@ -182,6 +184,15 @@ func parseSemver(raw string) ([3]int, bool) {
 	return out, true
 }
 
+func hasSemverPrerelease(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if idx := strings.IndexByte(s, '+'); idx >= 0 {
+		s = s[:idx]
+	}
+	dash := strings.IndexByte(s, '-')
+	return dash >= 0 && dash < len(s)-1
+}
+
 func isNewerSemver(remote, current string) bool {
 	r, okR := parseSemver(remote)
 	c, okC := parseSemver(current)
@@ -193,7 +204,9 @@ func isNewerSemver(remote, current string) bool {
 			return r[i] > c[i]
 		}
 	}
-	return false
+	// Per SemVer 2.0: a formal release (e.g. v0.8.0) is strictly newer than a
+	// prerelease/dev build of the same X.Y.Z (e.g. 0.8.0-dev).
+	return !hasSemverPrerelease(remote) && hasSemverPrerelease(current)
 }
 
 func isValidHexSHA256(s string) bool {

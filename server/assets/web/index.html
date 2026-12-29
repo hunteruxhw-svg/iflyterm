@@ -48,6 +48,8 @@
       </div>
     </div>
 
+    <div class="attention-bar hidden" id="attentionBar" aria-label="待处理会话摘要"></div>
+
     <div class="sidebar-list" id="sidebarList">
       <div class="empty-hint">正在加载会话列表...</div>
     </div>
@@ -88,7 +90,7 @@
 
     <!-- 会话内搜索条 -->
     <div class="chat-search-bar hidden" id="chatSearchBar">
-      <input id="chatSearchInput" type="text" placeholder="搜索当前对话消息..." autocomplete="off">
+      <input id="chatSearchInput" type="text" placeholder="搜索当前对话消息与工具输出..." autocomplete="off">
       <span class="chat-search-count" id="chatSearchCount">0/0</span>
       <button type="button" class="mini-btn" id="btnSearchPrev" title="上一处">↑</button>
       <button type="button" class="mini-btn" id="btnSearchNext" title="下一处">↓</button>
