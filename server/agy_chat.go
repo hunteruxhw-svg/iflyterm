@@ -1061,7 +1061,8 @@ func (m *agyManager) bindCmdlineIfAllowed(
 				return false
 			}
 			if cur.ConversationID != b.ConversationID &&
-				(cur.Source == "hook" || cur.Source == "manual" || cur.Source == "auto") {
+				(cur.Source == "hook" || cur.Source == "manual" ||
+					(cur.Source == "auto" && b.Source != "session-file")) {
 				m.mu.Unlock()
 				return false
 			}
@@ -3274,11 +3275,13 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 		convByID[convs[i].ConversationID] = &convs[i]
 	}
 
-	// Build tabs with explicit bindings (hook / manual / cmdline).
+	// Build tabs with explicit bindings (hook / manual / cmdline / session-file).
 	usedConvs := make(map[string]bool)
 	tabs := make([]AgyTabSummary, 0, len(liveSessions))
 	tabStartByIdx := make([]time.Time, 0, len(liveSessions))
 	tabAgentStartByIdx := make([]time.Time, 0, len(liveSessions))
+	tabCmdLineByIdx := make([]string, 0, len(liveSessions))
+	tabLiveByIdx := make([]liveSession, 0, len(liveSessions))
 
 	liveStartByPID := make(map[uint32]time.Time, len(liveSessions))
 	for _, ls := range liveSessions {
@@ -3352,6 +3355,7 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 		binding          agyBinding
 		agentPID         uint32
 		sessionStartedAt time.Time
+		cmdLine          string
 	}
 	var clearedTabs []clearedPending
 
@@ -3473,12 +3477,45 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 			}
 		}
 
-		// If a live hook, manual bind, or post-/clear auto-match already reported a conversation for
+		// Claude Code natively writes ~/.claude/sessions/<PID>.json for every interactive
+		// process (updating on /resume and /clear), giving deterministic session ID & CWD
+		// even without hooks installed or newly written JSONL lines.
+		pidSessCID := ""
+		if ap.Provider == providerClaude && ap.PID != 0 {
+			if scid, scwd, ok := lookupClaudePIDSession(ap.PID, agentStart); ok && !isSubagentTranscript(scid) {
+				pidSessCID = scid
+				if scwd != "" {
+					tab.Cwd = scwd
+				}
+			}
+		}
+
+		// If a live hook, manual bind, session-file, or post-/clear auto-match already reported a conversation for
 		// THIS exact agent process PID, prefer it over the immutable startup cmdline flag.
 		sameProcLiveBind := savedValid && b.AgentPID != 0 && ap.PID != 0 && b.AgentPID == ap.PID &&
-			(b.Source == "hook" || b.Source == "manual" || b.Source == "auto")
+			(b.Source == "hook" || b.Source == "manual" || b.Source == "auto" || b.Source == "session-file")
 
-		if sameClearedProc {
+		if sameClearedProc && pidSessCID != "" && pidSessCID != b.PrevConvID && !usedConvs[pidSessCID] {
+			if m.bindIfStillCleared(info.PID, b.ClearedAt, agyBinding{
+				WTPID:            info.PID,
+				AgyPID:           b.AgyPID,
+				AgentPID:         ap.PID,
+				SessionStartedAt: info.StartedAt,
+				Provider:         providerClaude,
+				ConversationID:   pidSessCID,
+				Source:           "session-file",
+				UpdatedAt:        time.Now(),
+			}) {
+				sameClearedProc = false
+				tab.ConversationID = pidSessCID
+				tab.BindSource = "session-file"
+				usedConvs[pidSessCID] = true
+			}
+		}
+
+		if tab.ConversationID != "" {
+			// Already deterministically promoted from cleared state via Claude PID session file.
+		} else if sameClearedProc {
 			// Emit "clear" on the wire so installed mobile clients treat new/restart/clear uniformly as blank.
 			tab.BindSource = "clear"
 			if ap.PID != 0 && b.AgentPID == 0 {
@@ -3502,7 +3539,35 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 				binding:          b,
 				agentPID:         ap.PID,
 				sessionStartedAt: info.StartedAt,
+				cmdLine:          ap.CmdLine,
 			})
+		} else if pidSessCID != "" && !usedConvs[pidSessCID] &&
+			(!sameProcLiveBind || ((b.Source == "auto" || b.Source == "session-file") && b.ConversationID != pidSessCID)) {
+			tab.ConversationID = pidSessCID
+			if hasSaved && b.ConversationID == pidSessCID && b.Source != "" {
+				tab.BindSource = b.Source
+			} else {
+				tab.BindSource = "session-file"
+			}
+			if hasSaved && b.ConversationID == pidSessCID && b.RunState != "" {
+				tab.RunState, tab.StateReason = freshHookRunStateWithReason(b.RunState, b.StateReason, b.UpdatedAt)
+			}
+			usedConvs[pidSessCID] = true
+			if !hasSaved || b.ConversationID != pidSessCID || (ap.PID != 0 && b.AgentPID != ap.PID) || b.SessionStartedAt.IsZero() {
+				src := "session-file"
+				if hasSaved && b.ConversationID == pidSessCID && b.Source != "" {
+					src = b.Source
+				}
+				m.bindCmdlineIfAllowed(info.PID, hasSaved, b.UpdatedAt, b.ClearedAt, agyBinding{
+					WTPID:            info.PID,
+					AgentPID:         ap.PID,
+					SessionStartedAt: info.StartedAt,
+					Provider:         providerClaude,
+					ConversationID:   pidSessCID,
+					Source:           src,
+					UpdatedAt:        time.Now(),
+				})
+			}
 		} else if cmdCID != "" && !sameProcLiveBind {
 			tab.ConversationID = cmdCID
 			if hasSaved && b.ConversationID == cmdCID && b.Source != "" {
@@ -3554,6 +3619,8 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 		tabs = append(tabs, tab)
 		tabStartByIdx = append(tabStartByIdx, info.StartedAt)
 		tabAgentStartByIdx = append(tabAgentStartByIdx, agentStart)
+		tabCmdLineByIdx = append(tabCmdLineByIdx, ap.CmdLine)
+		tabLiveByIdx = append(tabLiveByIdx, ls)
 	}
 
 	// Pass 2: for tabs in cleared/new/restart state, bind only a genuinely newer unclaimed transcript
@@ -3601,6 +3668,8 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 				continue
 			}
 		}
+		allowResumedHistory := isResumeWithoutIDCmdLine(wantProv, ct.cmdLine) ||
+			(b.Source == "restart" && wantProv == providerClaude && !isClaudeHookInstalled())
 		for _, c := range convs {
 			cProv := c.Provider
 			if cProv == "" {
@@ -3613,7 +3682,7 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 				continue
 			}
 			if mt, ok := convModByID[c.ConversationID]; ok && mt.After(b.ClearedAt) &&
-				isConversationCreatedSince(c.ConversationID, convPathByID[c.ConversationID], convInfoByID[c.ConversationID], b.ClearedAt) {
+				(allowResumedHistory || isConversationCreatedSince(c.ConversationID, convPathByID[c.ConversationID], convInfoByID[c.ConversationID], b.ClearedAt)) {
 				if m.bindIfStillCleared(tab.WTPID, b.ClearedAt, agyBinding{
 					WTPID:            tab.WTPID,
 					AgyPID:           b.AgyPID,
@@ -3659,7 +3728,11 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 		fallbackID := ""
 		legacyCwdFallbackID := ""
 		legacyFallbackID := ""
-		hookBackedProvider := wantProv == providerAgy || wantProv == providerClaude
+		resumeFlag := isResumeWithoutIDCmdLine(wantProv, tabCmdLineByIdx[i])
+		hookBackedProvider := wantProv == providerAgy || (wantProv == providerClaude && isClaudeHookInstalled())
+		if resumeFlag {
+			hookBackedProvider = false
+		}
 		for _, c := range convs {
 			cProv := c.Provider
 			if cProv == "" {
@@ -3675,8 +3748,8 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 			// minModTime already includes a 5s tolerance; compare directly without double-subtracting.
 			createdAfterStart := isConversationCreatedAtOrAfter(c.ConversationID, convPathByID[c.ConversationID], convInfoByID[c.ConversationID], minModTime)
 			if !createdAfterStart {
-				// Hook-backed providers (Agy/Claude) report resumed historical sessions via hook;
-				// never let an unbound tab hijack an unrelated old conversation from background activity.
+				// Hook-backed providers (Agy/installed Claude) report resumed historical sessions via hook;
+				// never let a fresh blank tab hijack an unrelated old conversation from background activity.
 				if hookBackedProvider {
 					continue
 				}
@@ -3704,6 +3777,30 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 		if chosenID == "" {
 			chosenID = legacyFallbackID
 		}
+		if chosenID == "" && resumeFlag {
+			if matched, ok := matchResumedSessionByScreen(wantProv, tabLiveByIdx[i], tabs[i].AgyPID, tabs[i].Title, tabs[i].Cwd, usedConvs); ok {
+				registerSessionPath(matched.ConvID, matched.Path, matched.Cwd)
+				chosenID = matched.ConvID
+				if matched.Cwd != "" && tabs[i].Cwd != matched.Cwd {
+					tabs[i].Cwd = matched.Cwd
+				}
+				if convByID[matched.ConvID] == nil && matched.Info != nil {
+					c := m.summarizeConversationMetaCached(matched.ConvID, matched.Info)
+					c.Provider = matched.Provider
+					if matched.Cwd != "" {
+						c.Cwd = matched.Cwd
+					}
+					convs = append(convs, c)
+					convModByID[matched.ConvID] = matched.Info.ModTime()
+					convPathByID[matched.ConvID] = matched.Path
+					convInfoByID[matched.ConvID] = matched.Info
+					convByID = make(map[string]*AgyConversationSummary, len(convs))
+					for ci := range convs {
+						convByID[convs[ci].ConversationID] = &convs[ci]
+					}
+				}
+			}
+		}
 		if chosenID != "" {
 			if m.bindIfUnbound(tabs[i].WTPID, agyBinding{
 				WTPID:            tabs[i].WTPID,
@@ -3718,6 +3815,45 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 				tabs[i].BindSource = "auto"
 				usedConvs[chosenID] = true
 			}
+		}
+	}
+
+	// Ensure every deterministically bound historical conversation (e.g. older session resumed
+	// via Claude PID session file or --resume) is present in convs so the sidebar and chat view
+	// render its full metadata even when it falls outside the top-N recent scan window.
+	addedBound := false
+	addedBoundSeen := make(map[string]bool)
+	for i := range tabs {
+		cid := tabs[i].ConversationID
+		if cid == "" || convByID[cid] != nil || addedBoundSeen[cid] {
+			continue
+		}
+		prov, p := resolveSessionPath(cid)
+		if p == "" {
+			continue
+		}
+		fi, err := os.Stat(p)
+		if err != nil {
+			continue
+		}
+		c := m.summarizeConversationMetaCached(cid, fi)
+		c.Provider = prov
+		if cwd := lookupSessionCwd(cid); cwd != "" {
+			c.Cwd = cwd
+		} else if tabs[i].Cwd != "" {
+			c.Cwd = tabs[i].Cwd
+		}
+		convs = append(convs, c)
+		convModByID[cid] = fi.ModTime()
+		convPathByID[cid] = p
+		convInfoByID[cid] = fi
+		addedBoundSeen[cid] = true
+		addedBound = true
+	}
+	if addedBound {
+		convByID = make(map[string]*AgyConversationSummary, len(convs))
+		for ci := range convs {
+			convByID[convs[ci].ConversationID] = &convs[ci]
 		}
 	}
 
