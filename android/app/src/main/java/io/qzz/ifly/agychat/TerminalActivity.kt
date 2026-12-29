@@ -277,13 +277,25 @@ class TerminalActivity : AppCompatActivity() {
                 title = "返回对话视图"
             ) { finish() }
         )
-        val directUrl = AgyChatApp.instance.getDirectBaseUrl()
-        if (AgyChatApp.isValidHttpOrHttpsUrl(directUrl)) {
+        val webTarget = AgyChatApp.resolveWebBrowserTarget(AgyChatApp.instance.getActiveHost())
+        if (webTarget != null) {
             termItems.add(
                 GlobalMoreSheetHelper.MenuItem.Action(
-                    title = "在外部浏览器打开",
-                    subtitle = directUrl
-                ) { GlobalMoreSheetHelper.openExternalUrl(this, directUrl) }
+                    title = "在浏览器中打开 / 复制链接",
+                    subtitle = if (webTarget.requiresSystemTailscale) {
+                        "复制 /terminal 链接到已连 Tailscale 的电脑或平板"
+                    } else {
+                        webTarget.baseUrl
+                    }
+                ) {
+                    GlobalMoreSheetHelper.showWebBrowserContinueSheet(
+                        context = this,
+                        target = webTarget,
+                        conversationId = "",
+                        wtPid = wtPid,
+                        preferTerminal = true
+                    )
+                }
             )
         }
         GlobalMoreSheetHelper.show(

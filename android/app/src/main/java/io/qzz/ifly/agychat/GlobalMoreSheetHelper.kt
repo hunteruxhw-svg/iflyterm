@@ -522,6 +522,105 @@ object GlobalMoreSheetHelper {
         attachLifecycleAndShow(context, sheet, root)
     }
 
+    fun copyWebUrlWithHint(context: Context, url: String, requiresSystemTailscale: Boolean, label: String = "网页对话链接") {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("iflyterm_web_url", url))
+        val tip = if (requiresSystemTailscale) {
+            "已复制$label（需目标设备已连同一 Tailscale 网络）"
+        } else {
+            "已复制$label"
+        }
+        Toast.makeText(context, tip, Toast.LENGTH_LONG).show()
+    }
+
+    fun showWebBrowserContinueSheet(
+        context: Activity,
+        target: AgyChatApp.WebBrowserTarget,
+        conversationId: String = "",
+        wtPid: Long = 0L,
+        preferTerminal: Boolean = false
+    ) {
+        val chatUrl = AgyChatApp.buildWebSessionUrl(
+            baseUrl = target.baseUrl,
+            conversationId = conversationId,
+            wtPid = wtPid,
+            terminalMode = false
+        ) ?: return
+        val termUrl = AgyChatApp.buildWebSessionUrl(
+            baseUrl = target.baseUrl,
+            conversationId = "",
+            wtPid = wtPid,
+            terminalMode = true
+        ) ?: chatUrl
+
+        val (sheet, root) = createSettingsSheet(context)
+        val sheetTitle = if (preferTerminal) "在浏览器中使用终端" else "在浏览器中继续对话"
+        val sheetSub = if (target.requiresSystemTailscale) {
+            "Tailscale 组网 · 建议复制到电脑或平板浏览器继续"
+        } else {
+            "直连模式 · 支持在大屏浏览器无缝接力当前会话"
+        }
+        root.addView(ThemeHelper.createSheetHeader(context, sheetTitle, sheetSub))
+
+        val primaryUrl = if (preferTerminal) termUrl else chatUrl
+        val primaryCopyLabel = if (preferTerminal) "终端网页链接" else "当前对话网页链接"
+        val items = mutableListOf<MenuItem>()
+
+        if (target.requiresSystemTailscale) {
+            // TSNET: prioritize copying for desktop/tablet browser because phone system browser usually lacks system Tailscale VPN.
+            items.add(
+                MenuItem.Action(
+                    title = "复制$primaryCopyLabel（推荐）",
+                    subtitle = "发给已登录同一 Tailscale 的电脑或平板浏览器打开\n$primaryUrl"
+                ) { copyWebUrlWithHint(context, primaryUrl, true, primaryCopyLabel) }
+            )
+            items.add(
+                MenuItem.Action(
+                    title = if (preferTerminal) "在手机浏览器打开终端" else "在手机浏览器打开对话",
+                    subtitle = "仅当手机已开启系统 Tailscale VPN 时可用"
+                ) { openExternalUrl(context, primaryUrl) }
+            )
+        } else {
+            items.add(
+                MenuItem.Action(
+                    title = if (preferTerminal) "在浏览器打开原始终端" else "在浏览器打开当前对话",
+                    subtitle = primaryUrl
+                ) { openExternalUrl(context, primaryUrl) }
+            )
+            items.add(
+                MenuItem.Action(
+                    title = "复制$primaryCopyLabel",
+                    subtitle = "粘贴到电脑或平板浏览器即可直接定位到本会话"
+                ) { copyWebUrlWithHint(context, primaryUrl, false, primaryCopyLabel) }
+            )
+        }
+
+        if (preferTerminal) {
+            items.add(
+                MenuItem.Action(
+                    title = "复制网页对话模式链接",
+                    subtitle = chatUrl
+                ) { copyWebUrlWithHint(context, chatUrl, target.requiresSystemTailscale, "网页对话链接") }
+            )
+        } else {
+            items.add(
+                MenuItem.Action(
+                    title = if (target.requiresSystemTailscale) "复制原始终端链接 (/terminal)" else "在浏览器打开原始终端 (/terminal)",
+                    subtitle = termUrl
+                ) {
+                    if (target.requiresSystemTailscale) {
+                        copyWebUrlWithHint(context, termUrl, true, "终端网页链接")
+                    } else {
+                        openExternalUrl(context, termUrl)
+                    }
+                }
+            )
+        }
+
+        root.addView(buildGroupSection(context, sheet, MenuGroup(title = "浏览器入口", items = items), isFirst = true))
+        attachLifecycleAndShow(context, sheet, root)
+    }
+
     fun openExternalUrl(context: Activity, url: String) {
         val trimmed = url.trim()
         if (!AgyChatApp.isValidHttpOrHttpsUrl(trimmed) ||

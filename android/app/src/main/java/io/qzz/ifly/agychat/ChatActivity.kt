@@ -4218,6 +4218,30 @@ class ChatActivity : AppCompatActivity() {
                 subtitle = "直达实时 ConPTY 原始终端"
             ) { openEmbeddedTerminal() }
         )
+        val webTarget = AgyChatApp.resolveWebBrowserTarget(AgyChatApp.instance.getActiveHost())
+        if (webTarget != null) {
+            val targetConv = if (activeSessionKind == "main") conversationId else rootConversationId
+            val targetPid = if (boundPid > 0L) boundPid else rootBoundPid
+            sessionItems.add(
+                GlobalMoreSheetHelper.MenuItem.Action(
+                    title = "在浏览器中继续对话",
+                    value = if (webTarget.requiresSystemTailscale) "复制 / 浏览" else "大屏接力",
+                    subtitle = if (webTarget.requiresSystemTailscale) {
+                        "复制链接到已连 Tailscale 的电脑或平板浏览器"
+                    } else {
+                        webTarget.baseUrl
+                    }
+                ) {
+                    GlobalMoreSheetHelper.showWebBrowserContinueSheet(
+                        context = this,
+                        target = webTarget,
+                        conversationId = targetConv,
+                        wtPid = targetPid,
+                        preferTerminal = false
+                    )
+                }
+            )
+        }
         groups.add(GlobalMoreSheetHelper.MenuGroup(title = "当前会话", items = sessionItems))
 
         // 2. 终端控制
@@ -4233,15 +4257,6 @@ class ChatActivity : AppCompatActivity() {
                         "Esc" to { sendControl("esc", "已发送 Esc") }
                     )
                 )
-            )
-        }
-        val directUrl = AgyChatApp.instance.getDirectBaseUrl()
-        if (AgyChatApp.isValidHttpOrHttpsUrl(directUrl)) {
-            ctrlItems.add(
-                GlobalMoreSheetHelper.MenuItem.Action(
-                    title = "在外部浏览器打开终端",
-                    subtitle = directUrl
-                ) { GlobalMoreSheetHelper.openExternalUrl(this, directUrl) }
             )
         }
         if (ctrlItems.isNotEmpty()) {

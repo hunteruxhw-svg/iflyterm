@@ -1280,6 +1280,7 @@ class MainActivity : AppCompatActivity() {
             )
         )
 
+        val webTarget = AgyChatApp.resolveWebBrowserTarget(active)
         val infoCard = TextView(this).apply {
             text = buildString {
                 append("状态：$stateDesc\n")
@@ -1287,6 +1288,7 @@ class MainActivity : AppCompatActivity() {
                     ConnectionMode.RELAY -> {
                         if (active.relayDeviceId.isNotBlank()) append("设备 ID：${active.relayDeviceId}\n")
                         if (st.deviceFp.length >= 16) append("手机指纹：${st.deviceFp.take(10)}...${st.deviceFp.takeLast(6)}\n")
+                        append("网页对话：电脑终端运行 iflyterm url 获取浏览器地址\n")
                     }
                     ConnectionMode.TSNET -> {
                         if (st.tailscaleIp.isNotBlank()) append("Tailscale IP：${st.tailscaleIp}\n")
@@ -1310,9 +1312,46 @@ class MainActivity : AppCompatActivity() {
         root.addView(
             infoCard,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = (12 * dp).toInt()
+                bottomMargin = (if (webTarget != null) 6 else 12).let { (it * dp).toInt() }
             }
         )
+        if (webTarget != null) {
+            val webChatUrl = AgyChatApp.buildWebSessionUrl(webTarget.baseUrl)
+            if (webChatUrl != null) {
+                val webRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding((4 * dp).toInt(), (2 * dp).toInt(), (4 * dp).toInt(), (10 * dp).toInt())
+                }
+                val tvCopyWeb = TextView(this).apply {
+                    text = if (webTarget.requiresSystemTailscale) "📋 复制网页对话链接（需 Tailscale）" else "📋 复制网页对话链接"
+                    textSize = 12.5f
+                    setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_blue))
+                    setOnClickListener {
+                        GlobalMoreSheetHelper.copyWebUrlWithHint(
+                            this@MainActivity,
+                            webChatUrl,
+                            webTarget.requiresSystemTailscale
+                        )
+                    }
+                }
+                webRow.addView(tvCopyWeb, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                if (!webTarget.requiresSystemTailscale) {
+                    val tvOpenWeb = TextView(this).apply {
+                        text = "浏览器打开 ↗"
+                        textSize = 12.5f
+                        setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_blue))
+                        setPadding((12 * dp).toInt(), 0, 0, 0)
+                        setOnClickListener {
+                            sheet.dismiss()
+                            GlobalMoreSheetHelper.openExternalUrl(this@MainActivity, webChatUrl)
+                        }
+                    }
+                    webRow.addView(tvOpenWeb)
+                }
+                root.addView(webRow)
+            }
+        }
 
         val primaryRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL

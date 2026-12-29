@@ -319,6 +319,12 @@ class AgyChatApp : Application() {
         fun displayLabel(): String = if (args.isBlank()) command else "$command $args"
     }
 
+    data class WebBrowserTarget(
+        val baseUrl: String,
+        val mode: ConnectionMode,
+        val requiresSystemTailscale: Boolean
+    )
+
     private val serverHealthByHost = ConcurrentHashMap<String, ServerHealthInfo>()
 
     fun updateServerHealth(info: ServerHealthInfo) {
@@ -1172,10 +1178,87 @@ class AgyChatApp : Application() {
         const val LOCAL_TOKEN_HEADER = "X-TailTerm-Local-Token"
 
         fun isValidHttpOrHttpsUrl(raw: String): Boolean {
-            val u = runCatching { android.net.Uri.parse(raw.trim()) }.getOrNull() ?: return false
+            val trimmed = raw.trim()
+            if (trimmed.contains('\\') || trimmed.any { it.code <= 0x20 || it.code == 0x7F }) {
+                return false
+            }
+            val u = runCatching { android.net.Uri.parse(trimmed) }.getOrNull() ?: return false
             val scheme = u.scheme?.lowercase(Locale.US) ?: return false
             if (scheme != "http" && scheme != "https") return false
+            if (!u.userInfo.isNullOrEmpty() || u.encodedAuthority?.contains('@') == true) return false
             return !u.host.isNullOrBlank()
+        }
+
+        /**
+         * Resolves a browser-accessible base URL for the given host.
+         * - RELAY always returns null (never reuses stale directUrl or exposes internal 127.0.0.1 proxy).
+         * - DIRECT returns validated host.directUrl.
+         * - TSNET returns validated directUrl or normalized tsTargetAddr/tsTargetHost with requiresSystemTailscale=true.
+         */
+        fun resolveWebBrowserTarget(host: HostProfile?): WebBrowserTarget? {
+            if (host == null) return null
+            return when (host.mode) {
+                ConnectionMode.RELAY -> null
+                ConnectionMode.DIRECT -> {
+                    val raw = host.directUrl.trim()
+                    if (isValidHttpOrHttpsUrl(raw)) {
+                        WebBrowserTarget(baseUrl = raw, mode = ConnectionMode.DIRECT, requiresSystemTailscale = false)
+                    } else null
+                }
+                ConnectionMode.TSNET -> {
+                    val direct = host.directUrl.trim()
+                    val resolved = if (direct.isNotBlank() && isValidHttpOrHttpsUrl(direct)) {
+                        direct
+                    } else {
+                        val addr = host.tsTargetAddr.trim()
+                        val tsHost = host.tsTargetHost.trim()
+                        val cleanAddrNoScheme = addr.removePrefix("http://").removePrefix("https://")
+                        when {
+                            addr.startsWith("http://", ignoreCase = true) ||
+                                addr.startsWith("https://", ignoreCase = true) -> addr
+                            tsHost.isNotBlank() -> {
+                                val portPart = cleanAddrNoScheme.substringAfter(':', "7681")
+                                    .substringBefore('/')
+                                    .ifBlank { "7681" }
+                                "https://$tsHost:$portPart"
+                            }
+                            cleanAddrNoScheme.isNotBlank() -> "http://$cleanAddrNoScheme"
+                            else -> ""
+                        }
+                    }
+                    if (resolved.isNotBlank() && isValidHttpOrHttpsUrl(resolved)) {
+                        WebBrowserTarget(baseUrl = resolved, mode = ConnectionMode.TSNET, requiresSystemTailscale = true)
+                    } else null
+                }
+            }
+        }
+
+        /**
+         * Safely builds a Web Chat (/) or Web Terminal (/terminal) URL using Uri.Builder
+         * from a validated scheme://authority base URL.
+         */
+        fun buildWebSessionUrl(
+            baseUrl: String,
+            conversationId: String = "",
+            wtPid: Long = 0L,
+            terminalMode: Boolean = false
+        ): String? {
+            if (!isValidHttpOrHttpsUrl(baseUrl)) return null
+            val parsed = runCatching { android.net.Uri.parse(baseUrl.trim()) }.getOrNull() ?: return null
+            val scheme = parsed.scheme?.lowercase(Locale.US) ?: return null
+            val authority = parsed.encodedAuthority?.takeIf { it.isNotBlank() && !it.contains('@') } ?: return null
+            val builder = android.net.Uri.Builder()
+                .scheme(scheme)
+                .encodedAuthority(authority)
+                .path(if (terminalMode) "/terminal" else "/")
+            val cleanConv = conversationId.trim()
+            if (!terminalMode && cleanConv.isNotEmpty()) {
+                builder.appendQueryParameter("conv", cleanConv)
+            }
+            if (wtPid > 0L) {
+                builder.appendQueryParameter("pid", wtPid.toString())
+            }
+            return builder.build().toString()
         }
 
         fun isPrivateCleartextHost(host: String): Boolean {
