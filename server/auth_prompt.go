@@ -23,14 +23,28 @@ import (
 )
 
 const (
-	authPromptDefaultTTL    = 180 * time.Second
-	authMobileActiveWindow  = 45 * time.Second
-	authPromptDebounce      = 350 * time.Millisecond
-	authEventPostTimeout    = 350 * time.Millisecond
-	authOAuthForwardCap     = 16 * 1024
-	authOAuthSuppressTTL    = 60 * time.Second
-	authCancelSuppressTTL   = 15 * time.Second
+	authPromptDefaultTTL     = 180 * time.Second
+	authMobileActiveWindow   = 45 * time.Second
+	authPromptDebounce       = 350 * time.Millisecond
+	authEventPostTimeout     = 350 * time.Millisecond
+	authOAuthForwardCap      = 16 * 1024
+	authOAuthSuppressTTL     = 60 * time.Second
+	authCancelSuppressTTL    = 15 * time.Second
+	authTUISubmitSuppressTTL = 3 * time.Second
+	authTUIStepInterval      = 60 * time.Millisecond
 )
+
+// PendingAuthOption describes one selectable action in a structured TUI confirmation prompt
+// (e.g. Claude Code / Codex folder trust dialog). KeySteps are never serialized over JSON;
+// web-daemon synthesizes whitelisted VT navigation bytes strictly from (Index, SelectedIndex).
+type PendingAuthOption struct {
+	Key      string   `json:"key"`                 // whitelisted: "trust" | "exit"
+	Label    string   `json:"label"`               // concise mobile button label
+	RawLabel string   `json:"raw_label,omitempty"` // original terminal option text
+	Style    string   `json:"style,omitempty"`     // "primary" | "danger" | "secondary"
+	Index    int      `json:"index"`               // 0-based visual menu index
+	KeySteps [][]byte `json:"-"`                   // web-daemon memory only
+}
 
 // PendingAuthField describes one structured input row inside a secure mobile auth form.
 type PendingAuthField struct {
@@ -42,24 +56,26 @@ type PendingAuthField struct {
 	Value       string `json:"value,omitempty"` // non-secret prefill only
 }
 
-// PendingAuthPrompt is an ephemeral, memory-only authentication prompt pushed to mobile.
+// PendingAuthPrompt is an ephemeral, memory-only authentication or TUI confirmation prompt pushed to mobile.
 // Secrets submitted in response NEVER touch disk, transcripts, drafts, queues, or logs.
 type PendingAuthPrompt struct {
-	PromptID     string             `json:"prompt_id"`
-	WTPID        uint32             `json:"wt_pid"`
-	Kind         string             `json:"kind"` // "askpass" | "pty_secret" | "oauth_handoff"
-	Title        string             `json:"title"`
-	SourceHint   string             `json:"source_hint"`
-	ProcessName  string             `json:"process_name,omitempty"`
-	Fields       []PendingAuthField `json:"fields,omitempty"`
-	AuthorizeURL string             `json:"authorize_url,omitempty"`
-	DeviceCode   string             `json:"device_code,omitempty"`
-	CallbackHost string             `json:"callback_host,omitempty"`
-	CallbackPort uint16             `json:"callback_port,omitempty"`
-	CallbackPath string             `json:"callback_path,omitempty"`
-	EchoState    string             `json:"echo_state"` // "disabled" | "enabled" | "unknown"
-	CreatedAtMs  int64              `json:"created_at_ms"`
-	ExpiresAtMs  int64              `json:"expires_at_ms"`
+	PromptID      string              `json:"prompt_id"`
+	WTPID         uint32              `json:"wt_pid"`
+	Kind          string              `json:"kind"` // "askpass" | "pty_secret" | "oauth_handoff" | "tui_confirm"
+	Title         string              `json:"title"`
+	SourceHint    string              `json:"source_hint"`
+	ProcessName   string              `json:"process_name,omitempty"`
+	Fields        []PendingAuthField  `json:"fields,omitempty"`
+	Options       []PendingAuthOption `json:"options,omitempty"`
+	SelectedIndex int                 `json:"selected_index,omitempty"`
+	AuthorizeURL  string              `json:"authorize_url,omitempty"`
+	DeviceCode    string              `json:"device_code,omitempty"`
+	CallbackHost  string              `json:"callback_host,omitempty"`
+	CallbackPort  uint16              `json:"callback_port,omitempty"`
+	CallbackPath  string              `json:"callback_path,omitempty"`
+	EchoState     string              `json:"echo_state"` // "disabled" | "enabled" | "unknown"
+	CreatedAtMs   int64               `json:"created_at_ms"`
+	ExpiresAtMs   int64               `json:"expires_at_ms"`
 }
 
 type askpassReply struct {
@@ -145,7 +161,10 @@ func (m *authPromptManager) suppressSigLocked(wtPID uint32, sig string, ttl time
 		perWT = make(map[string]int64)
 		m.suppressed[wtPID] = perWT
 	}
-	perWT[sig] = nowMs + ttl.Milliseconds()
+	exp := nowMs + ttl.Milliseconds()
+	if exp > perWT[sig] {
+		perWT[sig] = exp
+	}
 }
 
 func (m *authPromptManager) isSuppressedLocked(wtPID uint32, sig string, nowMs int64) bool {
@@ -246,11 +265,141 @@ func cloneAuthPrompt(p PendingAuthPrompt) *PendingAuthPrompt {
 		cp.Fields = make([]PendingAuthField, len(p.Fields))
 		copy(cp.Fields, p.Fields)
 	}
+	if len(p.Options) > 0 {
+		cp.Options = make([]PendingAuthOption, len(p.Options))
+		for i, opt := range p.Options {
+			optCopy := opt
+			if len(opt.KeySteps) > 0 {
+				optCopy.KeySteps = make([][]byte, len(opt.KeySteps))
+				for j, st := range opt.KeySteps {
+					optCopy.KeySteps[j] = append([]byte(nil), st...)
+				}
+			}
+			cp.Options[i] = optCopy
+		}
+	}
 	return &cp
 }
 
 func authPromptSignature(p PendingAuthPrompt) string {
-	return fmt.Sprintf("%s|%s|%s|%s|%d|%s|%s", p.Kind, p.SourceHint, p.AuthorizeURL, p.DeviceCode, p.CallbackPort, p.CallbackPath, p.EchoState)
+	base := fmt.Sprintf("%s|%s|%s|%s|%d|%s|%s", p.Kind, p.SourceHint, p.AuthorizeURL, p.DeviceCode, p.CallbackPort, p.CallbackPath, p.EchoState)
+	if p.Kind == "tui_confirm" {
+		var ob strings.Builder
+		ob.WriteString(base)
+		ob.WriteString("|t=")
+		ob.WriteString(p.Title)
+		ob.WriteString("|sel=")
+		ob.WriteString(strconv.Itoa(p.SelectedIndex))
+		for _, opt := range p.Options {
+			ob.WriteByte('|')
+			ob.WriteString(opt.Key)
+			ob.WriteByte(':')
+			ob.WriteString(strconv.Itoa(opt.Index))
+		}
+		return ob.String()
+	}
+	return base
+}
+
+func tuiConfirmBaseSig(p PendingAuthPrompt) string {
+	return "tui_confirm_base|" + p.Title + "|" + p.SourceHint
+}
+
+// normalizeAndBuildTUIConfirm validates a broker-reported tui_confirm payload inside web-daemon
+// and synthesizes memory-only VT navigation KeySteps strictly from whitelisted (Index, SelectedIndex).
+func normalizeAndBuildTUIConfirm(p *PendingAuthPrompt) bool {
+	if p == nil || p.Kind != "tui_confirm" {
+		return false
+	}
+	if len(p.Options) != 2 {
+		return false
+	}
+	if p.SelectedIndex < 0 || p.SelectedIndex >= len(p.Options) {
+		return false
+	}
+	p.Title = sanitizeAuthHint(p.Title)
+	if p.Title == "" {
+		p.Title = "目录信任确认"
+	}
+	p.SourceHint = sanitizeAuthHint(p.SourceHint)
+	p.Fields = nil
+	p.AuthorizeURL = ""
+	p.DeviceCode = ""
+	p.CallbackHost = ""
+	p.CallbackPort = 0
+	p.CallbackPath = ""
+
+	seenKey := make(map[string]bool, len(p.Options))
+	seenIdx := make(map[int]bool, len(p.Options))
+	selectedMatched := false
+	normalized := make([]PendingAuthOption, 0, len(p.Options))
+	for _, opt := range p.Options {
+		key := strings.ToLower(strings.TrimSpace(opt.Key))
+		if key != "trust" && key != "exit" {
+			return false
+		}
+		if seenKey[key] || opt.Index < 0 || opt.Index >= len(p.Options) || seenIdx[opt.Index] {
+			return false
+		}
+		delta := opt.Index - p.SelectedIndex
+		if delta < -10 || delta > 10 {
+			return false
+		}
+		if opt.Index == p.SelectedIndex {
+			selectedMatched = true
+		}
+		seenKey[key] = true
+		seenIdx[opt.Index] = true
+
+		label := sanitizeAuthHint(opt.Label)
+		if label == "" {
+			if key == "trust" {
+				label = "信任并继续"
+			} else {
+				label = "拒绝并退出"
+			}
+		}
+		style := strings.ToLower(strings.TrimSpace(opt.Style))
+		if style != "primary" && style != "danger" && style != "secondary" {
+			if key == "trust" {
+				style = "primary"
+			} else {
+				style = "danger"
+			}
+		}
+		steps := make([][]byte, 0, absInt(delta)+1)
+		if delta > 0 {
+			for i := 0; i < delta; i++ {
+				steps = append(steps, []byte("\x1b[B"))
+			}
+		} else if delta < 0 {
+			for i := 0; i < -delta; i++ {
+				steps = append(steps, []byte("\x1b[A"))
+			}
+		}
+		steps = append(steps, []byte("\r"))
+
+		normalized = append(normalized, PendingAuthOption{
+			Key:      key,
+			Label:    label,
+			RawLabel: sanitizeAuthHint(opt.RawLabel),
+			Style:    style,
+			Index:    opt.Index,
+			KeySteps: steps,
+		})
+	}
+	if !seenKey["trust"] || !seenKey["exit"] || !selectedMatched {
+		return false
+	}
+	p.Options = normalized
+	return true
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
 }
 
 // GetForWT returns a copy of the active non-expired prompt for wtPID, or nil.
@@ -270,13 +419,16 @@ func (m *authPromptManager) GetForWT(wtPID uint32) *PendingAuthPrompt {
 	return out
 }
 
-// OpenBrokerEvent registers a detected pty_secret or oauth_handoff prompt from a broker tab.
-// An active askpass prompt takes precedence and is not overwritten by passive PTY heuristics.
+// OpenBrokerEvent registers a detected pty_secret, oauth_handoff, or tui_confirm prompt from a broker tab.
+// An active askpass prompt or an in-flight submission takes precedence and is not overwritten by passive PTY heuristics.
 func (m *authPromptManager) OpenBrokerEvent(wtPID uint32, p PendingAuthPrompt) *PendingAuthPrompt {
 	if wtPID == 0 {
 		return nil
 	}
-	if p.Kind != "pty_secret" && p.Kind != "oauth_handoff" {
+	if p.Kind != "pty_secret" && p.Kind != "oauth_handoff" && p.Kind != "tui_confirm" {
+		return nil
+	}
+	if p.Kind == "tui_confirm" && !normalizeAndBuildTUIConfirm(&p) {
 		return nil
 	}
 	now := m.now()
@@ -286,15 +438,19 @@ func (m *authPromptManager) OpenBrokerEvent(wtPID uint32, p PendingAuthPrompt) *
 		p.EchoState = "unknown"
 	}
 	sig := authPromptSignature(p)
+	baseSig := ""
+	if p.Kind == "tui_confirm" {
+		baseSig = tuiConfirmBaseSig(p)
+	}
 
 	m.mu.Lock()
 	m.pruneExpiredLocked(nowMs)
-	if m.isSuppressedLocked(wtPID, sig, nowMs) {
+	if m.isSuppressedLocked(wtPID, sig, nowMs) || (baseSig != "" && m.isSuppressedLocked(wtPID, baseSig, nowMs)) {
 		m.mu.Unlock()
 		return nil
 	}
 	if existing := m.byWT[wtPID]; existing != nil && !existing.consumed {
-		if existing.prompt.Kind == "askpass" {
+		if existing.prompt.Kind == "askpass" || existing.submitting {
 			cp := cloneAuthPrompt(existing.prompt)
 			m.mu.Unlock()
 			return cp
@@ -325,15 +481,15 @@ func (m *authPromptManager) OpenBrokerEvent(wtPID uint32, p PendingAuthPrompt) *
 	return cp
 }
 
-// ClearBrokerEvent removes an active passive broker prompt (pty_secret / oauth_handoff) for wtPID.
-// Active askpass prompts remain until explicitly answered, canceled, or timed out.
+// ClearBrokerEvent removes an active passive broker prompt (pty_secret / oauth_handoff / tui_confirm) for wtPID.
+// Active askpass prompts and in-flight multi-step submissions remain intact until completion or explicit Cancel.
 func (m *authPromptManager) ClearBrokerEvent(wtPID uint32) bool {
 	if wtPID == 0 {
 		return false
 	}
 	m.mu.Lock()
 	existing := m.byWT[wtPID]
-	if existing == nil || existing.prompt.Kind == "askpass" {
+	if existing == nil || existing.prompt.Kind == "askpass" || existing.submitting {
 		m.mu.Unlock()
 		return false
 	}
@@ -591,6 +747,105 @@ func (m *authPromptManager) Submit(
 		return http.StatusBadRequest, errors.New("use oauth-callback endpoint for oauth_handoff")
 	}
 
+	if entry.prompt.Kind == "tui_confirm" {
+		optKey := strings.ToLower(strings.TrimSpace(values["option_key"]))
+		var chosen *PendingAuthOption
+		for i := range entry.prompt.Options {
+			if entry.prompt.Options[i].Key == optKey {
+				chosen = &entry.prompt.Options[i]
+				break
+			}
+		}
+		if chosen == nil || len(chosen.KeySteps) == 0 {
+			m.mu.Unlock()
+			return http.StatusBadRequest, errors.New("invalid tui_confirm option_key")
+		}
+		if ptyWriter == nil {
+			m.mu.Unlock()
+			return http.StatusInternalServerError, errors.New("pty writer unavailable")
+		}
+		steps := make([][]byte, len(chosen.KeySteps))
+		for i, st := range chosen.KeySteps {
+			steps[i] = append([]byte(nil), st...)
+		}
+		entry.submitting = true
+		cancelCh := entry.cancelCh
+		sig := entry.sig
+		baseSig := tuiConfirmBaseSig(entry.prompt)
+		m.mu.Unlock()
+
+		for i, step := range steps {
+			m.mu.Lock()
+			if entry.consumed {
+				entry.submitting = false
+				m.mu.Unlock()
+				return http.StatusGone, errAuthPromptNotFound
+			}
+			m.mu.Unlock()
+
+			if err := ptyWriter(wtPID, step, true); err != nil {
+				needNotify := false
+				m.mu.Lock()
+				entry.submitting = false
+				if i > 0 {
+					// Previous navigation bytes already moved the TUI cursor; discard the stale
+					// entry so a retry cannot act on an outdated SelectedIndex before broker rescans.
+					if !entry.consumed {
+						entry.consumed = true
+						entry.closeCancelLocked()
+						delete(m.byID, promptID)
+						if cur := m.byWT[wtPID]; cur == entry {
+							delete(m.byWT, wtPID)
+						}
+						needNotify = true
+					}
+				}
+				m.mu.Unlock()
+				if needNotify {
+					m.notifyChange()
+				}
+				return http.StatusBadGateway, err
+			}
+			if i+1 < len(steps) {
+				timer := time.NewTimer(authTUIStepInterval)
+				if cancelCh != nil {
+					select {
+					case <-timer.C:
+					case <-cancelCh:
+						timer.Stop()
+						m.mu.Lock()
+						entry.submitting = false
+						m.mu.Unlock()
+						return http.StatusGone, errAuthPromptNotFound
+					}
+				} else {
+					<-timer.C
+				}
+			}
+		}
+
+		doneMs := m.now().UnixMilli()
+		m.mu.Lock()
+		wasConsumed := entry.consumed
+		entry.submitting = false
+		entry.consumed = true
+		entry.closeCancelLocked()
+		if !wasConsumed {
+			m.suppressSigLocked(wtPID, sig, authTUISubmitSuppressTTL, doneMs)
+			m.suppressSigLocked(wtPID, baseSig, authTUISubmitSuppressTTL, doneMs)
+		}
+		delete(m.byID, promptID)
+		if cur := m.byWT[wtPID]; cur == entry {
+			delete(m.byWT, wtPID)
+		}
+		m.mu.Unlock()
+		m.notifyChange()
+		if wasConsumed {
+			return http.StatusGone, errAuthPromptNotFound
+		}
+		return http.StatusOK, nil
+	}
+
 	if entry.prompt.Kind == "askpass" {
 		// Validate value BEFORE marking consumed so empty input does not destroy a live prompt.
 		val := ""
@@ -754,6 +1009,9 @@ func (m *authPromptManager) Cancel(promptID string, wtPID uint32, sendCtrlC bool
 		m.suppressSigLocked(entry.prompt.WTPID, entry.sig, authOAuthSuppressTTL, nowMs)
 	} else if entry.prompt.Kind == "pty_secret" {
 		m.suppressSigLocked(entry.prompt.WTPID, entry.sig, authCancelSuppressTTL, nowMs)
+	} else if entry.prompt.Kind == "tui_confirm" {
+		m.suppressSigLocked(entry.prompt.WTPID, entry.sig, authCancelSuppressTTL, nowMs)
+		m.suppressSigLocked(entry.prompt.WTPID, tuiConfirmBaseSig(entry.prompt), authCancelSuppressTTL, nowMs)
 	}
 	delete(m.byID, entry.prompt.PromptID)
 	if cur := m.byWT[entry.prompt.WTPID]; cur == entry {
@@ -1017,18 +1275,30 @@ func collectForbiddenOAuthPorts() map[uint16]bool {
 // ---------- Terminal Prompt & OAuth Detection ----------
 
 var (
-	authShellPromptRe   = regexp.MustCompile(`(?i)^(PS\s+[A-Z]:\\|[^@\s]+@[^:\s]+:[^\s]*[\$#]\s*$|\$\s*$|#\s*$|>\s*$)`)
-	authPasswordLineRe  = regexp.MustCompile(`(?i)(?:^|\s|\]|\b)(?:(?:password|passphrase|passcode|pin|secret|token|pat|api[_ -]?key)\b|密码|口令)(?:[^:：]|https?://|[A-Za-z]:\\){0,120}[:：]\s*$`)
-	authUsernameLineRe  = regexp.MustCompile(`(?i)(?:^|\s|\b)(?:(?:username|user\s*name|login|account|email)\b|用户名|账号)(?:[^:：]|https?://|[A-Za-z]:\\){0,120}[:：]\s*$`)
-	authOTPLineRe       = regexp.MustCompile(`(?i)(?:^|\s|\b)(?:(?:otp|2fa|mfa|verification\s*code|auth(?:entication)?\s*code)\b|验证码|动态口令)(?:[^:：]|https?://|[A-Za-z]:\\){0,80}[:：]\s*$`)
-	authHostKeyLineRe   = regexp.MustCompile(`(?i)are you sure you want to continue connecting\s*\(yes/no`)
-	authHTTPSURLRe      = regexp.MustCompile(`https://[^\s"'<>\]\)]+`)
-	authDeviceCodeRe    = regexp.MustCompile(`\b([A-Z0-9]{4}-[A-Z0-9]{4})\b`)
-	authDeviceContextRe = regexp.MustCompile(`(?i)(one-time code|device code|enter the code|verification|authorize|login/device|activate)`)
+	authShellPromptRe       = regexp.MustCompile(`(?i)^(PS\s+[A-Z]:\\|[^@\s]+@[^:\s]+:[^\s]*[\$#]\s*$|\$\s*$|#\s*$|>\s*$)`)
+	authStrongShellPromptRe = regexp.MustCompile(`(?i)^(PS\s+[A-Z]:\\|[^@\s]+@[^:\s]+:[^\s]*[\$#]\s*$|[A-Z]:\\[^>]{0,120}>\s*$)`)
+	authPasswordLineRe      = regexp.MustCompile(`(?i)(?:^|\s|\]|\b)(?:(?:password|passphrase|passcode|pin|secret|token|pat|api[_ -]?key)\b|密码|口令)(?:[^:：]|https?://|[A-Za-z]:\\){0,120}[:：]\s*$`)
+	authUsernameLineRe      = regexp.MustCompile(`(?i)(?:^|\s|\b)(?:(?:username|user\s*name|login|account|email)\b|用户名|账号)(?:[^:：]|https?://|[A-Za-z]:\\){0,120}[:：]\s*$`)
+	authOTPLineRe           = regexp.MustCompile(`(?i)(?:^|\s|\b)(?:(?:otp|2fa|mfa|verification\s*code|auth(?:entication)?\s*code)\b|验证码|动态口令)(?:[^:：]|https?://|[A-Za-z]:\\){0,80}[:：]\s*$`)
+	authHostKeyLineRe       = regexp.MustCompile(`(?i)are you sure you want to continue connecting\s*\(yes/no`)
+	authHTTPSURLRe          = regexp.MustCompile(`https://[^\s"'<>\]\)]+`)
+	authDeviceCodeRe        = regexp.MustCompile(`\b([A-Z0-9]{4}-[A-Z0-9]{4})\b`)
+	authDeviceContextRe     = regexp.MustCompile(`(?i)(one-time code|device code|enter the code|verification|authorize|login/device|activate)`)
+
+	tuiTrustTitleClaudeRe  = regexp.MustCompile(`(?i)^(?:trust\s+this\s+folder\?|do\s+you\s+trust\s+the\s+files\s+in\s+this\s+folder\?|(?:quick\s+safety\s+check:\s*)?is\s+this\s+a\s+project\s+you\s+created\s+or\s+one\s+you\s+trust\?)(?:\s|$)`)
+	tuiTrustTitleCodexRe   = regexp.MustCompile(`(?i)^(?:do\s+you\s+trust\s+the\s+contents\s+of\s+this\s+directory\?|trust\s+this\s+directory\?)(?:\s|$)`)
+	tuiTrustOptLineRe      = regexp.MustCompile(`^([>❯›▸●])?\s*(?:(\d+)\.\s*)?(.+?)\s*$`)
+	tuiTrustOptYesRe       = regexp.MustCompile(`(?i)^yes,\s*(?:i\s+trust\s+this\s+(?:folder|directory)|proceed|continue)\b`)
+	tuiTrustOptNoRe        = regexp.MustCompile(`(?i)^no,\s*(?:exit|quit)\b`)
+	tuiTrustFooterRe       = regexp.MustCompile(`(?i)(?:enter\s+to\s+(?:confirm|select)|press\s+enter\s+to\s+continue|esc\s+to\s+cancel)`)
+	tuiTrustPathLineRe     = regexp.MustCompile(`^(?:[A-Za-z]:[\\/]|/|~(?:/|\\|$))`)
+	tuiTrustHomeNoteRe     = regexp.MustCompile(`(?i)(?:your\s+home\s+folder|this\s+session\s+only)`)
+	tuiActiveChatBarRe     = regexp.MustCompile(`(?i)(?:shift\+tab|bypass\s+permissions|plan\s+mode\s+on|accept\s+edits\s+on|esc\s+to\s+interrupt|\?\s+for\s+shortcuts|\bctx:\s*\d|ctrl\+c\s+to\s+exit|ctrl\+g\b)`)
+	tuiChatRuleDividerRe   = regexp.MustCompile(`^[─━═]{20,}$`)
 )
 
-// parseTerminalAuthPrompt inspects visible vtTextScreen lines around the cursor and returns
-// an ephemeral PendingAuthPrompt if an interactive credential or OAuth login prompt is waiting.
+// parseTerminalAuthPrompt inspects visible vtTextScreen lines and returns an ephemeral
+// PendingAuthPrompt if an interactive TUI confirmation, credential, or OAuth login prompt is waiting.
 func parseTerminalAuthPrompt(lines []string, cursorRow, cols int, echoState, fgProc string) *PendingAuthPrompt {
 	if len(lines) == 0 {
 		return nil
@@ -1038,6 +1308,12 @@ func parseTerminalAuthPrompt(lines []string, cursorRow, cols int, echoState, fgP
 	}
 	if cursorRow < 0 || cursorRow >= len(lines) {
 		cursorRow = len(lines) - 1
+	}
+
+	// 0. Check structured TUI folder-trust prompts across the full visible screen BEFORE
+	// cursor-line shell prompt checks (Ink TUI hides/parks the cursor on '>' or top rows).
+	if tui := detectTUIConfirmPrompt(lines, cols, fgProc); tui != nil {
+		return tui
 	}
 
 	// 1. Inspect cursor line first; if the terminal has already returned to an interactive shell
@@ -1164,6 +1440,297 @@ func parseTerminalAuthPrompt(lines []string, cursorRow, cols int, echoState, fgP
 	}
 
 	return nil
+}
+
+func cleanTUILine(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = strings.TrimLeft(s, "│┃║╭╮╰╯┌┐└┘─━═ \t")
+	s = strings.TrimRight(s, "│┃║╭╮╰╯┌┐└┘─━═ \t")
+	return strings.TrimSpace(s)
+}
+
+func looksLikeCodeOrQuotedLine(rawTrimmed string) bool {
+	if rawTrimmed == "" {
+		return false
+	}
+	for _, pfx := range []string{"//", "/*", "*/", "```", "`", `"`, "'", "- ", "* "} {
+		if strings.HasPrefix(rawTrimmed, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+// detectTUIConfirmPrompt scans the entire visible vtTextScreen for Claude Code / Codex CLI
+// folder-trust TUI dialogs. It requires multi-anchor agreement (title + contiguous 2..3 options
+// with unambiguous cursor selection + footer confirm hint) and actively rejects post-trust chat
+// screens or shell prompts to avoid false positives when discussing trust prompts in chat.
+func detectTUIConfirmPrompt(lines []string, cols int, fgProc string) *PendingAuthPrompt {
+	_ = cols
+	if len(lines) == 0 {
+		return nil
+	}
+
+	// 1. Guardrail: if the bottom-most non-empty line is already a real interactive shell prompt,
+	// any trust dialog text above it is stale scrollback.
+	lastNonEmptyIdx := -1
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.TrimSpace(lines[i]) != "" {
+			lastNonEmptyIdx = i
+			break
+		}
+	}
+	if lastNonEmptyIdx < 0 {
+		return nil
+	}
+	lastRaw := strings.TrimSpace(lines[lastNonEmptyIdx])
+	if authStrongShellPromptRe.MatchString(lastRaw) || lastRaw == "$" || lastRaw == "#" {
+		return nil
+	}
+
+	// 2. Guardrail: reject screens showing active chat-mode footers/composers (Claude / Agy / Pi).
+	bottomScanStart := lastNonEmptyIdx - 6
+	if bottomScanStart < 0 {
+		bottomScanStart = 0
+	}
+	hasBottomDivider := false
+	hasBareChatPrompt := false
+	for i := bottomScanStart; i <= lastNonEmptyIdx; i++ {
+		rawTrim := strings.TrimSpace(lines[i])
+		if rawTrim == "" {
+			continue
+		}
+		if tuiActiveChatBarRe.MatchString(rawTrim) {
+			return nil
+		}
+		if tuiChatRuleDividerRe.MatchString(rawTrim) {
+			hasBottomDivider = true
+		}
+		if rawTrim == "❯" || rawTrim == "›" {
+			hasBareChatPrompt = true
+		}
+	}
+	if hasBottomDivider && hasBareChatPrompt {
+		return nil
+	}
+
+	// 3. Locate the latest standalone folder-trust title line on screen.
+	titleIdx := -1
+	providerLabel := ""
+	for i := lastNonEmptyIdx; i >= 0; i-- {
+		rawTrim := strings.TrimSpace(lines[i])
+		if rawTrim == "" || looksLikeCodeOrQuotedLine(rawTrim) {
+			continue
+		}
+		cleaned := cleanTUILine(rawTrim)
+		if cleaned == "" || looksLikeCodeOrQuotedLine(cleaned) {
+			continue
+		}
+		if tuiTrustTitleClaudeRe.MatchString(cleaned) {
+			titleIdx = i
+			providerLabel = "Claude"
+			break
+		}
+		if tuiTrustTitleCodexRe.MatchString(cleaned) {
+			titleIdx = i
+			providerLabel = "Codex"
+			break
+		}
+		// Handle 2-line wrapped Claude or Codex folder-trust titles.
+		if i > 0 {
+			prevClean := cleanTUILine(strings.TrimSpace(lines[i-1]))
+			if prevClean != "" && !looksLikeCodeOrQuotedLine(prevClean) {
+				joined := prevClean + " " + cleaned
+				if tuiTrustTitleClaudeRe.MatchString(joined) {
+					titleIdx = i
+					providerLabel = "Claude"
+					break
+				}
+				if tuiTrustTitleCodexRe.MatchString(joined) {
+					titleIdx = i
+					providerLabel = "Codex"
+					break
+				}
+			}
+		}
+	}
+	if titleIdx < 0 {
+		return nil
+	}
+
+	// 4. Parse contiguous option rows (2..3 items, at most 1 blank line gap) below the title.
+	type parsedOpt struct {
+		key      string
+		label    string
+		rawLabel string
+		style    string
+		index    int
+		selected bool
+		lineIdx  int
+	}
+	optEndLimit := titleIdx + 16
+	if optEndLimit > lastNonEmptyIdx+1 {
+		optEndLimit = lastNonEmptyIdx + 1
+	}
+
+	var opts []parsedOpt
+	firstOptLine := -1
+	lastOptLine := -1
+	blankGap := 0
+	for i := titleIdx + 1; i < optEndLimit; i++ {
+		rawTrim := strings.TrimSpace(lines[i])
+		cleaned := cleanTUILine(rawTrim)
+		if cleaned == "" {
+			if len(opts) > 0 {
+				blankGap++
+				if blankGap > 1 {
+					break
+				}
+			}
+			continue
+		}
+		if looksLikeCodeOrQuotedLine(rawTrim) || looksLikeCodeOrQuotedLine(cleaned) {
+			if len(opts) > 0 {
+				break
+			}
+			continue
+		}
+		m := tuiTrustOptLineRe.FindStringSubmatch(cleaned)
+		if len(m) != 4 {
+			if len(opts) > 0 {
+				break
+			}
+			continue
+		}
+		cursorMark := m[1]
+		optText := strings.TrimSpace(m[3])
+		isYes := tuiTrustOptYesRe.MatchString(optText)
+		isNo := tuiTrustOptNoRe.MatchString(optText)
+		if !isYes && !isNo {
+			if len(opts) > 0 {
+				// Allow stopping right when footer appears after options.
+				break
+			}
+			continue
+		}
+		if len(opts) >= 3 {
+			return nil
+		}
+		blankGap = 0
+		if firstOptLine < 0 {
+			firstOptLine = i
+		}
+		lastOptLine = i
+		opt := parsedOpt{
+			rawLabel: optText,
+			index:    len(opts),
+			selected: cursorMark != "",
+			lineIdx:  i,
+		}
+		if isYes {
+			opt.key = "trust"
+			opt.label = "信任并继续"
+			opt.style = "primary"
+		} else {
+			opt.key = "exit"
+			opt.label = "拒绝并退出"
+			opt.style = "danger"
+		}
+		opts = append(opts, opt)
+	}
+
+	if len(opts) < 2 || len(opts) > 3 {
+		return nil
+	}
+	trustCount, exitCount, selCount, selectedIdx := 0, 0, 0, -1
+	for _, o := range opts {
+		if o.key == "trust" {
+			trustCount++
+		} else if o.key == "exit" {
+			exitCount++
+		}
+		if o.selected {
+			selCount++
+			selectedIdx = o.index
+		}
+	}
+	// Require exact 1 trust option, 1 exit option, and unambiguous single cursor selection.
+	if trustCount != 1 || exitCount != 1 || selCount != 1 || selectedIdx < 0 {
+		return nil
+	}
+
+	// 5. Require footer confirmation anchor within 1..6 lines below the last option.
+	footerFound := false
+	footerEnd := lastOptLine + 6
+	if footerEnd > lastNonEmptyIdx {
+		footerEnd = lastNonEmptyIdx
+	}
+	for i := lastOptLine + 1; i <= footerEnd; i++ {
+		cleaned := cleanTUILine(strings.TrimSpace(lines[i]))
+		if cleaned != "" && tuiTrustFooterRe.MatchString(cleaned) {
+			footerFound = true
+			break
+		}
+	}
+	if !footerFound {
+		return nil
+	}
+
+	// 6. Extract folder path and home-folder note between title and first option.
+	folderPath := ""
+	isHomeNote := false
+	for i := titleIdx + 1; i < firstOptLine; i++ {
+		cleaned := cleanTUILine(strings.TrimSpace(lines[i]))
+		if cleaned == "" {
+			continue
+		}
+		if folderPath == "" && tuiTrustPathLineRe.MatchString(cleaned) {
+			folderPath = cleaned
+		}
+		if tuiTrustHomeNoteRe.MatchString(cleaned) {
+			isHomeNote = true
+		}
+	}
+
+	var hint string
+	switch {
+	case folderPath != "" && isHomeNote:
+		hint = fmt.Sprintf("目录：%s（家目录仅本次会话生效）", folderPath)
+	case folderPath != "":
+		hint = fmt.Sprintf("目录：%s", folderPath)
+	case isHomeNote:
+		hint = "家目录信任仅本次会话生效，请确认是否继续"
+	default:
+		hint = "终端正在等待确认是否信任当前目录"
+	}
+
+	apiOpts := make([]PendingAuthOption, 0, len(opts))
+	for _, o := range opts {
+		apiOpts = append(apiOpts, PendingAuthOption{
+			Key:      o.key,
+			Label:    o.label,
+			RawLabel: o.rawLabel,
+			Style:    o.style,
+			Index:    o.index,
+		})
+	}
+	title := "目录信任确认"
+	if providerLabel != "" {
+		title = "目录信任确认 · " + providerLabel
+	}
+
+	return &PendingAuthPrompt{
+		Kind:          "tui_confirm",
+		Title:         title,
+		SourceHint:    sanitizeAuthHint(hint),
+		ProcessName:   fgProc,
+		Options:       apiOpts,
+		SelectedIndex: selectedIdx,
+		EchoState:     "unknown",
+	}
 }
 
 // joinWrappedTerminalLines stitches URLs that soft-wrapped across 80-120 column vtTextScreen rows.

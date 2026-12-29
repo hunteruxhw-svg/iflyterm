@@ -26,14 +26,15 @@ type fsCompleteEntry struct {
 }
 
 type fsCompleteResponse struct {
-	OS         string            `json:"os"`
-	Sep        string            `json:"sep"`
-	BaseDir    string            `json:"base_dir"`
-	ParentDir  string            `json:"parent_dir"`
-	HomeDir    string            `json:"home_dir"`
-	DefaultCwd string            `json:"default_cwd"`
-	Entries    []fsCompleteEntry `json:"entries"`
-	Truncated  bool              `json:"truncated,omitempty"`
+	OS               string            `json:"os"`
+	Sep              string            `json:"sep"`
+	BaseDir          string            `json:"base_dir"`
+	ParentDir        string            `json:"parent_dir"`
+	HomeDir          string            `json:"home_dir"`
+	DefaultCwd       string            `json:"default_cwd"`
+	DefaultCwdIsHome bool              `json:"default_cwd_is_home"`
+	Entries          []fsCompleteEntry `json:"entries"`
+	Truncated        bool              `json:"truncated,omitempty"`
 }
 
 func isUnsafeFSQuery(raw string) bool {
@@ -144,11 +145,12 @@ func completeHostPath(rawQuery, mode string, limit int) (fsCompleteResponse, boo
 	sep := string(filepath.Separator)
 
 	resp := fsCompleteResponse{
-		OS:         runtime.GOOS,
-		Sep:        sep,
-		HomeDir:    homeDir,
-		DefaultCwd: defCwd,
-		Entries:    []fsCompleteEntry{},
+		OS:               runtime.GOOS,
+		Sep:              sep,
+		HomeDir:          homeDir,
+		DefaultCwd:       defCwd,
+		DefaultCwdIsHome: sameCleanDir(defCwd, homeDir),
+		Entries:          []fsCompleteEntry{},
 	}
 
 	q, ok := cleanFSQueryInput(rawQuery)

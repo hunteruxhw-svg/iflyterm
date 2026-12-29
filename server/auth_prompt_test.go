@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -744,5 +745,465 @@ func TestIsSafePrivateAskpassDir(t *testing.T) {
 				t.Fatal("symlink must fail Unix private askpass dir validation")
 			}
 		}
+	}
+}
+
+func TestTUIConfirmDetectionAndBrokerWebRoundTrip(t *testing.T) {
+	// 1. Claude Code home-folder dialog (default cursor on "No, exit" at index 0, cursor parked at row 0).
+	homeLines := []string{
+		"────────────────────────────────────────────────────────",
+		" Trust this folder?",
+		"",
+		` C:\Users\alice`,
+		"",
+		" This is your home folder, so Yes lasts for this session only.",
+		" Files here can run code without asking. Learn more",
+		"",
+		" > No, exit",
+		"   Yes, I trust this folder",
+		"",
+		" enter to confirm · esc to cancel",
+		"────────────────────────────────────────────────────────",
+	}
+	detected := parseTerminalAuthPrompt(homeLines, 0, 100, "unknown", "claude")
+	if detected == nil || detected.Kind != "tui_confirm" {
+		t.Fatalf("expected tui_confirm for Claude home dialog, got %+v", detected)
+	}
+	if detected.SelectedIndex != 0 || len(detected.Options) != 2 {
+		t.Fatalf("unexpected options/selected: sel=%d opts=%+v", detected.SelectedIndex, detected.Options)
+	}
+	if !strings.Contains(detected.SourceHint, "家目录仅本次会话生效") {
+		t.Fatalf("expected home-folder hint, got %q", detected.SourceHint)
+	}
+
+	// Simulate broker -> web-daemon JSON round-trip (KeySteps is json:"-").
+	wire, err := json.Marshal(detected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(wire), "KeySteps") || strings.Contains(string(wire), `\u001b`) {
+		t.Fatalf("wire JSON must never leak KeySteps: %s", string(wire))
+	}
+	var decoded PendingAuthPrompt
+	if err := json.Unmarshal(wire, &decoded); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Unix(1700002000, 0)
+	mgr := newAuthPromptManager(nil)
+	mgr.nowFn = func() time.Time { return now }
+	opened := mgr.OpenBrokerEvent(9601, decoded)
+	if opened == nil {
+		t.Fatal("expected web-daemon OpenBrokerEvent to accept decoded tui_confirm")
+	}
+
+	// Cursor moves on PC to index 1 -> signature must change and mint a new PromptID with updated KeySteps.
+	movedLines := append([]string(nil), homeLines...)
+	movedLines[8] = "   No, exit"
+	movedLines[9] = " > Yes, I trust this folder"
+	detectedMoved := parseTerminalAuthPrompt(movedLines, 9, 100, "unknown", "claude")
+	if detectedMoved == nil || detectedMoved.SelectedIndex != 1 {
+		t.Fatalf("expected selected_index=1 after cursor move, got %+v", detectedMoved)
+	}
+	openedMoved := mgr.OpenBrokerEvent(9601, *detectedMoved)
+	if openedMoved == nil || openedMoved.PromptID == opened.PromptID {
+		t.Fatalf("expected new PromptID when selected_index changes: old=%q new=%+v", opened.PromptID, openedMoved)
+	}
+
+	// Selecting "exit" when cursor is on index 1 must send Up (\x1b[A) then Enter (\r).
+	var sent [][]byte
+	status, serr := mgr.Submit(openedMoved.PromptID, 9601, false, true, map[string]string{"option_key": "exit"}, func(_ uint32, data []byte, confirm bool) error {
+		if !confirm {
+			t.Error("tui_confirm must pass confirmEchoOn=true")
+		}
+		sent = append(sent, append([]byte(nil), data...))
+		return nil
+	})
+	if status != http.StatusOK || serr != nil {
+		t.Fatalf("expected 200 on tui_confirm submit, got %d err=%v", status, serr)
+	}
+	if len(sent) != 2 || string(sent[0]) != "\x1b[A" || string(sent[1]) != "\r" {
+		t.Fatalf("unexpected key steps for exit from idx 1: %q", sent)
+	}
+
+	// 2. Claude Quick safety check + numbered options + Codex variant.
+	claudeNum := []string{
+		"Quick safety check: Is this a project you created or one you trust?",
+		"/workspace/demo-app",
+		"❯ 1. Yes, proceed",
+		"  2. No, exit",
+		"Enter to confirm · Esc to cancel",
+	}
+	dNum := parseTerminalAuthPrompt(claudeNum, 2, 100, "unknown", "claude")
+	if dNum == nil || dNum.SelectedIndex != 0 || dNum.Options[0].Key != "trust" {
+		t.Fatalf("expected numbered Claude trust prompt, got %+v", dNum)
+	}
+
+	codexLines := []string{
+		"Do you trust the contents of this directory?",
+		"/workspace/demo-app",
+		"> Yes, continue",
+		"  No, quit",
+		"Press enter to continue",
+	}
+	dCodex := parseTerminalAuthPrompt(codexLines, 0, 100, "unknown", "codex")
+	if dCodex == nil || !strings.Contains(dCodex.Title, "Codex") || dCodex.SelectedIndex != 0 {
+		t.Fatalf("expected Codex trust prompt, got %+v", dCodex)
+	}
+}
+
+func TestTUIConfirmMultiStepRaceAndSuppression(t *testing.T) {
+	now := time.Unix(1700003000, 0)
+	mgr := newAuthPromptManager(nil)
+	mgr.nowFn = func() time.Time { return now }
+
+	p := PendingAuthPrompt{
+		Kind:          "tui_confirm",
+		Title:         "目录信任确认 · Claude",
+		SourceHint:    "目录：/workspace/demo",
+		SelectedIndex: 0,
+		Options: []PendingAuthOption{
+			{Key: "exit", Label: "拒绝并退出", Style: "danger", Index: 0},
+			{Key: "trust", Label: "信任并继续", Style: "primary", Index: 1},
+		},
+	}
+	opened := mgr.OpenBrokerEvent(9701, p)
+	if opened == nil {
+		t.Fatal("expected tui_confirm to open")
+	}
+
+	// Simulate broker OnInput -> ClearBrokerEvent AND Ink cursor redraw -> OpenBrokerEvent
+	// firing right after step 1 (\x1b[B) before step 2 (\r) is written.
+	var steps [][]byte
+	status, err := mgr.Submit(opened.PromptID, 9701, false, true, map[string]string{"option_key": "trust"}, func(_ uint32, data []byte, _ bool) error {
+		steps = append(steps, append([]byte(nil), data...))
+		if len(steps) == 1 {
+			if mgr.ClearBrokerEvent(9701) {
+				t.Error("ClearBrokerEvent must NOT clear an active submitting entry")
+			}
+			redraw := p
+			redraw.SelectedIndex = 1
+			if r := mgr.OpenBrokerEvent(9701, redraw); r == nil || r.PromptID != opened.PromptID {
+				t.Errorf("OpenBrokerEvent must preserve submitting entry, got %+v", r)
+			}
+		}
+		return nil
+	})
+	if status != http.StatusOK || err != nil {
+		t.Fatalf("expected 200 on multi-step submit, got %d err=%v", status, err)
+	}
+	if len(steps) != 2 || string(steps[0]) != "\x1b[B" || string(steps[1]) != "\r" {
+		t.Fatalf("expected [\\x1b[B, \\r], got %q", steps)
+	}
+
+	// Immediate post-submit transitional redraw (even with cursor moved to 1) must be suppressed for 3s.
+	postRedraw := p
+	postRedraw.SelectedIndex = 1
+	if reopen := mgr.OpenBrokerEvent(9701, postRedraw); reopen != nil {
+		t.Fatalf("expected post-submit transitional redraw suppressed, got %+v", reopen)
+	}
+	now = now.Add(4 * time.Second)
+	reopenLater := mgr.OpenBrokerEvent(9701, p)
+	if reopenLater == nil {
+		t.Fatal("expected prompt allowed again after post-submit TTL expires")
+	}
+
+	// Cancel must suppress for authCancelSuppressTTL (even if cursor shifts).
+	if !mgr.Cancel(reopenLater.PromptID, 9701, false, nil) {
+		t.Fatal("expected cancel to return true")
+	}
+	if blocked := mgr.OpenBrokerEvent(9701, postRedraw); blocked != nil {
+		t.Fatalf("expected canceled tui_confirm suppressed, got %+v", blocked)
+	}
+
+	// Security: reject non-whitelisted option keys or invalid SelectedIndex.
+	bad := p
+	bad.Options = []PendingAuthOption{
+		{Key: "exec", Label: "Bad", Index: 0},
+		{Key: "exit", Label: "Exit", Index: 1},
+	}
+	if mgr.OpenBrokerEvent(9702, bad) != nil {
+		t.Fatal("non-whitelisted option key must be rejected")
+	}
+	badSel := p
+	badSel.SelectedIndex = 5
+	if mgr.OpenBrokerEvent(9702, badSel) != nil {
+		t.Fatal("out-of-range selected_index must be rejected")
+	}
+}
+
+func TestTUIConfirmAntiFalsePositiveGuardrails(t *testing.T) {
+	// 1. Discussing the trust prompt inside an active Claude/Agy/Pi chat session must NOT trigger.
+	chatScreen := []string{
+		"Trust this folder?",
+		"> No, exit",
+		"  Yes, I trust this folder",
+		"enter to confirm · esc to cancel",
+		"────────────────────────────────────────────────────────",
+		"❯",
+		"────────────────────────────────────────────────────────",
+		"  bypass permissions on (shift+tab to cycle)",
+	}
+	if got := parseTerminalAuthPrompt(chatScreen, 5, 100, "unknown", "claude"); got != nil {
+		t.Fatalf("active chat footer must suppress tui_confirm, got %+v", got)
+	}
+
+	// 2. Returned to shell prompt below stale trust scrollback.
+	shellScreen := []string{
+		"Trust this folder?",
+		"> No, exit",
+		"  Yes, I trust this folder",
+		"enter to confirm · esc to cancel",
+		`PS D:\workspace>`,
+	}
+	if got := parseTerminalAuthPrompt(shellScreen, 4, 100, "enabled", "pwsh"); got != nil {
+		t.Fatalf("shell prompt must suppress stale tui_confirm, got %+v", got)
+	}
+
+	// 3. Missing cursor marker -> must NOT guess and emit prompt.
+	noCursor := []string{
+		"Trust this folder?",
+		"  No, exit",
+		"  Yes, I trust this folder",
+		"enter to confirm · esc to cancel",
+	}
+	if got := parseTerminalAuthPrompt(noCursor, 0, 100, "unknown", "claude"); got != nil {
+		t.Fatalf("ambiguous cursor must not emit tui_confirm, got %+v", got)
+	}
+
+	// 4. Quoted/commented code lines must NOT match.
+	codeLines := []string{
+		`// Trust this folder?`,
+		`// > No, exit`,
+		`//   Yes, I trust this folder`,
+		`// enter to confirm`,
+	}
+	if got := parseTerminalAuthPrompt(codeLines, 0, 100, "unknown", "claude"); got != nil {
+		t.Fatalf("commented code must not emit tui_confirm, got %+v", got)
+	}
+}
+
+func TestSessionCwdExtractionAndResumeResolution(t *testing.T) {
+	invalidateDiscoverCache()
+	t.Cleanup(invalidateDiscoverCache)
+
+	tmp := t.TempDir()
+	projDir := filepath.Join(tmp, "demo-repo")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Claude JSONL with a >70KB leading attachment line (would fail default 64KB bufio.Scanner)
+	// followed by a user record carrying the real cwd.
+	claudeFile := filepath.Join(tmp, "11111111-2222-4333-8444-555555555555.jsonl")
+	hugeBlob := strings.Repeat("A", 75*1024)
+	claudeBody := fmt.Sprintf("{\"type\":\"attachment\",\"blob\":\"%s\"}\n{\"type\":\"user\",\"cwd\":%q,\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n", hugeBlob, projDir)
+	if err := os.WriteFile(claudeFile, []byte(claudeBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := extractSessionCwdFromFile(providerClaude, claudeFile); got != projDir {
+		t.Fatalf("expected Claude cwd %q after >64KB line, got %q", projDir, got)
+	}
+
+	// 2. Codex session_meta payload.cwd & Pi session cwd.
+	codexFile := filepath.Join(tmp, "codex.jsonl")
+	if err := os.WriteFile(codexFile, []byte(fmt.Sprintf("{\"type\":\"session_meta\",\"payload\":{\"cwd\":%q}}\n", projDir)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := extractSessionCwdFromFile(providerCodex, codexFile); got != projDir {
+		t.Fatalf("expected Codex cwd %q, got %q", projDir, got)
+	}
+
+	piFile := filepath.Join(tmp, "pi.jsonl")
+	if err := os.WriteFile(piFile, []byte(fmt.Sprintf("{\"type\":\"session\",\"cwd\":%q}\n", projDir)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := extractSessionCwdFromFile(providerPi, piFile); got != projDir {
+		t.Fatalf("expected Pi cwd %q, got %q", projDir, got)
+	}
+
+	// 3. resolveResumeSpawnCwd priority & missing-dir fallback.
+	convID := "claude:11111111-2222-4333-8444-555555555555"
+	registerSessionPath(convID, claudeFile, projDir)
+	if sp, orig, fb := resolveResumeSpawnCwd(convID, ""); sp != projDir || orig != "" || fb {
+		t.Fatalf("expected original cwd %q without fallback, got sp=%q orig=%q fb=%v", projDir, sp, orig, fb)
+	}
+	explicitDir := filepath.Join(tmp, "override-repo")
+	if err := os.MkdirAll(explicitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if sp, orig, fb := resolveResumeSpawnCwd(convID, explicitDir); sp != explicitDir || orig != "" || fb {
+		t.Fatalf("expected explicit cwd %q, got sp=%q orig=%q fb=%v", explicitDir, sp, orig, fb)
+	}
+	missingDir := filepath.Join(tmp, "deleted-repo")
+	convMissing := "claude:22222222-3333-4444-8555-666666666666"
+	registerSessionPath(convMissing, "", missingDir)
+	if sp, orig, fb := resolveResumeSpawnCwd(convMissing, ""); sp != "" || orig != missingDir || !fb {
+		t.Fatalf("expected fallback for deleted original dir, got sp=%q orig=%q fb=%v", sp, orig, fb)
+	}
+
+	// 4. completeHostPath reports DefaultCwdIsHome accurately (both false and true).
+	t.Setenv("IFLYTERM_DEFAULT_CWD", projDir)
+	fsResp, ok := completeHostPath("", "dir", 10)
+	if !ok {
+		t.Fatal("expected completeHostPath ok")
+	}
+	if fsResp.DefaultCwdIsHome {
+		t.Fatalf("expected DefaultCwdIsHome=false for non-home default %q", fsResp.DefaultCwd)
+	}
+	if homeDir, herr := os.UserHomeDir(); herr == nil && sanitizeTabCwd(homeDir) != "" {
+		t.Setenv("IFLYTERM_DEFAULT_CWD", homeDir)
+		fsHome, okHome := completeHostPath("", "dir", 10)
+		if !okHome || !fsHome.DefaultCwdIsHome {
+			t.Fatalf("expected DefaultCwdIsHome=true when default is home, got ok=%v resp=%+v", okHome, fsHome)
+		}
+	}
+
+	// 5. P1-S1: Non-agy provider must prioritize authoritative JSONL cwd over stale static tab cwd in sessionCwdIndex.
+	staleHome := filepath.Join(tmp, "fake-home")
+	_ = os.MkdirAll(staleHome, 0o755)
+	rememberSessionCwd(convID, staleHome)
+	if got := resolveConversationOriginalCwd(convID); got != projDir {
+		t.Fatalf("expected authoritative JSONL cwd %q over stale index %q, got %q", projDir, staleHome, got)
+	}
+
+	// 6. P2-1 & P2-2: >512KB line is skipped cleanly, non-object payload does not break top-level cwd,
+	// and a corrupted newline-less >2MB file terminates cleanly without reading forever.
+	skipFile := filepath.Join(tmp, "skip-and-payload.jsonl")
+	hugeLine := strings.Repeat("B", 600*1024)
+	skipBody := hugeLine + "\n" +
+		fmt.Sprintf("{\"type\":\"user\",\"payload\":[\"arr\"],\"cwd\":%q}\n", projDir)
+	if err := os.WriteFile(skipFile, []byte(skipBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := extractSessionCwdFromFile(providerClaude, skipFile); got != projDir {
+		t.Fatalf("expected cwd %q after >512KB skipped line + array payload, got %q", projDir, got)
+	}
+	noNewlineFile := filepath.Join(tmp, "corrupt-no-newline.jsonl")
+	if err := os.WriteFile(noNewlineFile, bytes.Repeat([]byte("X"), 2200*1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := extractSessionCwdFromFile(providerClaude, noNewlineFile); got != "" {
+		t.Fatalf("expected empty cwd for newline-less file, got %q", got)
+	}
+
+	// 7. Positive & negative caching behavior.
+	fiSkip, err := os.Stat(skipFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheConv := "claude:33333333-4444-4555-8666-777777777777"
+	if got := extractSessionCwdCached(providerClaude, cacheConv, skipFile, fiSkip); got != projDir {
+		t.Fatalf("expected cached positive cwd %q, got %q", projDir, got)
+	}
+	// Overwrite file on disk -> positive cache must remain sticky without re-reading.
+	_ = os.WriteFile(skipFile, []byte("{}\n"), 0o600)
+	if got := extractSessionCwdCached(providerClaude, cacheConv, skipFile, fiSkip); got != projDir {
+		t.Fatalf("expected sticky positive cache %q, got %q", projDir, got)
+	}
+	emptySmall := filepath.Join(tmp, "small-empty.jsonl")
+	_ = os.WriteFile(emptySmall, []byte("{\"type\":\"mode\"}\n"), 0o600)
+	fiSmall, _ := os.Stat(emptySmall)
+	negConv := "claude:44444444-5555-4666-8777-888888888888"
+	if got := extractSessionCwdCached(providerClaude, negConv, emptySmall, fiSmall); got != "" {
+		t.Fatalf("expected empty cwd initially, got %q", got)
+	}
+	// Append real cwd line -> small file (<64KB) retries on size/modTime change and resolves cwd.
+	_ = os.WriteFile(emptySmall, []byte(fmt.Sprintf("{\"type\":\"mode\"}\n{\"type\":\"user\",\"cwd\":%q}\n", projDir)), 0o600)
+	fiSmall2, _ := os.Stat(emptySmall)
+	if got := extractSessionCwdCached(providerClaude, negConv, emptySmall, fiSmall2); got != projDir {
+		t.Fatalf("expected small negative cache to refresh to %q, got %q", projDir, got)
+	}
+}
+
+func TestTUIConfirmRegressionsP1S2S3S4(t *testing.T) {
+	// P1-S2: Step 0 failure keeps entry retryable; step > 0 failure destroys stale entry.
+	now := time.Unix(1700004000, 0)
+	mgr := newAuthPromptManager(nil)
+	mgr.nowFn = func() time.Time { return now }
+	p := PendingAuthPrompt{
+		Kind:          "tui_confirm",
+		Title:         "目录信任确认 · Claude",
+		SourceHint:    "目录：/workspace/demo",
+		SelectedIndex: 0,
+		Options: []PendingAuthOption{
+			{Key: "exit", Label: "拒绝并退出", Style: "danger", Index: 0},
+			{Key: "trust", Label: "信任并继续", Style: "primary", Index: 1},
+		},
+	}
+	opened := mgr.OpenBrokerEvent(9801, p)
+	if opened == nil {
+		t.Fatal("expected prompt opened")
+	}
+	// Failure on i==0 keeps entry alive for retry.
+	st0, _ := mgr.Submit(opened.PromptID, 9801, false, true, map[string]string{"option_key": "trust"}, func(_ uint32, _ []byte, _ bool) error {
+		return os.ErrClosed
+	})
+	if st0 != http.StatusBadGateway {
+		t.Fatalf("expected 502 on step 0 error, got %d", st0)
+	}
+	if mgr.GetForWT(9801) == nil {
+		t.Fatal("expected prompt to remain retryable after step 0 failure")
+	}
+	// Failure on i==1 (after step 0 already moved cursor) must discard stale entry.
+	calls := 0
+	st1, _ := mgr.Submit(opened.PromptID, 9801, false, true, map[string]string{"option_key": "trust"}, func(_ uint32, _ []byte, _ bool) error {
+		calls++
+		if calls == 2 {
+			return os.ErrClosed
+		}
+		return nil
+	})
+	if st1 != http.StatusBadGateway {
+		t.Fatalf("expected 502 on step 1 error, got %d", st1)
+	}
+	if mgr.GetForWT(9801) != nil {
+		t.Fatal("stale entry must be destroyed after partial navigation failure (i > 0)")
+	}
+
+	// P1-S3: Concurrent Cancel (15s TTL) during last step of Submit must NOT be shortened to 3s.
+	opened2 := mgr.OpenBrokerEvent(9802, p)
+	if opened2 == nil {
+		t.Fatal("expected second prompt opened")
+	}
+	stepCount := 0
+	stC, _ := mgr.Submit(opened2.PromptID, 9802, false, true, map[string]string{"option_key": "trust"}, func(_ uint32, _ []byte, _ bool) error {
+		stepCount++
+		if stepCount == 2 {
+			// Concurrent Cancel arrives during last write.
+			mgr.Cancel(opened2.PromptID, 9802, false, nil)
+		}
+		return nil
+	})
+	if stC != http.StatusGone {
+		t.Fatalf("expected 410 when canceled mid-submit, got %d", stC)
+	}
+	// Advance 5s (> 3s submit TTL, < 15s cancel TTL) -> must STILL be suppressed!
+	now = now.Add(5 * time.Second)
+	if reopen := mgr.OpenBrokerEvent(9802, p); reopen != nil {
+		t.Fatalf("15s cancel suppression must not be shortened to 3s by concurrent Submit, got %+v", reopen)
+	}
+
+	// P1-S4: Wide-screen trailing description after '?' & 2-line wrapped Codex title.
+	wideClaude := []string{
+		"Quick safety check: Is this a project you created or one you trust? (Like your own code or an open-source repo)",
+		"/workspace/demo-app",
+		"❯ 1. Yes, proceed",
+		"  2. No, exit",
+		"Enter to confirm · Esc to cancel",
+	}
+	if got := parseTerminalAuthPrompt(wideClaude, 0, 140, "unknown", "claude"); got == nil || got.Kind != "tui_confirm" {
+		t.Fatalf("wide-screen Claude title with trailing note must match, got %+v", got)
+	}
+	wrappedCodex := []string{
+		"Do you trust the contents of",
+		"this directory? Working with untrusted files can execute code.",
+		"/workspace/demo-app",
+		"> Yes, continue",
+		"  No, quit",
+		"Press enter to continue",
+	}
+	if got := parseTerminalAuthPrompt(wrappedCodex, 0, 80, "unknown", "codex"); got == nil || !strings.Contains(got.Title, "Codex") {
+		t.Fatalf("2-line wrapped Codex title with trailing note must match, got %+v", got)
 	}
 }

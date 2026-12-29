@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -30,10 +31,20 @@ type discoveredSession struct {
 	Info     os.FileInfo
 }
 
+type cachedSessionCwd struct {
+	path    string
+	cwd     string
+	modNano int64
+	size    int64
+	found   bool
+	negDone bool // scanned beyond header threshold with no cwd; avoid re-reading large legacy files
+}
+
 var (
 	sessionPathMu      sync.RWMutex
-	sessionPathIndex   = make(map[string]string) // convID -> abs file path
-	sessionCwdIndex    = make(map[string]string) // convID -> cwd (if known)
+	sessionPathIndex   = make(map[string]string)           // convID -> abs file path
+	sessionCwdIndex    = make(map[string]string)           // convID -> cwd (if known)
+	sessionCwdCache    = make(map[string]cachedSessionCwd) // convID -> cached extraction result
 	discoverCacheMu    sync.Mutex
 	discoverCacheItems []discoveredSession
 	discoverCacheAt    time.Time
@@ -69,10 +80,230 @@ func isValidMultiConvID(id string) bool {
 func registerSessionPath(convID, absPath, cwd string) {
 	sessionPathMu.Lock()
 	sessionPathIndex[convID] = absPath
+	if clean := sanitizeStoredCwd(cwd); clean != "" {
+		sessionCwdIndex[convID] = clean
+	}
+	sessionPathMu.Unlock()
+}
+
+func rememberSessionCwd(convID, cwd string) {
+	if convID == "" {
+		return
+	}
+	clean := sanitizeStoredCwd(cwd)
+	if clean == "" {
+		return
+	}
+	sessionPathMu.Lock()
+	sessionCwdIndex[convID] = clean
+	sessionPathMu.Unlock()
+}
+
+func sanitizeStoredCwd(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 1024 {
+		return ""
+	}
+	if strings.HasPrefix(s, `\\`) || strings.HasPrefix(s, "//") {
+		return ""
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || r == ';' {
+			return ""
+		}
+	}
+	isWinDrive := len(s) >= 3 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':' && (s[2] == '\\' || s[2] == '/')
+	if !filepath.IsAbs(s) && !isWinDrive {
+		return ""
+	}
+	cleaned := filepath.Clean(s)
+	if strings.HasPrefix(cleaned, `\\`) {
+		return ""
+	}
+	return cleaned
+}
+
+// readJSONLLineBounded reads one '\n'-terminated line from r using bufio.Reader (no 64KB scanner cap).
+// Lines larger than maxKeep bytes have their tail drained cleanly up to maxDrain bytes and return
+// skipped=true so subsequent lines in the file are still inspected without scanning corrupted
+// newline-less files to EOF.
+func readJSONLLineBounded(r *bufio.Reader, maxKeep, maxDrain int) (line []byte, skipped bool, bytesRead int, err error) {
+	var buf []byte
+	for {
+		frag, rerr := r.ReadSlice('\n')
+		bytesRead += len(frag)
+		if !skipped {
+			if len(buf)+len(frag) <= maxKeep {
+				buf = append(buf, frag...)
+			} else {
+				buf = nil
+				skipped = true
+			}
+		}
+		if rerr == bufio.ErrBufferFull {
+			if maxDrain > 0 && bytesRead >= maxDrain {
+				return nil, true, bytesRead, io.EOF
+			}
+			continue
+		}
+		return bytes.TrimSpace(buf), skipped, bytesRead, rerr
+	}
+}
+
+// extractSessionCwdFromFile scans the leading lines of a Claude/Codex/Pi JSONL transcript for its
+// original working directory without failing on >64KB attachment/base64 lines.
+func extractSessionCwdFromFile(provider, absPath string) string {
+	if absPath == "" || provider == providerAgy {
+		return ""
+	}
+	f, err := os.Open(absPath)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+
+	maxLines := 64
+	switch provider {
+	case providerCodex:
+		maxLines = 32
+	case providerPi:
+		maxLines = 16
+	}
+	const (
+		maxLineKeep   = 512 * 1024
+		maxTotalBytes = 2 * 1024 * 1024
+	)
+
+	r := bufio.NewReaderSize(f, 32*1024)
+	totalRead := 0
+	for lineIdx := 0; lineIdx < maxLines && totalRead < maxTotalBytes; lineIdx++ {
+		remaining := maxTotalBytes - totalRead
+		line, skipped, n, rerr := readJSONLLineBounded(r, maxLineKeep, remaining)
+		totalRead += n
+		if !skipped && len(line) > 0 && line[0] == '{' {
+			var rec struct {
+				Type    string          `json:"type"`
+				Cwd     string          `json:"cwd"`
+				Payload json.RawMessage `json:"payload"`
+			}
+			if json.Unmarshal(line, &rec) == nil {
+				cand := strings.TrimSpace(rec.Cwd)
+				if cand == "" {
+					pTrim := bytes.TrimSpace(rec.Payload)
+					if len(pTrim) > 0 && pTrim[0] == '{' {
+						var pl struct {
+							Cwd string `json:"cwd"`
+						}
+						if json.Unmarshal(pTrim, &pl) == nil {
+							cand = strings.TrimSpace(pl.Cwd)
+						}
+					}
+				}
+				if clean := sanitizeStoredCwd(cand); clean != "" {
+					return clean
+				}
+			}
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	return ""
+}
+
+func extractSessionCwdCached(provider, convID, absPath string, fi os.FileInfo) string {
+	if convID == "" {
+		return ""
+	}
+	if provider == providerAgy {
+		return lookupSessionCwd(convID)
+	}
+	if absPath == "" {
+		return lookupSessionCwd(convID)
+	}
+	var modNano, size int64
+	if fi != nil {
+		modNano = fi.ModTime().UnixNano()
+		size = fi.Size()
+	}
+
+	sessionPathMu.RLock()
+	cached, ok := sessionCwdCache[convID]
+	existingCwd := sessionCwdIndex[convID]
+	sessionPathMu.RUnlock()
+
+	if ok && cached.path == absPath {
+		if cached.found {
+			return cached.cwd
+		}
+		if cached.negDone || (cached.modNano == modNano && cached.size == size) {
+			return existingCwd
+		}
+	}
+
+	cwd := extractSessionCwdFromFile(provider, absPath)
+	entry := cachedSessionCwd{
+		path:    absPath,
+		cwd:     cwd,
+		modNano: modNano,
+		size:    size,
+		found:   cwd != "",
+		negDone: cwd == "" && size >= 64*1024,
+	}
+
+	sessionPathMu.Lock()
+	if len(sessionCwdCache) > 1000 {
+		sessionCwdCache = make(map[string]cachedSessionCwd)
+	}
+	sessionCwdCache[convID] = entry
 	if cwd != "" {
 		sessionCwdIndex[convID] = cwd
 	}
 	sessionPathMu.Unlock()
+
+	if cwd != "" {
+		return cwd
+	}
+	return existingCwd
+}
+
+func resolveConversationOriginalCwd(convID string) string {
+	prov, absPath := resolveSessionPath(convID)
+	if prov != providerAgy && absPath != "" {
+		if fi, err := os.Stat(absPath); err == nil {
+			if cwd := extractSessionCwdCached(prov, convID, absPath, fi); cwd != "" {
+				return cwd
+			}
+		}
+	}
+	return lookupSessionCwd(convID)
+}
+
+// resolveResumeSpawnCwd determines the best launch directory for /api/agy/resume.
+// Priority: valid explicit request cwd > valid historical session original cwd > server default.
+// When an explicit or recorded original directory no longer exists on disk, fallback is true and
+// origCwd carries the missing path so the UI can inform the user.
+func resolveResumeSpawnCwd(convID, explicitCwd string) (spawnCwd, origCwd string, fallback bool) {
+	explicit := strings.TrimSpace(explicitCwd)
+	if explicit != "" {
+		if clean := sanitizeTabCwd(explicit); clean != "" {
+			return clean, "", false
+		}
+		if hist := resolveConversationOriginalCwd(convID); hist != "" {
+			if cleanHist := sanitizeTabCwd(hist); cleanHist != "" {
+				return cleanHist, explicit, true
+			}
+		}
+		return "", explicit, true
+	}
+	hist := resolveConversationOriginalCwd(convID)
+	if hist == "" {
+		return "", "", false
+	}
+	if cleanHist := sanitizeTabCwd(hist); cleanHist != "" {
+		return cleanHist, "", false
+	}
+	return "", hist, true
 }
 
 func resolveSessionPath(convID string) (provider, absPath string) {
@@ -258,6 +489,10 @@ func discoverProviderSessions(provider string, limit int) []discoveredSession {
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
 	}
+	// Resolve original working directories ONLY for the top-N recent sessions after sorting/truncation.
+	for i := range out {
+		out[i].Cwd = extractSessionCwdCached(out[i].Provider, out[i].ConvID, out[i].Path, out[i].Info)
+	}
 	return out
 }
 
@@ -266,6 +501,9 @@ func invalidateDiscoverCache() {
 	discoverCacheItems = nil
 	discoverCacheAt = time.Time{}
 	discoverCacheMu.Unlock()
+	sessionPathMu.Lock()
+	sessionCwdCache = make(map[string]cachedSessionCwd)
+	sessionPathMu.Unlock()
 	convCreatedCacheMu.Lock()
 	convCreatedCache = make(map[string]time.Time)
 	convCreatedCacheMu.Unlock()
@@ -291,6 +529,7 @@ func discoverAllSessions(maxTotal int) []discoveredSession {
 	if len(sessionPathIndex) > 1000 {
 		sessionPathIndex = make(map[string]string)
 		sessionCwdIndex = make(map[string]string)
+		sessionCwdCache = make(map[string]cachedSessionCwd)
 	}
 	sessionPathMu.Unlock()
 

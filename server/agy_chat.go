@@ -94,6 +94,7 @@ type AgyConversationSummary struct {
 	ConversationID string `json:"conversation_id"`
 	Provider       string `json:"provider,omitempty"` // "agy" | "claude" | "codex" | "pi"
 	Title          string `json:"title"`
+	Cwd            string `json:"cwd,omitempty"`
 	Preview        string `json:"preview,omitempty"`
 	UpdatedAt      string `json:"updated_at"`
 	LastActiveAt   int64  `json:"last_active_at,omitempty"`
@@ -2923,6 +2924,11 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 	for _, d := range discovered {
 		c := m.summarizeConversationMetaCached(d.ConvID, d.Info)
 		c.Provider = d.Provider
+		if d.Cwd != "" {
+			c.Cwd = d.Cwd
+		} else if knownCwd := lookupSessionCwd(d.ConvID); knownCwd != "" {
+			c.Cwd = knownCwd
+		}
 		convs = append(convs, c)
 		convModByID[d.ConvID] = d.Info.ModTime()
 		convPathByID[d.ConvID] = d.Path
@@ -3428,6 +3434,10 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 				tabs[i].Preview = c.Preview
 				tabs[i].UpdatedAt = c.UpdatedAt
 				convMs = c.LastActiveAt
+				if tabs[i].Cwd != "" && c.Cwd == "" {
+					c.Cwd = tabs[i].Cwd
+					rememberSessionCwd(cid, tabs[i].Cwd)
+				}
 				if ct := titleOverrides[cid]; ct != "" {
 					tabs[i].Title = ct
 				} else if isGenericShellTitle(tabs[i].Title) {
@@ -5978,13 +5988,15 @@ func registerAgyChatRoutes(
 					"ok":              true,
 					"wt_pid":          t.WTPID,
 					"conversation_id": req.ConversationID,
+					"cwd":             t.Cwd,
 					"reused":          true,
 				})
 				return
 			}
 		}
 
-		info, err := spawnNewTab(req.Cwd)
+		spawnCwd, origCwd, cwdFallback := resolveResumeSpawnCwd(req.ConversationID, req.Cwd)
+		info, err := spawnNewTab(spawnCwd)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -6000,15 +6012,23 @@ func registerAgyChatRoutes(
 		})
 		mgr.startLaunchCommandAsync(rootCtx, info.PID, launchCmd)
 
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		resp := map[string]any{
 			"ok":              true,
 			"wt_pid":          info.PID,
 			"conversation_id": req.ConversationID,
+			"cwd":             info.Cwd,
 			"reused":          false,
 			"launch_cmd":      launchCmd,
-		})
+		}
+		if cwdFallback {
+			resp["cwd_fallback"] = true
+			if origCwd != "" {
+				resp["orig_cwd"] = origCwd
+			}
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(resp)
 	})
 
 	// Real-time WebSocket stream for a single agy conversation (initial tail + lightweight delta updates).
