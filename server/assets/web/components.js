@@ -387,10 +387,12 @@ function renderToolGroupHtml(group, expandedTools, expandedFullOut, highlightSeq
       }
       bodyHtml += '</div>';
     }
-    bodyHtml += '<div style="display:flex;justify-content:flex-end;gap:6px">'
+    bodyHtml += '<div class="tool-group-footer" data-act="toggle-tool" data-key="' + escapeHtml(group.key) + '" title="点击收起工具详情">'
+      + '<span class="collapse-hint">点击空白处可收起</span>'
+      + '<div class="tool-group-footer-btns">'
       + '<button type="button" class="mini-btn" data-act="copy-tool-group" data-key="' + escapeHtml(group.key) + '">复制全部</button>'
       + '<button type="button" class="mini-btn" data-act="toggle-tool" data-key="' + escapeHtml(group.key) + '">收起 ▴</button>'
-      + '</div></div>';
+      + '</div></div></div>';
   }
 
   return '<div class="msg-row assistant' + (isHit ? ' highlight-hit' : '') + '" data-seq="' + group.items[0].seq + '">'
@@ -511,10 +513,12 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
             + '</button>'
             + (thinkOpen
               ? '<div class="thinking-content">' + escapeHtml(it.thinking) + '</div>'
-                + '<div class="thinking-actions">'
+                + '<div class="thinking-actions" data-act="toggle-thinking" data-key="' + thinkKey + '" title="点击收起思考过程">'
+                + '<span class="collapse-hint">点击空白处可收起</span>'
+                + '<div style="display:inline-flex;gap:6px">'
                 + '<button type="button" class="mini-btn" data-act="copy-thinking" data-seq="' + it.seq + '">复制思考</button>'
                 + '<button type="button" class="mini-btn" data-act="toggle-thinking" data-key="' + thinkKey + '">收起思考 ▴</button>'
-                + '</div>'
+                + '</div></div>'
               : '')
             + '</div>';
         }
@@ -523,19 +527,41 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
         const files = extractAssistantFiles(it.content || '');
         let filesHtml = '';
         if (files.deliverables.length > 0) {
-          filesHtml += '<div class="file-attach-list">' + files.deliverables.map(f => {
-            const cachedSize = fileSizeCache.get(f.path);
-            const sizeLabel = cachedSize > 0 ? (' · ' + formatFileSize(cachedSize)) : '';
-            const isImg = /^(png|jpg|jpeg|webp|gif)$/i.test(f.ext);
-            return '<div class="file-card" data-file-card="' + escapeHtml(f.path) + '">'
-              + '<span class="file-ext-badge">' + escapeHtml(f.ext) + '</span>'
-              + '<div class="file-card-info"><div class="file-card-name">' + escapeHtml(f.name + sizeLabel) + '</div>'
-              + '<div class="file-card-path">' + escapeHtml(f.path) + '</div></div>'
-              + '<div class="file-card-actions">'
-              + '<button type="button" class="mini-btn" data-act="' + (isImg ? 'open-image' : 'preview-file') + '" data-file-path="' + escapeHtml(f.path) + '">预览</button>'
-              + '<a class="mini-btn" style="text-decoration:none" href="' + escapeHtml(fileDownloadUrl(f.path)) + '" download>下载</a>'
-              + '</div></div>';
-          }).join('') + '</div>';
+          const imgDeliverables = [];
+          const otherDeliverables = [];
+          for (const f of files.deliverables) {
+            if (/^(png|jpg|jpeg|webp|gif)$/i.test(f.ext)) imgDeliverables.push(f);
+            else otherDeliverables.push(f);
+          }
+          if (imgDeliverables.length > 0) {
+            filesHtml += '<div class="assistant-img-grid">' + imgDeliverables.map(f => {
+              const cachedSize = fileSizeCache.get(f.path);
+              const sizeLabel = cachedSize > 0 ? (' · ' + formatFileSize(cachedSize)) : '';
+              return '<button type="button" class="img-thumb-card" data-act="open-image" data-file-path="' + escapeHtml(f.path)
+                + '" data-file-card="' + escapeHtml(f.path) + '" title="点击预览大图：' + escapeHtml(f.path) + '">'
+                + '<span class="img-thumb-frame">'
+                + '<img class="img-thumb-img" src="' + escapeHtml(fileDownloadUrl(f.path)) + '" alt="' + escapeHtml(f.name) + '" loading="lazy" decoding="async">'
+                + '<span class="img-thumb-fallback">🖼 预览</span>'
+                + '</span>'
+                + '<span class="img-thumb-meta file-card-name">' + escapeHtml(f.name + sizeLabel) + '</span>'
+                + '</button>';
+            }).join('') + '</div>';
+          }
+          if (otherDeliverables.length > 0) {
+            filesHtml += '<div class="file-attach-list">' + otherDeliverables.map(f => {
+              const cachedSize = fileSizeCache.get(f.path);
+              const sizeLabel = cachedSize > 0 ? (' · ' + formatFileSize(cachedSize)) : '';
+              return '<div class="file-card" data-file-card="' + escapeHtml(f.path) + '">'
+                + '<span class="file-ext-badge">' + escapeHtml(f.ext) + '</span>'
+                + '<div class="file-card-info" data-act="preview-file" data-file-path="' + escapeHtml(f.path) + '" style="cursor:pointer">'
+                + '<div class="file-card-name">' + escapeHtml(f.name + sizeLabel) + '</div>'
+                + '<div class="file-card-path">' + escapeHtml(f.path) + '</div></div>'
+                + '<div class="file-card-actions">'
+                + '<button type="button" class="mini-btn" data-act="preview-file" data-file-path="' + escapeHtml(f.path) + '">预览</button>'
+                + '<a class="mini-btn" style="text-decoration:none" href="' + escapeHtml(fileDownloadUrl(f.path)) + '" download>下载</a>'
+                + '</div></div>';
+            }).join('') + '</div>';
+          }
         }
         if (files.pills.length > 0) {
           filesHtml += '<div class="file-pill-row">' + files.pills.map(f =>

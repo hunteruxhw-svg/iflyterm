@@ -147,9 +147,32 @@ const toastRoot = $('toastRoot');
 
 const MAX_LIGHTBOX_IMAGE_BYTES = 20 * 1024 * 1024; // 20 MiB cap for lightbox preview
 const STREAM_RENDER_THROTTLE_MS = 80;
+const IMAGE_PATH_RE = /\.(png|jpe?g|webp|gif)$/i;
 
-let activeLightboxUrl = '';
-let activeLightboxAbort = null;
+function isLocalHostClient() {
+  const h = (location && location.hostname) ? location.hostname.toLowerCase() : '';
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
+}
+
+const lightboxState = {
+  open: false,
+  items: [], // [{ path, name }]
+  index: 0,
+  scale: 1,
+  tx: 0,
+  ty: 0,
+  natW: 0,
+  natH: 0,
+  blobUrl: '',
+  abortCtrl: null,
+  dragging: false,
+  dragMoved: false,
+  dragDownOnStage: false,
+  dragStartX: 0,
+  dragStartY: 0,
+  dragBaseTx: 0,
+  dragBaseTy: 0
+};
 let followBottom = true;
 let fabIdleTimer = null;
 let draftSyncTimer = null;
@@ -543,7 +566,7 @@ function renderChatHeader() {
 function hydrateDeliverableSizes(roots = [chatMessages]) {
   for (const root of roots) {
     if (!root || !root.querySelectorAll) continue;
-    root.querySelectorAll('.file-card[data-file-card]').forEach(card => {
+    root.querySelectorAll('[data-file-card]').forEach(card => {
       const p = card.dataset.fileCard;
       if (!p) return;
       const existing = fileSizeCache.get(p);
@@ -561,7 +584,7 @@ function hydrateDeliverableSizes(roots = [chatMessages]) {
         if (info && info.size >= 0) {
           setBoundedMap(fileSizeCache, p, info.size, 200);
           const szText = ' · ' + formatFileSize(info.size);
-          chatMessages.querySelectorAll('.file-card[data-file-card]').forEach(c => {
+          chatMessages.querySelectorAll('[data-file-card]').forEach(c => {
             if (c.dataset.fileCard !== p) return;
             const nameEl = c.querySelector('.file-card-name');
             if (nameEl && !nameEl.textContent.includes('·')) {
@@ -1807,51 +1830,345 @@ function openModal({ title, bodyHtml, footHtml = '', wide = false, onMount = nul
   if (onMount) onMount(modalRoot);
 }
 
-// Lightbox with Blob URL lifecycle (strict revokeObjectURL on close)
-function closeLightbox() {
-  if (activeLightboxAbort) { activeLightboxAbort.abort(); activeLightboxAbort = null; }
-  if (activeLightboxUrl) {
-    try { URL.revokeObjectURL(activeLightboxUrl); } catch {}
-    activeLightboxUrl = '';
+// Lightbox with zoom/pan, multi-image gallery switching, localhost-aware actions, and strict Blob URL lifecycle.
+function revokeLightboxBlob() {
+  if (lightboxState.abortCtrl) {
+    try { lightboxState.abortCtrl.abort(); } catch {}
+    lightboxState.abortCtrl = null;
   }
+  if (lightboxState.blobUrl) {
+    try { URL.revokeObjectURL(lightboxState.blobUrl); } catch {}
+    lightboxState.blobUrl = '';
+  }
+}
+
+function closeLightbox() {
+  revokeLightboxBlob();
+  lightboxState.open = false;
+  lightboxState.items = [];
+  lightboxState.index = 0;
+  lightboxState.scale = 1;
+  lightboxState.tx = 0;
+  lightboxState.ty = 0;
+  lightboxState.natW = 0;
+  lightboxState.natH = 0;
+  lightboxState.dragging = false;
+  lightboxState.dragDownOnStage = false;
   lightboxRoot.classList.add('hidden');
   lightboxRoot.innerHTML = '';
 }
 
-async function openImageLightbox(filePath) {
-  closeLightbox();
-  const baseName = filePath.replace(/^.*[/\\]/, '');
-  lightboxRoot.innerHTML = '<div style="color:#fff;font-size:13px">正在检查图片...</div>';
-  lightboxRoot.classList.remove('hidden');
-  const ac = new AbortController();
-  activeLightboxAbort = ac;
-  try {
-    const meta = await headFile(filePath).catch(() => null);
-    if (activeLightboxAbort !== ac) return;
-    if (meta && meta.size > MAX_LIGHTBOX_IMAGE_BYTES) {
-      lightboxRoot.innerHTML = '<div style="color:#f8fafc;max-width:460px;text-align:center;line-height:1.6;font-size:14px">'
-        + '图片体积较大（' + escapeHtml(formatFileSize(meta.size)) + '），已超过 20 MB 站内预览上限，为防止内存溢出请直接下载原图查看。</div>'
-        + '<div class="lightbox-bar"><span>' + escapeHtml(baseName) + '</span>'
-        + '<a class="btn-secondary" style="text-decoration:none" href="' + escapeHtml(fileDownloadUrl(filePath)) + '" download>下载原图</a>'
-        + '<button type="button" class="btn-primary" id="btnCloseLightbox">关闭</button></div>';
-      $('btnCloseLightbox').onclick = closeLightbox;
+function applyLightboxTransform() {
+  const img = lightboxRoot.querySelector('#lbImg');
+  const stage = lightboxRoot.querySelector('#lbStage');
+  const pctBtn = lightboxRoot.querySelector('#lbZoomPct');
+  if (img) {
+    img.style.transform = 'translate3d(' + lightboxState.tx.toFixed(1) + 'px, ' + lightboxState.ty.toFixed(1) + 'px, 0) scale(' + lightboxState.scale.toFixed(4) + ')';
+    img.classList.toggle('zoomed', lightboxState.scale > 1.01);
+  }
+  if (stage) {
+    stage.classList.toggle('zoomed', lightboxState.scale > 1.01);
+    stage.classList.toggle('dragging', lightboxState.dragging);
+  }
+  if (pctBtn) {
+    pctBtn.textContent = Math.round(lightboxState.scale * 100) + '%';
+  }
+}
+
+function resetLightboxTransform() {
+  lightboxState.scale = 1;
+  lightboxState.tx = 0;
+  lightboxState.ty = 0;
+  applyLightboxTransform();
+}
+
+function setLightboxZoom(nextScale, pivotClientX = null, pivotClientY = null) {
+  const clamped = Math.min(6, Math.max(0.25, nextScale));
+  const stage = lightboxRoot.querySelector('#lbStage');
+  const prevScale = lightboxState.scale;
+  if (stage && pivotClientX !== null && pivotClientY !== null && clamped > 1.01) {
+    const rect = stage.getBoundingClientRect();
+    const ox = pivotClientX - (rect.left + rect.width / 2);
+    const oy = pivotClientY - (rect.top + rect.height / 2);
+    const ratio = clamped / prevScale;
+    lightboxState.tx = ox - (ox - lightboxState.tx) * ratio;
+    lightboxState.ty = oy - (oy - lightboxState.ty) * ratio;
+  }
+  lightboxState.scale = clamped;
+  if (clamped <= 1.01) {
+    lightboxState.tx = 0;
+    lightboxState.ty = 0;
+  }
+  applyLightboxTransform();
+}
+
+function zoomLightboxBy(factor, pivotClientX = null, pivotClientY = null) {
+  setLightboxZoom(lightboxState.scale * factor, pivotClientX, pivotClientY);
+}
+
+function toggleLightboxActualSize() {
+  const img = lightboxRoot.querySelector('#lbImg');
+  if (!img || !lightboxState.natW) return;
+  const fitW = img.clientWidth || lightboxState.natW;
+  const target = fitW > 0 ? (lightboxState.natW / fitW) : 1;
+  if (Math.abs(lightboxState.scale - target) < 0.08 || target <= 1.05) {
+    resetLightboxTransform();
+  } else {
+    setLightboxZoom(Math.min(6, target));
+  }
+}
+
+function stepLightbox(delta) {
+  if (!lightboxState.open || lightboxState.items.length <= 1) return;
+  const next = lightboxState.index + delta;
+  if (next < 0 || next >= lightboxState.items.length) return;
+  loadLightboxIndex(next);
+}
+
+function collectConversationImages(clickedPath) {
+  const list = [];
+  const seen = new Set();
+  const add = p => {
+    const trimmed = String(p || '').trim();
+    if (!trimmed) return;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    list.push({ path: trimmed, name: trimmed.replace(/^.*[/\\]/, '') });
+  };
+  chatMessages.querySelectorAll('[data-file-path]').forEach(el => {
+    const p = el.dataset.filePath;
+    if (p && (el.dataset.act === 'open-image' || IMAGE_PATH_RE.test(p))) {
+      add(p);
+    }
+  });
+  add(clickedPath);
+  const idx = list.findIndex(x => x.path.toLowerCase() === String(clickedPath || '').trim().toLowerCase());
+  return { items: list, index: idx >= 0 ? idx : 0 };
+}
+
+function renderLightboxShell() {
+  const multi = lightboxState.items.length > 1;
+  const isLocal = isLocalHostClient();
+  lightboxRoot.innerHTML = ''
+    + '<button type="button" class="lb-close-top" id="lbCloseTop" title="关闭 (Esc)">×</button>'
+    + (multi ? '<button type="button" class="lb-nav lb-prev" id="lbPrev" title="上一张 (←)">‹</button>' : '')
+    + (multi ? '<button type="button" class="lb-nav lb-next" id="lbNext" title="下一张 (→)">›</button>' : '')
+    + '<div class="lightbox-stage" id="lbStage">'
+    + '<div class="lightbox-status" id="lbStatus">正在加载图片...</div>'
+    + '<img class="lightbox-img hidden" id="lbImg" draggable="false" alt="预览">'
+    + '</div>'
+    + '<div class="lightbox-bar" id="lbBar">'
+    + '<div class="lb-meta">'
+    + (multi ? '<span class="lb-counter" id="lbCounter">1 / ' + lightboxState.items.length + '</span>' : '')
+    + '<span class="lb-name" id="lbName"></span>'
+    + '<span class="lb-dim" id="lbDim"></span>'
+    + '</div>'
+    + '<div class="lb-zoom-group">'
+    + '<button type="button" class="lb-btn" id="lbZoomOut" title="缩小 (-)">−</button>'
+    + '<button type="button" class="lb-btn lb-pct" id="lbZoomPct" title="重置缩放 (0)">100%</button>'
+    + '<button type="button" class="lb-btn" id="lbZoomIn" title="放大 (+)">+</button>'
+    + '<button type="button" class="lb-btn" id="lbZoomActual" title="1:1 原尺寸 / 适应屏幕">1:1</button>'
+    + '</div>'
+    + '<div class="lb-actions">'
+    + (isLocal
+      ? '<button type="button" class="lb-btn" id="lbCopyPath" title="复制本地文件路径">复制路径</button>'
+      : '<a class="lb-btn" id="lbDownload" style="text-decoration:none" href="#" download>下载原图</a>')
+    + '<button type="button" class="lb-btn primary" id="btnCloseLightbox">关闭</button>'
+    + '</div>'
+    + '</div>';
+
+  const stage = lightboxRoot.querySelector('#lbStage');
+  const img = lightboxRoot.querySelector('#lbImg');
+  lightboxRoot.querySelector('#lbCloseTop').onclick = closeLightbox;
+  lightboxRoot.querySelector('#btnCloseLightbox').onclick = closeLightbox;
+  lightboxRoot.querySelector('#lbZoomOut').onclick = () => zoomLightboxBy(0.8);
+  lightboxRoot.querySelector('#lbZoomIn').onclick = () => zoomLightboxBy(1.25);
+  lightboxRoot.querySelector('#lbZoomPct').onclick = resetLightboxTransform;
+  lightboxRoot.querySelector('#lbZoomActual').onclick = toggleLightboxActualSize;
+  const prevBtn = lightboxRoot.querySelector('#lbPrev');
+  const nextBtn = lightboxRoot.querySelector('#lbNext');
+  if (prevBtn) prevBtn.onclick = () => stepLightbox(-1);
+  if (nextBtn) nextBtn.onclick = () => stepLightbox(1);
+  const copyPathBtn = lightboxRoot.querySelector('#lbCopyPath');
+  if (copyPathBtn) {
+    copyPathBtn.onclick = () => {
+      const cur = lightboxState.items[lightboxState.index];
+      if (cur) copyText(cur.path, '已复制图片路径');
+    };
+  }
+
+  // Wheel zoom around cursor
+  stage.addEventListener('wheel', e => {
+    if (!lightboxState.open || img.classList.contains('hidden')) return;
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.18 : (1 / 1.18);
+    zoomLightboxBy(factor, e.clientX, e.clientY);
+  }, { passive: false });
+
+  // Double-click toggles 100% <-> 250%
+  img.addEventListener('dblclick', e => {
+    e.stopPropagation();
+    if (lightboxState.scale > 1.05) {
+      resetLightboxTransform();
+    } else {
+      setLightboxZoom(2.5, e.clientX, e.clientY);
+    }
+  });
+
+  // Pointer drag: pan when zoomed in, or swipe prev/next when at 1x
+  stage.addEventListener('pointerdown', e => {
+    if (e.button !== 0) return;
+    if (e.target !== img && e.target !== stage) return;
+    lightboxState.dragging = true;
+    lightboxState.dragMoved = false;
+    lightboxState.dragDownOnStage = (e.target === stage);
+    lightboxState.dragStartX = e.clientX;
+    lightboxState.dragStartY = e.clientY;
+    lightboxState.dragBaseTx = lightboxState.tx;
+    lightboxState.dragBaseTy = lightboxState.ty;
+    applyLightboxTransform();
+  });
+  stage.addEventListener('pointermove', e => {
+    if (!lightboxState.dragging) return;
+    const dx = e.clientX - lightboxState.dragStartX;
+    const dy = e.clientY - lightboxState.dragStartY;
+    if (!lightboxState.dragMoved && (Math.abs(dx) > 4 || Math.abs(dy) > 4)) {
+      lightboxState.dragMoved = true;
+      // Defer pointer capture until actual drag starts so native img dblclick works in Chromium/Edge.
+      try { stage.setPointerCapture(e.pointerId); } catch {}
+    }
+    if (lightboxState.scale > 1.01) {
+      lightboxState.tx = lightboxState.dragBaseTx + dx;
+      lightboxState.ty = lightboxState.dragBaseTy + dy;
+      applyLightboxTransform();
+    }
+  });
+  const endDrag = e => {
+    if (!lightboxState.dragging) return;
+    const dx = e.clientX - lightboxState.dragStartX;
+    const wasMoved = lightboxState.dragMoved;
+    const downOnStage = lightboxState.dragDownOnStage;
+    lightboxState.dragging = false;
+    lightboxState.dragDownOnStage = false;
+    try { stage.releasePointerCapture(e.pointerId); } catch {}
+    applyLightboxTransform();
+    if (lightboxState.scale <= 1.01 && lightboxState.items.length > 1 && Math.abs(dx) > 65) {
+      stepLightbox(dx < 0 ? 1 : -1);
       return;
     }
-    lightboxRoot.innerHTML = '<div style="color:#fff;font-size:13px">正在加载原图...</div>';
-    const blob = await fetchFileBlob(filePath, ac.signal);
-    if (activeLightboxAbort !== ac) return;
-    activeLightboxUrl = URL.createObjectURL(blob);
-    lightboxRoot.innerHTML = '<img class="lightbox-img" src="' + activeLightboxUrl + '" alt="预览">'
-      + '<div class="lightbox-bar"><span>' + escapeHtml(baseName) + '</span>'
-      + '<a class="btn-secondary" style="text-decoration:none" href="' + escapeHtml(fileDownloadUrl(filePath)) + '" download>下载原图</a>'
-      + '<button type="button" class="btn-primary" id="btnCloseLightbox">关闭</button></div>';
-    $('btnCloseLightbox').onclick = closeLightbox;
-  } catch (e) {
-    if (e.name !== 'AbortError') {
+    if (!wasMoved && downOnStage) {
       closeLightbox();
-      showToast('图片加载失败：' + e.message);
+    }
+  };
+  stage.addEventListener('pointerup', endDrag);
+  stage.addEventListener('pointercancel', () => {
+    lightboxState.dragging = false;
+    lightboxState.dragDownOnStage = false;
+    applyLightboxTransform();
+  });
+}
+
+async function loadLightboxIndex(idx) {
+  if (!lightboxState.open) return;
+  const item = lightboxState.items[idx];
+  if (!item) return;
+  lightboxState.index = idx;
+  lightboxState.natW = 0;
+  lightboxState.natH = 0;
+  resetLightboxTransform();
+  revokeLightboxBlob();
+
+  const statusEl = lightboxRoot.querySelector('#lbStatus');
+  const imgEl = lightboxRoot.querySelector('#lbImg');
+  const nameEl = lightboxRoot.querySelector('#lbName');
+  const dimEl = lightboxRoot.querySelector('#lbDim');
+  const counterEl = lightboxRoot.querySelector('#lbCounter');
+  const prevBtn = lightboxRoot.querySelector('#lbPrev');
+  const nextBtn = lightboxRoot.querySelector('#lbNext');
+  const dlLink = lightboxRoot.querySelector('#lbDownload');
+
+  if (nameEl) {
+    nameEl.textContent = item.name;
+    nameEl.title = item.path;
+  }
+  if (dimEl) dimEl.textContent = '';
+  if (counterEl) counterEl.textContent = (idx + 1) + ' / ' + lightboxState.items.length;
+  if (prevBtn) prevBtn.disabled = idx <= 0;
+  if (nextBtn) nextBtn.disabled = idx >= lightboxState.items.length - 1;
+  if (dlLink) dlLink.href = fileDownloadUrl(item.path);
+  if (imgEl) {
+    imgEl.classList.add('hidden');
+    imgEl.removeAttribute('src');
+  }
+  if (statusEl) {
+    statusEl.classList.remove('hidden');
+    statusEl.textContent = '正在加载图片...';
+  }
+
+  const ac = new AbortController();
+  lightboxState.abortCtrl = ac;
+  try {
+    const meta = await headFile(item.path).catch(() => null);
+    if (lightboxState.abortCtrl !== ac || !lightboxState.open) return;
+    if (meta && meta.size > MAX_LIGHTBOX_IMAGE_BYTES) {
+      if (statusEl) {
+        statusEl.textContent = '图片体积较大（' + formatFileSize(meta.size) + '），超过 20 MB 站内预览上限'
+          + (isLocalHostClient() ? '，可点击下方「复制路径」在本机直接打开。' : '，请点击下方「下载原图」查看。');
+      }
+      return;
+    }
+    const blob = await fetchFileBlob(item.path, ac.signal);
+    if (lightboxState.abortCtrl !== ac || !lightboxState.open) return;
+    const url = URL.createObjectURL(blob);
+    lightboxState.blobUrl = url;
+    if (imgEl) {
+      imgEl.onload = () => {
+        if (lightboxState.blobUrl !== url || !lightboxState.open) return;
+        lightboxState.natW = imgEl.naturalWidth || 0;
+        lightboxState.natH = imgEl.naturalHeight || 0;
+        if (dimEl && lightboxState.natW && lightboxState.natH) {
+          dimEl.textContent = lightboxState.natW + '×' + lightboxState.natH
+            + (meta && meta.size > 0 ? (' · ' + formatFileSize(meta.size)) : '');
+        }
+      };
+      imgEl.onerror = () => {
+        if (lightboxState.blobUrl !== url || !lightboxState.open) return;
+        imgEl.classList.add('hidden');
+        if (statusEl) {
+          statusEl.classList.remove('hidden');
+          statusEl.textContent = '图片无法解码，可能文件已损坏或格式不受支持。';
+        }
+      };
+      imgEl.src = url;
+      imgEl.classList.remove('hidden');
+    }
+    if (statusEl) statusEl.classList.add('hidden');
+  } catch (e) {
+    if (e && e.name === 'AbortError') return;
+    if (lightboxState.abortCtrl !== ac || !lightboxState.open) return;
+    if (statusEl) {
+      statusEl.classList.remove('hidden');
+      statusEl.textContent = '图片加载失败：' + ((e && e.message) || String(e || '未知错误'));
     }
   }
+}
+
+function openImageLightbox(filePath, explicitList = null) {
+  closeLightbox();
+  const gallery = explicitList && explicitList.length
+    ? {
+        items: explicitList.map(p => ({ path: p, name: p.replace(/^.*[/\\]/, '') })),
+        index: Math.max(0, explicitList.findIndex(p => p.toLowerCase() === String(filePath || '').toLowerCase()))
+      }
+    : collectConversationImages(filePath);
+  if (!gallery.items.length) return;
+  lightboxState.open = true;
+  lightboxState.items = gallery.items;
+  lightboxState.index = gallery.index;
+  renderLightboxShell();
+  lightboxRoot.classList.remove('hidden');
+  loadLightboxIndex(gallery.index);
 }
 
 // New Chat / Custom Resume Modal with /api/fs/complete?mode=dir
@@ -2533,12 +2850,22 @@ sidebarList.onclick = async e => {
   openConversation({ conversationId: cid, pid, includeSeq });
 };
 
+// Graceful fallback when a lazy thumbnail image fails to load (CSP-compliant, no inline onerror)
+chatMessages.addEventListener('error', e => {
+  const target = e.target;
+  if (target && target.classList && target.classList.contains('img-thumb-img')) {
+    const frame = target.closest('.img-thumb-frame');
+    if (frame) frame.classList.add('broken');
+  }
+}, true);
+
 // Messages click delegation
 chatMessages.onclick = async e => {
+  if (e.target.closest('a[download]')) return;
   const fileEl = e.target.closest('[data-file-path]');
   if (fileEl && fileEl.dataset.act !== 'open-image') {
     const p = fileEl.dataset.filePath;
-    if (/\.(png|jpe?g|webp|gif)$/i.test(p)) {
+    if (IMAGE_PATH_RE.test(p)) {
       openImageLightbox(p);
     } else {
       openWorkbench('preview', { filePath: p });
@@ -3075,6 +3402,15 @@ btnSearchClose.onclick = closeInChatSearch;
 // Keyboard shortcuts (strictly isolated: NEVER hijack Ctrl+K/B/F/J when focus is inside xterm!)
 window.addEventListener('keydown', e => {
   if (e.isComposing || e.keyCode === 229) return;
+  if (lightboxState.open) {
+    if (e.key === 'Escape') { e.preventDefault(); closeLightbox(); return; }
+    if (e.key === 'ArrowLeft') { e.preventDefault(); stepLightbox(-1); return; }
+    if (e.key === 'ArrowRight') { e.preventDefault(); stepLightbox(1); return; }
+    if (e.key === '+' || e.key === '=') { e.preventDefault(); zoomLightboxBy(1.25); return; }
+    if (e.key === '-' || e.key === '_') { e.preventDefault(); zoomLightboxBy(0.8); return; }
+    if (e.key === '0') { e.preventDefault(); resetLightboxTransform(); return; }
+    return;
+  }
   if (e.key === 'Escape') {
     if (!lightboxRoot.classList.contains('hidden')) { closeLightbox(); return; }
     if (!modalRoot.classList.contains('hidden')) { closeModal(); return; }
