@@ -5,7 +5,27 @@ package main
 import (
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
+
+func TestComputeConsoleOutputModeDisablesNewlineAutoReturn(t *testing.T) {
+	// Typical Windows Terminal default output mode: ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING (0x0007).
+	orig := uint32(windows.ENABLE_PROCESSED_OUTPUT | windows.ENABLE_WRAP_AT_EOL_OUTPUT | enableVirtualTerminalProcessing)
+	got := computeConsoleOutputMode(orig)
+	if got&enableVirtualTerminalProcessing == 0 {
+		t.Fatalf("expected ENABLE_VIRTUAL_TERMINAL_PROCESSING set, got 0x%x", got)
+	}
+	if got&disableNewlineAutoReturn == 0 {
+		t.Fatalf("expected DISABLE_NEWLINE_AUTO_RETURN (0x0008) set so ConPTY bare LF preserves column, got 0x%x", got)
+	}
+	if got&windows.ENABLE_PROCESSED_OUTPUT == 0 {
+		t.Fatalf("expected ENABLE_PROCESSED_OUTPUT set, got 0x%x", got)
+	}
+	if got&windows.ENABLE_WRAP_AT_EOL_OUTPUT == 0 {
+		t.Fatalf("expected existing output bits preserved, got 0x%x", got)
+	}
+}
 
 func TestVTMouseModeTrackerAltScreenAndConPTYSequences(t *testing.T) {
 	var tr vtMouseModeTracker
