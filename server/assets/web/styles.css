@@ -1017,9 +1017,21 @@ input[type="search"]::-webkit-search-decoration {
 .tool-group-header:hover { background: var(--bg-card-hover); }
 .tool-state-icon { flex-shrink: 0; font-weight: 700; }
 .tool-state-icon.running { color: var(--status-amber); }
+.tool-state-icon.warn { color: var(--status-amber); }
 .tool-state-icon.error { color: var(--status-red); }
 .tool-state-icon.done { color: var(--status-green); }
 .tool-group-summary { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool-group-err-label.warn { color: var(--status-amber); font-weight: 600; }
+.tool-group-err-label.error { color: var(--status-red); font-weight: 600; }
+.tool-group-err-meta { color: var(--status-red); font-size: 11.5px; }
+.tool-group-cmd {
+  font-family: "Cascadia Mono", "JetBrains Mono", Consolas, monospace;
+  font-size: 11.5px;
+  background: var(--bg-badge);
+  color: var(--text-primary);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
 .tool-group-body {
   border-top: 1px solid var(--border-subtle);
   padding: 8px 12px;

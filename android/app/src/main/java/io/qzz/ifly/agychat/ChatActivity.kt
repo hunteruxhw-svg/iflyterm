@@ -58,6 +58,7 @@ import io.noties.markwon.core.MarkwonTheme
 import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
 import io.qzz.ifly.agychat.data.AgyAnswerItem
 import io.qzz.ifly.agychat.data.AgyChatItem
+import io.qzz.ifly.agychat.data.AgyChatTool
 import io.qzz.ifly.agychat.data.AgyPendingQuestion
 import io.qzz.ifly.agychat.data.AgySessionEntry
 import io.qzz.ifly.agychat.data.AgySlashCommand
@@ -5689,6 +5690,19 @@ class ChatMessageAdapter(
     }
 
     class ToolVH(private val b: ItemChatToolBinding) : RecyclerView.ViewHolder(b.root) {
+        private companion object {
+            val TOOL_CMD_LINE_RE = Regex("(?im)^[ \\t]*(?:CommandLine|command|cmd)[ \\t]*[:=][ \\t]*(.+)$")
+            val WHITESPACE_RE = Regex("\\s+")
+        }
+
+        private fun extractToolDetail(t: AgyChatTool?, maxLen: Int = 56): String {
+            if (t == null) return ""
+            val fromArgs = TOOL_CMD_LINE_RE.find(t.argsPreview)?.groupValues?.getOrNull(1)
+                ?.replace(WHITESPACE_RE, " ")?.trim().orEmpty()
+            val raw = fromArgs.ifBlank { t.summary.replace(WHITESPACE_RE, " ").trim() }
+            return if (raw.length > maxLen) raw.take(maxLen - 1) + "…" else raw
+        }
+
         fun bindGroup(
             groupKey: String,
             groupItems: List<AgyChatItem>,
@@ -5699,39 +5713,50 @@ class ChatMessageAdapter(
             val totalTools = groupItems.sumOf { it.tools.size.coerceAtLeast(1) }
             val allTools = groupItems.flatMap { it.tools }
             val runningTool = allTools.lastOrNull { it.status == "running" }
-            val errorTool = allTools.lastOrNull { it.status == "error" }
+            val errorTools = allTools.filter { it.status == "error" }
+            val errorTool = errorTools.lastOrNull()
+            val errorCount = errorTools.size + groupItems.count { it.tools.isEmpty() && it.status == "error" }
             val status = when {
-                runningTool != null || groupItems.any { it.status == "running" } -> "running"
-                errorTool != null || groupItems.any { it.status == "error" } -> "error"
+                runningTool != null || groupItems.any { it.tools.isEmpty() && it.status == "running" } -> "running"
+                errorCount > 0 && errorCount < totalTools -> "warn"
+                errorCount > 0 -> "error"
                 else -> "done"
             }
             val icon = when (status) {
                 "running" -> "⏳"
+                "warn" -> "⚠"
                 "error" -> "✗"
                 else -> "✓"
             }
             val headerText = when (status) {
                 "running" -> {
-                    val activeName = runningTool?.name ?: allTools.lastOrNull()?.name.orEmpty()
-                    if (activeName.isNotBlank()) {
-                        "$icon 调用了 $totalTools 个工具 · 正在执行: $activeName"
-                    } else {
-                        "$icon 调用了 $totalTools 个工具 · 执行中"
+                    val activeName = runningTool?.name.orEmpty()
+                    val detail = extractToolDetail(runningTool, 42)
+                    when {
+                        activeName.isNotBlank() && detail.isNotBlank() ->
+                            "$icon 调用了 $totalTools 个工具 · 正在执行: $activeName · $detail"
+                        activeName.isNotBlank() ->
+                            "$icon 调用了 $totalTools 个工具 · 正在执行: $activeName"
+                        else -> "$icon 调用了 $totalTools 个工具 · 执行中"
                     }
                 }
-                "error" -> {
-                    val errName = errorTool?.name ?: allTools.lastOrNull()?.name.orEmpty()
-                    if (errName.isNotBlank()) {
-                        "$icon 调用了 $totalTools 个工具 · 出错: $errName"
-                    } else {
-                        "$icon 调用了 $totalTools 个工具 · 有失败"
+                "warn", "error" -> {
+                    val errName = errorTool?.name.orEmpty()
+                    val detail = extractToolDetail(errorTool, 48)
+                    val prefix = if (status == "warn") "${errorCount} 项出错" else "全部出错 ($errorCount)"
+                    when {
+                        errName.isNotBlank() && detail.isNotBlank() ->
+                            "$icon 调用了 $totalTools 个工具 · $prefix: $errName · $detail"
+                        errName.isNotBlank() ->
+                            "$icon 调用了 $totalTools 个工具 · $prefix: $errName"
+                        else -> "$icon 调用了 $totalTools 个工具 · $prefix"
                     }
                 }
                 else -> "$icon 调用了 $totalTools 个工具"
             }
             b.tvToolHeader.text = headerText
             val headerColor = when (status) {
-                "running" -> R.color.status_amber
+                "running", "warn" -> R.color.status_amber
                 "error" -> R.color.status_red
                 else -> R.color.text_secondary
             }
@@ -5780,26 +5805,64 @@ class ChatMessageAdapter(
             b.btnToolSelectText.visibility = View.VISIBLE
             b.btnToolCollapseBottom.text = "收起 ▴"
 
-            val icon = when (item.status) {
+            val runningTool = item.tools.lastOrNull { it.status == "running" }
+            val errorTools = item.tools.filter { it.status == "error" }
+            val errorTool = errorTools.lastOrNull()
+            val totalCount = item.tools.size.coerceAtLeast(1)
+            val errCount = if (item.tools.isEmpty()) {
+                if (item.status == "error") 1 else 0
+            } else {
+                errorTools.size
+            }
+            val effStatus = when {
+                runningTool != null || (item.tools.isEmpty() && item.status == "running") -> "running"
+                errCount > 0 && errCount < totalCount -> "warn"
+                errCount > 0 -> "error"
+                else -> "done"
+            }
+            val icon = when (effStatus) {
                 "running" -> "⏳"
+                "warn" -> "⚠"
                 "error" -> "✗"
                 else -> "✓"
             }
-            val summary = if (item.tools.size == 1) {
+            val summary = if (item.tools.isEmpty()) {
+                val raw = item.content.replace(WHITESPACE_RE, " ").trim()
+                val detail = if (raw.length > 56) raw.take(55) + "…" else raw
+                if (detail.isNotBlank()) "$icon tool · $detail" else "$icon tool"
+            } else if (item.tools.size == 1) {
                 val t = item.tools[0]
-                if (t.summary.isNotBlank()) "$icon ${t.name} · ${t.summary}" else "$icon ${t.name}"
-            } else {
-                val activeRunning = item.tools.lastOrNull { it.status == "running" }
-                if (activeRunning != null) {
-                    "$icon 调用了 ${item.tools.size} 个工具 · 正在执行: ${activeRunning.name}"
-                } else {
-                    val names = item.tools.joinToString(", ") { it.name }
-                    "$icon 调用了 ${item.tools.size} 个工具 · $names"
+                val detail = extractToolDetail(t, 56)
+                val exitTag = if (t.status == "error" && t.exitCode != null) " (exit=${t.exitCode})" else ""
+                if (detail.isNotBlank()) "$icon ${t.name} · $detail$exitTag" else "$icon ${t.name}$exitTag"
+            } else if (effStatus == "running") {
+                val activeName = runningTool?.name.orEmpty()
+                val detail = extractToolDetail(runningTool, 42)
+                when {
+                    activeName.isNotBlank() && detail.isNotBlank() ->
+                        "$icon 调用了 ${item.tools.size} 个工具 · 正在执行: $activeName · $detail"
+                    activeName.isNotBlank() ->
+                        "$icon 调用了 ${item.tools.size} 个工具 · 正在执行: $activeName"
+                    else -> "$icon 调用了 ${item.tools.size} 个工具 · 执行中"
                 }
+            } else if (effStatus == "warn" || effStatus == "error") {
+                val errName = errorTool?.name.orEmpty()
+                val detail = extractToolDetail(errorTool, 48)
+                val prefix = if (effStatus == "warn") "${errCount} 项出错" else "全部出错 ($errCount)"
+                when {
+                    errName.isNotBlank() && detail.isNotBlank() ->
+                        "$icon 调用了 ${item.tools.size} 个工具 · $prefix: $errName · $detail"
+                    errName.isNotBlank() ->
+                        "$icon 调用了 ${item.tools.size} 个工具 · $prefix: $errName"
+                    else -> "$icon 调用了 ${item.tools.size} 个工具 · $prefix"
+                }
+            } else {
+                val names = item.tools.joinToString(", ") { it.name }
+                "$icon 调用了 ${item.tools.size} 个工具 · $names"
             }
             b.tvToolHeader.text = summary
-            val headerColor = when (item.status) {
-                "running" -> R.color.status_amber
+            val headerColor = when (effStatus) {
+                "running", "warn" -> R.color.status_amber
                 "error" -> R.color.status_red
                 else -> R.color.text_secondary
             }

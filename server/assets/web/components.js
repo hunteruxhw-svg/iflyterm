@@ -288,6 +288,28 @@ function buildDisplayEntries(items) {
   return entries;
 }
 
+function extractToolCommandOrSummary(t, maxLen = 72) {
+  const args = String((t && t.args_preview) || '');
+  let detail = '';
+  if (args) {
+    const m = /(?:^|\n)[ \t]*(?:CommandLine|command|cmd)[ \t]*[:=][ \t]*(.+)/i.exec(args);
+    if (m && m[1]) {
+      detail = m[1].replace(/\s+/g, ' ').trim();
+    }
+  }
+  if (!detail && t && t.summary) {
+    detail = String(t.summary).replace(/\s+/g, ' ').trim();
+  }
+  if (detail.length > maxLen) {
+    detail = detail.slice(0, maxLen - 1) + '…';
+  }
+  return detail;
+}
+
+function hasValidExitCode(t) {
+  return t && t.exit_code !== undefined && t.exit_code !== null && t.exit_code !== '' && Number.isFinite(Number(t.exit_code));
+}
+
 function buildToolGroupSig(group, expandedTools, expandedFullOut, highlightSeq) {
   const isOpen = expandedTools.has(group.key);
   const isHit = group.items.some(x => x.seq === highlightSeq);
@@ -298,12 +320,13 @@ function buildToolGroupSig(group, expandedTools, expandedFullOut, highlightSeq) 
     if (Array.isArray(it.tools) && it.tools.length > 0) {
       for (const t of it.tools) {
         const outKey = group.key + '_' + toolIdx;
+        const needArgsSig = isOpen || t.status === 'error' || t.status === 'running' || group.items.length === 1;
         parts.push(
           t.name || '',
           t.status || '',
           t.exit_code === undefined || t.exit_code === null ? '' : String(t.exit_code),
           fastTextSig(t.summary),
-          isOpen ? fastTextSig(t.args_preview) : '',
+          needArgsSig ? fastTextSig(t.args_preview) : '',
           isOpen ? fastTextSig(t.output_preview) : '',
           expandedFullOut.has(outKey) ? '1' : '0'
         );
@@ -337,18 +360,51 @@ function renderToolGroupHtml(group, expandedTools, expandedFullOut, highlightSeq
       });
     }
   }
-  const hasRunning = allTools.some(t => t.status === 'running');
-  const hasError = allTools.some(t => t.status === 'error');
-  const stateCls = hasRunning ? 'running' : (hasError ? 'error' : 'done');
-  const stateIcon = hasRunning ? '⏳' : (hasError ? '✗' : '✓');
-  let headerSummary;
+  const runningTools = allTools.filter(t => t.status === 'running');
+  const errorTools = allTools.filter(t => t.status === 'error');
+  const hasRunning = runningTools.length > 0;
+  const errCount = errorTools.length;
+  const isPartialError = !hasRunning && errCount > 0 && errCount < allTools.length;
+  const isAllError = !hasRunning && errCount > 0 && errCount === allTools.length;
+  const stateCls = hasRunning ? 'running' : (isPartialError ? 'warn' : (isAllError ? 'error' : 'done'));
+  const stateIcon = hasRunning ? '⏳' : (isPartialError ? '⚠' : (isAllError ? '✗' : '✓'));
+
+  let headerSummaryHtml = '';
+  let headerTooltip = '';
   if (allTools.length === 1) {
     const t = allTools[0];
-    headerSummary = (t.name || 'tool') + (t.summary ? ' · ' + t.summary : '');
+    const detail = extractToolCommandOrSummary(t, 88);
+    const fullDetail = extractToolCommandOrSummary(t, 120);
+    const exitTag = (t.status === 'error' && hasValidExitCode(t))
+      ? (' (exit=' + Number(t.exit_code) + ')')
+      : '';
+    headerSummaryHtml = escapeHtml(t.name || 'tool')
+      + (detail ? (' · <code class="tool-group-cmd">' + escapeHtml(detail) + '</code>') : '')
+      + (exitTag ? (' <span class="tool-group-err-meta">' + escapeHtml(exitTag.trim()) + '</span>') : '');
+    headerTooltip = (t.name || 'tool') + (fullDetail ? ' · ' + fullDetail : '') + exitTag;
+  } else if (hasRunning) {
+    const focus = runningTools[runningTools.length - 1];
+    const detail = extractToolCommandOrSummary(focus, 64);
+    const fullDetail = extractToolCommandOrSummary(focus, 120);
+    headerSummaryHtml = '调用了 ' + allTools.length + ' 个工具 · 正在执行: ' + escapeHtml(focus.name || 'tool')
+      + (detail ? (' · <code class="tool-group-cmd">' + escapeHtml(detail) + '</code>') : '');
+    headerTooltip = '正在执行: ' + (focus.name || 'tool') + (fullDetail ? ' · ' + fullDetail : '');
+  } else if (errCount > 0) {
+    const focus = errorTools[errorTools.length - 1];
+    const detail = extractToolCommandOrSummary(focus, 68);
+    const errLabel = isPartialError ? (errCount + ' 项出错') : ('全部出错 (' + errCount + ')');
+    const errCls = isPartialError ? 'warn' : 'error';
+    headerSummaryHtml = '调用了 ' + allTools.length + ' 个工具 · '
+      + '<span class="tool-group-err-label ' + errCls + '">' + escapeHtml(errLabel) + '</span>: '
+      + escapeHtml(focus.name || 'tool')
+      + (detail ? (' · <code class="tool-group-cmd">' + escapeHtml(detail) + '</code>') : '');
+    headerTooltip = errorTools.map(t => {
+      const d = extractToolCommandOrSummary(t, 120);
+      const ex = hasValidExitCode(t) ? (' (exit=' + Number(t.exit_code) + ')') : '';
+      return (t.name || 'tool') + (d ? ': ' + d : '') + ex;
+    }).join('\n');
   } else {
-    const focus = allTools.find(t => t.status === 'running') || allTools.find(t => t.status === 'error');
-    headerSummary = '调用了 ' + allTools.length + ' 个工具'
-      + (focus ? (' · ' + (focus.status === 'running' ? '正在执行: ' : '出错: ') + focus.name) : '');
+    headerSummaryHtml = '调用了 ' + allTools.length + ' 个工具';
   }
 
   const isOpen = expandedTools.has(group.key);
@@ -399,9 +455,10 @@ function renderToolGroupHtml(group, expandedTools, expandedFullOut, highlightSeq
 
   return '<div class="msg-row assistant' + (isHit ? ' highlight-hit' : '') + '" data-seq="' + group.items[0].seq + '">'
     + '<div class="tool-group-card">'
-    + '<button type="button" class="tool-group-header" data-act="toggle-tool" data-key="' + escapeHtml(group.key) + '">'
+    + '<button type="button" class="tool-group-header" data-act="toggle-tool" data-key="' + escapeHtml(group.key) + '"'
+    + (headerTooltip ? (' title="' + escapeHtml(headerTooltip) + '"') : '') + '>'
     + '<span class="tool-state-icon ' + stateCls + '">' + stateIcon + '</span>'
-    + '<span class="tool-group-summary">' + escapeHtml(headerSummary) + '</span>'
+    + '<span class="tool-group-summary">' + headerSummaryHtml + '</span>'
     + '<span>' + (isOpen ? '▴' : '▸') + '</span>'
     + '</button>'
     + bodyHtml
