@@ -3656,6 +3656,13 @@ class ConversationListAdapter(
 
     override fun getItemCount(): Int = rows.size
 
+    override fun onViewRecycled(holder: RecyclerView.ViewHolder) {
+        super.onViewRecycled(holder)
+        if (holder is ItemVH) {
+            holder.stopAnimations()
+        }
+    }
+
     override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
         when (val row = rows[position]) {
             is ListRow.Header -> (holder as HeaderVH).tv.text = row.title
@@ -3750,6 +3757,11 @@ class ConversationListAdapter(
 
         fun syncRevealed(open: Boolean) {
             b.swipeRow.setRevealedImmediate(open)
+        }
+
+        fun stopAnimations() {
+            b.tvBadge.stopAnimation()
+            b.viewDot.stopAnimation()
         }
 
         private fun formatTitleWithProvider(provider: String, rawTitle: String, pinned: Boolean = false): CharSequence {
@@ -3867,18 +3879,20 @@ class ConversationListAdapter(
                 if (rel.isNotBlank()) append("$rel · ")
                 append(tab.cwd.ifBlank { "PID ${tab.wtPid}" })
             }
+            val isRunning = tab.hasAgy && tab.runState == "running"
             val (badgeText, colorRes, bold) = when {
                 !tab.hasAgy -> Triple(">_ 终端", R.color.text_secondary, false)
                 tab.runState == "needs_review" -> Triple("✋ 待审核", R.color.status_amber, true)
                 tab.runState == "error" -> Triple("⚠ 出错", R.color.status_red, true)
-                tab.runState == "running" -> Triple("⟳ 运行中", R.color.accent_blue, true)
+                isRunning -> Triple("运行中", R.color.accent_blue, true)
                 else -> Triple("✓ 空闲", R.color.status_green, false)
             }
             b.tvBadge.text = badgeText
             b.tvBadge.setTypeface(null, if (bold) Typeface.BOLD else Typeface.NORMAL)
             val color = ContextCompat.getColor(b.root.context, colorRes)
             b.tvBadge.setTextColor(color)
-            (b.viewDot.background as? GradientDrawable)?.setColor(color)
+            b.tvBadge.setRunningOrbit(enabled = isRunning, color = color)
+            b.viewDot.setStatusDot(color = color, pulsing = isRunning)
             b.cardContent.setOnClickListener { click() }
             b.cardContent.setOnLongClickListener {
                 longClick()
@@ -3931,7 +3945,8 @@ class ConversationListAdapter(
             b.tvBadge.setTypeface(null, Typeface.NORMAL)
             val color = ContextCompat.getColor(b.root.context, R.color.text_muted)
             b.tvBadge.setTextColor(color)
-            (b.viewDot.background as? GradientDrawable)?.setColor(color)
+            b.tvBadge.setRunningOrbit(enabled = false)
+            b.viewDot.setStatusDot(color = color, pulsing = false)
             b.cardContent.setOnClickListener { click() }
             b.cardContent.setOnLongClickListener {
                 longClick()

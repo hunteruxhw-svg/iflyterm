@@ -206,6 +206,7 @@ class ChatActivity : AppCompatActivity() {
         override fun onConnectionStatus(text: String) {
             if (isFinishing || isDestroyed) return
             if (!firstLoadDone) {
+                hideChatRunDot()
                 binding.tvChatSubtitle.text = text
                 binding.tvChatSubtitle.setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.status_amber))
             } else {
@@ -1942,6 +1943,7 @@ class ChatActivity : AppCompatActivity() {
                     throw e
                 } catch (t: Throwable) {
                     if (!isFinishing && !isDestroyed && warmSession === targetSession && !warmSession.initialized) {
+                        hideChatRunDot()
                         binding.tvChatSubtitle.text = "加载失败（${t.message?.take(36) ?: "网络异常"}），等待重连..."
                         binding.tvChatSubtitle.setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.status_amber))
                     }
@@ -2145,6 +2147,7 @@ class ChatActivity : AppCompatActivity() {
                     throw e
                 } catch (t: Throwable) {
                     if (!isFinishing && !isDestroyed && warmSession === nextSession && !warmSession.initialized) {
+                        hideChatRunDot()
                         binding.tvChatSubtitle.text = "加载失败（${t.message?.take(36) ?: "网络异常"}），等待重连..."
                         binding.tvChatSubtitle.setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.status_amber))
                     }
@@ -3455,6 +3458,7 @@ class ChatActivity : AppCompatActivity() {
                     throw e
                 } catch (t: Throwable) {
                     if (!isFinishing && !isDestroyed && warmSession === nextSession && !warmSession.initialized) {
+                        hideChatRunDot()
                         binding.tvChatSubtitle.text = "加载失败（${t.message?.take(36) ?: "网络异常"}），等待重连..."
                         binding.tvChatSubtitle.setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.status_amber))
                     }
@@ -3509,7 +3513,11 @@ class ChatActivity : AppCompatActivity() {
             runState == "running" -> "● 思考/执行中"
             else -> "在线"
         }
-        binding.tvChatSubtitle.text = if (wsDisconnected) {
+        val isAttentionState = !isSide && (runState == "needs_review" || runState == "error")
+        val isHeaderRunning = !wsDisconnected && !isAttentionState &&
+            (online || isSide || hasActiveBackground) &&
+            (runState == "running" || hasActiveBackground)
+        val rawSubtitle = if (wsDisconnected) {
             baseStatus
         } else if (telemetry.isNotBlank()) {
             "$baseStatus · $telemetry"
@@ -3527,12 +3535,21 @@ class ChatActivity : AppCompatActivity() {
                 else -> "在线 · 实时双向同步"
             }
         }
+        val accentBlue = ContextCompat.getColor(this, R.color.accent_blue)
+        if (isHeaderRunning) {
+            binding.viewChatRunDot.visibility = View.VISIBLE
+            binding.viewChatRunDot.setStatusDot(color = accentBlue, pulsing = true)
+            binding.tvChatSubtitle.text = rawSubtitle.removePrefix("● ")
+        } else {
+            hideChatRunDot()
+            binding.tvChatSubtitle.text = rawSubtitle
+        }
         binding.tvChatSubtitle.setTextColor(
             ContextCompat.getColor(
                 this,
                 when {
                     wsDisconnected -> R.color.status_amber
-                    (online || isSide || hasActiveBackground) && (runState == "running" || hasActiveBackground) -> R.color.accent_blue
+                    isHeaderRunning -> R.color.accent_blue
                     else -> R.color.text_secondary
                 }
             )
@@ -3540,6 +3557,15 @@ class ChatActivity : AppCompatActivity() {
         updateMonitorIndicator(warmSession.runningTasksCount, warmSession.runningSubagentsCount)
         updateTeamBadgeUi()
         updateActionButton()
+    }
+
+    private fun hideChatRunDot() {
+        if (!::binding.isInitialized) return
+        binding.viewChatRunDot.setStatusDot(
+            color = ContextCompat.getColor(this, R.color.accent_blue),
+            pulsing = false
+        )
+        binding.viewChatRunDot.visibility = View.GONE
     }
 
     private fun updateTeamBadgeUi() {
