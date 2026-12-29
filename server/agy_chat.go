@@ -592,7 +592,11 @@ func agyFullTranscriptPathForConvID(convID string) string {
 	return agyFullTranscriptPathForProvider(prov, rawID)
 }
 
-const maxDesktopSyncAuxFileBytes = 32 * 1024 * 1024
+const (
+	maxDesktopSyncAuxFileBytes  = 32 * 1024 * 1024
+	maxDesktopSyncAuxTotalBytes = 128 * 1024 * 1024
+	maxDesktopSyncAuxFiles      = 256
+)
 
 func copyFileIfMissing(src, dst string) error {
 	if _, err := os.Stat(dst); err == nil {
@@ -631,7 +635,13 @@ func copyFileIfMissing(src, dst string) error {
 	return nil
 }
 
-func copyDirIfMissing(srcDir, dstDir string, bestEffort bool, maxFileBytes int64) error {
+func copyDirIfMissing(srcDir, dstDir string, bestEffort bool, maxFileBytes, maxTotalBytes int64, maxFiles int, skipRelDir string) error {
+	var copiedBytes int64
+	var copiedFiles int
+	cleanSkip := ""
+	if skipRelDir != "" {
+		cleanSkip = filepath.Clean(skipRelDir)
+	}
 	return filepath.Walk(srcDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			if bestEffort {
@@ -646,6 +656,12 @@ func copyDirIfMissing(srcDir, dstDir string, bestEffort bool, maxFileBytes int64
 			}
 			return err
 		}
+		if cleanSkip != "" && filepath.Clean(rel) == cleanSkip {
+			if info.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		target := filepath.Join(dstDir, rel)
 		if info.IsDir() {
 			if mkErr := os.MkdirAll(target, 0755); mkErr != nil && !bestEffort {
@@ -656,12 +672,27 @@ func copyDirIfMissing(srcDir, dstDir string, bestEffort bool, maxFileBytes int64
 		if info.Mode()&os.ModeSymlink != 0 {
 			return nil
 		}
-		if maxFileBytes > 0 && info.Size() > maxFileBytes {
+		if _, statErr := os.Stat(target); statErr == nil {
 			return nil
 		}
-		if cpErr := copyFileIfMissing(path, target); cpErr != nil && !bestEffort {
-			return cpErr
+		size := info.Size()
+		if maxFileBytes > 0 && size > maxFileBytes {
+			return nil
 		}
+		if maxFiles > 0 && copiedFiles >= maxFiles {
+			return filepath.SkipAll
+		}
+		if maxTotalBytes > 0 && copiedBytes+size > maxTotalBytes {
+			return nil
+		}
+		if cpErr := copyFileIfMissing(path, target); cpErr != nil {
+			if !bestEffort {
+				return cpErr
+			}
+			return nil
+		}
+		copiedFiles++
+		copiedBytes += size
 		return nil
 	})
 }
@@ -698,15 +729,25 @@ func syncAgyDesktopSessionToCLI(rawID string) error {
 	srcBrain := filepath.Join(agyDesktopBrainDir(), rawID)
 	dstBrain := filepath.Join(agyBrainDir(), rawID)
 	if fi, err := os.Stat(srcBrain); err == nil && fi.IsDir() {
-		srcLogs := filepath.Join(srcBrain, ".system_generated", "logs")
-		dstLogs := filepath.Join(dstBrain, ".system_generated", "logs")
+		logsRel := filepath.Join(".system_generated", "logs")
+		srcLogs := filepath.Join(srcBrain, logsRel)
+		dstLogs := filepath.Join(dstBrain, logsRel)
 		if lfi, lerr := os.Stat(srcLogs); lerr == nil && lfi.IsDir() {
-			if err := copyDirIfMissing(srcLogs, dstLogs, false, 0); err != nil {
+			if err := copyDirIfMissing(srcLogs, dstLogs, false, 0, 0, 0, ""); err != nil {
 				return err
 			}
 		}
-		// Copy auxiliary brain artifacts best-effort so locked/oversized temp files never block resume.
-		_ = copyDirIfMissing(srcBrain, dstBrain, true, maxDesktopSyncAuxFileBytes)
+		// Copy auxiliary brain artifacts best-effort with total byte/file budgets so
+		// locked or oversized temp assets never stall /api/agy/resume.
+		_ = copyDirIfMissing(
+			srcBrain,
+			dstBrain,
+			true,
+			maxDesktopSyncAuxFileBytes,
+			maxDesktopSyncAuxTotalBytes,
+			maxDesktopSyncAuxFiles,
+			logsRel,
+		)
 	}
 	return nil
 }
@@ -6805,15 +6846,10 @@ func registerAgyChatRoutes(
 		effectiveConvID := req.ConversationID
 		effectiveProv := prov
 		if prov == providerAgyDesktop {
-			if err := syncAgyDesktopSessionToCLI(rawID); err != nil {
-				http.Error(w, "同步 Antigravity Desktop 会话到 CLI 目录失败: "+err.Error(), http.StatusInternalServerError)
-				return
-			}
-			invalidateDiscoverCache()
 			effectiveConvID = rawID
 			effectiveProv = providerAgy
 		}
-		// If already bound to a live tab, just return it.
+		// If already bound to a live tab, return it before doing disk sync or cache invalidation.
 		tabs, _ := mgr.listConversationsAndTabs(getCachedTitle)
 		for _, t := range tabs {
 			if (t.ConversationID == effectiveConvID || t.ConversationID == req.ConversationID) && t.HasAgy {
@@ -6827,6 +6863,13 @@ func registerAgyChatRoutes(
 				})
 				return
 			}
+		}
+		if prov == providerAgyDesktop {
+			if err := syncAgyDesktopSessionToCLI(rawID); err != nil {
+				http.Error(w, "同步 Antigravity Desktop 会话到 CLI 目录失败: "+err.Error(), http.StatusInternalServerError)
+				return
+			}
+			invalidateDiscoverCache()
 		}
 
 		spawnCwd, origCwd, cwdFallback := resolveResumeSpawnCwd(effectiveConvID, req.Cwd)

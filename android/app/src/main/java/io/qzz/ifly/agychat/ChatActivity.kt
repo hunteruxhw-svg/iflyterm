@@ -4494,11 +4494,21 @@ class ChatActivity : AppCompatActivity() {
                     cwd = targetCwd
                 }
                 val switchedConv = resolvedConvId != targetConv
+                var shouldForceReconnect = !switchedConv
                 if (switchedConv) {
                     if (activeSessionKind == "main" && conversationId == targetConv) {
-                        boundPid = pid
-                        rootBoundPid = pid
-                        switchToConversation(resolvedConvId, rootTitle)
+                        if (isActivityStarted) {
+                            boundPid = pid
+                            rootBoundPid = pid
+                            switchToConversation(resolvedConvId, rootTitle)
+                        } else {
+                            // Activity backgrounded mid-flight: let WS reconnect receive the new
+                            // conversation_id and hand off via ChatSessionStore.pendingReplacement.
+                            targetSession.boundPid = pid
+                            boundPid = pid
+                            rootBoundPid = pid
+                            shouldForceReconnect = true
+                        }
                     } else if (rootConversationId == targetConv) {
                         rootConversationId = resolvedConvId
                         rootBoundPid = pid
@@ -4529,7 +4539,7 @@ class ChatActivity : AppCompatActivity() {
                 } else {
                     Toast.makeText(this@ChatActivity, "已在电脑终端恢复 (PID $pid)", Toast.LENGTH_SHORT).show()
                 }
-                if (!switchedConv) {
+                if (shouldForceReconnect) {
                     ChatSessionStore.forceReconnect(targetSession, pageSize)
                 }
             } catch (e: CancellationException) {

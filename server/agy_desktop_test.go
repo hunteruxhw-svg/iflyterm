@@ -389,3 +389,65 @@ func TestAgyDesktopResumeHTTPMissingDBAndInvalidID(t *testing.T) {
 		t.Fatalf("expected 500 when desktop db missing, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestCopyDirIfMissingBudgetsAndSkipDir(t *testing.T) {
+	tmpDir := t.TempDir()
+	src := filepath.Join(tmpDir, "src")
+	dst := filepath.Join(tmpDir, "dst")
+	logsRel := filepath.Join(".system_generated", "logs")
+
+	if err := os.MkdirAll(filepath.Join(src, logsRel), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, logsRel, "transcript.jsonl"), []byte("log-data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-existing file in dst should not be overwritten and must not consume copy budget.
+	if err := os.MkdirAll(dst, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "a_existing.bin"), []byte("1234567890"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dst, "a_existing.bin"), []byte("keep-cli"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// Three new 6-byte files; with maxTotalBytes=10 only the first should be copied.
+	for _, name := range []string{"b_first.bin", "c_second.bin", "d_third.bin"} {
+		if err := os.WriteFile(filepath.Join(src, name), []byte("123456"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := copyDirIfMissing(src, dst, true, 100, 10, 2, logsRel); err != nil {
+		t.Fatalf("copyDirIfMissing failed: %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(dst, logsRel, "transcript.jsonl")); err == nil {
+		t.Fatalf("expected skipped logs dir not to be copied")
+	}
+	if got, err := os.ReadFile(filepath.Join(dst, "a_existing.bin")); err != nil || string(got) != "keep-cli" {
+		t.Fatalf("expected existing dst file preserved, got %q err=%v", string(got), err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dst, "b_first.bin")); err != nil || string(got) != "123456" {
+		t.Fatalf("expected first file within budget copied, got %q err=%v", string(got), err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "c_second.bin")); err == nil {
+		t.Fatalf("expected second file exceeding total byte budget to be skipped")
+	}
+
+	// Verify maxFiles cap stops traversal once file count limit is hit.
+	dst2 := filepath.Join(tmpDir, "dst2")
+	if err := copyDirIfMissing(src, dst2, true, 100, 1024, 1, logsRel); err != nil {
+		t.Fatalf("copyDirIfMissing maxFiles failed: %v", err)
+	}
+	copiedCount := 0
+	for _, name := range []string{"a_existing.bin", "b_first.bin", "c_second.bin", "d_third.bin"} {
+		if _, err := os.Stat(filepath.Join(dst2, name)); err == nil {
+			copiedCount++
+		}
+	}
+	if copiedCount != 1 {
+		t.Fatalf("expected maxFiles=1 to copy exactly 1 file, got %d", copiedCount)
+	}
+}
