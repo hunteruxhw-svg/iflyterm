@@ -377,9 +377,19 @@ func hasMouseCapableTUIInTree(rootPID uint32) bool {
 	if rootPID == 0 {
 		return false
 	}
+	res := detectMouseCapablePIDs([]uint32{rootPID})
+	return res[rootPID]
+}
+
+// detectMouseCapablePIDs checks each rootPID (and all active descendants) against
+// isMouseCapableTUIImage using a single Toolhelp process snapshot.
+func detectMouseCapablePIDs(rootPIDs []uint32) map[uint32]bool {
+	if len(rootPIDs) == 0 {
+		return nil
+	}
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
-		return false
+		return nil
 	}
 	defer windows.CloseHandle(snap)
 
@@ -393,22 +403,34 @@ func hasMouseCapableTUIInTree(rootPID uint32) bool {
 		children[entry.ParentProcessID] = append(children[entry.ParentProcessID], pid)
 	}
 
-	visited := map[uint32]bool{rootPID: true}
-	queue := []uint32{rootPID}
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		if name, ok := names[cur]; ok && isMouseCapableTUIImage(name) {
-			return true
+	out := make(map[uint32]bool, len(rootPIDs))
+	for _, rootPID := range rootPIDs {
+		if rootPID == 0 {
+			continue
 		}
-		for _, child := range children[cur] {
-			if !visited[child] {
-				visited[child] = true
-				queue = append(queue, child)
+		if _, done := out[rootPID]; done {
+			continue
+		}
+		visited := map[uint32]bool{rootPID: true}
+		queue := []uint32{rootPID}
+		found := false
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			if name, ok := names[cur]; ok && isMouseCapableTUIImage(name) {
+				found = true
+				break
+			}
+			for _, child := range children[cur] {
+				if !visited[child] {
+					visited[child] = true
+					queue = append(queue, child)
+				}
 			}
 		}
+		out[rootPID] = found
 	}
-	return false
+	return out
 }
 
 // rawConsoleController manages the outer Windows console mode during a mirrored session.

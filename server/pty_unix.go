@@ -386,3 +386,13 @@ func watchLocalResize(done <-chan struct{}, initialCols, initialRows uint16, onR
 func notifyTerminateSignals(ch chan<- os.Signal) {
 	signal.Notify(ch, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 }
+
+// hasMouseCapableTUIInTree returns false on Unix because native PTYs forward DECSET
+// mouse modes (?1000/?1002/?1003/?1006) directly to xterm.js without ConPTY filtering.
+func hasMouseCapableTUIInTree(rootPID uint32) bool {
+	return false
+}
+
+func detectMouseCapablePIDs(rootPIDs []uint32) map[uint32]bool {
+	return nil
+}

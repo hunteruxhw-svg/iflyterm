@@ -67,6 +67,7 @@ type SessionInfo struct {
 	AutoRetryCapable bool            `json:"auto_retry_capable,omitempty"`
 	SnapLimitCapable bool            `json:"snap_limit_capable,omitempty"`
 	SecretCapable    bool            `json:"secret_capable,omitempty"`
+	AltMouseCapable  bool            `json:"alt_mouse_capable,omitempty"`
 	AutoRetry        *AutoRetryState `json:"auto_retry,omitempty"`
 }
 

@@ -23,7 +23,7 @@ import (
 	"time"
 )
 
-//go:embed assets/xterm/xterm.js.gz assets/xterm/xterm.css assets/xterm/addon-fit.js
+//go:embed assets/xterm/xterm.js.gz assets/xterm/xterm.css assets/xterm/addon-fit.js assets/xterm/addon-webgl.js.gz
 var xtermFS embed.FS
 
 func loadOrCreateWebToken() string {
@@ -623,6 +623,17 @@ func runWebServer(args []string) (exitCode int) {
 		w.Header().Set("Cache-Control", "public, max-age=86400")
 		_, _ = w.Write(data)
 	})
+	mux.HandleFunc("/assets/xterm/addon-webgl.js", func(w http.ResponseWriter, r *http.Request) {
+		data, err := xtermFS.ReadFile("assets/xterm/addon-webgl.js.gz")
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		_, _ = w.Write(data)
+	})
 	mux.HandleFunc("/assets/xterm/xterm.css", func(w http.ResponseWriter, r *http.Request) {
 		data, err := xtermFS.ReadFile("assets/xterm/xterm.css")
 		if err != nil {
@@ -682,8 +693,18 @@ func runWebServer(args []string) (exitCode int) {
 		sessions := listLiveSessions()
 		list := make([]SessionInfo, 0, len(sessions))
 		livePIDs := make(map[uint32]bool, len(sessions))
+		mouseProbePIDs := make([]uint32, 0, len(sessions))
+		for _, s := range sessions {
+			if s.Info.ChildPID > 0 {
+				mouseProbePIDs = append(mouseProbePIDs, s.Info.ChildPID)
+			}
+		}
+		mouseCapableMap := detectMouseCapablePIDs(mouseProbePIDs)
 		for _, s := range sessions {
 			info := s.Info
+			if info.ChildPID > 0 && mouseCapableMap[info.ChildPID] {
+				info.AltMouseCapable = true
+			}
 			livePIDs[info.PID] = true
 			if info.Title == "" || strings.EqualFold(info.Title, info.Shell) {
 				if cached, fresh := getCachedTitleFresh(info.PID, 5*time.Second); fresh {
@@ -785,6 +806,12 @@ func runWebServer(args []string) (exitCode int) {
 		_ = json.Unmarshal(fpay, &authInfo)
 		brokerRetryCapable := authInfo.AutoRetryCapable
 		brokerSnapLimitCapable := authInfo.SnapLimitCapable
+		if !authInfo.AltMouseCapable && authInfo.ChildPID > 0 && hasMouseCapableTUIInTree(authInfo.ChildPID) {
+			authInfo.AltMouseCapable = true
+			if patched, merr := json.Marshal(authInfo); merr == nil {
+				fpay = patched
+			}
+		}
 		_ = ws.WriteFrame(wsOpText, append([]byte(`{"type":"info","data":`), append(fpay, '}')...))
 		isRemoteClient := isRemoteOrMobileClient(r)
 		if !readOnly && isRemoteClient && agyMgr != nil && agyMgr.authPrompts != nil {
@@ -1497,6 +1524,9 @@ const webIndexHTML = `<!DOCTYPE html>
     overflow-y: auto !important;
     overscroll-behavior: contain;
   }
+  .term-pane.touch-scrolling .xterm-screen {
+    will-change: transform;
+  }
   .xterm-rows {
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
@@ -1504,8 +1534,7 @@ const webIndexHTML = `<!DOCTYPE html>
   }
   /* xterm.js 5.5 hardcodes underlineStyle=5 (dashed) for all OSC 8 links; force crisp solid underline */
   .xterm-underline-1,
-  .xterm-underline-5,
-  .xterm-rows span[style*="underline"] {
+  .xterm-underline-5 {
     text-decoration-line: underline !important;
     text-decoration-style: solid !important;
     text-decoration-skip-ink: none !important;
@@ -1644,6 +1673,7 @@ const webIndexHTML = `<!DOCTYPE html>
   </div>
 <script src="/assets/xterm/xterm.js"></script>
 <script src="/assets/xterm/addon-fit.js"></script>
+<script src="/assets/xterm/addon-webgl.js"></script>
 <script>
 const tabbar = document.getElementById('tabbar');
 const btnNewTab = document.getElementById('btnNewTab');
@@ -1707,8 +1737,60 @@ let currentPid = null;
 let readOnly = false;
 const liveTitles = {};
 const retryStates = {}; // pid -> AutoRetryState
+const altMouseCapableByPid = {}; // pid -> bool (Windows ConPTY alt-screen mouse-aware TUI)
 const tabPanes = new Map(); // pid -> { pid, el, term, fitAddon, ws, reconnectTimer, reconnectAttempt, missedPolls, hasLoaded, statusText, statusKind }
 const enc = new TextEncoder();
+
+// LRU-bounded WebGL renderer manager (1 context on mobile, up to 4 on desktop).
+// Automatically falls back to DomRenderer if WebGL2 is unavailable or context is lost.
+const maxWebglPanes = isMobile ? 1 : 4;
+const webglLru = [];
+function detachPaneWebgl(pane) {
+  if (!pane) return;
+  const idx = webglLru.indexOf(pane);
+  if (idx >= 0) webglLru.splice(idx, 1);
+  if (pane.webglAddon) {
+    const addon = pane.webglAddon;
+    pane.webglAddon = null;
+    try { addon.dispose(); } catch {}
+  }
+}
+function ensurePaneWebgl(pane) {
+  if (!pane || pane.webglDisabled || document.hidden || typeof WebglAddon === 'undefined' || !WebglAddon.WebglAddon) return;
+  if (tabPanes.get(pane.pid) !== pane || String(currentPid) !== pane.pid) return;
+  if (pane.webglAddon) {
+    const idx = webglLru.indexOf(pane);
+    if (idx >= 0) { webglLru.splice(idx, 1); webglLru.push(pane); }
+    return;
+  }
+  while (webglLru.length >= maxWebglPanes) {
+    const victim = webglLru.shift();
+    if (victim && victim !== pane) {
+      detachPaneWebgl(victim);
+    }
+  }
+  let addon = null;
+  try {
+    addon = new WebglAddon.WebglAddon();
+    addon.onContextLoss(() => {
+      if (pane.webglAddon === addon) {
+        pane.webglLossCount = (pane.webglLossCount || 0) + 1;
+        if (pane.webglLossCount >= 3) {
+          pane.webglDisabled = true;
+        }
+        detachPaneWebgl(pane);
+      }
+    });
+    pane.term.loadAddon(addon);
+    pane.webglAddon = addon;
+    webglLru.push(pane);
+  } catch {
+    if (addon) {
+      try { addon.dispose(); } catch {}
+    }
+    pane.webglDisabled = true;
+  }
+}
 
 let bottomFabIdleTimer = null;
 function armBottomFabFadeTimer() {
@@ -1891,48 +1973,224 @@ function getOrCreatePane(pid) {
     lastTouchDragEndAt: 0,
     lastCols: 0,
     lastRows: 0,
+    webglAddon: null,
+    webglDisabled: false,
+    webglLossCount: 0,
     statusText: '连接中...',
     statusKind: 'warn'
   };
 
   const vpEl = el.querySelector('.xterm-viewport');
+  const screenEl = el.querySelector('.xterm-screen');
 
-  // Smooth rAF + kinetic momentum single-finger touch scroller (replaces xterm.js's jerky synchronous
-  // handleTouchMove that drops frames and lacks inertia on high-refresh-rate mobile WebViews).
+  const getCellMetrics = () => {
+    const core = term._core;
+    const dims = core && core._renderService && core._renderService.dimensions;
+    const cellCss = dims && dims.css && dims.css.cell;
+    let rowH = (cellCss && cellCss.height > 1) ? cellCss.height : 0;
+    let colW = (cellCss && cellCss.width > 1) ? cellCss.width : 0;
+    if (!(rowH > 1) && screenEl && term.rows > 0) {
+      rowH = screenEl.clientHeight / term.rows;
+    }
+    if (!(colW > 1) && screenEl && term.cols > 0) {
+      colW = screenEl.clientWidth / term.cols;
+    }
+    if (!(rowH > 1) || !Number.isFinite(rowH)) rowH = Math.max(10, fontSize * 1.15);
+    if (!(colW > 1) || !Number.isFinite(colW)) colW = Math.max(6, fontSize * 0.6);
+    return { rowH, colW };
+  };
+
+  const clientPointToCell = (clientX, clientY) => {
+    const target = screenEl || el;
+    const rect = target.getBoundingClientRect();
+    const { rowH, colW } = getCellMetrics();
+    const safeX = Number.isFinite(clientX) ? clientX : rect.left;
+    const safeY = Number.isFinite(clientY) ? clientY : rect.top;
+    const col = Math.max(1, Math.min(term.cols || 80, Math.floor((safeX - rect.left) / colW) + 1));
+    const row = Math.max(1, Math.min(term.rows || 24, Math.floor((safeY - rect.top) / rowH) + 1));
+    return { col, row };
+  };
+
+  const mouseTuiImageRe = /^(pi|agy|antigravity|claude|codex|opencode|gemini|node|bun|deno)(\.exe)?$/i;
+  const shouldUseSgrWheelForPane = () => {
+    if (term.modes && term.modes.mouseTrackingMode && term.modes.mouseTrackingMode !== 'none') {
+      return true;
+    }
+    if (Object.prototype.hasOwnProperty.call(altMouseCapableByPid, pid)) {
+      return !!altMouseCapableByPid[pid];
+    }
+    const s = sessions.find(x => String(x.pid) === pid);
+    if (s && typeof s.alt_mouse_capable === 'boolean') {
+      return s.alt_mouse_capable;
+    }
+    // Pre-handshake fallback only: match foreground executable basename (never arbitrary path/title text).
+    const fg = s ? String(s.foreground || '').trim() : '';
+    const base = fg.replace(/^.*[/\\]/, '');
+    return mouseTuiImageRe.test(base);
+  };
+
+  const sendAltScrollTicks = (dir, count, clientX, clientY) => {
+    if (count <= 0 || readOnly) return;
+    const ticks = Math.min(6, count);
+    let seq = '';
+    if (shouldUseSgrWheelForPane()) {
+      const { col, row } = clientPointToCell(clientX, clientY);
+      const btn = dir < 0 ? 64 : 65;
+      const one = '\x1b[<' + btn + ';' + col + ';' + row + 'M';
+      for (let i = 0; i < ticks; i++) seq += one;
+    } else {
+      const appCursor = !!(term.modes && term.modes.applicationCursorKeysMode);
+      const one = '\x1b' + (appCursor ? 'O' : '[') + (dir < 0 ? 'A' : 'B');
+      for (let i = 0; i < ticks; i++) seq += one;
+    }
+    if (seq) {
+      sendBytes(enc.encode(seq), pane);
+    }
+  };
+
+  // Smooth rAF + kinetic momentum single-finger touch scroller supporting both:
+  // 1) Normal buffer: direct term.scrollLines + GPU-composited sub-pixel translate3d synchronized
+  //    with term.onRender (eliminates 1-frame phase jump, row stepping, and _innerRefresh races).
+  // 2) Alternate screen / mouse-tracking TUIs (pi, agy fullscreen, etc.): pixel-accurate SGR 1006
+  //    mouse wheel (or cursor-key fallback) emission with kinetic momentum.
   const touchState = {
     active: false,
+    mode: '', // '' | 'normal' | 'alt'
     dragging: false,
     brakedMomentum: false,
     scrollbarDragging: false,
     lastUserScrollAt: 0,
     startX: 0,
     startY: 0,
+    lastX: 0,
     lastY: 0,
     lastTime: 0,
     velocity: 0,
     pendingDelta: 0,
     virtualScrollTop: 0,
+    subRowPx: 0,
+    pendingSubRowPx: null,
+    pendingRemoveScrollClass: false,
+    lastAppliedLine: -1,
+    altPendingPx: 0,
     dragRaf: null,
     momentumRaf: null
   };
 
-  const stopTouchMomentum = () => {
+  const applySubRowTransformNow = px => {
+    const clean = (px && px > 0.05) ? px : 0;
+    touchState.subRowPx = clean;
+    if (screenEl) {
+      const nextT = clean > 0 ? ('translate3d(0,' + (-clean).toFixed(2) + 'px,0)') : '';
+      if (screenEl.style.transform !== nextT) {
+        screenEl.style.transform = nextT;
+      }
+    }
+  };
+
+  const getLogicalSubRowPx = () =>
+    touchState.pendingSubRowPx !== null ? touchState.pendingSubRowPx : touchState.subRowPx;
+
+  // Apply deferred sub-pixel offset in the exact same compositor frame right after xterm finishes
+  // painting the scrolled rows, preventing a 1-frame reverse jump on row boundaries.
+  term.onRender(() => {
+    if (touchState.pendingSubRowPx !== null) {
+      const target = touchState.pendingSubRowPx;
+      touchState.pendingSubRowPx = null;
+      applySubRowTransformNow(target);
+    }
+    if (touchState.pendingRemoveScrollClass && !touchState.dragging && touchState.momentumRaf === null) {
+      touchState.pendingRemoveScrollClass = false;
+      el.classList.remove('touch-scrolling');
+    }
+  });
+
+  const clearSubRowOffset = (snapNearest = false) => {
+    const prevSub = getLogicalSubRowPx();
+    if (snapNearest && prevSub > 0.05) {
+      const buf = term.buffer && term.buffer.active;
+      const { rowH } = getCellMetrics();
+      if (buf && buf.type !== 'alternate' && prevSub >= rowH * 0.5 && buf.viewportY < buf.baseY) {
+        term.scrollLines(1);
+        touchState.lastAppliedLine = -1;
+        touchState.pendingSubRowPx = 0;
+        touchState.pendingRemoveScrollClass = true;
+        return;
+      }
+    }
+    touchState.pendingSubRowPx = null;
+    touchState.pendingRemoveScrollClass = false;
+    touchState.lastAppliedLine = -1;
+    applySubRowTransformNow(0);
+    el.classList.remove('touch-scrolling');
+  };
+
+  const stopTouchMomentum = (keepSubOffset = false) => {
     if (touchState.dragRaf) { cancelAnimationFrame(touchState.dragRaf); touchState.dragRaf = null; }
     if (touchState.momentumRaf) { cancelAnimationFrame(touchState.momentumRaf); touchState.momentumRaf = null; }
     touchState.pendingDelta = 0;
     touchState.velocity = 0;
+    touchState.altPendingPx = 0;
+    if (!keepSubOffset) {
+      clearSubRowOffset(false);
+    }
   };
   pane.stopTouchMomentum = stopTouchMomentum;
   pane.isTouchDragging = () => touchState.dragging;
 
-  const applyTouchPixelDelta = deltaPx => {
-    if (!vpEl || !deltaPx) return false;
-    const maxScroll = Math.max(0, vpEl.scrollHeight - vpEl.clientHeight);
+  const applyNormalPixelDelta = deltaPx => {
+    const buf = term.buffer && term.buffer.active;
+    if (!buf || buf.type === 'alternate' || buf.baseY <= 0 || !deltaPx) return true;
+    const { rowH } = getCellMetrics();
+    const baseY = buf.baseY;
+    const maxScroll = baseY * rowH;
     if (maxScroll <= 0) return true;
+    if (touchState.lastAppliedLine !== buf.viewportY) {
+      touchState.virtualScrollTop = Math.max(0, Math.min(maxScroll, buf.viewportY * rowH + getLogicalSubRowPx()));
+    }
     const next = Math.max(0, Math.min(maxScroll, touchState.virtualScrollTop + deltaPx));
     touchState.virtualScrollTop = next;
-    vpEl.scrollTop = Math.round(next);
+    const targetLine = Math.min(baseY, Math.max(0, Math.floor(next / rowH)));
+    const nextSub = (targetLine >= baseY) ? 0 : (next - targetLine * rowH);
+    const lineDiff = targetLine - buf.viewportY;
+    touchState.pendingRemoveScrollClass = false;
+    if (lineDiff !== 0) {
+      term.scrollLines(lineDiff);
+      touchState.lastAppliedLine = buf.viewportY;
+      // Defer transform reset until term.onRender paints the newly scrolled rows in the same frame.
+      touchState.pendingSubRowPx = buf.viewportY >= buf.baseY ? 0 : nextSub;
+    } else {
+      touchState.lastAppliedLine = buf.viewportY;
+      if (touchState.pendingSubRowPx !== null) {
+        touchState.pendingSubRowPx = buf.viewportY >= buf.baseY ? 0 : nextSub;
+      } else {
+        applySubRowTransformNow(buf.viewportY >= buf.baseY ? 0 : nextSub);
+      }
+    }
     return (deltaPx < 0 && next <= 0.5) || (deltaPx > 0 && next >= maxScroll - 0.5);
+  };
+
+  const applyAltPixelDelta = deltaPx => {
+    if (!deltaPx) return false;
+    const { rowH } = getCellMetrics();
+    const stepPx = Math.max(12, rowH);
+    touchState.altPendingPx += deltaPx;
+    const ticks = Math.trunc(touchState.altPendingPx / stepPx);
+    if (ticks !== 0) {
+      touchState.altPendingPx -= ticks * stepPx;
+      sendAltScrollTicks(ticks < 0 ? -1 : 1, Math.abs(ticks), touchState.lastX, touchState.lastY);
+    }
+    return false;
+  };
+
+  const applyTouchPixelDelta = deltaPx => {
+    if (touchState.mode === 'alt') {
+      return applyAltPixelDelta(deltaPx);
+    }
+    if (touchState.mode === 'normal') {
+      return applyNormalPixelDelta(deltaPx);
+    }
+    return true;
   };
 
   const scrollPaneToBottom = () => {
@@ -1999,7 +2257,8 @@ function getOrCreatePane(pid) {
       }
       return;
     }
-    pane.followBottom = isNearBottom();
+    const scrollingUpMomentum = touchState.momentumRaf !== null && touchState.velocity < 0;
+    pane.followBottom = scrollingUpMomentum ? false : isNearBottom();
     if (String(currentPid) === pid) {
       setBottomFabVisible(!pane.followBottom, touchState.momentumRaf === null, wakeFab);
     }
@@ -2022,12 +2281,35 @@ function getOrCreatePane(pid) {
     }
   };
 
-  const canCustomTouchScroll = () => {
-    if (!vpEl) return false;
-    if (term.modes && term.modes.mouseTrackingMode && term.modes.mouseTrackingMode !== 'none') return false;
-    if (term.hasSelection && term.hasSelection()) return false;
+  const getCustomTouchMode = () => {
+    if (!vpEl) return '';
+    if (term.hasSelection && term.hasSelection()) return '';
     const buf = term.buffer && term.buffer.active;
-    return !!(buf && buf.baseY > 0);
+    if (!buf) return '';
+    const mouseActive = !!(term.modes && term.modes.mouseTrackingMode && term.modes.mouseTrackingMode !== 'none');
+    if (mouseActive || buf.type === 'alternate') {
+      return 'alt';
+    }
+    if (buf.baseY > 0) {
+      return 'normal';
+    }
+    return '';
+  };
+
+  const abortTouchDrag = (snapNearest = true, hadMomentum = false) => {
+    const needFollow = touchState.dragging || touchState.brakedMomentum || hadMomentum;
+    if (touchState.dragRaf) { cancelAnimationFrame(touchState.dragRaf); touchState.dragRaf = null; }
+    touchState.active = false;
+    touchState.mode = '';
+    touchState.dragging = false;
+    touchState.brakedMomentum = false;
+    touchState.pendingDelta = 0;
+    touchState.velocity = 0;
+    touchState.altPendingPx = 0;
+    clearSubRowOffset(snapNearest);
+    if (needFollow) {
+      updateFollow(false);
+    }
   };
 
   el.addEventListener('touchstart', e => {
@@ -2036,32 +2318,51 @@ function getOrCreatePane(pid) {
       // Tapping to brake kinetic momentum must not immediately pop up the soft keyboard.
       pane.lastTouchDragEndAt = performance.now();
     }
-    stopTouchMomentum();
-    if (!e.touches || e.touches.length !== 1 || !canCustomTouchScroll()) {
-      touchState.active = false;
-      touchState.dragging = false;
-      touchState.brakedMomentum = false;
-      if (hadMomentum) {
-        updateFollow(false);
-      }
+    stopTouchMomentum(hadMomentum);
+    const mode = (e.touches && e.touches.length === 1) ? getCustomTouchMode() : '';
+    if (!mode) {
+      abortTouchDrag(true, hadMomentum);
       return;
     }
     const t = e.touches[0];
     touchState.active = true;
+    touchState.mode = mode;
     touchState.dragging = false;
     touchState.brakedMomentum = hadMomentum;
     touchState.startX = t.clientX;
     touchState.startY = t.clientY;
+    touchState.lastX = t.clientX;
     touchState.lastY = t.clientY;
     touchState.lastTime = performance.now();
     touchState.velocity = 0;
     touchState.pendingDelta = 0;
-    touchState.virtualScrollTop = vpEl ? vpEl.scrollTop : 0;
+    touchState.altPendingPx = 0;
+    touchState.lastAppliedLine = -1;
+    if (mode === 'normal') {
+      const buf = term.buffer && term.buffer.active;
+      const { rowH } = getCellMetrics();
+      touchState.virtualScrollTop = buf ? (buf.viewportY * rowH + getLogicalSubRowPx()) : 0;
+      touchState.lastAppliedLine = buf ? buf.viewportY : -1;
+    } else {
+      clearSubRowOffset(false);
+    }
   }, { capture: true, passive: true });
 
   el.addEventListener('touchmove', e => {
-    if (!touchState.active || !e.touches || e.touches.length !== 1 || !canCustomTouchScroll()) return;
+    if (!touchState.active || !e.touches || e.touches.length !== 1) return;
+    const mode = getCustomTouchMode();
+    if (!mode) {
+      abortTouchDrag(true, false);
+      return;
+    }
+    if (mode !== touchState.mode) {
+      touchState.mode = mode;
+      touchState.pendingDelta = 0;
+      touchState.altPendingPx = 0;
+      clearSubRowOffset(false);
+    }
     const t = e.touches[0];
+    let justStartedDrag = false;
     if (!touchState.dragging) {
       const dx = Math.abs(t.clientX - touchState.startX);
       const dy = Math.abs(t.clientY - touchState.startY);
@@ -2071,38 +2372,56 @@ function getOrCreatePane(pid) {
         return;
       }
       if (dx > dy * 1.25) {
-        const hadBraked = touchState.brakedMomentum;
-        touchState.active = false;
-        touchState.brakedMomentum = false;
-        if (hadBraked) updateFollow(false);
+        abortTouchDrag(true, false);
         e.stopImmediatePropagation();
         return;
       }
+      justStartedDrag = true;
       touchState.dragging = true;
       touchState.brakedMomentum = false;
       touchState.lastUserScrollAt = performance.now();
       pane.lastTouchDragEndAt = touchState.lastUserScrollAt;
-      if (t.clientY - touchState.startY > 0) {
-        cancelStickyBottomForUserScroll();
+      if (mode === 'normal') {
+        el.classList.add('touch-scrolling');
+        const buf = term.buffer && term.buffer.active;
+        const { rowH } = getCellMetrics();
+        touchState.virtualScrollTop = buf ? (buf.viewportY * rowH + getLogicalSubRowPx()) : 0;
+        touchState.lastAppliedLine = buf ? buf.viewportY : -1;
+        if (t.clientY - touchState.startY > 0) {
+          cancelStickyBottomForUserScroll();
+        }
       }
-      touchState.virtualScrollTop = vpEl.scrollTop;
-      touchState.lastY = t.clientY;
-      touchState.lastTime = performance.now();
+      // Preserve initial drag progress past the 4px deadzone for immediate finger response.
+      const signY = t.clientY >= touchState.startY ? 1 : -1;
+      touchState.lastY = touchState.startY + signY * 4;
+      touchState.lastX = t.clientX;
     }
     e.preventDefault();
     e.stopImmediatePropagation();
     const now = performance.now();
     touchState.lastUserScrollAt = now;
     const deltaY = touchState.lastY - t.clientY;
-    if (deltaY < 0) {
-      cancelStickyBottomForUserScroll();
-    } else if (String(currentPid) === pid) {
-      keepBottomFabAwake(false);
+    if (mode === 'normal') {
+      if (deltaY < 0) {
+        if (pane.followBottom || pane.stickBottomUntil > 0 || pane.isAutoScrolling || pane.isResizing) {
+          cancelStickyBottomForUserScroll();
+        } else if (String(currentPid) === pid) {
+          keepBottomFabAwake(false);
+        }
+      } else if (String(currentPid) === pid) {
+        keepBottomFabAwake(false);
+      }
     }
     pane.lastTouchDragEndAt = now;
-    const dt = Math.max(1, now - touchState.lastTime);
-    const instV = deltaY / dt;
-    touchState.velocity = Math.max(-6, Math.min(6, touchState.velocity * 0.35 + instV * 0.65));
+    if (justStartedDrag) {
+      const dt0 = Math.max(12, now - touchState.lastTime);
+      touchState.velocity = Math.max(-6, Math.min(6, deltaY / dt0));
+    } else {
+      const dt = Math.max(1, now - touchState.lastTime);
+      const instV = deltaY / dt;
+      touchState.velocity = Math.max(-6, Math.min(6, touchState.velocity * 0.35 + instV * 0.65));
+    }
+    touchState.lastX = t.clientX;
     touchState.lastY = t.clientY;
     touchState.lastTime = now;
     touchState.pendingDelta += deltaY;
@@ -2123,6 +2442,7 @@ function getOrCreatePane(pid) {
     if (!touchState.active && !touchState.dragging) return;
     const wasDragging = touchState.dragging;
     const hadBraked = touchState.brakedMomentum;
+    const mode = touchState.mode;
     touchState.active = false;
     touchState.dragging = false;
     touchState.brakedMomentum = false;
@@ -2135,32 +2455,43 @@ function getOrCreatePane(pid) {
     }
     touchState.pendingDelta = 0;
     if (!wasDragging) {
+      clearSubRowOffset(true);
       if (hadBraked) updateFollow(false);
       return;
     }
     pane.lastTouchDragEndAt = performance.now();
     touchState.lastUserScrollAt = pane.lastTouchDragEndAt;
+    const minVel = mode === 'alt' ? 0.16 : 0.12;
     // Never launch kinetic momentum if interrupted by touchcancel or if finger paused before lifting.
-    if (cancelled || performance.now() - touchState.lastTime > 80 || Math.abs(touchState.velocity) < 0.12) {
+    if (cancelled || performance.now() - touchState.lastTime > 80 || Math.abs(touchState.velocity) < minVel) {
       touchState.velocity = 0;
-      updateFollow(true);
+      touchState.altPendingPx = 0;
+      clearSubRowOffset(true);
+      if (mode === 'normal') updateFollow(true);
       return;
     }
+    const decayBase = mode === 'alt' ? 0.915 : 0.945;
+    const stopVel = mode === 'alt' ? 0.08 : 0.04;
     let prevTs = performance.now();
     const stepMomentum = ts => {
-      if (tabPanes.get(pid) !== pane) {
+      if (tabPanes.get(pid) !== pane || getCustomTouchMode() !== mode) {
         touchState.momentumRaf = null;
+        touchState.velocity = 0;
+        clearSubRowOffset(true);
+        if (mode === 'normal') updateFollow(true);
         return;
       }
       touchState.lastUserScrollAt = performance.now();
       const dt = Math.min(48, Math.max(1, ts - prevTs));
       prevTs = ts;
       const hitEdge = applyTouchPixelDelta(touchState.velocity * dt);
-      touchState.velocity *= Math.pow(0.945, dt / 16.67);
-      if (hitEdge || Math.abs(touchState.velocity) < 0.04) {
+      touchState.velocity *= Math.pow(decayBase, dt / 16.67);
+      if (hitEdge || Math.abs(touchState.velocity) < stopVel) {
         touchState.momentumRaf = null;
         touchState.velocity = 0;
-        updateFollow(true);
+        touchState.altPendingPx = 0;
+        clearSubRowOffset(true);
+        if (mode === 'normal') updateFollow(true);
         return;
       }
       touchState.momentumRaf = requestAnimationFrame(stepMomentum);
@@ -2169,9 +2500,53 @@ function getOrCreatePane(pid) {
   };
   el.addEventListener('touchend', () => finishTouchScroll(false), { capture: true, passive: true });
   el.addEventListener('touchcancel', () => finishTouchScroll(true), { capture: true, passive: true });
+
+  // On Windows ConPTY, mouse-enable DECSET (?1000/?1006) is consumed by conhost, so xterm.js
+  // sees mouseTrackingMode==='none' in alt-screen and falls back to Up/Down arrows on wheel.
+  // Intercept wheel for mouse-capable alt-screen TUIs (e.g. pi) and emit SGR 1006 wheel events.
+  if (typeof term.attachCustomWheelEventHandler === 'function') {
+    let altWheelRemainder = 0;
+    term.attachCustomWheelEventHandler(e => {
+      const buf = term.buffer && term.buffer.active;
+      const mouseActive = !!(term.modes && term.modes.mouseTrackingMode && term.modes.mouseTrackingMode !== 'none');
+      if (!buf || buf.type !== 'alternate' || mouseActive || !shouldUseSgrWheelForPane()) {
+        altWheelRemainder = 0;
+        return true;
+      }
+      if (e.deltaY === 0 || e.shiftKey) return true;
+      e.preventDefault();
+      e.stopPropagation();
+      if (readOnly) return false;
+      const { rowH } = getCellMetrics();
+      let linesFloat = 0;
+      if (e.deltaMode === WheelEvent.DOM_DELTA_LINE) {
+        linesFloat = e.deltaY;
+      } else if (e.deltaMode === WheelEvent.DOM_DELTA_PAGE) {
+        linesFloat = e.deltaY * (term.rows || 24);
+      } else {
+        linesFloat = e.deltaY / Math.max(12, rowH * 2.5);
+      }
+      if (altWheelRemainder * linesFloat < 0) {
+        altWheelRemainder = 0;
+      }
+      altWheelRemainder += linesFloat;
+      let ticks = Math.trunc(altWheelRemainder);
+      if (ticks === 0 && Math.abs(e.deltaY) >= 24) {
+        ticks = e.deltaY < 0 ? -1 : 1;
+        altWheelRemainder = 0;
+      } else {
+        altWheelRemainder -= ticks;
+      }
+      if (ticks !== 0) {
+        sendAltScrollTicks(ticks < 0 ? -1 : 1, Math.min(6, Math.abs(ticks)), e.clientX, e.clientY);
+      }
+      return false;
+    });
+  }
   el.addEventListener('wheel', e => {
     const buf = term.buffer && term.buffer.active;
     if (buf && buf.baseY > 0) {
+      stopTouchMomentum(false);
       touchState.lastUserScrollAt = performance.now();
       if (e.deltaY < 0) {
         cancelStickyBottomForUserScroll();
@@ -2202,6 +2577,7 @@ function getOrCreatePane(pid) {
       if (e.offsetX > vpEl.clientWidth) {
         const buf = term.buffer && term.buffer.active;
         if (buf && buf.baseY > 0) {
+          stopTouchMomentum(false);
           touchState.scrollbarDragging = true;
           touchState.lastUserScrollAt = performance.now();
           cancelStickyBottomForUserScroll();
@@ -2221,6 +2597,8 @@ function getOrCreatePane(pid) {
 
   // If user manually zoomed font larger than viewport, allow wheel at inner boundary to scroll outer pane too.
   el.addEventListener('wheel', e => {
+    const buf = term.buffer && term.buffer.active;
+    if (buf && buf.type === 'alternate') return;
     const vp = el.querySelector('.xterm-viewport');
     if (!vp) return;
     const outerOverflow = el.scrollHeight - el.clientHeight;
@@ -2280,6 +2658,7 @@ function disposePane(pid) {
   if (p.stickScrollRaf) { cancelAnimationFrame(p.stickScrollRaf); p.stickScrollRaf = null; }
   if (p.ptyResizeTimer) { clearTimeout(p.ptyResizeTimer); p.ptyResizeTimer = null; }
   if (p.ws) { try { p.ws.onclose = null; p.ws.close(); } catch {} p.ws = null; }
+  detachPaneWebgl(p);
   tabPanes.delete(pid);
   try { p.term.dispose(); } catch {}
   p.el.remove();
@@ -2319,8 +2698,11 @@ window.addEventListener('focus', () => {
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) {
     const p = activePane();
-    if (p && (!p.ws || p.ws.readyState === WebSocket.CLOSED)) {
-      connectPane(p, p.hasLoaded);
+    if (p) {
+      ensurePaneWebgl(p);
+      if (!p.ws || p.ws.readyState === WebSocket.CLOSED) {
+        connectPane(p, p.hasLoaded);
+      }
     }
   }
 });
@@ -2604,6 +2986,8 @@ function switchTab(pid) {
     setStatus(pane.statusText, pane.statusKind);
   }
   requestAnimationFrame(() => {
+    if (String(currentPid) !== pane.pid || tabPanes.get(pane.pid) !== pane) return;
+    ensurePaneWebgl(pane);
     applyResize(true);
     pane.term.refresh(0, pane.term.rows - 1);
     if (pane.followBottom) {
@@ -2636,6 +3020,7 @@ function connectPane(pane, keepScrollback = false) {
     try { oldWs.onclose = null; oldWs.close(); } catch {}
   }
   if (!keepScrollback) {
+    if (pane.stopTouchMomentum) pane.stopTouchMomentum(false);
     pane.term.reset();
     pane.reconnectAttempt = 0;
     pane.followBottom = true;
@@ -2672,6 +3057,7 @@ function connectPane(pane, keepScrollback = false) {
       try {
         const msg = JSON.parse(ev.data);
         if (msg.type === 'info' && msg.data) {
+          altMouseCapableByPid[String(msg.data.pid)] = !!msg.data.alt_mouse_capable;
           if (msg.data.title && msg.data.title.toLowerCase() !== (msg.data.shell || '').toLowerCase()) {
             liveTitles[msg.data.pid] = msg.data.title;
             if (String(currentPid) === pane.pid) {
@@ -2740,6 +3126,7 @@ function handleSessionGone(gonePid, latestList) {
   disposePane(gonePid);
   delete liveTitles[gonePid];
   delete retryStates[gonePid];
+  delete altMouseCapableByPid[gonePid];
   sessions = latestList || sessions.filter(s => String(s.pid) !== gonePid);
   if (wasActive) {
     currentPid = null;
@@ -2786,6 +3173,7 @@ async function refreshSessions(autoConnect = false, selectPid = null) {
     for (const s of latest) {
       const spid = String(s.pid);
       liveSet.add(spid);
+      altMouseCapableByPid[spid] = !!s.alt_mouse_capable;
       if (s.title && s.title.toLowerCase() !== (s.shell || '').toLowerCase()) {
         liveTitles[s.pid] = s.title;
       }
@@ -2812,6 +3200,7 @@ async function refreshSessions(autoConnect = false, selectPid = null) {
           disposePane(pid);
           delete liveTitles[pid];
           delete retryStates[pid];
+          delete altMouseCapableByPid[pid];
         }
       }
     }

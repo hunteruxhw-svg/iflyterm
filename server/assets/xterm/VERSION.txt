@@ -1,3 +1,4 @@
 @xterm/xterm 5.5.0 (MIT)
 @xterm/addon-fit 0.10.0 (MIT)
+@xterm/addon-webgl 0.18.0 (MIT)
 来源: https://registry.npmmirror.com (npm 官方包原样文件，未修改)
