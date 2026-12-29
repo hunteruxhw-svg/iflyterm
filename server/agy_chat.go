@@ -3616,8 +3616,15 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 				} else if isGenericShellTitle(tabs[i].Title) {
 					tabs[i].Title = c.Title
 				}
-			} else if ct := titleOverrides[cid]; ct != "" {
-				tabs[i].Title = ct
+			} else {
+				if prov, rawID := splitConvID(cid); prov == providerAgy && rawID != "" {
+					if dc, ok := convByID[formatConvID(providerAgyDesktop, rawID)]; ok {
+						dc.BoundPID = tabs[i].WTPID
+					}
+				}
+				if ct := titleOverrides[cid]; ct != "" {
+					tabs[i].Title = ct
+				}
 			}
 		}
 		var inputMs int64

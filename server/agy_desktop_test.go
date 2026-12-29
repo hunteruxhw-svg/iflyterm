@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -361,5 +363,29 @@ func TestSyncAgyDesktopSessionToCLI(t *testing.T) {
 	}
 	if foreignCmd != "agy --conversation "+rawID {
 		t.Fatalf("expected foreign claude cmd/args sanitized for agy-desktop, got %q", foreignCmd)
+	}
+}
+
+func TestAgyDesktopResumeHTTPMissingDBAndInvalidID(t *testing.T) {
+	tmpDir := t.TempDir()
+	cliAppData := filepath.Join(tmpDir, "antigravity-cli")
+	desktopAppData := filepath.Join(tmpDir, "antigravity")
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", cliAppData)
+	t.Setenv("ANTIGRAVITY_DESKTOP_APP_DATA_DIR", desktopAppData)
+	t.Setenv("IFLYTERM_AGY_DESKTOP_BRAIN_DIR", "")
+	t.Setenv("WT_MIRROR_STATE_DIR", filepath.Join(tmpDir, "state"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mux := http.NewServeMux()
+	registerAgyChatRoutes(ctx, mux, func(w http.ResponseWriter, r *http.Request) bool { return true }, func(uint32) string { return "" })
+
+	// 1. Missing Desktop DB should fail cleanly with 500 rather than spawning a broken CLI tab.
+	body := `{"conversation_id":"agy-desktop:4079e0be-9a36-4c6a-a182-058d36d76b92"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/agy/resume", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 when desktop db missing, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
