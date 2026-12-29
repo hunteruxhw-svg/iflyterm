@@ -443,14 +443,14 @@ object GlobalMoreSheetHelper {
                             openExternalUrl(context, OFFICIAL_WEBSITE_URL)
                         },
                         MenuItem.Action(
-                            title = "GitHub 开源仓库",
+                            title = "GitHub 源码仓库",
                             value = AppUpdateManager.REPO_SLUG
                         ) {
                             openExternalUrl(context, GITHUB_REPO_URL)
                         },
                         MenuItem.Action(
-                            title = "开源协议",
-                            value = "MIT License",
+                            title = "许可协议",
+                            value = "MITNC-1.1",
                             showChevron = false,
                             dismissOnClick = false,
                             onClick = null
@@ -501,7 +501,7 @@ object GlobalMoreSheetHelper {
         )
 
         val footer = TextView(context).apply {
-            text = "端到端加密中转 · 多主机热切换 · 开源透明"
+            text = "端到端加密中转 · 多主机热切换 · 源码透明"
             textSize = 11f
             gravity = Gravity.CENTER
             setTextColor(ContextCompat.getColor(context, R.color.text_muted))
