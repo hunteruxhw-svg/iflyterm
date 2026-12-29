@@ -188,11 +188,19 @@ func TestSecurityHeadersAndFetchMetadata(t *testing.T) {
 	if isSafeFetchMetadata(rSameSiteAPI) {
 		t.Fatal("expected same-site cross-subdomain GET /api/* to be blocked")
 	}
-	rTopNav := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7681/", nil)
-	rTopNav.Header.Set("Sec-Fetch-Site", "cross-site")
-	rTopNav.Header.Set("Sec-Fetch-Dest", "document")
-	if !isSafeFetchMetadata(rTopNav) {
-		t.Fatal("expected top-level GET / document navigation to be allowed")
+	for _, navPath := range []string{"/", "/chat", "/terminal"} {
+		rTopNav := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7681"+navPath, nil)
+		rTopNav.Header.Set("Sec-Fetch-Site", "cross-site")
+		rTopNav.Header.Set("Sec-Fetch-Dest", "document")
+		if !isSafeFetchMetadata(rTopNav) {
+			t.Fatalf("expected top-level GET %s document navigation to be allowed", navPath)
+		}
+	}
+	rCrossAsset := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7681/assets/web/app.js", nil)
+	rCrossAsset.Header.Set("Sec-Fetch-Site", "cross-site")
+	rCrossAsset.Header.Set("Sec-Fetch-Dest", "script")
+	if isSafeFetchMetadata(rCrossAsset) {
+		t.Fatal("expected cross-site GET /assets/web/* to be blocked")
 	}
 }
 

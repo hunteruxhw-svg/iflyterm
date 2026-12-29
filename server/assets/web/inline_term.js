@@ -1,0 +1,411 @@
+// Dockable inline xterm.js terminal pane for Desktop Split-View (M2).
+// Safety & desktop-protection invariants:
+// 1. Mounts directly in DOM (no iframe; preserves X-Frame-Options: DENY & CSP frame-ancestors 'none').
+// 2. Strips auto-generated terminal query replies via termAutoReplyRe before forwarding to PTY.
+// 3. Never sends PTY resize before receiving server 'info' frame; defaults to host-locked width.
+// 4. Always sends 'restore_size' on hide/tab-switch/session-switch/fullscreen/pagehide.
+// 5. Uses DOM renderer (no WebGL context exhaustion across repeated open/close cycles).
+// 6. Polls /api/agy/auth/pending?pid= while open to cover pure-terminal AskPass prompts.
+
+import { authPending } from './api.js';
+
+const TERM_AUTO_REPLY_RE = /\x1b\[\??[0-9;]*\$y|\x1b\[[?>=][0-9;]*c|\x1b\[\??[0-9]+;[0-9]+R|\x1b\[\?[0-9]+u|\x1bP[^\x1b]*\x1b\\|\x1b\](?:4;\d+|1[0-9]);rgb:[^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const ENC = new TextEncoder();
+
+const TERM_THEME = {
+  background: '#0c0c0c',
+  foreground: '#e6edf3',
+  cursor: '#e6edf3',
+  selectionBackground: 'rgba(56, 189, 248, 0.35)',
+  black: '#0c0c0c',
+  red: '#e74856',
+  green: '#16c60c',
+  yellow: '#f9f1a5',
+  blue: '#3b78ff',
+  magenta: '#b4009e',
+  cyan: '#61d6d6',
+  white: '#cccccc',
+  brightBlack: '#767676',
+  brightRed: '#f14c4c',
+  brightGreen: '#23d18b',
+  brightYellow: '#f5f543',
+  brightBlue: '#58a6ff',
+  brightMagenta: '#d670d6',
+  brightCyan: '#29b8db',
+  brightWhite: '#f2f2f2'
+};
+
+let xtermLoaderPromise = null;
+function ensureXtermLoaded() {
+  if (typeof window.Terminal !== 'undefined' && typeof window.FitAddon !== 'undefined') {
+    return Promise.resolve();
+  }
+  if (xtermLoaderPromise) return xtermLoaderPromise;
+  xtermLoaderPromise = new Promise((resolve, reject) => {
+    const loadScript = src => new Promise((res, rej) => {
+      const s = document.createElement('script');
+      s.src = src;
+      s.onload = res;
+      s.onerror = () => rej(new Error('加载 ' + src + ' 失败'));
+      document.head.appendChild(s);
+    });
+    if (!document.querySelector('link[data-xterm-css]')) {
+      const lnk = document.createElement('link');
+      lnk.rel = 'stylesheet';
+      lnk.href = '/assets/xterm/xterm.css';
+      lnk.setAttribute('data-xterm-css', '1');
+      document.head.appendChild(lnk);
+    }
+    loadScript('/assets/xterm/xterm.js')
+      .then(() => loadScript('/assets/xterm/addon-fit.js'))
+      .then(resolve)
+      .catch(err => {
+        xtermLoaderPromise = null;
+        reject(err);
+      });
+  });
+  return xtermLoaderPromise;
+}
+
+export class InlineTerminalController {
+  constructor({ mountEl, statusEl, fitBtn, roBtn, onAuthPrompt }) {
+    this.mountEl = mountEl;
+    this.statusEl = statusEl;
+    this.fitBtn = fitBtn;
+    this.roBtn = roBtn;
+    this.onAuthPrompt = onAuthPrompt;
+
+    this.pid = 0;
+    this.term = null;
+    this.fitAddon = null;
+    this.ws = null;
+    this.resizeObs = null;
+    this.reconnectTimer = null;
+    this.authPollTimer = null;
+    this.ptyResizeTimer = null;
+    this.gen = 0;
+
+    this.readOnly = false;
+    this.infoReceived = false;
+    this.hostHeadless = false;
+    this.hostCols = 0;
+    this.hostRows = 0;
+    this.fitLocalWidth = false; // always default host-locked for desktop safety
+    this.lastCols = 0;
+    this.lastRows = 0;
+
+    this._onPageHide = () => this.releaseSizeOnly();
+    window.addEventListener('pagehide', this._onPageHide);
+  }
+
+  isOpen() {
+    return this.pid > 0 && !!this.term;
+  }
+
+  isHostLocked() {
+    if (this.hostHeadless) return false;
+    return !this.fitLocalWidth;
+  }
+
+  setStatus(text, cls = '') {
+    if (!this.statusEl) return;
+    this.statusEl.textContent = text;
+    this.statusEl.className = 'wb-term-status' + (cls ? ' ' + cls : '');
+  }
+
+  updateControlButtons() {
+    if (this.roBtn) {
+      this.roBtn.textContent = this.readOnly ? '只读中' : '交互中';
+      this.roBtn.classList.toggle('active', this.readOnly);
+    }
+    if (this.fitBtn) {
+      if (!this.infoReceived) {
+        this.fitBtn.textContent = '电脑宽';
+        this.fitBtn.disabled = true;
+        this.fitBtn.classList.remove('active');
+      } else if (this.hostHeadless) {
+        this.fitBtn.textContent = '自适应';
+        this.fitBtn.disabled = true;
+        this.fitBtn.classList.remove('active');
+      } else {
+        const locked = this.isHostLocked();
+        this.fitBtn.disabled = this.readOnly && locked;
+        this.fitBtn.textContent = locked ? '电脑宽' : '适配本屏';
+        this.fitBtn.classList.toggle('active', !locked);
+      }
+    }
+  }
+
+  toggleReadOnly() {
+    this.readOnly = !this.readOnly;
+    if (this.readOnly && !this.hostHeadless && this.fitLocalWidth) {
+      this.fitLocalWidth = false;
+      this.releaseSizeOnly();
+      this.applyResize(false);
+    }
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      try { this.ws.send(JSON.stringify({ type: 'readonly', value: this.readOnly })); } catch {}
+      this.setStatus(this.readOnly ? '● 只读中' : '● 已连接', this.readOnly ? 'warn' : 'ok');
+    }
+    this.updateControlButtons();
+  }
+
+  toggleFitMode() {
+    if (!this.infoReceived || this.hostHeadless) return;
+    const next = !this.fitLocalWidth;
+    if (next && this.readOnly) {
+      this.setStatus('只读中无法调整宽度', 'warn');
+      return;
+    }
+    this.fitLocalWidth = next;
+    if (!next) {
+      this.lastCols = 0;
+      this.lastRows = 0;
+      this.releaseSizeOnly();
+      this.setStatus(this.readOnly ? '● 只读中' : '● 锁定电脑宽', this.readOnly ? 'warn' : 'ok');
+    } else {
+      this.setStatus('● 已适配本屏', 'warn');
+    }
+    this.applyResize(next);
+  }
+
+  releaseSizeOnly() {
+    if (this.ptyResizeTimer) {
+      clearTimeout(this.ptyResizeTimer);
+      this.ptyResizeTimer = null;
+    }
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      try { this.ws.send(JSON.stringify({ type: 'restore_size' })); } catch {}
+    }
+  }
+
+  sendPtyResizeNow(force = false) {
+    if (this.readOnly || this.isHostLocked() || !this.term || !this.infoReceived) return;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const cols = this.term.cols;
+    const rows = this.term.rows;
+    if ((force || cols !== this.lastCols || rows !== this.lastRows) && cols > 0 && rows > 0) {
+      try {
+        this.ws.send(JSON.stringify({
+          type: 'resize',
+          cols,
+          rows,
+          force: !this.hostHeadless
+        }));
+        this.lastCols = cols;
+        this.lastRows = rows;
+      } catch {}
+    }
+  }
+
+  applyResize(forceSend = false, debounceMs = 0) {
+    if (!this.term || !this.mountEl) return;
+    const locked = this.isHostLocked();
+    this.mountEl.classList.toggle('host-locked', locked);
+    this.updateControlButtons();
+
+    if (locked) {
+      if (this.ptyResizeTimer) { clearTimeout(this.ptyResizeTimer); this.ptyResizeTimer = null; }
+      if (this.hostCols > 0 && this.hostRows > 0 && (this.term.cols !== this.hostCols || this.term.rows !== this.hostRows)) {
+        try { this.term.resize(this.hostCols, this.hostRows); } catch {}
+      }
+      return;
+    }
+
+    if (this.mountEl.clientWidth < 40 || this.mountEl.clientHeight < 30) return;
+    try { this.fitAddon.fit(); } catch {}
+    if (debounceMs > 0 && !forceSend) {
+      if (this.ptyResizeTimer) clearTimeout(this.ptyResizeTimer);
+      this.ptyResizeTimer = setTimeout(() => {
+        this.ptyResizeTimer = null;
+        this.sendPtyResizeNow(false);
+      }, debounceMs);
+    } else {
+      this.sendPtyResizeNow(forceSend);
+    }
+  }
+
+  async attach(pid) {
+    pid = Number(pid || 0);
+    if (pid <= 0) {
+      this.detach();
+      this.setStatus('当前会话未绑定活跃终端', 'warn');
+      this.mountEl.innerHTML = '<div class="empty-hint" style="color:#94a3b8;padding:36px 16px">当前为历史对话，恢复对话后即可在此查看实时终端</div>';
+      return;
+    }
+    if (this.pid === pid && this.term && this.ws && this.ws.readyState <= WebSocket.OPEN) {
+      this.applyResize(false);
+      return;
+    }
+
+    this.detach();
+    const gen = ++this.gen;
+    this.pid = pid;
+    this.infoReceived = false;
+    this.hostHeadless = false;
+    this.hostCols = 0;
+    this.hostRows = 0;
+    this.fitLocalWidth = false;
+    this.lastCols = 0;
+    this.lastRows = 0;
+    this.setStatus('加载终端引擎...', 'warn');
+    this.updateControlButtons();
+
+    try {
+      await ensureXtermLoaded();
+    } catch (e) {
+      if (gen !== this.gen) return;
+      this.setStatus('终端脚本加载失败', 'err');
+      this.mountEl.innerHTML = '';
+      const errDiv = document.createElement('div');
+      errDiv.className = 'empty-hint';
+      errDiv.style.color = '#f87171';
+      errDiv.textContent = e && e.message ? e.message : '终端脚本加载失败';
+      this.mountEl.appendChild(errDiv);
+      return;
+    }
+    if (gen !== this.gen) return;
+
+    this.mountEl.innerHTML = '';
+    const term = new window.Terminal({
+      fontFamily: "'Cascadia Mono', 'Cascadia Code', 'JetBrains Mono', Consolas, 'Microsoft YaHei', monospace",
+      fontSize: 13,
+      lineHeight: 1.15,
+      cursorBlink: true,
+      scrollback: 6000,
+      scrollOnUserInput: true,
+      theme: TERM_THEME
+    });
+    const fitAddon = new window.FitAddon.FitAddon();
+    term.loadAddon(fitAddon);
+    term.open(this.mountEl);
+    this.term = term;
+    this.fitAddon = fitAddon;
+
+    term.onData(data => {
+      if (gen !== this.gen || this.readOnly) return;
+      const cleaned = data.indexOf('\x1b') >= 0 ? data.replace(TERM_AUTO_REPLY_RE, '') : data;
+      if (!cleaned) return;
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        try { this.ws.send(ENC.encode(cleaned)); } catch {}
+      }
+    });
+
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObs = new ResizeObserver(() => {
+        if (gen === this.gen) this.applyResize(false, 80);
+      });
+      this.resizeObs.observe(this.mountEl);
+    }
+
+    this._connectWs(gen, false);
+    this._startAuthPoll(gen, pid);
+  }
+
+  _startAuthPoll(gen, pid) {
+    if (this.authPollTimer) clearInterval(this.authPollTimer);
+    const poll = () => {
+      if (gen !== this.gen || document.hidden) return;
+      authPending(pid).then(resp => {
+        if (gen !== this.gen) return;
+        if (resp && resp.pending_auth_prompt && this.onAuthPrompt) {
+          this.onAuthPrompt(resp.pending_auth_prompt);
+        }
+      }).catch(() => {});
+    };
+    poll();
+    this.authPollTimer = setInterval(poll, 3000);
+  }
+
+  _connectWs(gen, keepScrollback) {
+    if (gen !== this.gen || !this.pid) return;
+    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
+    if (this.ws) {
+      const old = this.ws;
+      this.ws = null;
+      try { old.onclose = null; old.close(); } catch {}
+    }
+    this.infoReceived = false;
+    if (!keepScrollback && this.term) {
+      this.term.reset();
+    }
+    this.setStatus(keepScrollback ? '重连中...' : '连接中...', 'warn');
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const snap = keepScrollback ? '&nosnap=1' : '&snap_kb=1024';
+    const url = proto + '//' + location.host + '/ws?pid=' + encodeURIComponent(String(this.pid))
+      + '&readonly=' + (this.readOnly ? '1' : '0') + snap;
+
+    const sock = new WebSocket(url);
+    sock.binaryType = 'arraybuffer';
+    this.ws = sock;
+
+    sock.onopen = () => {
+      if (gen !== this.gen || this.ws !== sock) return;
+      this.setStatus(this.readOnly ? '● 只读中' : '● 已连接', this.readOnly ? 'warn' : 'ok');
+      this.updateControlButtons();
+    };
+    sock.onmessage = ev => {
+      if (gen !== this.gen || this.ws !== sock) return;
+      if (ev.data instanceof ArrayBuffer) {
+        if (this.term) this.term.write(new Uint8Array(ev.data));
+      } else if (typeof ev.data === 'string') {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'info' && msg.data) {
+            this.infoReceived = true;
+            this.hostHeadless = !!msg.data.headless;
+            if (msg.data.cols > 0) this.hostCols = msg.data.cols;
+            if (msg.data.rows > 0) this.hostRows = msg.data.rows;
+            this.fitLocalWidth = this.hostHeadless;
+            this.applyResize(!this.isHostLocked());
+          } else if (msg.type === 'size' && msg.cols > 0 && msg.rows > 0) {
+            this.hostCols = msg.cols;
+            this.hostRows = msg.rows;
+            if (!this.hostHeadless && this.fitLocalWidth) {
+              this.fitLocalWidth = false;
+              this.lastCols = 0;
+              this.lastRows = 0;
+              this.setStatus(this.readOnly ? '● 只读中' : '● 已锁定电脑宽', this.readOnly ? 'warn' : 'ok');
+            }
+            if (this.isHostLocked()) this.applyResize(false);
+          }
+        } catch {}
+      }
+    };
+    sock.onerror = () => {
+      if (gen !== this.gen || this.ws !== sock) return;
+      this.setStatus('连接异常', 'err');
+    };
+    sock.onclose = () => {
+      if (gen !== this.gen || this.ws !== sock) return;
+      this.ws = null;
+      this.setStatus('已断开，重连中...', 'warn');
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null;
+        this._connectWs(gen, true);
+      }, 2000);
+    };
+  }
+
+  detach() {
+    this.gen++;
+    this.releaseSizeOnly();
+    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
+    if (this.authPollTimer) { clearInterval(this.authPollTimer); this.authPollTimer = null; }
+    if (this.ptyResizeTimer) { clearTimeout(this.ptyResizeTimer); this.ptyResizeTimer = null; }
+    if (this.resizeObs) { try { this.resizeObs.disconnect(); } catch {} this.resizeObs = null; }
+    if (this.ws) {
+      const old = this.ws;
+      this.ws = null;
+      try { old.onclose = null; old.onerror = null; old.onmessage = null; old.close(); } catch {}
+    }
+    if (this.term) {
+      try { this.term.dispose(); } catch {}
+      this.term = null;
+    }
+    this.fitAddon = null;
+    this.pid = 0;
+    this.infoReceived = false;
+    this.updateControlButtons();
+  }
+}

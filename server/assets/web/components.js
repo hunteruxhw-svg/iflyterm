@@ -1,0 +1,705 @@
+// UI rendering components for iFlyTerm Web Chat (Sidebar, Messages, Pending Cards, Composer Trays, Modals).
+
+import {
+  escapeHtml,
+  renderMarkdown,
+  extractUserImages,
+  extractAssistantFiles,
+  highlightSearchHtml,
+  formatFileSize,
+  formatRelativeTime,
+  formatTimeDividerLabel,
+  formatShortClock,
+  shortConvId
+} from './markdown.js';
+import { fileDownloadUrl } from './api.js';
+
+const TEAM_PALETTE = [
+  '#2563EB', '#7C3AED', '#059669', '#D97706',
+  '#DC2626', '#0891B2', '#DB2777', '#4F46E5'
+];
+
+export function teamColor(index) {
+  return TEAM_PALETTE[Math.abs(Number(index || 0)) % TEAM_PALETTE.length];
+}
+
+export function providerBadgeHtml(provider) {
+  const p = String(provider || '').toLowerCase();
+  if (p === 'claude') return '<span class="prov-tag prov-claude">[Claude]</span>';
+  if (p === 'codex') return '<span class="prov-tag prov-codex">[Codex]</span>';
+  if (p === 'pi') return '<span class="prov-tag prov-pi">[pi]</span>';
+  if (p === 'agy') return '<span class="prov-tag prov-agy">[Agy]</span>';
+  return '';
+}
+
+export function runStateBadge(runState, hasAgy = true, isHistory = false) {
+  if (isHistory) return { cls: 'history', label: '历史' };
+  if (!hasAgy) return { cls: 'term', label: '>_ 终端' };
+  switch (runState) {
+    case 'needs_review': return { cls: 'needs_review', label: '✋ 待审核' };
+    case 'error': return { cls: 'error', label: '⚠ 出错' };
+    case 'running': return { cls: 'running', label: '⟳ 运行中' };
+    default: return { cls: 'idle', label: '✓ 空闲' };
+  }
+}
+
+export function renderTeamPillHtml(team) {
+  if (!team || (team.member_count || 0) < 2) return '';
+  const peers = team.direct_peers && team.direct_peers.length ? team.direct_peers : (team.peers || []);
+  const first = peers.length ? shortConvId(peers[0]) : '';
+  const extra = peers.length > 1 ? ' +' + (peers.length - 1) : '';
+  const col = teamColor(team.color_index);
+  return '<span class="team-pill" style="color:' + col + ';background:' + col + '1a">⚡ '
+    + escapeHtml(first || ('×' + team.member_count)) + escapeHtml(extra) + '</span>';
+}
+
+function matchFieldLabel(field) {
+  if (field === 'tool') return '工具';
+  if (field === 'thinking') return '思考';
+  if (field === 'title') return '标题';
+  return '正文';
+}
+
+function matchesLocalFilter(item, q) {
+  if (!q) return true;
+  const low = q.toLowerCase();
+  const hay = [
+    item.title,
+    item.preview,
+    item.provider,
+    item.cwd,
+    item.conversation_id,
+    shortConvId(item.conversation_id),
+    item.wt_pid ? String(item.wt_pid) : ''
+  ].filter(Boolean).join(' ').toLowerCase();
+  return hay.includes(low);
+}
+
+export function renderSidebarHtml(store) {
+  const q = (store.globalSearch.query || '').trim();
+  const dyn = store.prefs.dynamicSort;
+  const activeConv = store.active.rootConversationId || store.active.conversationId;
+  const activePid = store.active.boundPid;
+
+  const sortedTabs = store.stabilizer.sortTabs(store.tabs, dyn);
+  const agyTabs = sortedTabs.filter(t => t.has_agy);
+  const otherTabs = sortedTabs.filter(t => !t.has_agy);
+  const allHistory = store.stabilizer.sortHistory(store.conversations, dyn);
+
+  const hitByConv = new Map();
+  if (q && store.globalSearch.hits.length) {
+    for (const h of store.globalSearch.hits) {
+      hitByConv.set(h.conversation_id, h);
+    }
+  }
+
+  const filterItem = it => !q || matchesLocalFilter(it, q) || (it.conversation_id && hitByConv.has(it.conversation_id));
+  const visAgyTabs = agyTabs.filter(filterItem);
+  const visOtherTabs = otherTabs.filter(filterItem);
+
+  let visHistory;
+  let totalHiddenCount = 0;
+  let showExpandBtn = false;
+  let showCollapseBtn = false;
+  if (q) {
+    // Combine local history + server search hits not already in tabs
+    const tabCids = new Set(sortedTabs.map(t => t.conversation_id).filter(Boolean));
+    const histMap = new Map();
+    for (const c of allHistory) {
+      if (filterItem(c)) histMap.set(c.conversation_id, c);
+    }
+    for (const h of store.globalSearch.hits) {
+      if (!tabCids.has(h.conversation_id) && !histMap.has(h.conversation_id)) {
+        histMap.set(h.conversation_id, {
+          conversation_id: h.conversation_id,
+          provider: h.provider || '',
+          title: h.title || shortConvId(h.conversation_id) || '历史对话',
+          preview: h.snippet || '',
+          updated_at: h.updated_at || '',
+          last_active_at: h.last_active_at || 0,
+          message_count: 0,
+          bound_pid: h.bound_pid || 0
+        });
+      }
+    }
+    visHistory = Array.from(histMap.values());
+  } else {
+    // Slice initial window first, then exclude locally hidden items (aligned with Android MainActivity).
+    const limit = store.historyVisibleLimit;
+    const windowSlice = allHistory.slice(0, limit);
+    visHistory = windowSlice.filter(c => !store.hiddenHistory.has(c.conversation_id));
+    totalHiddenCount = Math.max(0, allHistory.length - limit);
+    showExpandBtn = totalHiddenCount > 0;
+    showCollapseBtn = limit > 8 && totalHiddenCount === 0 && allHistory.length > 8;
+  }
+
+  const renderCard = (item, kind) => {
+    const isHistory = kind === 'history';
+    const isTermOnly = kind === 'other';
+    const cid = item.conversation_id || '';
+    const pid = isHistory ? (item.bound_pid || 0) : (item.wt_pid || 0);
+    const isSelected = (!isTermOnly) && (
+      (cid && activeConv && cid === activeConv) ||
+      (!cid && pid > 0 && pid === activePid && !activeConv)
+    );
+    const badge = runStateBadge(item.run_state, !isTermOnly, isHistory);
+    const hit = cid ? hitByConv.get(cid) : null;
+    const pinPrefix = item.pinned ? '📌 ' : '';
+    const rawTitle = item.title || (isTermOnly ? ('终端 #' + pid) : (shortConvId(cid) || '新对话'));
+
+    let previewHtml;
+    if (hit && hit.snippet) {
+      previewHtml = '<span class="search-hit-tag">[命中 ' + (hit.match_count || 1) + ' 处 · '
+        + matchFieldLabel(hit.match_field) + ']</span>' + highlightSearchHtml(hit.snippet, q);
+    } else if (item.draft_text) {
+      previewHtml = '<span class="draft-prefix">[草稿]</span>' + escapeHtml(item.draft_text);
+    } else if (item.preview) {
+      previewHtml = q ? highlightSearchHtml(item.preview, q) : escapeHtml(item.preview);
+    } else {
+      previewHtml = escapeHtml(isHistory ? ((item.message_count || 0) + ' 条记录') : (isTermOnly ? (item.cwd || '点击进入终端') : '点击进入实时对话...'));
+    }
+
+    const short = shortConvId(cid);
+    const relTime = formatRelativeTime(item.last_active_at || item.updated_at);
+    const metaParts = [];
+    if (short) metaParts.push(short);
+    if (isHistory && item.message_count > 0) metaParts.push(item.message_count + ' 条');
+    if (relTime) metaParts.push(relTime);
+    if (!isHistory) metaParts.push(item.cwd || ('PID ' + pid));
+
+    const hitSeqAttr = hit && hit.best_seq ? ' data-include-seq="' + Number(hit.best_seq) + '"' : '';
+    const teamHtml = renderTeamPillHtml(item.team);
+
+    let hoverBtns = '<div class="conv-hover-actions">';
+    hoverBtns += '<button type="button" class="hover-act-btn" data-card-act="pin" title="' + (item.pinned ? '取消置顶' : '置顶') + '">' + (item.pinned ? '📍' : '📌') + '</button>';
+    if (!isTermOnly) {
+      hoverBtns += '<button type="button" class="hover-act-btn" data-card-act="new-tab" title="在新标签页打开">↗</button>';
+    }
+    if (!isHistory && pid > 0) {
+      hoverBtns += '<button type="button" class="hover-act-btn danger" data-card-act="close-tab" title="关闭电脑终端标签">×</button>';
+    } else if (isHistory) {
+      hoverBtns += '<button type="button" class="hover-act-btn" data-card-act="hide-hist" title="标记完成并收起">✓</button>';
+    }
+    hoverBtns += '</div>';
+
+    return '<div class="conv-card' + (isSelected ? ' selected' : '') + '"'
+      + ' data-kind="' + kind + '"'
+      + ' data-cid="' + escapeHtml(cid) + '"'
+      + ' data-pid="' + Number(pid || 0) + '"'
+      + ' data-pinned="' + (item.pinned ? '1' : '0') + '"'
+      + hitSeqAttr + '>'
+      + '<div class="conv-top">'
+      + '<span class="status-dot ' + badge.cls + '"></span>'
+      + '<div class="conv-title">' + escapeHtml(pinPrefix) + providerBadgeHtml(item.provider) + escapeHtml(rawTitle) + '</div>'
+      + '<span class="status-badge ' + badge.cls + '">' + escapeHtml(badge.label) + '</span>'
+      + '</div>'
+      + '<div class="conv-preview">' + previewHtml + '</div>'
+      + '<div class="conv-meta">' + teamHtml + '<span class="conv-meta-text">' + escapeHtml(metaParts.join(' · ')) + '</span></div>'
+      + hoverBtns
+      + '</div>';
+  };
+
+  let html = '';
+  if (q && store.globalSearch.loading) {
+    html += '<div class="section-header"><span>正在检索历史消息...</span></div>';
+  }
+
+  if (visAgyTabs.length > 0) {
+    html += '<div class="section-header"><span>活跃对话终端 (' + visAgyTabs.length + ')</span><span>'
+      + (dyn ? '动态排序' : '静态排序') + '</span></div>';
+    html += visAgyTabs.map(t => renderCard(t, 'agy')).join('');
+  }
+  if (visOtherTabs.length > 0) {
+    html += '<div class="section-header"><span>其他活跃终端 (' + visOtherTabs.length + ')</span></div>';
+    html += visOtherTabs.map(t => renderCard(t, 'other')).join('');
+  }
+  if (visHistory.length > 0 || showExpandBtn || showCollapseBtn) {
+    html += '<div class="section-header"><span>历史对话 (' + (q ? visHistory.length : allHistory.length) + ')</span></div>';
+    html += visHistory.map(c => renderCard(c, 'history')).join('');
+    if (showExpandBtn) {
+      html += '<button type="button" class="history-toggle-btn" data-act="expand-history">更多历史对话（还有 ' + totalHiddenCount + ' 条） ▾</button>';
+    } else if (showCollapseBtn) {
+      html += '<button type="button" class="history-toggle-btn" data-act="collapse-history">收起更多历史对话 ▴</button>';
+    }
+  }
+
+  if (!html) {
+    html = '<div class="empty-hint">' + (q ? '未找到匹配的对话或消息' : '暂无活跃会话，点击左上角 + 新建对话') + '</div>';
+  }
+  return html;
+}
+
+// Group consecutive tool items together while keeping user/assistant/system items individual.
+function buildDisplayEntries(items) {
+  const entries = [];
+  let prevTimeMs = 0;
+  let prevDayKey = '';
+
+  const maybePushDivider = createdAt => {
+    const ts = Date.parse(createdAt || '');
+    if (!Number.isFinite(ts) || ts <= 0) return;
+    const d = new Date(ts);
+    const dayKey = d.getFullYear() + '-' + d.getMonth() + '-' + d.getDate();
+    if (prevTimeMs === 0 || dayKey !== prevDayKey || Math.abs(ts - prevTimeMs) >= 5 * 60_000) {
+      entries.push({ kind: 'divider', label: formatTimeDividerLabel(ts) });
+    }
+    prevTimeMs = ts;
+    prevDayKey = dayKey;
+  };
+
+  let i = 0;
+  while (i < items.length) {
+    const it = items[i];
+    if (it.role === 'tool') {
+      const group = [];
+      while (i < items.length && items[i].role === 'tool') {
+        group.push(items[i]);
+        i++;
+      }
+      entries.push({ kind: 'tool_group', items: group, key: 'tg_' + group[0].seq });
+      continue;
+    }
+    maybePushDivider(it.created_at);
+    entries.push({ kind: 'msg', item: it });
+    i++;
+  }
+  return entries;
+}
+
+function renderToolGroupHtml(group, expandedTools, expandedFullOut, highlightSeq) {
+  const allTools = [];
+  for (const it of group.items) {
+    if (Array.isArray(it.tools) && it.tools.length > 0) {
+      for (const t of it.tools) {
+        allTools.push({ seq: it.seq, thinking: it.thinking || '', ...t });
+      }
+    } else {
+      allTools.push({
+        seq: it.seq,
+        name: 'tool',
+        summary: (it.content || '').slice(0, 80),
+        args_preview: '',
+        output_preview: it.content || '',
+        status: it.status || 'done',
+        thinking: it.thinking || ''
+      });
+    }
+  }
+  const hasRunning = allTools.some(t => t.status === 'running');
+  const hasError = allTools.some(t => t.status === 'error');
+  const stateCls = hasRunning ? 'running' : (hasError ? 'error' : 'done');
+  const stateIcon = hasRunning ? '⏳' : (hasError ? '✗' : '✓');
+  let headerSummary;
+  if (allTools.length === 1) {
+    const t = allTools[0];
+    headerSummary = (t.name || 'tool') + (t.summary ? ' · ' + t.summary : '');
+  } else {
+    const focus = allTools.find(t => t.status === 'running') || allTools.find(t => t.status === 'error');
+    headerSummary = '调用了 ' + allTools.length + ' 个工具'
+      + (focus ? (' · ' + (focus.status === 'running' ? '正在执行: ' : '出错: ') + focus.name) : '');
+  }
+
+  const isOpen = expandedTools.has(group.key);
+  const isHit = group.items.some(x => x.seq === highlightSeq);
+
+  let bodyHtml = '';
+  if (isOpen) {
+    bodyHtml = '<div class="tool-group-body">';
+    for (let idx = 0; idx < allTools.length; idx++) {
+      const t = allTools[idx];
+      const tCls = t.status === 'running' ? 'running' : (t.status === 'error' ? 'error' : 'done');
+      const tIcon = t.status === 'running' ? '⏳' : (t.status === 'error' ? '✗' : '✓');
+      const outKey = group.key + '_' + idx;
+      const rawOut = String(t.output_preview || '');
+      const truncated = rawOut.length > 8000 && !expandedFullOut.has(outKey);
+      const shownOut = truncated ? rawOut.slice(0, 8000) + '\n...（已截断，共 ' + rawOut.length + ' 字符）' : rawOut;
+
+      bodyHtml += '<div class="tool-entry">'
+        + '<div class="tool-entry-head">'
+        + '<span class="tool-state-icon ' + tCls + '">' + tIcon + '</span>'
+        + '<span>' + escapeHtml(t.name || 'tool') + '</span>'
+        + (t.exit_code !== undefined && t.exit_code !== null
+          ? '<span class="tool-exit-badge' + (t.exit_code !== 0 ? ' err' : '') + '">exit=' + Number(t.exit_code) + '</span>'
+          : '')
+        + (t.summary ? '<span style="color:var(--text-muted);font-weight:400">' + escapeHtml(t.summary) + '</span>' : '')
+        + '</div>';
+      if (t.thinking) {
+        bodyHtml += '<pre class="tool-pre">思考: ' + escapeHtml(t.thinking) + '</pre>';
+      }
+      if (t.args_preview) {
+        bodyHtml += '<pre class="tool-pre">' + escapeHtml(t.args_preview) + '</pre>';
+      }
+      if (shownOut) {
+        bodyHtml += '<pre class="tool-pre">' + escapeHtml(shownOut) + '</pre>';
+      }
+      if (truncated) {
+        bodyHtml += '<div style="margin-top:5px"><button type="button" class="mini-btn" data-act="expand-tool-out" data-key="' + escapeHtml(outKey) + '">展开全部输出</button></div>';
+      }
+      bodyHtml += '</div>';
+    }
+    bodyHtml += '<div style="display:flex;justify-content:flex-end;gap:6px">'
+      + '<button type="button" class="mini-btn" data-act="copy-tool-group" data-key="' + escapeHtml(group.key) + '">复制全部</button>'
+      + '<button type="button" class="mini-btn" data-act="toggle-tool" data-key="' + escapeHtml(group.key) + '">收起 ▴</button>'
+      + '</div></div>';
+  }
+
+  return '<div class="msg-row assistant' + (isHit ? ' highlight-hit' : '') + '" data-seq="' + group.items[0].seq + '">'
+    + '<div class="tool-group-card">'
+    + '<button type="button" class="tool-group-header" data-act="toggle-tool" data-key="' + escapeHtml(group.key) + '">'
+    + '<span class="tool-state-icon ' + stateCls + '">' + stateIcon + '</span>'
+    + '<span class="tool-group-summary">' + escapeHtml(headerSummary) + '</span>'
+    + '<span>' + (isOpen ? '▴' : '▸') + '</span>'
+    + '</button>'
+    + bodyHtml
+    + '</div></div>';
+}
+
+export function renderMessagesHtml(store, fileSizeCache) {
+  const active = store.active;
+  const hasSession = !!(active.conversationId || active.boundPid > 0);
+  if (!hasSession) {
+    return '<div class="welcome-state"><div class="welcome-logo">iFlyTerm</div>'
+      + '<div class="welcome-desc">在左侧选择一个活跃会话或历史对话，或点击左上角 + 新建对话</div></div>';
+  }
+
+  const parts = ['<div class="chat-messages-inner">'];
+  if (active.hasMore || active.loadingMore) {
+    parts.push('<div class="load-more-row"><button type="button" class="load-more-btn" data-act="load-more"'
+      + (active.loadingMore ? ' disabled' : '') + '>'
+      + (active.loadingMore ? '正在加载更早消息...' : '加载更早消息') + '</button></div>');
+  }
+
+  if (active.items.length === 0 && active.optimistic.length === 0) {
+    parts.push('<div class="empty-hint">'
+      + (active.boundPid > 0 ? '全新对话已就绪，在下方输入第一条消息开始交流' : '暂无消息记录')
+      + '</div>');
+  }
+
+  const entries = buildDisplayEntries(active.items);
+  for (const entry of entries) {
+    if (entry.kind === 'divider') {
+      parts.push('<div class="time-divider"><span>' + escapeHtml(entry.label) + '</span></div>');
+      continue;
+    }
+    if (entry.kind === 'tool_group') {
+      parts.push(renderToolGroupHtml(entry, store.ui.expandedTools, store.ui.expandedToolFullOutput, active.highlightSeq));
+      continue;
+    }
+    const it = entry.item;
+    const isHit = active.highlightSeq && it.seq === active.highlightSeq;
+    const clock = formatShortClock(it.created_at);
+
+    if (it.role === 'user') {
+      const { images, cleanText } = extractUserImages(it.content);
+      let imgHtml = '';
+      if (images.length > 0) {
+        imgHtml = '<div class="user-img-strip">'
+          + images.map(p => '<img class="user-img-thumb" src="' + escapeHtml(fileDownloadUrl(p))
+            + '" data-act="open-image" data-file-path="' + escapeHtml(p) + '" alt="附图" loading="lazy">').join('')
+          + '</div>';
+      }
+      parts.push('<div class="msg-row user' + (isHit ? ' highlight-hit' : '') + '" data-seq="' + it.seq + '">'
+        + imgHtml
+        + (cleanText ? '<div class="msg-bubble">' + escapeHtml(cleanText) + '</div>' : '')
+        + '<div class="msg-footer-bar">'
+        + (clock ? '<span>' + escapeHtml(clock) + '</span>' : '')
+        + '<button type="button" class="msg-act-link" data-act="copy-msg" data-seq="' + it.seq + '">复制</button>'
+        + '<button type="button" class="msg-act-link" data-act="refill-msg" data-seq="' + it.seq + '">重新填入</button>'
+        + '</div></div>');
+      continue;
+    }
+
+    // Assistant or system bubble
+    const thinkKey = 'th_' + it.seq;
+    const thinkOpen = store.ui.expandedThinkings.has(thinkKey);
+    let thinkHtml = '';
+    if (it.thinking) {
+      thinkHtml = '<div class="thinking-box">'
+        + '<button type="button" class="thinking-toggle" data-act="toggle-thinking" data-key="' + thinkKey + '">'
+        + '<span>深度思考 · ' + (thinkOpen ? '点击收起' : '点击展开') + '</span><span>' + (thinkOpen ? '▴' : '▸') + '</span>'
+        + '</button>'
+        + (thinkOpen
+          ? '<div class="thinking-content">' + escapeHtml(it.thinking) + '</div>'
+            + '<div class="thinking-actions">'
+            + '<button type="button" class="mini-btn" data-act="copy-thinking" data-seq="' + it.seq + '">复制思考</button>'
+            + '<button type="button" class="mini-btn" data-act="toggle-thinking" data-key="' + thinkKey + '">收起思考 ▴</button>'
+            + '</div>'
+          : '')
+        + '</div>';
+    }
+
+    const bodyMd = renderMarkdown(it.content || '');
+    const files = extractAssistantFiles(it.content || '');
+    let filesHtml = '';
+    if (files.deliverables.length > 0) {
+      filesHtml += '<div class="file-attach-list">' + files.deliverables.map(f => {
+        const cachedSize = fileSizeCache.get(f.path);
+        const sizeLabel = cachedSize > 0 ? (' · ' + formatFileSize(cachedSize)) : '';
+        const isImg = /^(png|jpg|jpeg|webp|gif)$/i.test(f.ext);
+        return '<div class="file-card" data-file-card="' + escapeHtml(f.path) + '">'
+          + '<span class="file-ext-badge">' + escapeHtml(f.ext) + '</span>'
+          + '<div class="file-card-info"><div class="file-card-name">' + escapeHtml(f.name + sizeLabel) + '</div>'
+          + '<div class="file-card-path">' + escapeHtml(f.path) + '</div></div>'
+          + '<div class="file-card-actions">'
+          + '<button type="button" class="mini-btn" data-act="' + (isImg ? 'open-image' : 'preview-file') + '" data-file-path="' + escapeHtml(f.path) + '">预览</button>'
+          + '<a class="mini-btn" style="text-decoration:none" href="' + escapeHtml(fileDownloadUrl(f.path)) + '" download>下载</a>'
+          + '</div></div>';
+      }).join('') + '</div>';
+    }
+    if (files.pills.length > 0) {
+      filesHtml += '<div class="file-pill-row">' + files.pills.map(f =>
+        '<button type="button" class="file-pill" data-file-path="' + escapeHtml(f.path) + '" title="' + escapeHtml(f.path) + '">📄 <span>' + escapeHtml(f.name) + '</span></button>'
+      ).join('') + '</div>';
+    }
+
+    const roleCls = it.role === 'system' ? 'system' : 'assistant';
+    parts.push('<div class="msg-row ' + roleCls + (isHit ? ' highlight-hit' : '') + '" data-seq="' + it.seq + '">'
+      + '<div class="msg-bubble">'
+      + thinkHtml
+      + '<div class="md-body">' + (bodyMd || (it.thinking ? '' : '<span style="color:var(--text-muted)">（空内容）</span>')) + '</div>'
+      + filesHtml
+      + '<div class="msg-footer-bar">'
+      + (clock ? '<span>' + escapeHtml(clock) + '</span>' : '')
+      + (it.model ? '<span>' + escapeHtml(it.model) + '</span>' : '')
+      + '<button type="button" class="msg-act-link" data-act="copy-msg" data-seq="' + it.seq + '">复制</button>'
+      + '</div></div></div>');
+  }
+
+  // Optimistic user prompts (4 states)
+  for (const op of active.optimistic) {
+    const { images, cleanText } = extractUserImages(op.text);
+    let stHtml = '';
+    if (op.status === 'sending') {
+      stHtml = '<div class="opt-status sending">' + (op.mode === 'steer' ? '⚡ 正在引导发送...' : '发送中...') + '</div>';
+    } else if (op.status === 'sent') {
+      stHtml = '<div class="opt-status">已发出 · 等待终端响应</div>';
+    } else if (op.status === 'unconfirmed') {
+      stHtml = '<div class="opt-status unconfirmed">终端未确认 '
+        + '<button type="button" data-act="retry-opt" data-opt-id="' + escapeHtml(op.localId) + '">重发</button>'
+        + '<button type="button" data-act="edit-opt" data-opt-id="' + escapeHtml(op.localId) + '">编辑</button></div>';
+    } else if (op.status === 'failed') {
+      stHtml = '<div class="opt-status failed">发送失败' + (op.error ? '：' + escapeHtml(op.error) : '') + ' '
+        + '<button type="button" data-act="retry-opt" data-opt-id="' + escapeHtml(op.localId) + '">重试</button>'
+        + '<button type="button" data-act="edit-opt" data-opt-id="' + escapeHtml(op.localId) + '">编辑</button>'
+        + '<button type="button" data-act="drop-opt" data-opt-id="' + escapeHtml(op.localId) + '">放弃</button></div>';
+    }
+    parts.push('<div class="msg-row user">'
+      + (images.length ? '<div class="user-img-strip">' + images.map(p => '<img class="user-img-thumb" src="' + escapeHtml(fileDownloadUrl(p)) + '" alt="附图">').join('') + '</div>' : '')
+      + '<div class="msg-bubble">' + escapeHtml(cleanText || op.text) + '</div>'
+      + stHtml
+      + '</div>');
+  }
+
+  if (active.runState === 'running') {
+    parts.push('<div class="typing-footer"><span class="spinner"></span><span>思考 / 处理中...</span></div>');
+  }
+
+  parts.push('</div>');
+  return parts.join('');
+}
+
+// Render pending_question card with preserved user selection drafts.
+export function renderPendingQuestionHtml(store) {
+  const pq = store.active.pendingQuestion;
+  if (!pq || !Array.isArray(pq.questions) || pq.questions.length === 0 || store.active.boundPid <= 0 || store.active.rootConversationId) {
+    return '';
+  }
+  const qid = pq.id || ('q_' + pq.seq);
+  if (!store.ui.questionDrafts.has(qid)) {
+    store.ui.questionDrafts.set(qid, pq.questions.map(() => ({
+      selected: new Set(),
+      useOther: false,
+      otherText: ''
+    })));
+  }
+  const drafts = store.ui.questionDrafts.get(qid);
+
+  let allValid = true;
+  let bodyHtml = '';
+  pq.questions.forEach((q, qi) => {
+    const d = drafts[qi] || { selected: new Set(), useOther: false, otherText: '' };
+    const qValid = d.selected.size > 0 || (d.useOther && d.otherText.trim().length > 0);
+    if (!qValid) allValid = false;
+
+    bodyHtml += '<div class="q-block">'
+      + '<div class="q-title"><span class="q-type-tag">' + (q.is_multi_select ? '多选' : '单选') + '</span>'
+      + '<span>' + escapeHtml(q.question || '') + '</span></div>'
+      + '<div class="q-options">';
+
+    (q.options || []).forEach((opt, oi) => {
+      const sel = d.selected.has(oi);
+      const isRec = /^\(Recommended\)\s*/i.test(opt);
+      const cleanOpt = opt.replace(/^\(Recommended\)\s*/i, '');
+      bodyHtml += '<button type="button" class="q-opt' + (sel ? ' selected' : '') + '"'
+        + ' data-q-act="toggle-opt" data-qid="' + escapeHtml(qid) + '" data-qi="' + qi + '" data-oi="' + oi + '">'
+        + '<span>' + (sel ? (q.is_multi_select ? '☑' : '●') : (q.is_multi_select ? '☐' : '○')) + '</span>'
+        + (isRec ? '<span class="rec-tag">推荐</span>' : '')
+        + '<span>' + escapeHtml(cleanOpt) + '</span></button>';
+    });
+
+    bodyHtml += '<button type="button" class="q-opt' + (d.useOther ? ' selected' : '') + '"'
+      + ' data-q-act="toggle-other" data-qid="' + escapeHtml(qid) + '" data-qi="' + qi + '">'
+      + '<span>' + (d.useOther ? (q.is_multi_select ? '☑' : '●') : (q.is_multi_select ? '☐' : '○')) + '</span>'
+      + '<span>其他（自定义输入内容）</span></button>';
+
+    if (d.useOther) {
+      bodyHtml += '<textarea class="q-other-input" data-q-other="' + escapeHtml(qid) + '" data-qi="' + qi + '" placeholder="请输入自定义回答...">'
+        + escapeHtml(d.otherText) + '</textarea>';
+    }
+    bodyHtml += '</div></div>';
+  });
+
+  return '<div class="pending-card">'
+    + '<div class="pending-card-head"><span>✋ Agent 等待你的确认</span>'
+    + '<button type="button" class="mini-btn" data-q-act="skip">跳过 / Esc</button></div>'
+    + '<div class="pending-card-body">' + bodyHtml + '</div>'
+    + '<div class="pending-card-foot">'
+    + '<button type="button" class="btn-primary" data-q-act="submit" data-qid="' + escapeHtml(qid) + '"'
+    + (allValid ? '' : ' disabled') + '>提交回答</button>'
+    + '</div></div>';
+}
+
+// Render all 4 kinds of pending_auth_prompt: askpass, pty_secret, oauth_handoff, tui_confirm.
+export function renderPendingAuthHtml(store) {
+  const ap = store.active.pendingAuthPrompt;
+  if (!ap || !ap.prompt_id) return '';
+  const pid = ap.wt_pid || store.active.boundPid;
+
+  if (ap.kind === 'tui_confirm') {
+    const dynOpts = Array.isArray(ap.options) && ap.options.length > 0
+      ? ap.options
+      : [
+          { key: 'exit', label: '拒绝并退出', style: 'danger' },
+          { key: 'trust', label: '信任并继续', style: 'primary' }
+        ];
+    const btnsHtml = dynOpts.map(opt => {
+      const cls = opt.style === 'danger' ? 'btn-danger' : (opt.style === 'secondary' ? 'btn-secondary' : 'btn-primary');
+      return '<button type="button" class="' + cls + '" data-auth-act="tui-choice" data-choice="'
+        + escapeHtml(opt.key || '') + '">' + escapeHtml(opt.label || opt.key || '确认') + '</button>';
+    }).join('');
+    return '<div class="pending-card auth-card" data-auth-id="' + escapeHtml(ap.prompt_id) + '" data-auth-pid="' + Number(pid) + '">'
+      + '<div class="pending-card-head"><span>🔐 目录信任确认</span>'
+      + '<button type="button" class="mini-btn" data-auth-act="cancel">忽略</button></div>'
+      + '<div class="pending-card-body">'
+      + '<div class="auth-meta">' + escapeHtml(ap.title || 'CLI 请求确认信任当前工作目录')
+      + (ap.source_hint ? ' · ' + escapeHtml(ap.source_hint) : '') + '</div>'
+      + '</div>'
+      + '<div class="pending-card-foot">' + btnsHtml + '</div></div>';
+  }
+
+  if (ap.kind === 'oauth_handoff') {
+    const safeAuthUrl = /^https:\/\//i.test(ap.authorize_url || '') ? ap.authorize_url : '';
+    const needCb = Number(ap.callback_port || 0) >= 1024;
+    return '<div class="pending-card auth-card" data-auth-id="' + escapeHtml(ap.prompt_id) + '" data-auth-pid="' + Number(pid) + '">'
+      + '<div class="pending-card-head"><span>🔑 网页登录授权 (OAuth)</span>'
+      + '<button type="button" class="mini-btn" data-auth-act="cancel">忽略</button></div>'
+      + '<div class="pending-card-body">'
+      + '<div class="auth-meta">' + escapeHtml(ap.title || '终端触发了网页登录流程')
+      + (ap.process_name ? ' · ' + escapeHtml(ap.process_name) : '') + '</div>'
+      + (ap.device_code
+        ? '<div class="auth-code-box"><span>设备码: ' + escapeHtml(ap.device_code) + '</span>'
+          + '<button type="button" class="mini-btn" data-auth-act="copy-code" data-code="' + escapeHtml(ap.device_code) + '">复制</button></div>'
+        : '')
+      + (safeAuthUrl
+        ? '<div style="margin-bottom:8px"><a class="btn-primary" style="display:inline-block;text-decoration:none" href="'
+          + escapeHtml(safeAuthUrl) + '" target="_blank" rel="noopener noreferrer">在新标签打开授权网页 ↗</a></div>'
+        : '')
+      + (needCb
+        ? '<div class="field-group"><label class="field-label">授权完成后，粘贴浏览器地址栏中的 http://localhost:'
+          + Number(ap.callback_port) + escapeHtml(ap.callback_path || '') + '... 回调地址：</label>'
+          + '<input class="field-input" id="oauthCallbackInput" type="text" placeholder="http://localhost:' + Number(ap.callback_port) + '/..."></div>'
+        : '')
+      + '</div>'
+      + (needCb
+        ? '<div class="pending-card-foot"><button type="button" class="btn-primary" data-auth-act="oauth-submit">转发回调到电脑</button></div>'
+        : '')
+      + '</div>';
+  }
+
+  // askpass or pty_secret
+  const isPtySecret = ap.kind === 'pty_secret';
+  const echoWarn = isPtySecret && ap.echo_state !== 'disabled';
+  const fields = Array.isArray(ap.fields) && ap.fields.length > 0
+    ? ap.fields
+    : [{ key: 'secret', label: '请输入凭据 / 密码', kind: 'password', required: true }];
+
+  let fieldsHtml = '';
+  for (const f of fields) {
+    const isPwd = f.kind === 'password';
+    fieldsHtml += '<div class="field-group" style="margin-bottom:8px">'
+      + '<label class="field-label">' + escapeHtml(f.label || f.key) + (f.required ? ' *' : '') + '</label>'
+      + '<div style="display:flex;gap:6px">'
+      + '<input class="field-input auth-field-input" data-field-key="' + escapeHtml(f.key) + '"'
+      + ' type="' + (isPwd ? 'password' : 'text') + '"'
+      + ' placeholder="' + escapeHtml(f.placeholder || '') + '" autocomplete="off">'
+      + (isPwd ? '<button type="button" class="mini-btn" data-auth-act="toggle-pwd">显示</button>' : '')
+      + '</div></div>';
+  }
+
+  return '<div class="pending-card auth-card" data-auth-id="' + escapeHtml(ap.prompt_id) + '" data-auth-pid="' + Number(pid) + '">'
+    + '<div class="pending-card-head"><span>🔒 ' + escapeHtml(isPtySecret ? '终端安全输入' : 'SSH / Git 凭据请求') + '</span>'
+    + '<button type="button" class="mini-btn" data-auth-act="cancel">忽略</button></div>'
+    + '<div class="pending-card-body">'
+    + '<div class="auth-meta">' + escapeHtml(ap.title || '')
+    + (ap.source_hint ? ' · ' + escapeHtml(ap.source_hint) : '')
+    + '（安全通道直传，不写入对话记录、不落盘）</div>'
+    + (echoWarn
+      ? '<div class="auth-warn">⚠ 终端当前回显状态为 ' + escapeHtml(ap.echo_state || 'unknown')
+        + '，直接注入可能会在终端画面中可见，请确认是否继续。</div>'
+      : '')
+    + fieldsHtml
+    + '</div>'
+    + '<div class="pending-card-foot">'
+    + '<button type="button" class="btn-secondary" data-auth-act="cancel-ctrlc">取消并发 Ctrl+C</button>'
+    + '<button type="button" class="btn-primary" data-auth-act="submit-secret" data-echo-warn="' + (echoWarn ? '1' : '0') + '">安全提交</button>'
+    + '</div></div>';
+}
+
+export function renderQueueTrayHtml(store) {
+  const q = store.active.queuedPrompts || [];
+  if (q.length === 0) return '';
+  const collapsed = store.ui.queueCollapsed;
+  let html = '<div class="queue-head">'
+    + '<span>待发送队列 (' + q.length + ' · 电脑托管 · 离线可续发)</span>'
+    + '<div class="queue-head-btns">'
+    + '<button type="button" class="mini-btn" data-qtray-act="clear">清空</button>'
+    + '<button type="button" class="mini-btn" data-qtray-act="toggle">' + (collapsed ? '展开 ▸' : '收起 ▾') + '</button>'
+    + '</div></div>';
+  if (!collapsed) {
+    html += '<div class="queue-items">' + q.map(item =>
+      '<div class="queue-item" data-qid="' + escapeHtml(item.id) + '">'
+      + '<span class="queue-item-text" title="' + escapeHtml(item.text) + '">' + escapeHtml(item.text) + '</span>'
+      + '<button type="button" class="mini-btn" data-qtray-act="steer" data-qid="' + escapeHtml(item.id) + '" title="立即引导发送 (Alt+M)">⚡ 引导</button>'
+      + '<button type="button" class="mini-btn" data-qtray-act="edit" data-qid="' + escapeHtml(item.id) + '" title="编辑回填">编辑</button>'
+      + '<button type="button" class="mini-btn" data-qtray-act="del" data-qid="' + escapeHtml(item.id) + '" title="删除">删除</button>'
+      + '</div>'
+    ).join('') + '</div>';
+  }
+  return html;
+}
+
+export function renderSuggestTrayHtml(suggestState) {
+  if (!suggestState || !suggestState.open) return '';
+  const { mode, atTab, items, activeIndex, title } = suggestState;
+  let head = '<div class="suggest-head"><span>' + escapeHtml(title || '') + '</span>';
+  if (mode === 'at') {
+    head += '<div class="suggest-tabs">'
+      + '<button type="button" class="suggest-tab' + (atTab === 'session' ? ' active' : '') + '" data-sug-tab="session">活跃会话</button>'
+      + '<button type="button" class="suggest-tab' + (atTab === 'file' ? ' active' : '') + '" data-sug-tab="file">电脑路径</button>'
+      + '</div>';
+  }
+  head += '</div>';
+
+  if (!items || items.length === 0) {
+    return head + '<div class="empty-hint" style="padding:12px">' + escapeHtml(suggestState.emptyText || '无匹配项') + '</div>';
+  }
+  const list = '<div class="suggest-list">' + items.map((it, idx) =>
+    '<button type="button" class="suggest-item' + (idx === activeIndex ? ' active' : '') + '" data-sug-idx="' + idx + '">'
+    + '<div class="suggest-main"><div class="suggest-name">' + escapeHtml(it.label) + '</div>'
+    + (it.desc ? '<div class="suggest-desc">' + escapeHtml(it.desc) + '</div>' : '')
+    + '</div>'
+    + (it.badge ? '<span class="suggest-cat">' + escapeHtml(it.badge) + '</span>' : '')
+    + '</button>'
+  ).join('') + '</div>';
+  return head + list;
+}

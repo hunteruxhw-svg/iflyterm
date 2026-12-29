@@ -1,0 +1,482 @@
+// Zero-dependency XSS-safe Markdown renderer & content extractors for iFlyTerm Web Chat.
+// Pure module (no DOM required) so it can be unit-tested directly under Node.js.
+
+export function escapeHtml(str) {
+  return String(str == null ? '' : str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function sanitizeUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  // Strip ASCII control characters & whitespace obfuscation before scheme inspection.
+  const cleaned = s.replace(/[\u0000-\u001f\u007f]+/g, '');
+  if (/^file:\/\//i.test(cleaned)) {
+    return { kind: 'file', href: cleaned };
+  }
+  if (/^(https?:|mailto:)/i.test(cleaned)) {
+    return { kind: 'external', href: cleaned };
+  }
+  return null;
+}
+
+export function normalizeFileLinkPath(raw) {
+  let s = String(raw || '').trim();
+  if (!s) return '';
+  if (/^file:\/\//i.test(s)) {
+    try {
+      let p = decodeURIComponent(s.replace(/^file:\/+/i, ''));
+      if (/^[a-zA-Z]:/.test(p)) {
+        return p.replace(/\//g, '\\').replace(/#L\d+(?:-L?\d+)?$/i, '');
+      }
+      return ('/' + p).replace(/#L\d+(?:-L?\d+)?$/i, '');
+    } catch {
+      return s;
+    }
+  }
+  return s.replace(/#L\d+(?:-L?\d+)?$/i, '');
+}
+
+export function shortConvId(convId) {
+  if (!convId) return '';
+  let raw = String(convId);
+  const colon = raw.indexOf(':');
+  if (colon >= 0) raw = raw.slice(colon + 1);
+  const alnum = raw.replace(/[^a-zA-Z0-9]/g, '');
+  return alnum ? '#' + alnum.slice(0, 4).toLowerCase() : '';
+}
+
+export function formatFileSize(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n < 0) return '';
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB';
+  return (n / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+}
+
+export function formatRelativeTime(isoOrMs) {
+  if (!isoOrMs) return '';
+  const ts = typeof isoOrMs === 'number' ? (isoOrMs < 1e12 ? isoOrMs * 1000 : isoOrMs) : Date.parse(isoOrMs);
+  if (!Number.isFinite(ts) || ts <= 0) return '';
+  const diff = Math.max(0, Date.now() - ts);
+  if (diff < 60_000) return '刚刚';
+  if (diff < 3_600_000) return Math.floor(diff / 60_000) + ' 分钟前';
+  if (diff < 86_400_000) return Math.floor(diff / 3_600_000) + ' 小时前';
+  if (diff < 7 * 86_400_000) return Math.floor(diff / 86_400_000) + ' 天前';
+  const d = new Date(ts);
+  return (d.getMonth() + 1) + '/' + d.getDate();
+}
+
+export function formatTimeDividerLabel(ts) {
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return '';
+  const now = new Date();
+  const pad = n => (n < 10 ? '0' + n : '' + n);
+  const hm = pad(d.getHours()) + ':' + pad(d.getMinutes());
+  const startOfDay = dt => new Date(dt.getFullYear(), dt.getMonth(), dt.getDate()).getTime();
+  const dayDiff = Math.round((startOfDay(now) - startOfDay(d)) / 86_400_000);
+  if (dayDiff === 0) return '今天 ' + hm;
+  if (dayDiff === 1) return '昨天 ' + hm;
+  return (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + hm;
+}
+
+export function formatShortClock(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = n => (n < 10 ? '0' + n : '' + n);
+  return pad(d.getHours()) + ':' + pad(d.getMinutes());
+}
+
+// Extract "[附图路径: <path>]" lines from user messages (aligned with Android ChatImageHelper).
+export function extractUserImages(text) {
+  const raw = String(text || '');
+  const images = [];
+  const kept = [];
+  const lineRe = /^\s*\[附图路径:\s*(.+?)\]\s*$/;
+  for (const line of raw.split(/\r?\n/)) {
+    const m = lineRe.exec(line);
+    if (m && m[1]) {
+      images.push(m[1].trim());
+    } else {
+      kept.push(line);
+    }
+  }
+  return {
+    images,
+    cleanText: kept.join('\n').replace(/^\n+/, '').replace(/\n+$/, '')
+  };
+}
+
+const DELIVERABLE_EXTS = new Set([
+  'apk', 'aab', 'ipa', 'exe', 'msi', 'dmg', 'pkg', 'deb', 'rpm', 'appimage',
+  'zip', 'tar', 'gz', 'tgz', '7z', 'rar', 'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx',
+  'png', 'jpg', 'jpeg', 'webp', 'gif', 'mp4', 'mov', 'mp3', 'wav'
+]);
+const PILL_EXTS = new Set([
+  'md', 'txt', 'log', 'json', 'yaml', 'yml', 'toml', 'xml', 'csv', 'sql',
+  'go', 'kt', 'java', 'py', 'js', 'ts', 'tsx', 'jsx', 'css', 'scss', 'html', 'htm',
+  'c', 'cc', 'cpp', 'h', 'hpp', 'rs', 'sh', 'ps1', 'bat', 'cmd', 'svg'
+]);
+
+export function extractAssistantFiles(text) {
+  const raw = String(text || '');
+  const seen = new Set();
+  const deliverables = [];
+  const pills = [];
+  const addPath = candidate => {
+    const p = normalizeFileLinkPath(candidate).replace(/[),.;:!?`'"\]>，。；：！？）】]+$/, '');
+    if (!p || p.length < 4 || p.length > 420) return;
+    const key = p.toLowerCase();
+    if (seen.has(key)) return;
+    const base = p.replace(/^.*[/\\]/, '');
+    const dot = base.lastIndexOf('.');
+    if (dot <= 0 || dot === base.length - 1) return;
+    const ext = base.slice(dot + 1).toLowerCase();
+    if (!DELIVERABLE_EXTS.has(ext) && !PILL_EXTS.has(ext)) return;
+    seen.add(key);
+    const entry = { path: p, name: base, ext };
+    if (DELIVERABLE_EXTS.has(ext)) deliverables.push(entry);
+    else pills.push(entry);
+  };
+
+  // Match file:/// URLs and Windows absolute paths (e.g. C:\workspace\demo.go or C:/tmp/a.apk)
+  const fileUrlRe = /file:\/\/\/[^\s<>)"'`]+/gi;
+  let m;
+  while ((m = fileUrlRe.exec(raw)) !== null) {
+    addPath(m[0]);
+  }
+  const winPathRe = /(?:^|[\s(`"'\[：:，,（【])([A-Za-z]:\\[^\s<>|"*?`'"\])，。；：！？）】]+(?:\.[A-Za-z0-9]{1,10}))/g;
+  while ((m = winPathRe.exec(raw)) !== null) {
+    addPath(m[1]);
+  }
+  return { deliverables: deliverables.slice(0, 8), pills: pills.slice(0, 12) };
+}
+
+// Lightweight token-safe syntax highlighter (operates on raw text, escapes every slice).
+const KW_SET = new Set([
+  'func', 'return', 'if', 'else', 'for', 'range', 'switch', 'case', 'default', 'defer', 'go',
+  'package', 'import', 'type', 'struct', 'interface', 'var', 'const', 'let', 'function', 'async',
+  'await', 'class', 'extends', 'new', 'try', 'catch', 'finally', 'throw', 'export', 'from',
+  'def', 'elif', 'with', 'as', 'in', 'not', 'and', 'or', 'True', 'False', 'None', 'true', 'false',
+  'null', 'nil', 'undefined', 'public', 'private', 'protected', 'val', 'fun', 'object', 'override',
+  'SELECT', 'FROM', 'WHERE', 'INSERT', 'UPDATE', 'DELETE', 'JOIN', 'LIMIT', 'ORDER', 'BY'
+]);
+
+function highlightCode(rawCode, lang) {
+  const lowLang = String(lang || '').toLowerCase();
+  if (!rawCode) return '';
+  if (rawCode.length > 24000) return escapeHtml(rawCode);
+  const hashComment = /^(py|python|sh|bash|zsh|yaml|yml|toml|ps1|powershell|dockerfile|makefile)$/i.test(lowLang);
+  const tokenRe = hashComment
+    ? /(#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g
+    : /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
+
+  let out = '';
+  let last = 0;
+  let m;
+  while ((m = tokenRe.exec(rawCode)) !== null) {
+    if (m.index > last) {
+      out += escapeHtml(rawCode.slice(last, m.index));
+    }
+    const tok = m[0];
+    const esc = escapeHtml(tok);
+    if (tok.startsWith('//') || tok.startsWith('/*') || (hashComment && tok.startsWith('#'))) {
+      out += '<span class="hl-cmt">' + esc + '</span>';
+    } else if (tok.startsWith('"') || tok.startsWith("'") || tok.startsWith('`')) {
+      out += '<span class="hl-str">' + esc + '</span>';
+    } else if (/^\d/.test(tok)) {
+      out += '<span class="hl-num">' + esc + '</span>';
+    } else if (KW_SET.has(tok)) {
+      out += '<span class="hl-kw">' + esc + '</span>';
+    } else {
+      out += esc;
+    }
+    last = m.index + tok.length;
+  }
+  if (last < rawCode.length) {
+    out += escapeHtml(rawCode.slice(last));
+  }
+  return out;
+}
+
+function renderInlinePlain(raw) {
+  // Split markdown links [text](url) first so inner characters are safely handled.
+  let out = '';
+  const mdLinkRe = /\[([^\]]+)\]\(([^)\s]+(?:\s+"[^"]*")?)\)/g;
+  let last = 0;
+  let m;
+  const formatPlainText = seg => {
+    let s = escapeHtml(seg);
+    s = s.replace(/\*\*([^*\n]+?)\*\*/g, '<strong>$1</strong>');
+    s = s.replace(/~~([^~\n]+?)~~/g, '<del>$1</del>');
+    s = s.replace(/(^|[^*])\*([^*\n]+?)\*(?!\*)/g, '$1<em>$2</em>');
+    return s;
+  };
+  const formatProse = segment => {
+    // Extract bare http(s) URLs BEFORE escapeHtml so quotes/brackets/entities never bleed into href.
+    const bareUrlRe = /https?:\/\/[^\s<>"'`)\]}]+/g;
+    let res = '';
+    let pos = 0;
+    let um;
+    while ((um = bareUrlRe.exec(segment)) !== null) {
+      if (um.index > pos) {
+        res += formatPlainText(segment.slice(pos, um.index));
+      }
+      const rawUrl = um[0];
+      const clean = rawUrl.replace(/[.,;:!?'"）)】]+$/, '');
+      const trail = rawUrl.slice(clean.length);
+      const escUrl = escapeHtml(clean);
+      res += '<a href="' + escUrl + '" target="_blank" rel="noopener noreferrer">' + escUrl + '</a>' + formatPlainText(trail);
+      pos = um.index + rawUrl.length;
+    }
+    if (pos < segment.length) {
+      res += formatPlainText(segment.slice(pos));
+    }
+    return res;
+  };
+
+  while ((m = mdLinkRe.exec(raw)) !== null) {
+    if (m.index > last) {
+      out += formatProse(raw.slice(last, m.index));
+    }
+    const label = escapeHtml(m[1]);
+    const urlPart = m[2].replace(/\s+"[^"]*"$/, '');
+    const safe = sanitizeUrl(urlPart);
+    if (safe && safe.kind === 'external') {
+      out += '<a href="' + escapeHtml(safe.href) + '" target="_blank" rel="noopener noreferrer">' + label + '</a>';
+    } else if (safe && safe.kind === 'file') {
+      const fpath = normalizeFileLinkPath(safe.href);
+      out += '<button type="button" class="file-link" data-file-path="' + escapeHtml(fpath) + '">' + label + '</button>';
+    } else {
+      // Blocked scheme (e.g. javascript:, data:, vbscript:) -> render inert plain text
+      out += label + ' (' + escapeHtml(urlPart) + ')';
+    }
+    last = m.index + m[0].length;
+  }
+  if (last < raw.length) {
+    out += formatProse(raw.slice(last));
+  }
+  return out;
+}
+
+export function renderInline(raw) {
+  const s = String(raw || '');
+  let out = '';
+  const codeRe = /`([^`\n]+)`/g;
+  let last = 0;
+  let m;
+  while ((m = codeRe.exec(s)) !== null) {
+    if (m.index > last) {
+      out += renderInlinePlain(s.slice(last, m.index));
+    }
+    out += '<code class="inline-code">' + escapeHtml(m[1]) + '</code>';
+    last = m.index + m[0].length;
+  }
+  if (last < s.length) {
+    out += renderInlinePlain(s.slice(last));
+  }
+  return out;
+}
+
+function splitTableRow(line) {
+  let trimmed = line.trim();
+  if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith('|')) trimmed = trimmed.slice(0, -1);
+  return trimmed.split('|').map(c => c.trim());
+}
+
+function isTableSeparator(line) {
+  const trimmed = line.trim();
+  if (!trimmed.includes('|') || !trimmed.includes('-')) return false;
+  const cells = splitTableRow(trimmed);
+  return cells.length > 0 && cells.every(c => /^:?-{2,}:?$/.test(c));
+}
+
+function renderTableCard(headerLine, sepLine, bodyLines) {
+  const headers = splitTableRow(headerLine);
+  const rawMd = [headerLine, sepLine, ...bodyLines].join('\n');
+  const rows = bodyLines.map(splitTableRow);
+  let html = '<div class="md-table-card" data-table-md="' + escapeHtml(rawMd) + '">';
+  html += '<div class="md-table-bar"><span>表格 · ' + rows.length + ' 行</span><div>';
+  html += '<button type="button" class="mini-btn" data-act="copy-table">复制 Markdown</button> ';
+  html += '<button type="button" class="mini-btn" data-act="expand-table">全屏查看</button>';
+  html += '</div></div>';
+  html += '<div class="md-table-scroll"><table><thead><tr>';
+  for (const h of headers) {
+    html += '<th>' + renderInline(h) + '</th>';
+  }
+  html += '</tr></thead><tbody>';
+  for (const r of rows) {
+    html += '<tr>';
+    for (let i = 0; i < headers.length; i++) {
+      html += '<td>' + renderInline(r[i] || '') + '</td>';
+    }
+    html += '</tr>';
+  }
+  html += '</tbody></table></div></div>';
+  return html;
+}
+
+function renderCodeCard(lang, code) {
+  const label = escapeHtml((lang || 'CODE').trim() || 'CODE');
+  return '<div class="md-code-card">'
+    + '<div class="md-code-header"><span class="md-code-lang">' + label + '</span>'
+    + '<button type="button" class="mini-btn" data-act="copy-code">复制代码</button></div>'
+    + '<pre><code>' + highlightCode(code, lang) + '</code></pre>'
+    + '</div>';
+}
+
+export function renderMarkdown(raw) {
+  const src = String(raw || '').replace(/\r\n/g, '\n');
+  if (!src.trim()) return '';
+  const lines = src.split('\n');
+  const out = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    // 1. Fenced code block (``` or ~~~)
+    const fenceMatch = /^\s*(```+|~~~+)\s*([^\s`~]*)\s*$/.exec(line);
+    if (fenceMatch) {
+      const fenceChar = fenceMatch[1][0];
+      const fenceLen = fenceMatch[1].length;
+      const lang = fenceMatch[2] || '';
+      const codeLines = [];
+      i++;
+      while (i < lines.length) {
+        const closeMatch = new RegExp('^\\s*' + fenceChar + '{' + fenceLen + ',}\\s*$');
+        if (closeMatch.test(lines[i])) {
+          i++;
+          break;
+        }
+        codeLines.push(lines[i]);
+        i++;
+      }
+      out.push(renderCodeCard(lang, codeLines.join('\n')));
+      continue;
+    }
+
+    // 2. Blank line
+    if (/^\s*$/.test(line)) {
+      i++;
+      continue;
+    }
+
+    // 3. Heading
+    const hMatch = /^\s*(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
+    if (hMatch) {
+      const lvl = hMatch[1].length;
+      out.push('<h' + lvl + '>' + renderInline(hMatch[2]) + '</h' + lvl + '>');
+      i++;
+      continue;
+    }
+
+    // 4. Horizontal rule
+    if (/^\s*(?:[-*_]\s*){3,}$/.test(line)) {
+      out.push('<hr>');
+      i++;
+      continue;
+    }
+
+    // 5. GFM Table
+    if (line.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+      const headerLine = line;
+      const sepLine = lines[i + 1];
+      const bodyLines = [];
+      i += 2;
+      while (i < lines.length && lines[i].trim() !== '' && lines[i].includes('|')) {
+        bodyLines.push(lines[i]);
+        i++;
+      }
+      out.push(renderTableCard(headerLine, sepLine, bodyLines));
+      continue;
+    }
+
+    // 6. Blockquote
+    if (/^\s*>\s?/.test(line)) {
+      const qLines = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        qLines.push(lines[i].replace(/^\s*>\s?/, ''));
+        i++;
+      }
+      out.push('<blockquote>' + qLines.map(l => renderInline(l)).join('<br>') + '</blockquote>');
+      continue;
+    }
+
+    // 7. Unordered list
+    if (/^\s*[-*+]\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+        let itemText = lines[i].replace(/^\s*[-*+]\s+/, '');
+        if (/^\[x\]\s+/i.test(itemText)) {
+          itemText = '☑ ' + itemText.replace(/^\[x\]\s+/i, '');
+        } else if (/^\[\s\]\s+/.test(itemText)) {
+          itemText = '☐ ' + itemText.replace(/^\[\s\]\s+/, '');
+        }
+        items.push('<li>' + renderInline(itemText) + '</li>');
+        i++;
+      }
+      out.push('<ul>' + items.join('') + '</ul>');
+      continue;
+    }
+
+    // 8. Ordered list
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        items.push('<li>' + renderInline(lines[i].replace(/^\s*\d+\.\s+/, '')) + '</li>');
+        i++;
+      }
+      out.push('<ol>' + items.join('') + '</ol>');
+      continue;
+    }
+
+    // 9. Paragraph
+    const pLines = [];
+    while (
+      i < lines.length &&
+      !/^\s*$/.test(lines[i]) &&
+      !/^\s*(```+|~~~+)/.test(lines[i]) &&
+      !/^\s*#{1,6}\s+/.test(lines[i]) &&
+      !/^\s*>\s?/.test(lines[i]) &&
+      !/^\s*[-*+]\s+/.test(lines[i]) &&
+      !/^\s*\d+\.\s+/.test(lines[i]) &&
+      !(lines[i].includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1]))
+    ) {
+      pLines.push(renderInline(lines[i]));
+      i++;
+    }
+    if (pLines.length > 0) {
+      out.push('<p>' + pLines.join('<br>') + '</p>');
+    }
+  }
+  return out.join('\n');
+}
+
+export function highlightSearchHtml(rawText, query) {
+  const text = String(rawText || '');
+  const q = String(query || '').trim();
+  if (!q) return escapeHtml(text);
+  const lowText = text.toLowerCase();
+  const lowQ = q.toLowerCase();
+  let out = '';
+  let pos = 0;
+  while (pos < text.length) {
+    const idx = lowText.indexOf(lowQ, pos);
+    if (idx < 0) {
+      out += escapeHtml(text.slice(pos));
+      break;
+    }
+    if (idx > pos) out += escapeHtml(text.slice(pos, idx));
+    out += '<mark class="search-mark">' + escapeHtml(text.slice(idx, idx + q.length)) + '</mark>';
+    pos = idx + q.length;
+  }
+  return out;
+}

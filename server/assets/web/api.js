@@ -1,0 +1,343 @@
+// HTTP & WebSocket API client for iFlyTerm Web Chat.
+// All mutations (including sending prompts) use REST endpoints so errors/409 conflicts are surfaced cleanly.
+
+export class ApiError extends Error {
+  constructor(message, status, data = null) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.data = data;
+    this.code = (data && data.code) || '';
+  }
+}
+
+async function requestJson(url, opts = {}) {
+  const res = await fetch(url, {
+    credentials: 'same-origin',
+    ...opts,
+    headers: {
+      ...(opts.body && !(opts.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
+      ...(opts.headers || {})
+    }
+  });
+  if (res.status === 204) return null;
+  const text = await res.text();
+  let data = null;
+  if (text) {
+    try { data = JSON.parse(text); } catch { data = null; }
+  }
+  if (!res.ok) {
+    const msg = (data && (data.error || data.message)) || text || ('HTTP ' + res.status);
+    throw new ApiError(msg, res.status, data);
+  }
+  return data;
+}
+
+export function fetchConversations(tabsOnly = false) {
+  const q = tabsOnly ? '?tabs_only=1' : '';
+  return requestJson('/api/agy/conversations' + q);
+}
+
+export function fetchChat({ conversationId = '', pid = 0, beforeSeq = 0, includeSeq = 0, limit = 25 } = {}) {
+  const sp = new URLSearchParams();
+  if (conversationId) sp.set('conversation_id', conversationId);
+  if (pid > 0) sp.set('pid', String(pid));
+  if (beforeSeq > 0) sp.set('before_seq', String(beforeSeq));
+  if (includeSeq > 0) sp.set('include_seq', String(includeSeq));
+  if (limit > 0) sp.set('limit', String(limit));
+  return requestJson('/api/agy/chat?' + sp.toString());
+}
+
+export function sendChat({ pid = 0, conversationId = '', text = '', control = '', mode = '' }) {
+  const body = {};
+  if (pid > 0) body.pid = Number(pid);
+  if (conversationId) body.conversation_id = conversationId;
+  if (control) body.control = control;
+  else body.text = text;
+  if (mode) body.mode = mode;
+  return requestJson('/api/agy/send', { method: 'POST', body: JSON.stringify(body) });
+}
+
+export function submitAnswer({ pid = 0, conversationId = '', answers = [] }) {
+  const body = { answers };
+  if (pid > 0) body.pid = Number(pid);
+  if (conversationId) body.conversation_id = conversationId;
+  return requestJson('/api/agy/answer', { method: 'POST', body: JSON.stringify(body) });
+}
+
+export function createNewChat({ cwd = '', command = '', args = '' }) {
+  return requestJson('/api/agy/new', {
+    method: 'POST',
+    body: JSON.stringify({ cwd, command, args })
+  });
+}
+
+export function resumeChat({ conversationId, cwd = '', command = '', args = '' }) {
+  return requestJson('/api/agy/resume', {
+    method: 'POST',
+    body: JSON.stringify({ conversation_id: conversationId, cwd, command, args })
+  });
+}
+
+export function closeSession(pid) {
+  return requestJson('/api/sessions?pid=' + encodeURIComponent(String(pid)), { method: 'DELETE' });
+}
+
+export function setPin({ conversationId = '', pid = 0, pinned }) {
+  const body = { pinned: !!pinned };
+  if (conversationId) body.conversation_id = conversationId;
+  if (pid > 0) body.pid = Number(pid);
+  return requestJson('/api/agy/pin', { method: 'POST', body: JSON.stringify(body) });
+}
+
+export function updateTitle({ conversationId, title = '', mode = '' }) {
+  const body = { conversation_id: conversationId };
+  if (title) body.title = title;
+  if (mode) body.mode = mode;
+  return requestJson('/api/agy/title', { method: 'POST', body: JSON.stringify(body) });
+}
+
+export function searchGlobal(q, limit = 30) {
+  const sp = new URLSearchParams({ q, limit: String(limit) });
+  return requestJson('/api/agy/search?' + sp.toString());
+}
+
+export function fetchCommands(provider = '', cwd = '', refresh = false) {
+  const sp = new URLSearchParams();
+  if (provider) sp.set('provider', provider);
+  if (cwd) sp.set('cwd', cwd);
+  if (refresh) sp.set('refresh', '1');
+  return requestJson('/api/agy/commands?' + sp.toString());
+}
+
+export function completeFsPath(q = '', mode = 'dir', limit = 30) {
+  const sp = new URLSearchParams({ q, mode, limit: String(limit) });
+  return requestJson('/api/fs/complete?' + sp.toString());
+}
+
+export function uploadImage(file) {
+  const fd = new FormData();
+  fd.append('file', file, file.name || 'image.png');
+  return requestJson('/api/agy/upload', { method: 'POST', body: fd });
+}
+
+export function fileDownloadUrl(filePath) {
+  return '/api/agy/file?path=' + encodeURIComponent(filePath);
+}
+
+export async function headFile(filePath) {
+  const res = await fetch(fileDownloadUrl(filePath), { method: 'HEAD', credentials: 'same-origin' });
+  if (!res.ok) return null;
+  const len = Number(res.headers.get('Content-Length') || '-1');
+  return {
+    size: Number.isFinite(len) && len >= 0 ? len : -1,
+    contentType: res.headers.get('Content-Type') || ''
+  };
+}
+
+export async function fetchFileBlob(filePath, signal) {
+  const res = await fetch(fileDownloadUrl(filePath), { credentials: 'same-origin', signal });
+  if (!res.ok) throw new ApiError('文件加载失败', res.status);
+  return res.blob();
+}
+
+// Queue API (GET / POST / PUT / DELETE; PATCH is not supported by server)
+export function queueAdd({ pid = 0, conversationId = '', text }) {
+  const body = { text };
+  if (pid > 0) body.pid = Number(pid);
+  if (conversationId) body.conversation_id = conversationId;
+  return requestJson('/api/agy/queue', { method: 'POST', body: JSON.stringify(body) });
+}
+
+export function queueUpdate({ pid = 0, conversationId = '', id, text = '', steerNow = false }) {
+  const body = { id };
+  if (pid > 0) body.pid = Number(pid);
+  if (conversationId) body.conversation_id = conversationId;
+  if (steerNow) body.steer_now = true;
+  else body.text = text;
+  return requestJson('/api/agy/queue', { method: 'PUT', body: JSON.stringify(body) });
+}
+
+export function queueDelete({ pid = 0, conversationId = '', id = '', clearAll = false }) {
+  const body = {};
+  if (pid > 0) body.pid = Number(pid);
+  if (conversationId) body.conversation_id = conversationId;
+  if (clearAll) body.clear_all = true;
+  else body.id = id;
+  return requestJson('/api/agy/queue', { method: 'DELETE', body: JSON.stringify(body) });
+}
+
+// Draft API
+export function saveDraft({ pid = 0, conversationId = '', text }) {
+  const body = { text };
+  if (pid > 0) body.pid = Number(pid);
+  if (conversationId) body.conversation_id = conversationId;
+  return requestJson('/api/agy/draft', { method: 'POST', body: JSON.stringify(body) });
+}
+
+export function deleteDraft({ pid = 0, conversationId = '' }) {
+  const body = {};
+  if (pid > 0) body.pid = Number(pid);
+  if (conversationId) body.conversation_id = conversationId;
+  return requestJson('/api/agy/draft', { method: 'DELETE', body: JSON.stringify(body) });
+}
+
+// Auth prompt API
+export function authPending(pid) {
+  return requestJson('/api/agy/auth/pending?pid=' + encodeURIComponent(String(pid)));
+}
+
+export function authSubmit({ promptId, wtPid, manualMode = false, confirmEchoOn = false, values = {} }) {
+  return requestJson('/api/agy/auth/submit', {
+    method: 'POST',
+    body: JSON.stringify({
+      prompt_id: promptId,
+      wt_pid: Number(wtPid),
+      manual_mode: !!manualMode,
+      confirm_echo_on: !!confirmEchoOn,
+      values
+    })
+  });
+}
+
+export function authCancel({ promptId, wtPid, sendCtrlC = false }) {
+  return requestJson('/api/agy/auth/cancel', {
+    method: 'POST',
+    body: JSON.stringify({
+      prompt_id: promptId,
+      wt_pid: Number(wtPid),
+      send_ctrl_c: !!sendCtrlC
+    })
+  });
+}
+
+export function authOAuthCallback({ promptId, wtPid, callbackUrl }) {
+  return requestJson('/api/agy/auth/oauth-callback', {
+    method: 'POST',
+    body: JSON.stringify({
+      prompt_id: promptId,
+      wt_pid: Number(wtPid),
+      callback_url: callbackUrl
+    })
+  });
+}
+
+export function fetchMonitor({ conversationId = '', rootConversationId = '', pid = 0, includeRbuild = false } = {}) {
+  const sp = new URLSearchParams();
+  if (conversationId) sp.set('conversation_id', conversationId);
+  if (rootConversationId) sp.set('root_conversation_id', rootConversationId);
+  if (pid > 0) sp.set('pid', String(pid));
+  if (includeRbuild) sp.set('include_rbuild', '1');
+  return requestJson('/api/agy/monitor?' + sp.toString());
+}
+
+// Real-time Chat WebSocket with generation guard, exponential backoff, and online/visibility watchdog.
+export class ChatSocket {
+  constructor({ onFrame, onStatus }) {
+    this.onFrame = onFrame;
+    this.onStatus = onStatus;
+    this.ws = null;
+    this.gen = 0;
+    this.target = null;
+    this.attempt = 0;
+    this.reconnectTimer = null;
+    this.closed = false;
+
+    this._onResume = () => {
+      if (this.target && (!this.ws || this.ws.readyState === WebSocket.CLOSED)) {
+        this._connect(this.gen);
+      }
+    };
+    window.addEventListener('online', this._onResume);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) this._onResume();
+    });
+    this._watchdog = setInterval(() => {
+      if (!document.hidden && this.target && (!this.ws || this.ws.readyState === WebSocket.CLOSED)) {
+        this._connect(this.gen);
+      }
+    }, 25000);
+  }
+
+  connect({ conversationId = '', pid = 0, limit = 25 }) {
+    this.disconnect();
+    this.closed = false;
+    this.gen++;
+    this.attempt = 0;
+    this.target = { conversationId, pid, limit };
+    this._connect(this.gen);
+    return this.gen;
+  }
+
+  // Update reconnect target in-place (e.g. after pid-only promotion or /clear) without dropping active WS.
+  updateTarget({ conversationId, pid } = {}) {
+    if (!this.target) return;
+    if (conversationId !== undefined) this.target.conversationId = conversationId || '';
+    if (pid !== undefined) this.target.pid = Number(pid || 0);
+  }
+
+  _connect(gen) {
+    if (this.closed || gen !== this.gen || !this.target) return;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.ws) {
+      const old = this.ws;
+      this.ws = null;
+      try { old.onclose = null; old.onerror = null; old.onmessage = null; old.close(); } catch {}
+    }
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const sp = new URLSearchParams();
+    if (this.target.conversationId) sp.set('conversation_id', this.target.conversationId);
+    if (this.target.pid > 0) sp.set('pid', String(this.target.pid));
+    sp.set('limit', String(this.target.limit || 25));
+
+    this.onStatus && this.onStatus('connecting', gen);
+    const sock = new WebSocket(proto + '//' + location.host + '/ws/agy/chat?' + sp.toString());
+    this.ws = sock;
+
+    sock.onopen = () => {
+      if (gen !== this.gen || this.ws !== sock) return;
+      this.attempt = 0;
+      this.onStatus && this.onStatus('open', gen);
+    };
+    sock.onmessage = ev => {
+      if (gen !== this.gen || this.ws !== sock) return;
+      if (typeof ev.data !== 'string') return;
+      try {
+        const frame = JSON.parse(ev.data);
+        this.onFrame && this.onFrame(frame, gen);
+      } catch {}
+    };
+    sock.onerror = () => {
+      if (gen !== this.gen || this.ws !== sock) return;
+      this.onStatus && this.onStatus('error', gen);
+    };
+    sock.onclose = () => {
+      if (gen !== this.gen || this.ws !== sock) return;
+      this.ws = null;
+      this.onStatus && this.onStatus('closed', gen);
+      const delay = Math.min(1000 * Math.pow(2, this.attempt), 6000);
+      this.attempt++;
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null;
+        this._connect(gen);
+      }, delay);
+    };
+  }
+
+  disconnect() {
+    this.closed = true;
+    this.target = null;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.ws) {
+      const old = this.ws;
+      this.ws = null;
+      try { old.onclose = null; old.onerror = null; old.onmessage = null; old.close(); } catch {}
+    }
+  }
+}

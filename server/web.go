@@ -26,6 +26,159 @@ import (
 //go:embed assets/xterm/xterm.js.gz assets/xterm/xterm.css assets/xterm/addon-fit.js assets/xterm/addon-webgl.js.gz
 var xtermFS embed.FS
 
+//go:embed assets/web/index.html assets/web/styles.css assets/web/api.js assets/web/markdown.js assets/web/store.js assets/web/components.js assets/web/inline_term.js assets/web/workbench.js assets/web/app.js
+var webChatFS embed.FS
+
+// webChatAssetTypes defines an explicit allowlist and fixed Content-Type for /assets/web/*
+// so ES Modules never break on Windows registries that map .js to text/plain under nosniff.
+var webChatAssetTypes = map[string]string{
+	"styles.css":     "text/css; charset=utf-8",
+	"api.js":         "application/javascript; charset=utf-8",
+	"markdown.js":    "application/javascript; charset=utf-8",
+	"store.js":       "application/javascript; charset=utf-8",
+	"components.js":  "application/javascript; charset=utf-8",
+	"inline_term.js": "application/javascript; charset=utf-8",
+	"workbench.js":   "application/javascript; charset=utf-8",
+	"app.js":         "application/javascript; charset=utf-8",
+}
+
+func isTopLevelWebDocPath(p string) bool {
+	return p == "/" || p == "/chat" || p == "/terminal"
+}
+
+func canonicalWebDocPath(p string) (string, bool) {
+	switch p {
+	case "/":
+		return "/", true
+	case "/chat":
+		return "/chat", true
+	case "/terminal":
+		return "/terminal", true
+	default:
+		return "", false
+	}
+}
+
+// buildTokenStrippedRedirectTarget constructs a safe relative redirect target for top-level
+// GET document requests that presented ?token=..., preserving safe query parameters (such as
+// embed=1, pid, conv, mode) while preventing Open Redirect via fixed allowlisted paths.
+func buildTokenStrippedRedirectTarget(r *http.Request) (string, bool) {
+	if r == nil || r.Method != http.MethodGet || r.URL == nil {
+		return "", false
+	}
+	basePath, ok := canonicalWebDocPath(r.URL.Path)
+	if !ok {
+		return "", false
+	}
+	q := r.URL.Query()
+	q.Del("token")
+	if enc := q.Encode(); enc != "" {
+		return basePath + "?" + enc, true
+	}
+	return basePath, true
+}
+
+func shouldServeTerminalPage(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	if r.URL.Path == "/terminal" {
+		return true
+	}
+	q := r.URL.Query()
+	if q.Get("embed") == "1" {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(q.Get("mode")), "terminal")
+}
+
+func serveTerminalHTML(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+	_, _ = w.Write([]byte(webIndexHTML))
+}
+
+func serveWebChatHTML(w http.ResponseWriter) {
+	raw, err := webChatFS.ReadFile("assets/web/index.html")
+	if err != nil {
+		http.Error(w, "web chat UI unavailable", http.StatusInternalServerError)
+		return
+	}
+	ver := url.QueryEscape(currentVersion())
+	html := strings.ReplaceAll(string(raw), "{{ASSET_VER}}", ver)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+	_, _ = w.Write([]byte(html))
+}
+
+func serveWebChatAsset(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	name := strings.TrimPrefix(r.URL.Path, "/assets/web/")
+	contentType, ok := webChatAssetTypes[name]
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	data, err := webChatFS.ReadFile("assets/web/" + name)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "no-cache")
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	_, _ = w.Write(data)
+}
+
+func registerWebPageRoutes(mux *http.ServeMux, checkAuth func(http.ResponseWriter, *http.Request) bool) {
+	mux.HandleFunc("/assets/web/", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		serveWebChatAsset(w, r)
+	})
+	mux.HandleFunc("/chat", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/chat" {
+			http.NotFound(w, r)
+			return
+		}
+		if !checkAuth(w, r) {
+			return
+		}
+		serveWebChatHTML(w)
+	})
+	mux.HandleFunc("/terminal", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/terminal" {
+			http.NotFound(w, r)
+			return
+		}
+		if !checkAuth(w, r) {
+			return
+		}
+		serveTerminalHTML(w)
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		if !checkAuth(w, r) {
+			return
+		}
+		if shouldServeTerminalPage(r) {
+			serveTerminalHTML(w)
+			return
+		}
+		serveWebChatHTML(w)
+	})
+}
+
 func loadOrCreateWebToken() string {
 	p := filepath.Join(stateRootDir(), "web-token")
 	if raw, err := os.ReadFile(p); err == nil {
@@ -239,7 +392,8 @@ func withSecurityHeaders(next http.Handler) http.Handler {
 }
 
 // isSafeFetchMetadata blocks browser framing (iframe/embed/object) and non-same-origin
-// API/WS requests using Fetch Metadata headers, while permitting top-level GET / navigation.
+// API/WS requests using Fetch Metadata headers, while permitting top-level GET document
+// navigation to allowlisted web entry pages (/, /chat, /terminal).
 func isSafeFetchMetadata(r *http.Request) bool {
 	dest := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest")))
 	switch dest {
@@ -248,7 +402,7 @@ func isSafeFetchMetadata(r *http.Request) bool {
 	}
 	site := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
 	if site != "" && site != "same-origin" && site != "none" {
-		if r.Method == http.MethodGet && r.URL.Path == "/" && dest == "document" {
+		if r.Method == http.MethodGet && isTopLevelWebDocPath(r.URL.Path) && dest == "document" {
 			return true
 		}
 		return false
@@ -581,8 +735,8 @@ func runWebServer(args []string) (exitCode int) {
 					SameSite: http.SameSiteStrictMode,
 					MaxAge:   86400 * 30,
 				})
-				if r.URL.Path == "/" {
-					http.Redirect(w, r, "/", http.StatusFound)
+				if target, ok := buildTokenStrippedRedirectTarget(r); ok {
+					http.Redirect(w, r, target, http.StatusFound)
 					return false
 				}
 				return true
@@ -1097,18 +1251,7 @@ func runWebServer(args []string) (exitCode int) {
 		stop()
 	})
 
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/" {
-			http.NotFound(w, r)
-			return
-		}
-		if !checkAuth(w, r) {
-			return
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
-		_, _ = w.Write([]byte(webIndexHTML))
-	})
+	registerWebPageRoutes(mux, checkAuth)
 
 	rootCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
@@ -1448,6 +1591,7 @@ const webIndexHTML = `<!DOCTYPE html>
   body.mobile-mode .toolbar .meta { display: none; }
   body.mobile-mode .toolbar button,
   body.mobile-mode #status { flex-shrink: 0; }
+  body.embed-mode #btnChatMode { display: none !important; }
 
   /* Compact Action Toolbar */
   .toolbar {
@@ -1661,6 +1805,7 @@ const webIndexHTML = `<!DOCTYPE html>
     <button id="btnMobileCloseTab" class="close-btn" title="关闭当前标签">×</button>
   </div>
   <div class="toolbar">
+    <button id="btnChatMode" title="切换到对话模式">💬 对话</button>
     <span class="meta" id="metaInfo">加载会话中...</span>
     <span class="spacer"></span>
     <span id="status">未连接</span>
@@ -1716,6 +1861,7 @@ const btnRO = document.getElementById('btnRO');
 const btnFitMode = document.getElementById('btnFitMode');
 const btnBottom = document.getElementById('btnBottom');
 const btnToggleKeys = document.getElementById('btnToggleKeys');
+const btnChatMode = document.getElementById('btnChatMode');
 const mobilebar = document.getElementById('mobilebar');
 const imeInput = document.getElementById('imeInput');
 const retryBanner = document.getElementById('retryBanner');
@@ -1726,6 +1872,17 @@ const btnRetryCancel = document.getElementById('btnRetryCancel');
 const urlParams = new URLSearchParams(location.search);
 const initialPidParam = urlParams.get('pid') || '';
 const isEmbedded = urlParams.get('embed') === '1';
+if (isEmbedded) {
+  document.body.classList.add('embed-mode');
+}
+if (btnChatMode) {
+  btnChatMode.onclick = () => {
+    btnChatMode.blur();
+    if (typeof window.wtMirrorRelease === 'function') window.wtMirrorRelease();
+    const pid = currentPid || initialPidParam;
+    location.href = pid ? ('/?pid=' + encodeURIComponent(String(pid))) : '/';
+  };
+}
 const isMobile = isEmbedded || window.innerWidth < 720;
 function syncMobileLayoutClass() {
   document.body.classList.toggle('mobile-mode', isEmbedded || window.innerWidth < 720);
