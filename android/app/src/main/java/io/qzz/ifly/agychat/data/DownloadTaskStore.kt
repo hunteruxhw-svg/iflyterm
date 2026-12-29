@@ -68,6 +68,7 @@ data class DownloadTask(
     var updateExpectedSha256: String = "",
     var updateReleasePageUrl: String = "",
     var updateVersionTag: String = "",
+    var updateAssetReleaseTag: String = "",
     var activeTierLabel: String = ""
 ) {
     companion object {
@@ -364,6 +365,7 @@ object DownloadTaskStore {
             updateExpectedSha256 = info.expectedSha256,
             updateReleasePageUrl = info.releasePageUrl,
             updateVersionTag = info.versionTag,
+            updateAssetReleaseTag = info.effectiveAssetTag(),
             activeTierLabel = "准备校验 SHA-256"
         )
         synchronized(lock) {
@@ -818,7 +820,8 @@ object DownloadTaskStore {
                     sha256RawUrl = initialSnap.updateSha256Url,
                     expectedSha256 = "",
                     releasePageUrl = initialSnap.updateReleasePageUrl,
-                    checkedVia = ""
+                    checkedVia = "",
+                    assetReleaseTag = initialSnap.updateAssetReleaseTag
                 )
                 expectedSha = AppUpdateManager.fetchExpectedSha256(appCtx, metaInfo)
                 if (expectedSha.length != 64) {
@@ -1498,7 +1501,8 @@ object DownloadTaskStore {
                         updateSha256Url = o.optString("updateSha256Url", ""),
                         updateExpectedSha256 = o.optString("updateExpectedSha256", ""),
                         updateReleasePageUrl = o.optString("updateReleasePageUrl", ""),
-                        updateVersionTag = o.optString("updateVersionTag", "")
+                        updateVersionTag = o.optString("updateVersionTag", ""),
+                        updateAssetReleaseTag = o.optString("updateAssetReleaseTag", "")
                     )
                 )
             }
@@ -1533,6 +1537,7 @@ object DownloadTaskStore {
                     put("updateExpectedSha256", t.updateExpectedSha256)
                     put("updateReleasePageUrl", t.updateReleasePageUrl)
                     put("updateVersionTag", t.updateVersionTag)
+                    put("updateAssetReleaseTag", t.updateAssetReleaseTag)
                 }
             )
         }
