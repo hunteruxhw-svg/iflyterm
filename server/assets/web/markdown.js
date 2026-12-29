@@ -124,6 +124,23 @@ const PILL_EXTS = new Set([
   'c', 'cc', 'cpp', 'h', 'hpp', 'rs', 'sh', 'ps1', 'bat', 'cmd', 'svg'
 ]);
 
+const IMAGE_FILE_RE = /\.(png|jpe?g|webp|gif)$/i;
+const BINARY_FILE_RE = /\.(apk|aab|ipa|exe|msi|dll|so|dylib|dmg|pkg|deb|rpm|appimage|zip|tar|gz|tgz|7z|rar|pdf|docx?|xlsx?|pptx?|mp4|mov|mp3|wav|woff2?|ttf|otf|bin|dat|iso|img|class|pyc|o|a|lib|pdb|dmp)$/i;
+
+export function isImageFilePath(filePath) {
+  return IMAGE_FILE_RE.test(normalizeFileLinkPath(filePath));
+}
+
+export function isBinaryFilePath(filePath) {
+  return BINARY_FILE_RE.test(normalizeFileLinkPath(filePath));
+}
+
+export function isPreviewableFilePath(filePath) {
+  const clean = normalizeFileLinkPath(filePath);
+  if (!clean) return false;
+  return isImageFilePath(clean) || !isBinaryFilePath(clean);
+}
+
 export function extractAssistantFiles(text) {
   const raw = String(text || '');
   const seen = new Set();

@@ -47,7 +47,7 @@ import {
   isAuthPromptExpired,
   teamColor
 } from './components.js';
-import { escapeHtml, shortConvId, formatFileSize, formatShortClock, extractUserImages } from './markdown.js';
+import { escapeHtml, shortConvId, formatFileSize, formatShortClock, extractUserImages, isImageFilePath, isBinaryFilePath } from './markdown.js';
 import { InlineTerminalController } from './inline_term.js';
 import { FilePreviewController, MonitorPanelController, openCommandPalette, contextUsageLevel } from './workbench.js';
 import { openShareModal } from './share.js';
@@ -147,7 +147,6 @@ const toastRoot = $('toastRoot');
 
 const MAX_LIGHTBOX_IMAGE_BYTES = 20 * 1024 * 1024; // 20 MiB cap for lightbox preview
 const STREAM_RENDER_THROTTLE_MS = 80;
-const IMAGE_PATH_RE = /\.(png|jpe?g|webp|gif)$/i;
 
 function isLocalHostClient() {
   const h = (location && location.hostname) ? location.hostname.toLowerCase() : '';
@@ -1941,7 +1940,7 @@ function collectConversationImages(clickedPath) {
   };
   chatMessages.querySelectorAll('[data-file-path]').forEach(el => {
     const p = el.dataset.filePath;
-    if (p && (el.dataset.act === 'open-image' || IMAGE_PATH_RE.test(p))) {
+    if (p && (el.dataset.act === 'open-image' || isImageFilePath(p))) {
       add(p);
     }
   });
@@ -2540,10 +2539,30 @@ btnWbFullscreen.onclick = () => openTerminalUrl(activeTerminalPid());
 workbenchEl.querySelectorAll('[data-wb-tab]').forEach(btn => {
   btn.onclick = () => openWorkbench(btn.dataset.wbTab);
 });
+function triggerFileDownload(filePath) {
+  if (!filePath) return;
+  const a = document.createElement('a');
+  a.href = fileDownloadUrl(filePath);
+  a.download = '';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  const baseName = filePath.replace(/^.*[/\\]/, '');
+  showToast('正在下载 ' + (baseName || '文件'));
+}
+
 wbPreviewMount.onclick = e => {
+  if (e.target.closest('a[download]')) return;
   const f = e.target.closest('[data-file-path]');
   if (f && f.dataset.filePath) {
-    filePreview.open(f.dataset.filePath);
+    const p = f.dataset.filePath;
+    if (isImageFilePath(p)) {
+      openImageLightbox(p);
+    } else if (isBinaryFilePath(p)) {
+      triggerFileDownload(p);
+    } else {
+      filePreview.open(p);
+    }
     return;
   }
   const copyCodeBtn = e.target.closest('[data-act="copy-code"]');
@@ -2866,10 +2885,12 @@ chatMessages.addEventListener('error', e => {
 chatMessages.onclick = async e => {
   if (e.target.closest('a[download]')) return;
   const fileEl = e.target.closest('[data-file-path]');
-  if (fileEl && fileEl.dataset.act !== 'open-image') {
+  if (fileEl && fileEl.dataset.filePath && fileEl.dataset.act !== 'open-image') {
     const p = fileEl.dataset.filePath;
-    if (IMAGE_PATH_RE.test(p)) {
+    if (isImageFilePath(p)) {
       openImageLightbox(p);
+    } else if (isBinaryFilePath(p)) {
+      triggerFileDownload(p);
     } else {
       openWorkbench('preview', { filePath: p });
     }

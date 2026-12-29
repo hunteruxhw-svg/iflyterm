@@ -1,15 +1,13 @@
 // Desktop Right Workbench (3-Tab Monitor + Safe In-App File/Log Previewer) & Ctrl+K Command Palette (M2).
 
 import { fetchMonitor, headFile, fileDownloadUrl, fetchFileBlob } from './api.js';
-import { escapeHtml, renderMarkdown, formatFileSize, shortConvId } from './markdown.js';
+import { escapeHtml, renderMarkdown, formatFileSize, shortConvId, isImageFilePath, isBinaryFilePath } from './markdown.js';
 
 const MAX_PREVIEW_BYTES = 1024 * 1024; // 1 MiB strict cap to prevent large-log OOM
 const MAX_IMAGE_PREVIEW_BYTES = 20 * 1024 * 1024; // 20 MiB cap for inline image preview
 const MAX_LINE_NUMBERED_LINES = 2000;
-const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif)$/i;
 const FORCE_TEXT_XSS_RE = /\.(html?|svg|xhtml)$/i;
 const MARKDOWN_EXT_RE = /\.(md|markdown)$/i;
-const BINARY_EXT_RE = /\.(apk|aab|ipa|exe|msi|dll|so|dylib|dmg|pkg|deb|rpm|zip|tar|gz|tgz|7z|rar|pdf|docx?|xlsx?|pptx?|mp4|mov|mp3|wav|woff2?|ttf|otf)$/i;
 
 // 4-tier terminal-aligned context usage severity: green (<50%) -> yellow (50-69%) -> orange (70-84%) -> red (>=85%).
 export function contextUsageLevel(pct) {
@@ -101,8 +99,9 @@ export class FilePreviewController {
       + '<a class="mini-btn" style="text-decoration:none" href="' + escapeHtml(dlUrl) + '" download>下载原文件</a>'
       + '</div></div>';
 
-    if (BINARY_EXT_RE.test(baseName)) {
+    if (isBinaryFilePath(baseName)) {
       const info = await headFile(this.currentPath).catch(() => null);
+      if (this.currentPath !== filePath) return;
       const sz = info && info.size >= 0 ? formatFileSize(info.size) : '未知大小';
       this.mountEl.innerHTML = headerBar('二进制文件 · ' + sz)
         + '<div class="empty-hint" style="padding:36px 16px">该文件为二进制格式（' + escapeHtml(sz) + '），不支持文本预览，请点击右上角「下载原文件」。</div>';
@@ -114,7 +113,7 @@ export class FilePreviewController {
     this.abortCtrl = ac;
 
     try {
-      if (IMAGE_EXT_RE.test(baseName)) {
+      if (isImageFilePath(baseName)) {
         const imgMeta = await headFile(this.currentPath).catch(() => null);
         if (this.abortCtrl !== ac) return;
         if (imgMeta && imgMeta.size > MAX_IMAGE_PREVIEW_BYTES) {

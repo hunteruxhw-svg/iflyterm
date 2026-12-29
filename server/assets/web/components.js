@@ -5,6 +5,8 @@ import {
   renderMarkdown,
   extractUserImages,
   extractAssistantFiles,
+  isImageFilePath,
+  isPreviewableFilePath,
   highlightSearchHtml,
   formatFileSize,
   formatRelativeTime,
@@ -530,7 +532,7 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
           const imgDeliverables = [];
           const otherDeliverables = [];
           for (const f of files.deliverables) {
-            if (/^(png|jpg|jpeg|webp|gif)$/i.test(f.ext)) imgDeliverables.push(f);
+            if (isImageFilePath(f.path)) imgDeliverables.push(f);
             else otherDeliverables.push(f);
           }
           if (imgDeliverables.length > 0) {
@@ -551,13 +553,14 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
             filesHtml += '<div class="file-attach-list">' + otherDeliverables.map(f => {
               const cachedSize = fileSizeCache.get(f.path);
               const sizeLabel = cachedSize > 0 ? (' · ' + formatFileSize(cachedSize)) : '';
+              const canPreview = isPreviewableFilePath(f.path);
               return '<div class="file-card" data-file-card="' + escapeHtml(f.path) + '">'
                 + '<span class="file-ext-badge">' + escapeHtml(f.ext) + '</span>'
-                + '<div class="file-card-info" data-act="preview-file" data-file-path="' + escapeHtml(f.path) + '" style="cursor:pointer">'
+                + '<div class="file-card-info"' + (canPreview ? (' data-act="preview-file" data-file-path="' + escapeHtml(f.path) + '" style="cursor:pointer"') : '') + '>'
                 + '<div class="file-card-name">' + escapeHtml(f.name + sizeLabel) + '</div>'
                 + '<div class="file-card-path">' + escapeHtml(f.path) + '</div></div>'
                 + '<div class="file-card-actions">'
-                + '<button type="button" class="mini-btn" data-act="preview-file" data-file-path="' + escapeHtml(f.path) + '">预览</button>'
+                + (canPreview ? ('<button type="button" class="mini-btn" data-act="preview-file" data-file-path="' + escapeHtml(f.path) + '">预览</button>') : '')
                 + '<a class="mini-btn" style="text-decoration:none" href="' + escapeHtml(fileDownloadUrl(f.path)) + '" download>下载</a>'
                 + '</div></div>';
             }).join('') + '</div>';
