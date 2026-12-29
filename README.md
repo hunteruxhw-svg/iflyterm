@@ -24,6 +24,10 @@ It lets you seamlessly continue **Antigravity (`agy`) / Claude Code (`claude`) /
 - **One-Tap Preview & Resumable Downloads**:
   - Tap images or previewable text/code/Markdown files once to open in-app preview directly, with a top-bar Download button right inside preview.
   - HTTP `Range` + `If-Range` resumable background downloads in Download Manager with timestamps, completion tips, and optional voice cues.
+- **Built-in Web Chat Mode (`/` & `/chat`, No App Required)**:
+  - Opening the server root `/` (or `/chat`) launches a responsive Web Chat UI directly in desktop or mobile browsers — with multi-CLI session switching, Markdown/code/file preview, synced drafts/queues, and a split-pane terminal workbench.
+  - Switch to the raw xterm.js terminal anytime via the top-right toggle or by opening `/terminal` (or `/?mode=terminal`).
+  - Use `iflyterm url` / `iflyterm url --open` from the CLI to inspect or launch your authenticated browser URL without exposing plaintext tokens in daemon startup logs.
 - **Built-in Raw Terminal View**:
   - Switch any session into a live xterm.js WebView directly inside the Android app with smooth mobile scrolling, IME-aware layout settling, auto-fading scroll-to-bottom FAB (both Chat and Terminal), and quick keys (`Alt+M` / `Ctrl+C` / `Esc` / arrows).
 - **3 Flexible Transport Modes (No Hard Tailscale or VPS Dependency)**:
@@ -91,9 +95,15 @@ curl -fsSL https://gh.ifly.qzz.io/iflyterm/main/server/scripts/install.sh | bash
 ./scripts/install.sh --pair
 ```
 
-Check version or upgrade anytime (background auto-download stages Ed25519-verified updates for next startup):
+Check browser access URLs, version, or upgrade anytime (daemon startup logs redact plaintext tokens by default; background auto-download stages Ed25519-verified updates for next startup):
 
 ```bash
+iflyterm url                # Print browser access URLs (Web Chat mode at /)
+iflyterm url --open         # Open Web Chat mode directly in your default browser
+iflyterm url --terminal     # Output/open raw terminal mode (/terminal)
+iflyterm url --current      # Target the current `iflyterm run` terminal session
+iflyterm url --no-token     # Print redacted URLs (safe for logs/screenshots)
+
 iflyterm --version
 iflyterm upgrade --check
 iflyterm upgrade
@@ -220,8 +230,8 @@ Add these 5 repository secrets under **Settings → Secrets and variables → Ac
 Then trigger a release by tagging a version:
 
 ```bash
-git tag v0.7.3
-git push origin v0.7.3
+git tag v0.8.0
+git push origin v0.8.0
 ```
 
 ---

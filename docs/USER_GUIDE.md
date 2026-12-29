@@ -1,8 +1,8 @@
 # iFlyTerm 使用指南
 
-**iFlyTerm** 是一个开源的移动端 AI 对话与终端伴侣，让你在手机上以原生对话体验，随时查看和继续电脑上正在运行的 **Antigravity (`agy`) / Claude Code (`claude`) / Codex (`codex`) / pi (`pi`)** 以及任意桌面终端会话，完全不改变你原有的电脑开发工作流。
+**iFlyTerm** 是一个源码公开（MITNC-1.1）的跨端 AI 对话与终端伴侣，让你在手机 App 或浏览器中以原生对话体验，随时查看和继续电脑上正在运行的 **Antigravity (`agy`) / Claude Code (`claude`) / Codex (`codex`) / pi (`pi`)** 以及任意桌面终端会话，完全不改变你原有的电脑开发工作流。
 
-- **开源仓库**：https://github.com/kegechen/iflyterm
+- **源代码仓库（MITNC-1.1）**：https://github.com/kegechen/iflyterm
 - **产品官网**：https://term.ifly.qzz.io（Cloudflare 加速） / https://kegechen.github.io/iflyterm/
 - **最新版本下载**：
   - **CF 加速下载站（国内推荐，免翻墙）**：https://gh.ifly.qzz.io/iflyterm/download/latest
@@ -122,7 +122,19 @@ iflyterm pair --relay --relay-url wss://<你的中转域名>/v1 --relay-token-fi
 - **内置 xterm.js 终端**：对话页右上角一键切入原始交互终端，优化移动端触控滑动、输入法弹起自适应与底部快捷按键条；
 - **图片/文件单击直开预览与断点下载**：对话中的图片、代码、Markdown、文本支持**单击直接打开应用内预览**，远端文件在预览页顶栏即可一键下载；下载任务支持 HTTP `Range` 断点续传、文件大小展示、完成提示与系统分享转发。
 
-### 5. 强校验自动更新（手机端 + 电脑服务端）
+### 5. 浏览器对话模式与 `iflyterm url`（免装 App 直接使用）
+- **默认即对话视图**：在桌面或手机浏览器访问服务根路径 `/`（或 `/chat`）即可进入内置 Web 对话工作台，无需安装 App 即可体验多 CLI 会话切换、Markdown/代码块渲染、跨端草稿/待发队列同步与右侧分屏终端；
+- **一键直达原始终端**：对话页右上角可随时切换至终端模式，也可直接访问 `/terminal`（或 `/?mode=terminal`）进入原始 xterm.js 终端界面；
+- **`iflyterm url` 快捷命令**：服务端启动日志默认脱敏不打印明文 Token，日常可通过 `iflyterm url` 快速查看或打开访问链接：
+  ```bash
+  iflyterm url                # 查看当前运行中服务的浏览器访问链接（含 Token）
+  iflyterm url --open         # 在系统默认浏览器中一键打开对话页
+  iflyterm url --terminal     # 输出或打开原始终端模式路径（/terminal）
+  iflyterm url --current      # 定位当前 iflyterm run 托管终端会话（或 --pid <wt_pid>）
+  iflyterm url --no-token     # 脱敏输出（适合截屏或贴入日志，可配 --json）
+  ```
+
+### 6. 强校验自动更新（手机端 + 电脑服务端）
 - **Android 客户端**：内置 GitHub Release 自动检测，支持 Cloudflare 优先三级 HTTPS 加速（禁止 HTTPS→HTTP 降级跳转）、`SHA256SUMS.txt` 强校验与 Android 官方 APK 签名一致性校验；
 - **电脑服务端**：后台静默检查并预下载新版本，对更新清单执行 **Ed25519 签名（`SHA256SUMS.txt.sig`）Fail-Closed 验签 + `SHA256SUMS.txt` 强校验**，下次启动自动无缝切换（不打断已打开终端），也可随时运行 `iflyterm --version`、`iflyterm upgrade --check` 或 `iflyterm upgrade` 手动升级。
 
