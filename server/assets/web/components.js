@@ -53,15 +53,51 @@ export function providerBadgeHtml(provider) {
   return '';
 }
 
+const HARD_BLOCK_REASONS = new Set(['目录信任', '凭据验证', 'OAuth 授权', '认证确认']);
+
+export function isHardBlockStateReason(reason) {
+  return HARD_BLOCK_REASONS.has(String(reason || '').trim());
+}
+
 export function runStateBadge(runState, hasAgy = true, isHistory = false) {
-  if (isHistory) return { cls: 'history', label: '历史' };
-  if (!hasAgy) return { cls: 'term', label: '>_ 终端' };
-  switch (runState) {
-    case 'needs_review': return { cls: 'needs_review', label: '✋ 待审核' };
-    case 'error': return { cls: 'error', label: '⚠ 出错' };
-    case 'running': return { cls: 'running', label: '运行中' };
-    default: return { cls: 'idle', label: '✓ 空闲' };
+  if (isHistory) return { cls: 'history', label: '历史', isFiveState: false };
+  if (!hasAgy && runState !== 'needs_review' && runState !== 'error') {
+    return { cls: 'term', label: '>_ 终端', isFiveState: false };
   }
+  switch (runState) {
+    case 'needs_review': return { cls: 'needs_review', label: '待确认', isFiveState: true };
+    case 'error': return { cls: 'error', label: '出错', isFiveState: true };
+    case 'running': return { cls: 'running', label: '运行中', isFiveState: true };
+    case 'waiting': return { cls: 'waiting', label: '等待中', isFiveState: true };
+    default: return { cls: 'idle', label: '空闲', isFiveState: true };
+  }
+}
+
+export function renderAttentionBarHtml(store) {
+  const tabs = store.tabs || [];
+  let reviewCount = 0;
+  let errorCount = 0;
+  for (const t of tabs) {
+    if (!t.has_agy && t.run_state !== 'needs_review' && t.run_state !== 'error') continue;
+    if (t.run_state === 'needs_review') reviewCount++;
+    else if (t.run_state === 'error') errorCount++;
+  }
+  if (reviewCount === 0 && errorCount === 0) return '';
+  let html = '<div class="attention-bar-inner">';
+  html += '<span class="attention-prefix">待处理</span>';
+  html += '<div class="attention-chips">';
+  if (reviewCount > 0) {
+    html += '<button type="button" class="attention-chip needs_review" data-attn-state="needs_review" title="点击轮流定位待确认会话">'
+      + '<span class="badge-dot" aria-hidden="true"></span>'
+      + '<span>待确认 ' + reviewCount + '</span></button>';
+  }
+  if (errorCount > 0) {
+    html += '<button type="button" class="attention-chip error" data-attn-state="error" title="点击轮流定位出错会话">'
+      + '<span class="badge-dot" aria-hidden="true"></span>'
+      + '<span>出错 ' + errorCount + '</span></button>';
+  }
+  html += '</div></div>';
+  return html;
 }
 
 export function renderTeamPillHtml(team) {
@@ -166,9 +202,23 @@ export function renderSidebarHtml(store) {
         (!isHistory && pid > 0 && pid === activePid && !activeConv)
       );
     const badge = runStateBadge(item.run_state, !isTermOnly, isHistory);
+    const stateReason = String(item.state_reason || '').trim();
+    const stateSeq = Number(item.state_seq || 0);
+    const canDismiss = !isHistory && item.run_state === 'needs_review' && !isHardBlockStateReason(stateReason);
     const hit = cid ? hitByConv.get(cid) : null;
     const pinPrefix = item.pinned ? '📌 ' : '';
     const rawTitle = item.title || (isTermOnly ? ('终端 #' + pid) : (shortConvId(cid) || '新对话'));
+
+    let stateBarHtml = '';
+    if (!isHistory && (badge.cls === 'needs_review' || badge.cls === 'error' || badge.cls === 'waiting') && (stateReason || canDismiss)) {
+      const subText = stateReason ? (badge.label + ' · ' + stateReason) : badge.label;
+      stateBarHtml = '<div class="conv-state-bar ' + badge.cls + '">'
+        + '<span class="conv-state-reason" title="' + escapeHtml(subText) + '">' + escapeHtml(subText) + '</span>'
+        + (canDismiss
+          ? '<button type="button" class="state-dismiss-btn" data-card-act="dismiss-state" title="已确认或无需处理，标记为空闲">标为空闲</button>'
+          : '')
+        + '</div>';
+    }
 
     let previewHtml;
     if (hit && hit.snippet) {
@@ -206,19 +256,23 @@ export function renderSidebarHtml(store) {
     }
     hoverBtns += '</div>';
 
-    return '<div class="conv-card' + (isSelected ? ' selected' : '') + '"'
+    const badgeTitle = stateReason ? (badge.label + ' · ' + stateReason) : badge.label;
+    return '<div class="conv-card' + (isSelected ? ' selected' : '') + (badge.isFiveState ? (' state-' + badge.cls) : '') + '"'
       + ' data-kind="' + kind + '"'
       + ' data-cid="' + escapeHtml(cid) + '"'
       + ' data-pid="' + Number(pid || 0) + '"'
       + ' data-pinned="' + (item.pinned ? '1' : '0') + '"'
+      + ' data-run-state="' + escapeHtml(item.run_state || 'idle') + '"'
+      + ' data-state-seq="' + stateSeq + '"'
       + hitSeqAttr + '>'
       + '<div class="conv-top">'
-      + '<span class="status-dot ' + badge.cls + '"></span>'
+      + '<span class="status-dot ' + badge.cls + '" aria-hidden="true"></span>'
       + '<div class="conv-title">' + escapeHtml(pinPrefix) + providerBadgeHtml(item.provider) + escapeHtml(rawTitle) + '</div>'
-      + '<span class="status-badge ' + badge.cls + '">'
-      + (badge.cls === 'running' ? '<span class="orbit-dot" aria-hidden="true"></span>' : '')
-      + escapeHtml(badge.label) + '</span>'
+      + '<span class="status-badge ' + badge.cls + '" title="' + escapeHtml(badgeTitle) + '">'
+      + (badge.isFiveState ? '<span class="badge-dot" aria-hidden="true"></span>' : '')
+      + '<span>' + escapeHtml(badge.label) + '</span></span>'
       + '</div>'
+      + stateBarHtml
       + '<div class="conv-preview">' + previewHtml + '</div>'
       + '<div class="conv-meta">' + teamHtml + '<span class="conv-meta-text">' + escapeHtml(metaParts.join(' · ')) + '</span></div>'
       + hoverBtns

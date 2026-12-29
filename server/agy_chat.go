@@ -76,8 +76,10 @@ type AgyTabSummary struct {
 	Title          string `json:"title"`
 	Cwd            string `json:"cwd"`
 	ConversationID string `json:"conversation_id,omitempty"`
-	BindSource     string `json:"bind_source,omitempty"` // "hook" | "manual" | "cmdline" | "auto"
-	RunState       string `json:"run_state"`             // "idle" | "running"
+	BindSource     string           `json:"bind_source,omitempty"` // "hook" | "manual" | "cmdline" | "auto"
+	RunState       string           `json:"run_state"`             // "needs_review" | "error" | "running" | "waiting" | "idle"
+	StateReason    string           `json:"state_reason,omitempty"`
+	StateSeq       int              `json:"state_seq,omitempty"`
 	Preview        string           `json:"preview,omitempty"`
 	UpdatedAt      string           `json:"updated_at,omitempty"`
 	StartedAt      int64            `json:"started_at,omitempty"`
@@ -102,7 +104,9 @@ type AgyConversationSummary struct {
 	PinnedAt       int64  `json:"pinned_at,omitempty"`
 	MessageCount   int    `json:"message_count"`
 	BoundPID       uint32 `json:"bound_pid,omitempty"`
-	RunState       string `json:"run_state"` // "idle" | "running"
+	RunState       string `json:"run_state"` // "needs_review" | "error" | "running" | "waiting" | "idle"
+	StateReason    string `json:"state_reason,omitempty"`
+	StateSeq       int    `json:"state_seq,omitempty"`
 	DraftText      string `json:"draft_text,omitempty"`
 	DraftUpdatedAt int64  `json:"draft_updated_at,omitempty"`
 }
@@ -117,6 +121,7 @@ type agyBinding struct {
 	ConversationID   string    `json:"conversation_id"`
 	Source           string    `json:"source"` // "hook" | "manual" | "cmdline" | "auto" | "clear" | "new" | "restart"
 	RunState         string    `json:"run_state,omitempty"`
+	StateReason      string    `json:"state_reason,omitempty"`
 	UpdatedAt        time.Time `json:"updated_at"`
 	Cleared          bool      `json:"-"`
 	PrevConvID       string    `json:"-"`
@@ -138,50 +143,58 @@ type cachedTranscript struct {
 	hasRunningTool bool
 	items          []AgyChatItem
 	runState       string
+	stateReason    string
+	stateSeq       int
 	lastSeq        int
 	title          string
 	accessed       time.Time
 }
 
 type agyManager struct {
-	mu              sync.RWMutex
-	persistMu       sync.Mutex
-	telemetry       *telemetryStore
-	teams           *agyTeamTracker
-	authPrompts     *authPromptManager
-	peerState       *peerCollabStore
-	titleGen        *titleSummarizer
-	bindingsByWT    map[uint32]agyBinding // wt_pid -> binding
-	liveTitleByWT   map[uint32]string     // wt_pid -> latest live OSC title
-	liveTitleAtByWT map[uint32]time.Time  // wt_pid -> timestamp of liveTitleByWT entry
-	customTitles    map[string]string     // convID -> custom or auto-refreshed title
-	cmdCache        map[uint32]string          // agy_pid -> cmdline
-	cmdArgsCache    map[uint32]cachedProcArgs  // agy_pid -> parsed argv + lossless flag
-	cmdCacheAt      time.Time
-	lastFreshScanAt map[uint32]time.Time
-	lastInputAt     map[uint32]time.Time
-	pendingLaunch   map[uint32]chan struct{}
-	metaCache       map[string]cachedMeta
-	transcriptCache map[string]cachedTranscript
-	subscribers     map[chan struct{}]struct{}
-	onTabCleared    func(uint32)
+	mu                 sync.RWMutex
+	persistMu          sync.Mutex
+	telemetry          *telemetryStore
+	teams              *agyTeamTracker
+	authPrompts        *authPromptManager
+	peerState          *peerCollabStore
+	titleGen           *titleSummarizer
+	dismissed          *dismissedStateStore
+	retryExhaustedByWT map[uint32]bool
+	retrySyncAtByWT    map[uint32]time.Time
+	bindingsByWT       map[uint32]agyBinding // wt_pid -> binding
+	liveTitleByWT      map[uint32]string     // wt_pid -> latest live OSC title
+	liveTitleAtByWT    map[uint32]time.Time  // wt_pid -> timestamp of liveTitleByWT entry
+	customTitles       map[string]string     // convID -> custom or auto-refreshed title
+	cmdCache           map[uint32]string         // agy_pid -> cmdline
+	cmdArgsCache       map[uint32]cachedProcArgs // agy_pid -> parsed argv + lossless flag
+	cmdCacheAt         time.Time
+	lastFreshScanAt    map[uint32]time.Time
+	lastInputAt        map[uint32]time.Time
+	pendingLaunch      map[uint32]chan struct{}
+	metaCache          map[string]cachedMeta
+	transcriptCache    map[string]cachedTranscript
+	subscribers        map[chan struct{}]struct{}
+	onTabCleared       func(uint32)
 }
 
 func newAgyManager() *agyManager {
 	m := &agyManager{
-		teams:           newAgyTeamTracker(),
-		bindingsByWT:    make(map[uint32]agyBinding),
-		liveTitleByWT:   make(map[uint32]string),
-		liveTitleAtByWT: make(map[uint32]time.Time),
-		customTitles:    make(map[string]string),
-		cmdCache:        make(map[uint32]string),
-		cmdArgsCache:    make(map[uint32]cachedProcArgs),
-		lastFreshScanAt: make(map[uint32]time.Time),
-		lastInputAt:     make(map[uint32]time.Time),
-		pendingLaunch:   make(map[uint32]chan struct{}),
-		metaCache:       make(map[string]cachedMeta),
-		transcriptCache: make(map[string]cachedTranscript),
-		subscribers:     make(map[chan struct{}]struct{}),
+		teams:              newAgyTeamTracker(),
+		dismissed:          newDismissedStateStore(maxDismissedStateKeys),
+		retryExhaustedByWT: make(map[uint32]bool),
+		retrySyncAtByWT:    make(map[uint32]time.Time),
+		bindingsByWT:       make(map[uint32]agyBinding),
+		liveTitleByWT:      make(map[uint32]string),
+		liveTitleAtByWT:    make(map[uint32]time.Time),
+		customTitles:       make(map[string]string),
+		cmdCache:           make(map[uint32]string),
+		cmdArgsCache:       make(map[uint32]cachedProcArgs),
+		lastFreshScanAt:    make(map[uint32]time.Time),
+		lastInputAt:        make(map[uint32]time.Time),
+		pendingLaunch:      make(map[uint32]chan struct{}),
+		metaCache:          make(map[string]cachedMeta),
+		transcriptCache:    make(map[string]cachedTranscript),
+		subscribers:        make(map[chan struct{}]struct{}),
 	}
 	m.authPrompts = newAuthPromptManager(m.notify)
 	m.peerState = newPeerCollabStore("")
@@ -205,15 +218,15 @@ func hasActiveRunningTool(items []AgyChatItem) bool {
 	if last.Role != "tool" {
 		return false
 	}
-	if last.Status == "running" {
-		return true
-	}
-	for _, t := range last.Tools {
-		if t.Status == "running" {
-			return true
+	if len(last.Tools) > 0 {
+		for _, t := range last.Tools {
+			if t.Status == "running" && !isTimerToolName(t.Name) {
+				return true
+			}
 		}
+		return false
 	}
-	return false
+	return last.Status == "running"
 }
 
 func applyTranscriptIdleCutoff(runState string, modTime time.Time, hasRunningTool bool) string {
@@ -231,10 +244,8 @@ func applyTranscriptIdleCutoff(runState string, modTime time.Time, hasRunningToo
 }
 
 func freshHookRunState(runState string, updatedAt time.Time) string {
-	if runState == "running" && !updatedAt.IsZero() && time.Since(updatedAt) > hookRunningStaleCutoff {
-		return "idle"
-	}
-	return runState
+	st, _ := freshHookRunStateWithReason(runState, "", updatedAt)
+	return st
 }
 
 func isRunningTitle(title string) bool {
@@ -264,28 +275,250 @@ func isIdleTitle(title string) bool {
 // /api/agy/chat, /ws/agy/chat, and server auto-drain queue so list badges, chat typing footer,
 // and offline queue dispatch never disagree on whether a session is running or idle.
 func resolveEffectiveRunState(transcriptState, hookState, liveTitle string) string {
-	switch {
-	case transcriptState == "needs_review" || hookState == "needs_review":
-		return "needs_review"
-	case transcriptState == "error" || hookState == "error":
-		return "error"
-	case isRunningTitle(liveTitle):
-		return "running"
-	case transcriptState == "running":
-		// Trust an explicit idle Stop hook paired with an explicit idle ✦ title (e.g. user pressed Ctrl+C);
-		// otherwise a live thinking/tool-executing transcript is always running.
-		if hookState == "idle" && isIdleTitle(liveTitle) {
-			return "idle"
-		}
-		return "running"
-	case hookState == "running":
-		if isIdleTitle(liveTitle) && transcriptState == "idle" {
-			return "idle"
-		}
-		return "running"
-	default:
-		return "idle"
+	st, _ := resolveEffectiveRunStateWithReason(transcriptState, "", hookState, "", liveTitle)
+	return st
+}
+
+const retryStateSyncTTL = 2 * time.Second
+
+// Test hook for single-tab broker SessionInfo probing used by on-demand auto-retry state sync.
+var querySessionInfoForRetryFn = querySessionInfo
+
+func (m *agyManager) syncAutoRetryStates(liveSessions []liveSession) {
+	if m == nil {
+		return
 	}
+	now := time.Now()
+	next := make(map[uint32]bool, len(liveSessions))
+	nextAt := make(map[uint32]time.Time, len(liveSessions))
+	for _, ls := range liveSessions {
+		ar := ls.Info.AutoRetry
+		if ar == nil && !ls.Info.AutoRetryCapable {
+			ar = getLegacyRetryState(ls.Info.PID)
+		}
+		if ar != nil && ar.Status == "exhausted" {
+			next[ls.Info.PID] = true
+		}
+		nextAt[ls.Info.PID] = now
+	}
+	m.mu.Lock()
+	m.retryExhaustedByWT = next
+	m.retrySyncAtByWT = nextAt
+	m.mu.Unlock()
+}
+
+func (m *agyManager) setRetryExhausted(wtPID uint32, exhausted bool) {
+	if m == nil || wtPID == 0 {
+		return
+	}
+	now := time.Now()
+	m.mu.Lock()
+	if m.retryExhaustedByWT == nil {
+		m.retryExhaustedByWT = make(map[uint32]bool)
+	}
+	if m.retrySyncAtByWT == nil {
+		m.retrySyncAtByWT = make(map[uint32]time.Time)
+	}
+	if exhausted {
+		m.retryExhaustedByWT[wtPID] = true
+	} else {
+		delete(m.retryExhaustedByWT, wtPID)
+	}
+	m.retrySyncAtByWT[wtPID] = now
+	m.mu.Unlock()
+}
+
+func loadSessionFileByPID(wtPID uint32) (SessionFile, bool) {
+	if wtPID == 0 {
+		return SessionFile{}, false
+	}
+	p := filepath.Join(sessionsDir(), fmt.Sprintf("%d.json", wtPID))
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return SessionFile{}, false
+	}
+	var sf SessionFile
+	if json.Unmarshal(raw, &sf) != nil || sf.PID == 0 {
+		return SessionFile{}, false
+	}
+	return sf, true
+}
+
+func (m *agyManager) refreshAutoRetryForPID(wtPID uint32) {
+	if m == nil || wtPID == 0 {
+		return
+	}
+	now := time.Now()
+	sf, ok := loadSessionFileByPID(wtPID)
+	if !ok || strings.TrimSpace(sf.Addr) == "" {
+		m.mu.Lock()
+		if m.retrySyncAtByWT == nil {
+			m.retrySyncAtByWT = make(map[uint32]time.Time)
+		}
+		m.retrySyncAtByWT[wtPID] = now
+		m.mu.Unlock()
+		return
+	}
+	info, err := querySessionInfoForRetryFn(sf)
+	if err != nil {
+		m.mu.Lock()
+		if m.retrySyncAtByWT == nil {
+			m.retrySyncAtByWT = make(map[uint32]time.Time)
+		}
+		m.retrySyncAtByWT[wtPID] = now
+		m.mu.Unlock()
+		return
+	}
+	ar := info.AutoRetry
+	if ar == nil && !info.AutoRetryCapable {
+		ar = getLegacyRetryState(wtPID)
+	}
+	ex := ar != nil && ar.Status == "exhausted"
+	m.setRetryExhausted(wtPID, ex)
+}
+
+func (m *agyManager) isRetryExhausted(wtPID uint32) bool {
+	if m == nil || wtPID == 0 {
+		return false
+	}
+	if lr := getLegacyRetryState(wtPID); lr != nil && lr.Status == "exhausted" {
+		return true
+	}
+	m.mu.RLock()
+	ex := m.retryExhaustedByWT[wtPID]
+	lastSync := m.retrySyncAtByWT[wtPID]
+	m.mu.RUnlock()
+
+	if lastSync.IsZero() || time.Since(lastSync) > retryStateSyncTTL {
+		m.refreshAutoRetryForPID(wtPID)
+		m.mu.RLock()
+		ex = m.retryExhaustedByWT[wtPID]
+		m.mu.RUnlock()
+	}
+	return ex
+}
+
+func (m *agyManager) hookStateReasonForBinding(wtPID uint32, convID string) (string, string) {
+	if m == nil {
+		return "", ""
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if wtPID != 0 {
+		if b, ok := m.bindingsByWT[wtPID]; ok && !b.Cleared {
+			return freshHookRunStateWithReason(b.RunState, b.StateReason, b.UpdatedAt)
+		}
+	}
+	if convID != "" {
+		for _, b := range m.bindingsByWT {
+			if !b.Cleared && b.ConversationID == convID {
+				return freshHookRunStateWithReason(b.RunState, b.StateReason, b.UpdatedAt)
+			}
+		}
+	}
+	return "", ""
+}
+
+// resolveUnifiedSessionState computes the authoritative 5-state view for a session/tab.
+func (m *agyManager) resolveUnifiedSessionState(
+	convID string,
+	wtPID uint32,
+	transcriptState string,
+	transcriptReason string,
+	stateSeq int,
+	hookState string,
+	hookReason string,
+	liveTitle string,
+	runningTasks int,
+	runningSubagents int,
+	waitingTimers int,
+) sessionStateView {
+	return m.resolveUnifiedSessionStateWithSize(
+		convID, wtPID, transcriptState, transcriptReason, stateSeq, 0,
+		hookState, hookReason, liveTitle, runningTasks, runningSubagents, waitingTimers,
+	)
+}
+
+func (m *agyManager) resolveUnifiedSessionStateWithSize(
+	convID string,
+	wtPID uint32,
+	transcriptState string,
+	transcriptReason string,
+	stateSeq int,
+	curFileSize int64,
+	hookState string,
+	hookReason string,
+	liveTitle string,
+	runningTasks int,
+	runningSubagents int,
+	waitingTimers int,
+) sessionStateView {
+	var authP *PendingAuthPrompt
+	if m != nil && m.authPrompts != nil && wtPID != 0 {
+		authP = m.authPrompts.GetForWT(wtPID)
+	}
+	retryEx := m.isRetryExhausted(wtPID)
+	dismissed := false
+	if m != nil && m.dismissed != nil {
+		dismissed = m.dismissed.IsDismissedWithSize(convID, wtPID, stateSeq, curFileSize)
+	}
+	return resolveSessionState(sessionStateInputs{
+		ConvID:           convID,
+		WTPID:            wtPID,
+		TranscriptState:  transcriptState,
+		TranscriptReason: transcriptReason,
+		StateSeq:         stateSeq,
+		HookState:        hookState,
+		HookReason:       hookReason,
+		LiveTitle:        liveTitle,
+		RunningTasks:     runningTasks,
+		RunningSubagents: runningSubagents,
+		WaitingTimers:    waitingTimers,
+		AuthPrompt:       authP,
+		RetryExhausted:   retryEx,
+		Dismissed:        dismissed,
+	})
+}
+
+func (m *agyManager) dismissSessionState(convID string, wtPID uint32, seq int) {
+	m.dismissSessionStateWithSize(convID, wtPID, seq, 0)
+}
+
+func (m *agyManager) dismissSessionStateWithSize(convID string, wtPID uint32, seq int, fileSize int64) {
+	if m == nil {
+		return
+	}
+	if m.dismissed != nil {
+		m.dismissed.DismissWithSize(convID, wtPID, seq, fileSize)
+	}
+	// Also clear any cached hook needs_review on the bound tab so dismiss takes effect immediately.
+	m.mu.Lock()
+	changed := false
+	if wtPID != 0 {
+		if b, ok := m.bindingsByWT[wtPID]; ok && b.RunState == stateNeedsReview {
+			b.RunState = stateIdle
+			b.StateReason = ""
+			b.UpdatedAt = time.Now()
+			m.bindingsByWT[wtPID] = b
+			changed = true
+		}
+	}
+	if convID != "" {
+		for pid, b := range m.bindingsByWT {
+			if b.ConversationID == convID && b.RunState == stateNeedsReview {
+				b.RunState = stateIdle
+				b.StateReason = ""
+				b.UpdatedAt = time.Now()
+				m.bindingsByWT[pid] = b
+				changed = true
+			}
+		}
+	}
+	m.mu.Unlock()
+	if changed {
+		m.persistBindings()
+	}
+	m.notify()
 }
 
 func (m *agyManager) liveTitle(wtPID uint32, getCachedTitle func(uint32) string) string {
@@ -690,6 +923,7 @@ func (m *agyManager) setBinding(b agyBinding) {
 		}
 		if b.RunState == "" && prev.ConversationID == b.ConversationID {
 			b.RunState = prev.RunState
+			b.StateReason = prev.StateReason
 		}
 	}
 	b.Cleared = false
@@ -858,6 +1092,7 @@ func (m *agyManager) bindCmdlineIfAllowed(
 		if cur.ConversationID == b.ConversationID {
 			if b.RunState == "" {
 				b.RunState = cur.RunState
+				b.StateReason = cur.StateReason
 			}
 			if cur.Source != "" && b.Source == "cmdline" {
 				b.Source = cur.Source
@@ -951,8 +1186,13 @@ func (m *agyManager) markTabFresh(wtPID uint32, sessionStartedAt time.Time, prov
 	}
 	delete(m.lastFreshScanAt, wtPID)
 	delete(m.lastInputAt, wtPID)
+	delete(m.retryExhaustedByWT, wtPID)
+	delete(m.retrySyncAtByWT, wtPID)
 	onClear := m.onTabCleared
 	m.mu.Unlock()
+	if m.dismissed != nil {
+		m.dismissed.Clear("", wtPID)
+	}
 	if onClear != nil {
 		onClear(wtPID)
 	}
@@ -1025,8 +1265,13 @@ func (m *agyManager) resetTabForNewAgent(
 	m.bindingsByWT[wtPID] = nb
 	delete(m.lastFreshScanAt, wtPID)
 	delete(m.lastInputAt, wtPID)
+	delete(m.retryExhaustedByWT, wtPID)
+	delete(m.retrySyncAtByWT, wtPID)
 	onClear := m.onTabCleared
 	m.mu.Unlock()
+	if m.dismissed != nil {
+		m.dismissed.Clear(prevConvID, wtPID)
+	}
 	if onClear != nil {
 		onClear(wtPID)
 	}
@@ -1090,8 +1335,13 @@ func (m *agyManager) deleteBindingIfStale(
 	delete(m.bindingsByWT, wtPID)
 	delete(m.lastFreshScanAt, wtPID)
 	delete(m.lastInputAt, wtPID)
+	delete(m.retryExhaustedByWT, wtPID)
+	delete(m.retrySyncAtByWT, wtPID)
 	onClear := m.onTabCleared
 	m.mu.Unlock()
+	if m.dismissed != nil {
+		m.dismissed.Clear(cur.ConversationID, wtPID)
+	}
 	if onClear != nil {
 		onClear(wtPID)
 	}
@@ -1279,8 +1529,13 @@ func (m *agyManager) markTabCleared(wtPID uint32) {
 	}
 	delete(m.lastFreshScanAt, wtPID)
 	delete(m.lastInputAt, wtPID)
+	delete(m.retryExhaustedByWT, wtPID)
+	delete(m.retrySyncAtByWT, wtPID)
 	onClear := m.onTabCleared
 	m.mu.Unlock()
+	if m.dismissed != nil {
+		m.dismissed.Clear(prevConv, wtPID)
+	}
 	if onClear != nil {
 		onClear(wtPID)
 	}
@@ -1447,6 +1702,34 @@ func isSubagentTranscript(convID string) bool {
 }
 
 func (m *agyManager) updateHookState(wtPID, agyPID uint32, convID, event string) {
+	m.updateHookStateWithMeta(wtPID, agyPID, convID, event, "")
+}
+
+func classifyHookEventState(event, notificationType string) (runState, stateReason string) {
+	evLower := strings.ToLower(strings.TrimSpace(event))
+	ntLower := strings.ToLower(strings.TrimSpace(notificationType))
+	switch evLower {
+	case "pretooluse", "posttooluse", "posttoolusefailure", "userpromptsubmit", "preinvocation", "running":
+		return stateRunning, ""
+	case "stop", "idle":
+		return stateIdle, ""
+	case "permissionrequest", "permission_request", "permission_prompt", "elicitation_dialog", "elicitation":
+		return stateNeedsReview, reasonPermissionReview
+	case "needs_review":
+		return stateNeedsReview, reasonPermissionReview
+	case "notification":
+		switch ntLower {
+		case "permission_prompt", "elicitation_dialog", "permission_request":
+			return stateNeedsReview, reasonPermissionReview
+		}
+		return "", ""
+	case "error":
+		return stateError, reasonExecError
+	}
+	return "", ""
+}
+
+func (m *agyManager) updateHookStateWithMeta(wtPID, agyPID uint32, convID, event, notificationType string) {
 	var agentPID uint32
 	if agyPID != 0 {
 		foundWT, foundAgent := findAncestorWTAndAgentPID(agyPID)
@@ -1458,12 +1741,10 @@ func (m *agyManager) updateHookState(wtPID, agyPID uint32, convID, event string)
 	evLower := strings.ToLower(strings.TrimSpace(event))
 	isSessionStart := evLower == "sessionstart" || evLower == "session_start"
 	isStopEvent := evLower == "stop" || evLower == "idle"
-	runState := ""
-	switch evLower {
-	case "pretooluse", "userpromptsubmit", "preinvocation", "running":
-		runState = "running"
-	case "stop", "idle":
-		runState = "idle"
+	runState, stateReason := classifyHookEventState(event, notificationType)
+	// A fresh permission/review or active running hook invalidates any prior manual dismiss.
+	if m.dismissed != nil && (runState == stateNeedsReview || runState == stateRunning) {
+		m.dismissed.Clear(convID, wtPID)
 	}
 	// Never let a background subagent or /btw side branch overwrite the parent terminal tab's main binding.
 	if isSubagentTranscript(convID) {
@@ -1556,6 +1837,7 @@ func (m *agyManager) updateHookState(wtPID, agyPID uint32, convID, event string)
 						if pid != wtPID && !existing.Cleared && existing.ConversationID == convID {
 							if oStart, alive := liveStartByPID[pid]; alive && sameSessionStart(existing.SessionStartedAt, oStart) {
 								existing.RunState = runState
+								existing.StateReason = stateReason
 								existing.UpdatedAt = now
 								m.bindingsByWT[pid] = existing
 								updatedPeer = true
@@ -1595,6 +1877,7 @@ func (m *agyManager) updateHookState(wtPID, agyPID uint32, convID, event string)
 			ConversationID:   convID,
 			Source:           "hook",
 			RunState:         runState,
+			StateReason:      stateReason,
 			UpdatedAt:        now,
 		}
 		if sameSession && prev.ConversationID == convID {
@@ -1611,6 +1894,7 @@ func (m *agyManager) updateHookState(wtPID, agyPID uint32, convID, event string)
 			}
 			if nb.RunState == "" {
 				nb.RunState = prev.RunState
+				nb.StateReason = prev.StateReason
 			}
 		}
 		m.bindingsByWT[wtPID] = nb
@@ -1626,6 +1910,7 @@ func (m *agyManager) updateHookState(wtPID, agyPID uint32, convID, event string)
 		for pid, b := range m.bindingsByWT {
 			if b.ConversationID == convID {
 				b.RunState = runState
+				b.StateReason = stateReason
 				b.UpdatedAt = time.Now()
 				m.bindingsByWT[pid] = b
 			}
@@ -1694,6 +1979,7 @@ type rawAgyStep struct {
 	Model           string          `json:"model"`
 	Content         string          `json:"content"`
 	Thinking        string          `json:"thinking"`
+	Error           json.RawMessage `json:"error,omitempty"`
 	ExitCode        *int            `json:"exit_code"`
 	ToolCalls       []rawAgyToolReq `json:"tool_calls"`
 	TruncatedFields []string        `json:"truncated_fields,omitempty"`
@@ -2101,7 +2387,35 @@ func parseAgyTranscript(convID string, limit int) ([]AgyChatItem, string, int, e
 			lastSeq = st.StepIndex
 		}
 
+		errDetail := extractRawErrorMessage(st.Error)
+		stStatusUp := strings.ToUpper(strings.TrimSpace(st.Status))
 		switch {
+		case st.Type == "ERROR_MESSAGE" || (st.Type != "GENERIC" && (stStatusUp == "ERROR" || stStatusUp == "FAILED" || errDetail != "")):
+			errText := errDetail
+			if errText == "" {
+				errText = strings.TrimSpace(st.Content)
+			}
+			if errText == "" {
+				errText = "执行出错"
+			}
+			role := "system"
+			if st.Type == "PLANNER_RESPONSE" {
+				role = "assistant"
+			}
+			items = append(items, AgyChatItem{
+				Seq:       st.StepIndex,
+				ID:        fmt.Sprintf("step-%d", st.StepIndex),
+				Role:      role,
+				Content:   errText,
+				Thinking:  truncateRunes(st.Thinking, 1200),
+				Status:    "error",
+				CreatedAt: st.CreatedAt,
+				Model:     st.Model,
+			})
+			pendingToolIdx = -1
+			pendingToolSlot = 0
+			runState = "error"
+
 		case st.Type == "USER_INPUT" && st.Source == "USER_EXPLICIT":
 			text, isSummary := cleanUserInputContent(st.Content)
 			isTrunc := stepHasTruncatedContent(st)
@@ -2381,7 +2695,7 @@ func (m *agyManager) getParsedTranscript(convID string) (cachedTranscript, error
 	if c, ok := m.transcriptCache[convID]; ok &&
 		c.size == size && c.modNano == modNano &&
 		c.fullSize == fullSize && c.fullModNano == fullModNano {
-		c.runState = applyTranscriptIdleCutoff(c.runState, fi.ModTime(), c.hasRunningTool)
+		c.runState, c.stateReason = applyRichStateCutoff(c.runState, c.stateReason, fi.ModTime(), c.hasRunningTool)
 		m.mu.RUnlock()
 		return c, nil
 	}
@@ -2393,7 +2707,7 @@ func (m *agyManager) getParsedTranscript(convID string) (cachedTranscript, error
 	}
 	runningTool := hasActiveRunningTool(items)
 	runState = applyTranscriptIdleCutoff(runState, fi.ModTime(), runningTool)
-	richRunState := deriveRichRunState(items, runState, fi.ModTime())
+	richRunState, stateReason := deriveRichRunStateWithReason(items, runState, fi.ModTime())
 	title, preview := deriveTitleAndPreview(convID, items)
 	entry := cachedTranscript{
 		size:           size,
@@ -2402,7 +2716,9 @@ func (m *agyManager) getParsedTranscript(convID string) (cachedTranscript, error
 		fullModNano:    fullModNano,
 		hasRunningTool: runningTool,
 		items:          items,
-		runState:       runState,
+		runState:       richRunState,
+		stateReason:    stateReason,
+		stateSeq:       lastSeq,
 		lastSeq:        lastSeq,
 		title:          title,
 		accessed:       time.Now(),
@@ -2419,6 +2735,8 @@ func (m *agyManager) getParsedTranscript(convID string) (cachedTranscript, error
 			UpdatedAt:      fi.ModTime().UTC().Format(time.RFC3339),
 			MessageCount:   len(items),
 			RunState:       richRunState,
+			StateReason:    stateReason,
+			StateSeq:       lastSeq,
 		},
 	}
 
@@ -2452,7 +2770,7 @@ func (m *agyManager) summarizeConversationMetaCached(convID string, fi os.FileIn
 	m.mu.RLock()
 	if c, ok := m.metaCache[convID]; ok && c.size == size && c.modNano == modNano {
 		s := c.summary
-		s.RunState = applyTranscriptIdleCutoff(s.RunState, fi.ModTime(), c.hasRunningTool)
+		s.RunState, s.StateReason = applyRichStateCutoff(s.RunState, s.StateReason, fi.ModTime(), c.hasRunningTool)
 		m.mu.RUnlock()
 		return s
 	}
@@ -2921,6 +3239,7 @@ func minInt(a, b int) int {
 
 func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string) ([]AgyTabSummary, []AgyConversationSummary) {
 	liveSessions := listLiveSessions()
+	m.syncAutoRetryStates(liveSessions)
 	m.mu.RLock()
 	preferredAgentByWT := make(map[uint32]uint32, len(m.bindingsByWT))
 	for pid, b := range m.bindingsByWT {
@@ -3192,7 +3511,7 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 				tab.BindSource = "cmdline"
 			}
 			if hasSaved && b.ConversationID == cmdCID && b.RunState != "" {
-				tab.RunState = freshHookRunState(b.RunState, b.UpdatedAt)
+				tab.RunState, tab.StateReason = freshHookRunStateWithReason(b.RunState, b.StateReason, b.UpdatedAt)
 			}
 			usedConvs[cmdCID] = true
 			if !hasSaved || b.ConversationID != cmdCID || (ap.PID != 0 && b.AgentPID != ap.PID) || b.SessionStartedAt.IsZero() {
@@ -3224,7 +3543,7 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 				}
 				if b.RunState != "" {
 					// Avoid stale hook "running" stuck forever if Stop hook wasn't delivered.
-					tab.RunState = freshHookRunState(b.RunState, b.UpdatedAt)
+					tab.RunState, tab.StateReason = freshHookRunStateWithReason(b.RunState, b.StateReason, b.UpdatedAt)
 				}
 				usedConvs[b.ConversationID] = true
 				if (ap.PID != 0 && b.AgentPID == 0) || b.SessionStartedAt.IsZero() || b.Provider == "" {
@@ -3433,6 +3752,15 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 			convs[i].Title = ct
 		}
 		convs[i].LastActiveAt = parseISOToMs(convs[i].UpdatedAt)
+		var convFileSize int64
+		if fi := convInfoByID[convs[i].ConversationID]; fi != nil {
+			convFileSize = fi.Size()
+		}
+		if convs[i].RunState == stateNeedsReview && m.dismissed != nil &&
+			m.dismissed.IsDismissedWithSize(convs[i].ConversationID, 0, convs[i].StateSeq, convFileSize) {
+			convs[i].RunState = stateIdle
+			convs[i].StateReason = ""
+		}
 	}
 
 	// Cross-populate title/preview/bound_pid and compute last_active_at between tabs and conversations.
@@ -3441,13 +3769,32 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 		if cid := tabs[i].ConversationID; cid != "" {
 			if c, ok := convByID[cid]; ok {
 				c.BoundPID = tabs[i].WTPID
-				eff := resolveEffectiveRunState(c.RunState, tabs[i].RunState, tabs[i].Title)
-				if eff == "idle" && m.telemetry != nil {
-					rt, rs := m.telemetry.getActivityCounts(cid)
-					eff = promoteRunStateForActivity(eff, rt, rs)
+				rt, rs, wt := 0, 0, 0
+				if m.telemetry != nil {
+					rt, rs, wt = m.telemetry.getActivityCountsWithTimers(cid)
 				}
-				tabs[i].RunState = eff
-				c.RunState = eff
+				var convFileSize int64
+				if fi := convInfoByID[cid]; fi != nil {
+					convFileSize = fi.Size()
+				}
+				sv := m.resolveUnifiedSessionStateWithSize(
+					cid,
+					tabs[i].WTPID,
+					c.RunState,
+					c.StateReason,
+					c.StateSeq,
+					convFileSize,
+					tabs[i].RunState,
+					tabs[i].StateReason,
+					tabs[i].Title,
+					rt, rs, wt,
+				)
+				tabs[i].RunState = sv.State
+				tabs[i].StateReason = sv.Reason
+				tabs[i].StateSeq = sv.Seq
+				c.RunState = sv.State
+				c.StateReason = sv.Reason
+				c.StateSeq = sv.Seq
 				tabs[i].Preview = c.Preview
 				tabs[i].UpdatedAt = c.UpdatedAt
 				convMs = c.LastActiveAt
@@ -3460,9 +3807,39 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 				} else if isGenericShellTitle(tabs[i].Title) {
 					tabs[i].Title = c.Title
 				}
-			} else if ct := titleOverrides[cid]; ct != "" {
-				tabs[i].Title = ct
+			} else {
+				sv := m.resolveUnifiedSessionState(
+					cid,
+					tabs[i].WTPID,
+					stateIdle,
+					"",
+					0,
+					tabs[i].RunState,
+					tabs[i].StateReason,
+					tabs[i].Title,
+					0, 0, 0,
+				)
+				tabs[i].RunState = sv.State
+				tabs[i].StateReason = sv.Reason
+				if ct := titleOverrides[cid]; ct != "" {
+					tabs[i].Title = ct
+				}
 			}
+		} else {
+			// Unbound/fresh tab (e.g. blocked on folder trust dialog or SSH askpass before transcript exists).
+			sv := m.resolveUnifiedSessionState(
+				"",
+				tabs[i].WTPID,
+				stateIdle,
+				"",
+				0,
+				tabs[i].RunState,
+				tabs[i].StateReason,
+				tabs[i].Title,
+				0, 0, 0,
+			)
+			tabs[i].RunState = sv.State
+			tabs[i].StateReason = sv.Reason
 		}
 		var inputMs int64
 		if tIn, ok := inputSnapshot[tabs[i].WTPID]; ok && !tIn.IsZero() {
@@ -3501,6 +3878,7 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 // bypassing full conversation history scanning and transcript hydration so latency stays <10ms.
 func (m *agyManager) listLiveTabsOnly(getCachedTitle func(uint32) string) []AgyTabSummary {
 	liveSessions := listLiveSessions()
+	m.syncAutoRetryStates(liveSessions)
 	m.mu.RLock()
 	bindings := make(map[uint32]agyBinding, len(m.bindingsByWT))
 	for pid, b := range m.bindingsByWT {
@@ -3520,6 +3898,7 @@ func (m *agyManager) listLiveTabsOnly(getCachedTitle func(uint32) string) []AgyT
 		bindSrc := ""
 		hasAgy := false
 		hookRunState := ""
+		hookStateReason := ""
 		var agyPID uint32
 		if hasBind && !b.Cleared && isValidConvID(b.ConversationID) &&
 			sameSessionStart(b.SessionStartedAt, ls.Info.StartedAt) &&
@@ -3534,7 +3913,7 @@ func (m *agyManager) listLiveTabsOnly(getCachedTitle func(uint32) string) []AgyT
 			}
 			hasAgy = true
 			if b.RunState != "" {
-				hookRunState = freshHookRunState(b.RunState, b.UpdatedAt)
+				hookRunState, hookStateReason = freshHookRunStateWithReason(b.RunState, b.StateReason, b.UpdatedAt)
 			}
 		}
 		liveT := m.liveTitle(ls.Info.PID, getCachedTitle)
@@ -3555,10 +3934,7 @@ func (m *agyManager) listLiveTabsOnly(getCachedTitle func(uint32) string) []AgyT
 		if cwd == "" {
 			cwd = ls.File.Cwd
 		}
-		runState := "idle"
-		if convID != "" {
-			runState = resolveEffectiveRunState("idle", hookRunState, liveT)
-		}
+		sv := m.resolveUnifiedSessionState(convID, ls.Info.PID, stateIdle, "", 0, hookRunState, hookStateReason, liveT, 0, 0, 0)
 		var startedMs int64
 		if !ls.Info.StartedAt.IsZero() {
 			startedMs = ls.Info.StartedAt.UnixMilli()
@@ -3572,7 +3948,9 @@ func (m *agyManager) listLiveTabsOnly(getCachedTitle func(uint32) string) []AgyT
 			Cwd:            cwd,
 			ConversationID: convID,
 			BindSource:     bindSrc,
-			RunState:       runState,
+			RunState:       sv.State,
+			StateReason:    sv.Reason,
+			StateSeq:       sv.Seq,
 			StartedAt:      startedMs,
 			LastActiveAt:   ls.Info.LastActivity.UnixMilli(),
 		})
@@ -5105,24 +5483,123 @@ func registerAgyChatRoutes(
 		return true
 	}
 
-	// Loopback-only hook receiver called by local CLI hooks (SessionStart / PreToolUse / Stop).
+	// Loopback-only hook receiver called by local CLI hooks (SessionStart / PreToolUse / PermissionRequest / Notification / Stop).
 	mux.HandleFunc("/api/agy/hook", func(w http.ResponseWriter, r *http.Request) {
 		if !verifyLoopbackHook(w, r) {
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
 		var req struct {
-			WTPID          uint32 `json:"wt_pid"`
-			AgyPID         uint32 `json:"agy_pid"`
-			ConversationID string `json:"conversation_id"`
-			Event          string `json:"event"`
+			WTPID            uint32 `json:"wt_pid"`
+			AgyPID           uint32 `json:"agy_pid"`
+			ConversationID   string `json:"conversation_id"`
+			Event            string `json:"event"`
+			NotificationType string `json:"notification_type"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "invalid json", http.StatusBadRequest)
 			return
 		}
-		mgr.updateHookState(req.WTPID, req.AgyPID, req.ConversationID, req.Event)
+		mgr.updateHookStateWithMeta(req.WTPID, req.AgyPID, req.ConversationID, req.Event, req.NotificationType)
 		w.WriteHeader(http.StatusNoContent)
+	})
+
+	// Dismiss a soft needs_review state ("标为空闲") for (conversation_id, wt_pid, seq).
+	// Hard-blocking authPrompts remain active until resolved; newer transcript seqs auto-invalidate dismisses.
+	mux.HandleFunc("/api/agy/state/dismiss", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST only", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
+		var req struct {
+			ConversationID string `json:"conversation_id"`
+			WTPID          uint32 `json:"wt_pid"`
+			PID            uint32 `json:"pid"`
+			Seq            int    `json:"seq"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		cid := strings.TrimSpace(req.ConversationID)
+		wtPID := req.WTPID
+		if wtPID == 0 {
+			wtPID = req.PID
+		}
+		if cid != "" && !isValidConvID(cid) {
+			http.Error(w, "invalid conversation_id", http.StatusBadRequest)
+			return
+		}
+		if cid == "" && wtPID == 0 {
+			http.Error(w, "missing conversation_id or wt_pid", http.StatusBadRequest)
+			return
+		}
+		if wtPID != 0 || cid != "" {
+			resolvedCID, resolvedPID, _ := mgr.resolveBindingFast(cid, int(wtPID), getCachedTitle)
+			if cid == "" && isValidConvID(resolvedCID) {
+				cid = resolvedCID
+			}
+			if wtPID == 0 && resolvedPID != 0 {
+				wtPID = resolvedPID
+			}
+		}
+		// Always compute authoritative seq & fileSize on the server; never trust a client-supplied
+		// future seq (e.g. MaxInt32) that could permanently mask subsequent needs_review states.
+		dismissSeq := 0
+		var dismissFileSize int64
+		var parsed cachedTranscript
+		var hasParsed bool
+		if isValidConvID(cid) {
+			if _, tp := resolveSessionPath(cid); tp != "" {
+				if fi, serr := os.Stat(tp); serr == nil {
+					dismissFileSize = fi.Size()
+				}
+			}
+			if p, err := mgr.getParsedTranscript(cid); err == nil {
+				parsed = p
+				hasParsed = true
+				dismissSeq = p.stateSeq
+				if dismissSeq == 0 {
+					dismissSeq = p.lastSeq
+				}
+				if p.size > dismissFileSize {
+					dismissFileSize = p.size
+				}
+			}
+		}
+		mgr.dismissSessionStateWithSize(cid, wtPID, dismissSeq, dismissFileSize)
+
+		hookState, hookReason := mgr.hookStateReasonForBinding(wtPID, cid)
+		liveTitle := mgr.liveTitle(wtPID, getCachedTitle)
+		rt, rs, wt := 0, 0, 0
+		if isValidConvID(cid) && mgr.telemetry != nil {
+			rt, rs, wt = mgr.telemetry.getActivityCountsWithTimers(cid)
+		}
+		tState, tReason, curSeq := stateIdle, "", dismissSeq
+		if hasParsed {
+			tState = parsed.runState
+			tReason = parsed.stateReason
+			curSeq = parsed.stateSeq
+		}
+		sv := mgr.resolveUnifiedSessionStateWithSize(cid, wtPID, tState, tReason, curSeq, dismissFileSize, hookState, hookReason, liveTitle, rt, rs, wt)
+		resp := map[string]any{
+			"ok":              true,
+			"conversation_id": cid,
+			"wt_pid":          wtPID,
+			"dismissed_seq":   dismissSeq,
+			"run_state":       sv.State,
+			"state_seq":       sv.Seq,
+		}
+		if sv.Reason != "" {
+			resp["state_reason"] = sv.Reason
+		}
+		_ = json.NewEncoder(w).Encode(resp)
 	})
 
 	// Loopback-only internal auth prompt event from local broker tabs (pty_secret / oauth_handoff).
@@ -5483,16 +5960,20 @@ func registerAgyChatRoutes(
 		}
 
 		convID, boundPID, hookRunState := mgr.resolveBindingFast(convID, pidNum, getCachedTitle)
+		_, hookStateReason := mgr.hookStateReasonForBinding(boundPID, convID)
 		if !isValidConvID(convID) {
 			curDraft := drafts.Get("", boundPID)
+			liveTitle := mgr.liveTitle(boundPID, getCachedTitle)
+			sv := mgr.resolveUnifiedSessionState("", boundPID, stateIdle, "", 0, hookRunState, hookStateReason, liveTitle, 0, 0, 0)
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			resp := map[string]any{
 				"type":                "snapshot",
 				"conversation_id":     "",
 				"title":               "新对话",
 				"bound_pid":           boundPID,
-				"run_state":           "idle",
+				"run_state":           sv.State,
+				"state_seq":           sv.Seq,
 				"items":               []AgyChatItem{},
 				"queued_prompts":      queues.List("", boundPID),
 				"draft_text":          curDraft.Text,
@@ -5501,7 +5982,11 @@ func registerAgyChatRoutes(
 				"last_seq":            0,
 				"total_count":         0,
 				"has_more":            false,
-			})
+			}
+			if sv.Reason != "" {
+				resp["state_reason"] = sv.Reason
+			}
+			_ = json.NewEncoder(w).Encode(resp)
 			return
 		}
 
@@ -5511,15 +5996,18 @@ func registerAgyChatRoutes(
 			if boundPID != 0 && errors.Is(err, os.ErrNotExist) {
 				prov, _ := splitConvID(convID)
 				curDraft := drafts.Get(convID, boundPID)
+				liveTitle := mgr.liveTitle(boundPID, getCachedTitle)
+				sv := mgr.resolveUnifiedSessionState(convID, boundPID, stateIdle, "", 0, hookRunState, hookStateReason, liveTitle, 0, 0, 0)
 				w.Header().Set("Content-Type", "application/json; charset=utf-8")
 				w.Header().Set("Cache-Control", "no-store")
-				_ = json.NewEncoder(w).Encode(map[string]any{
+				resp := map[string]any{
 					"type":                "snapshot",
 					"conversation_id":     convID,
 					"provider":            prov,
 					"title":               "新对话",
 					"bound_pid":           boundPID,
-					"run_state":           "idle",
+					"run_state":           sv.State,
+					"state_seq":           sv.Seq,
 					"items":               []AgyChatItem{},
 					"queued_prompts":      queues.List(convID, boundPID),
 					"draft_text":          curDraft.Text,
@@ -5529,15 +6017,19 @@ func registerAgyChatRoutes(
 					"total_count":         0,
 					"has_more":            false,
 					"running_tasks_count": 0,
-				})
+				}
+				if sv.Reason != "" {
+					resp["state_reason"] = sv.Reason
+				}
+				_ = json.NewEncoder(w).Encode(resp)
 				return
 			}
 			http.Error(w, "读取对话日志失败: "+err.Error(), http.StatusNotFound)
 			return
 		}
 		liveTitle := mgr.liveTitle(boundPID, getCachedTitle)
-		ctxStats, _, runningTasks, runningSubagents := telemetry.getActivitySummary(convID)
-		runState := promoteRunStateForActivity(resolveEffectiveRunState(parsed.runState, hookRunState, liveTitle), runningTasks, runningSubagents)
+		ctxStats, _, runningTasks, runningSubagents, waitingTimers := telemetry.getActivitySummaryWithTimers(convID)
+		sv := mgr.resolveUnifiedSessionStateWithSize(convID, boundPID, parsed.runState, parsed.stateReason, parsed.stateSeq, parsed.size, hookRunState, hookStateReason, liveTitle, runningTasks, runningSubagents, waitingTimers)
 		pageItems, hasMore := sliceChatItemsWithIncludeSeq(parsed.items, beforeSeq, includeSeq, limit)
 		respType := "snapshot"
 		if beforeSeq > 0 {
@@ -5553,13 +6045,14 @@ func registerAgyChatRoutes(
 		if chatTitle == "" {
 			chatTitle = parsed.title
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		resp := map[string]any{
 			"type":                    respType,
 			"conversation_id":         convID,
 			"provider":                prov,
 			"title":                   chatTitle,
 			"bound_pid":               boundPID,
-			"run_state":               runState,
+			"run_state":               sv.State,
+			"state_seq":               sv.Seq,
 			"items":                   pageItems,
 			"queued_prompts":          queues.List(convID, boundPID),
 			"draft_text":              curDraft.Text,
@@ -5572,7 +6065,11 @@ func registerAgyChatRoutes(
 			"context":                 ctxStats,
 			"running_tasks_count":     runningTasks,
 			"running_subagents_count": runningSubagents,
-		})
+		}
+		if sv.Reason != "" {
+			resp["state_reason"] = sv.Reason
+		}
+		_ = json.NewEncoder(w).Encode(resp)
 	})
 
 	// Answer an interactive ask_question prompt (single-select, multi-select, or "Other" custom text).
@@ -5616,6 +6113,7 @@ func registerAgyChatRoutes(
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
+		mgr.dismissed.Clear(cid, bpid)
 		mgr.notify()
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "pid": bpid})
@@ -5744,6 +6242,7 @@ func registerAgyChatRoutes(
 		if req.Control == "" && req.Text != "" && mgr.teams != nil && isValidConvID(targetCID) {
 			mgr.teams.IngestPromptSignals(targetCID, explicitSrc, req.Text, mgr.activeTabsSnapshotForTeam(), time.Now())
 		}
+		mgr.dismissed.Clear(targetCID, targetPID)
 		mgr.notify()
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
@@ -6146,6 +6645,9 @@ func registerAgyChatRoutes(
 							} else if serr == nil && mgr.teams != nil && isValidConvID(targetCID) {
 								mgr.teams.IngestPromptSignals(targetCID, "", req.text, mgr.activeTabsSnapshotForTeam(), time.Now())
 							}
+							if serr == nil {
+								mgr.dismissed.Clear(targetCID, bpid)
+							}
 						}()
 					}
 					mgr.notify()
@@ -6188,8 +6690,10 @@ func registerAgyChatRoutes(
 		var lastSentEmpty bool
 		var lastSentBound uint32
 		var lastSentRun string
+		var lastSentReason string
 		var lastTailHash string
 		var lastQueueRev uint64
+		var lastDismissRev uint64
 		var lastDraftAt int64
 		var lastDraftLen int
 		var lastAuthPromptSig string
@@ -6203,28 +6707,32 @@ func registerAgyChatRoutes(
 			return p.PromptID + ":" + p.EchoState
 		}
 
-		sendEmptySnapshot := func(cid, prov string, bpid uint32, curDraft ServerSessionDraft, pendingAuth *PendingAuthPrompt) bool {
+		sendEmptySnapshot := func(cid, prov string, bpid uint32, curDraft ServerSessionDraft, pendingAuth *PendingAuthPrompt, sv sessionStateView) bool {
 			qRev := queues.Revision()
+			dRev := mgr.dismissed.Revision()
 			authSig := authPromptSig(pendingAuth)
 			lastSig = ""
 			lastSentConvID = cid
 			lastSentEmpty = true
 			lastSentBound = bpid
-			lastSentRun = "idle"
+			lastSentRun = sv.State
+			lastSentReason = sv.Reason
 			lastTailHash = ""
 			lastQueueRev = qRev
+			lastDismissRev = dRev
 			lastDraftAt = curDraft.UpdatedAt
 			lastDraftLen = len(curDraft.Text)
 			lastAuthPromptSig = authSig
 			lastTotalCount = 0
 			sentInitial = true
-			payload, _ := json.Marshal(map[string]any{
+			frame := map[string]any{
 				"type":                "snapshot",
 				"conversation_id":     cid,
 				"provider":            prov,
 				"title":               "新对话",
 				"bound_pid":           bpid,
-				"run_state":           "idle",
+				"run_state":           sv.State,
+				"state_seq":           sv.Seq,
 				"items":               []AgyChatItem{},
 				"queued_prompts":      queues.List(cid, bpid),
 				"draft_text":          curDraft.Text,
@@ -6233,7 +6741,11 @@ func registerAgyChatRoutes(
 				"has_more":            false,
 				"total_count":         0,
 				"running_tasks_count": 0,
-			})
+			}
+			if sv.Reason != "" {
+				frame["state_reason"] = sv.Reason
+			}
+			payload, _ := json.Marshal(frame)
 			return ws.WriteFrame(wsOpText, payload) == nil
 		}
 
@@ -6242,28 +6754,37 @@ func registerAgyChatRoutes(
 				mgr.authPrompts.TouchMobileActivity()
 			}
 			cid, bpid, hookRun := resolveTarget()
+			_, hookReason := mgr.hookStateReasonForBinding(bpid, cid)
 			qRev := queues.Revision()
+			dRev := mgr.dismissed.Revision()
 			curDraft := drafts.Get(cid, bpid)
 			pendingAuth := mgr.authPrompts.GetForWT(bpid)
 			authSig := authPromptSig(pendingAuth)
-			draftChanged := curDraft.UpdatedAt != lastDraftAt || len(curDraft.Text) != lastDraftLen || authSig != lastAuthPromptSig
+			retryEx := mgr.isRetryExhausted(bpid)
+			draftChanged := curDraft.UpdatedAt != lastDraftAt || len(curDraft.Text) != lastDraftLen || authSig != lastAuthPromptSig || dRev != lastDismissRev
 			if !isValidConvID(cid) {
-				if force || !sentInitial || !lastSentEmpty || lastSentConvID != "" || bpid != lastSentBound || qRev != lastQueueRev || draftChanged {
-					return sendEmptySnapshot("", "", bpid, curDraft, pendingAuth)
+				liveTitle := mgr.liveTitle(bpid, getCachedTitle)
+				sv := mgr.resolveUnifiedSessionState("", bpid, stateIdle, "", 0, hookRun, hookReason, liveTitle, 0, 0, 0)
+				if force || !sentInitial || !lastSentEmpty || lastSentConvID != "" || bpid != lastSentBound || qRev != lastQueueRev || draftChanged || sv.State != lastSentRun || sv.Reason != lastSentReason {
+					return sendEmptySnapshot("", "", bpid, curDraft, pendingAuth, sv)
 				}
 				return true
 			}
 			prov, tp := resolveSessionPath(cid)
 			if tp == "" {
-				if bpid != 0 && (force || !sentInitial || !lastSentEmpty || lastSentConvID != cid || bpid != lastSentBound || qRev != lastQueueRev || draftChanged) {
-					return sendEmptySnapshot(cid, prov, bpid, curDraft, pendingAuth)
+				liveTitle := mgr.liveTitle(bpid, getCachedTitle)
+				sv := mgr.resolveUnifiedSessionState(cid, bpid, stateIdle, "", 0, hookRun, hookReason, liveTitle, 0, 0, 0)
+				if bpid != 0 && (force || !sentInitial || !lastSentEmpty || lastSentConvID != cid || bpid != lastSentBound || qRev != lastQueueRev || draftChanged || sv.State != lastSentRun || sv.Reason != lastSentReason) {
+					return sendEmptySnapshot(cid, prov, bpid, curDraft, pendingAuth, sv)
 				}
 				return true
 			}
 			fi, err := os.Stat(tp)
 			if err != nil {
-				if bpid != 0 && os.IsNotExist(err) && (force || !sentInitial || !lastSentEmpty || lastSentConvID != cid || bpid != lastSentBound || qRev != lastQueueRev || draftChanged) {
-					return sendEmptySnapshot(cid, prov, bpid, curDraft, pendingAuth)
+				liveTitle := mgr.liveTitle(bpid, getCachedTitle)
+				sv := mgr.resolveUnifiedSessionState(cid, bpid, stateIdle, "", 0, hookRun, hookReason, liveTitle, 0, 0, 0)
+				if bpid != 0 && os.IsNotExist(err) && (force || !sentInitial || !lastSentEmpty || lastSentConvID != cid || bpid != lastSentBound || qRev != lastQueueRev || draftChanged || sv.State != lastSentRun || sv.Reason != lastSentReason) {
+					return sendEmptySnapshot(cid, prov, bpid, curDraft, pendingAuth, sv)
 				}
 				return true
 			}
@@ -6283,9 +6804,10 @@ func registerAgyChatRoutes(
 					fullSigSize = ffi.Size()
 				}
 			}
-			ctxStats, _, runningTasks, runningSubagents := telemetry.getActivitySummary(cid)
-			sig := fmt.Sprintf("%s:%d:%d:%d:%s:%s:%d:%d:%d:%d:%d:%s", cid, fi.Size(), fi.ModTime().UnixNano(), fullSigSize, titleHint, customTitle, qRev, curDraft.UpdatedAt, len(curDraft.Text), runningTasks, runningSubagents, authSig)
-			mayHaveTimedOut := lastSentRun == "running" && time.Since(fi.ModTime()) > runningThinkingIdleCutoff
+			ctxStats, _, runningTasks, runningSubagents, waitingTimers := telemetry.getActivitySummaryWithTimers(cid)
+			sig := fmt.Sprintf("%s:%d:%d:%d:%s:%s:%d:%d:%d:%d:%d:%d:%d:%t:%s:%s:%s", cid, fi.Size(), fi.ModTime().UnixNano(), fullSigSize, titleHint, customTitle, qRev, dRev, curDraft.UpdatedAt, len(curDraft.Text), runningTasks, runningSubagents, waitingTimers, retryEx, authSig, hookRun, hookReason)
+			mayHaveTimedOut := (lastSentRun == stateRunning && time.Since(fi.ModTime()) > runningThinkingIdleCutoff) ||
+				((lastSentRun == stateNeedsReview || lastSentRun == stateError || lastSentRun == stateWaiting) && time.Since(fi.ModTime()) > richStateStaleCutoff)
 			if !force && !convSwitched && !mayHaveTimedOut && sig == lastSig && bpid == lastSentBound && (hookRun == "" || hookRun == lastSentRun) {
 				return true
 			}
@@ -6297,7 +6819,8 @@ func registerAgyChatRoutes(
 			if chatTitle == "" {
 				chatTitle = parsed.title
 			}
-			runState := promoteRunStateForActivity(resolveEffectiveRunState(parsed.runState, hookRun, liveTitle), runningTasks, runningSubagents)
+			sv := mgr.resolveUnifiedSessionStateWithSize(cid, bpid, parsed.runState, parsed.stateReason, parsed.stateSeq, parsed.size, hookRun, hookReason, liveTitle, runningTasks, runningSubagents, waitingTimers)
+			runState := sv.State
 
 			var outItems []AgyChatItem
 			var hasMore bool
@@ -6327,10 +6850,11 @@ func registerAgyChatRoutes(
 			_, _ = h.Write(rawQueue)
 			_, _ = h.Write(rawDraft)
 			sum := h.Sum(nil)
-			curHash := fmt.Sprintf("%s|%d|%s|%d|%s|%d|%d|%s|%x", cid, bpid, runState, len(parsed.items), chatTitle, runningTasks, runningSubagents, authSig, sum)
-			if !force && !convSwitched && sentInitial && curHash == lastTailHash && runState == lastSentRun && bpid == lastSentBound {
+			curHash := fmt.Sprintf("%s|%d|%s|%s|%d|%d|%s|%d|%d|%d|%s|%x", cid, bpid, runState, sv.Reason, sv.Seq, len(parsed.items), chatTitle, runningTasks, runningSubagents, waitingTimers, authSig, sum)
+			if !force && !convSwitched && sentInitial && curHash == lastTailHash && runState == lastSentRun && sv.Reason == lastSentReason && bpid == lastSentBound {
 				lastSig = sig
 				lastQueueRev = qRev
+				lastDismissRev = dRev
 				lastDraftAt = curDraft.UpdatedAt
 				lastDraftLen = len(curDraft.Text)
 				lastAuthPromptSig = authSig
@@ -6341,21 +6865,24 @@ func registerAgyChatRoutes(
 			lastSentEmpty = false
 			lastSentBound = bpid
 			lastSentRun = runState
+			lastSentReason = sv.Reason
 			lastTailHash = curHash
 			lastQueueRev = qRev
+			lastDismissRev = dRev
 			lastDraftAt = curDraft.UpdatedAt
 			lastDraftLen = len(curDraft.Text)
 			lastAuthPromptSig = authSig
 			lastTotalCount = len(parsed.items)
 			sentInitial = true
 
-			payload, _ := json.Marshal(map[string]any{
+			frame := map[string]any{
 				"type":                    msgType,
 				"conversation_id":         cid,
 				"provider":                prov,
 				"title":                   chatTitle,
 				"bound_pid":               bpid,
 				"run_state":               runState,
+				"state_seq":               sv.Seq,
 				"last_seq":                parsed.lastSeq,
 				"total_count":             len(parsed.items),
 				"has_more":                hasMore,
@@ -6368,7 +6895,11 @@ func registerAgyChatRoutes(
 				"context":                 ctxStats,
 				"running_tasks_count":     runningTasks,
 				"running_subagents_count": runningSubagents,
-			})
+			}
+			if sv.Reason != "" {
+				frame["state_reason"] = sv.Reason
+			}
+			payload, _ := json.Marshal(frame)
 			return ws.WriteFrame(wsOpText, payload) == nil
 		}
 

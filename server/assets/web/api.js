@@ -90,6 +90,14 @@ export function setPin({ conversationId = '', pid = 0, pinned }) {
   return requestJson('/api/agy/pin', { method: 'POST', body: JSON.stringify(body) });
 }
 
+export function dismissSessionState({ conversationId = '', wtPid = 0, seq = 0 }) {
+  const body = {};
+  if (conversationId) body.conversation_id = conversationId;
+  if (wtPid > 0) body.wt_pid = Number(wtPid);
+  if (seq > 0) body.seq = Number(seq);
+  return requestJson('/api/agy/state/dismiss', { method: 'POST', body: JSON.stringify(body) });
+}
+
 export function updateTitle({ conversationId, title = '', mode = '' }) {
   const body = { conversation_id: conversationId };
   if (title) body.title = title;

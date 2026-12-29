@@ -1527,10 +1527,12 @@ func parseClaudeJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyCo
 			continue
 		}
 		var rec struct {
-			Type        string `json:"type"`
-			Subtype     string `json:"subtype"`
-			IsSidechain bool   `json:"isSidechain"`
-			Timestamp   string `json:"timestamp"`
+			Type        string          `json:"type"`
+			Subtype     string          `json:"subtype"`
+			IsSidechain bool            `json:"isSidechain"`
+			IsError     bool            `json:"isError"`
+			Error       json.RawMessage `json:"error"`
+			Timestamp   string          `json:"timestamp"`
 			Params      *struct {
 				Model string   `json:"model"`
 				Betas []string `json:"betas"`
@@ -1573,6 +1575,24 @@ func parseClaudeJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyCo
 				if rec.Subtype == "turn_duration" || rec.Subtype == "stop_hook_summary" {
 					runState = "idle"
 				}
+			case "error":
+				seq++
+				errMsg := extractRawErrorMessage(rec.Error)
+				if errMsg == "" {
+					errMsg = "执行出错"
+				}
+				items = append(items, AgyChatItem{
+					Seq:       seq,
+					ID:        fmt.Sprintf("cl-%d", seq),
+					Role:      "system",
+					Content:   errMsg,
+					Status:    "error",
+					CreatedAt: rec.Timestamp,
+				})
+				runState = "error"
+			}
+			if rec.IsError {
+				runState = "error"
 			}
 			continue
 		}
@@ -1732,6 +1752,25 @@ func parseClaudeJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyCo
 				runState = "running"
 			}
 		}
+		if rec.IsError {
+			if len(items) > 0 && items[len(items)-1].Seq == seq {
+				items[len(items)-1].Status = "error"
+			} else {
+				errMsg := extractRawErrorMessage(rec.Error)
+				if errMsg == "" {
+					errMsg = "执行出错"
+				}
+				items = append(items, AgyChatItem{
+					Seq:       seq,
+					ID:        fmt.Sprintf("cl-%d", seq),
+					Role:      "system",
+					Content:   errMsg,
+					Status:    "error",
+					CreatedAt: rec.Timestamp,
+				})
+			}
+			runState = "error"
+		}
 	}
 
 	if stats.Model == "" && lastReqModel != "" {
@@ -1803,13 +1842,15 @@ func parsePiJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyContex
 			Provider  string `json:"provider"`
 			ModelID   string `json:"modelId"`
 			Message   *struct {
-				Role       string          `json:"role"`
-				Model      string          `json:"model"`
-				ToolCallID string          `json:"toolCallId"`
-				ToolName   string          `json:"toolName"`
-				IsError    bool            `json:"isError"`
-				Content    json.RawMessage `json:"content"`
-				Usage      *struct {
+				Role         string          `json:"role"`
+				Model        string          `json:"model"`
+				ToolCallID   string          `json:"toolCallId"`
+				ToolName     string          `json:"toolName"`
+				IsError      bool            `json:"isError"`
+				StopReason   string          `json:"stopReason"`
+				ErrorMessage string          `json:"errorMessage"`
+				Content      json.RawMessage `json:"content"`
+				Usage        *struct {
 					Input       int `json:"input"`
 					Output      int `json:"output"`
 					CacheRead   int `json:"cacheRead"`
@@ -1865,6 +1906,8 @@ func parsePiJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyContex
 				}
 				stats.ContextUsed = used
 			}
+			isPiError := strings.EqualFold(strings.TrimSpace(rec.Message.StopReason), "error") ||
+				strings.TrimSpace(rec.Message.ErrorMessage) != ""
 			var blocks []struct {
 				Type      string         `json:"type"`
 				Text      string         `json:"text"`
@@ -1873,35 +1916,57 @@ func parsePiJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyContex
 				Name      string         `json:"name"`
 				Arguments map[string]any `json:"arguments"`
 			}
-			if json.Unmarshal(rec.Message.Content, &blocks) != nil {
+			blocksErr := json.Unmarshal(rec.Message.Content, &blocks)
+			if blocksErr != nil && !isPiError {
 				continue
 			}
 			var thinkParts, textParts []string
 			var tools []AgyChatTool
 			var callIDs []string
-			for _, b := range blocks {
-				switch b.Type {
-				case "thinking":
-					if s := strings.TrimSpace(b.Thinking); s != "" {
-						thinkParts = append(thinkParts, s)
+			if blocksErr == nil {
+				for _, b := range blocks {
+					switch b.Type {
+					case "thinking":
+						if s := strings.TrimSpace(b.Thinking); s != "" {
+							thinkParts = append(thinkParts, s)
+						}
+					case "text":
+						if s := strings.TrimSpace(b.Text); s != "" {
+							textParts = append(textParts, s)
+						}
+					case "toolCall", "tool_use":
+						sum, prev := summarizeGenericToolInput(b.Name, b.Arguments)
+						tools = append(tools, AgyChatTool{
+							Name:        b.Name,
+							Summary:     sum,
+							ArgsPreview: prev,
+							Status:      "running",
+						})
+						callIDs = append(callIDs, b.ID)
 					}
-				case "text":
-					if s := strings.TrimSpace(b.Text); s != "" {
-						textParts = append(textParts, s)
-					}
-				case "toolCall", "tool_use":
-					sum, prev := summarizeGenericToolInput(b.Name, b.Arguments)
-					tools = append(tools, AgyChatTool{
-						Name:        b.Name,
-						Summary:     sum,
-						ArgsPreview: prev,
-						Status:      "running",
-					})
-					callIDs = append(callIDs, b.ID)
 				}
 			}
 			thinking := truncateRunes(strings.Join(thinkParts, "\n"), 1200)
-			if len(tools) > 0 {
+			if isPiError {
+				errBody := strings.TrimSpace(rec.Message.ErrorMessage)
+				if errBody == "" && len(textParts) > 0 {
+					errBody = strings.Join(textParts, "\n\n")
+				}
+				if errBody == "" {
+					errBody = "请求失败"
+				}
+				items = append(items, AgyChatItem{
+					Seq:       seq,
+					ID:        fmt.Sprintf("pi-%d", seq),
+					Role:      "assistant",
+					Content:   errBody,
+					Thinking:  thinking,
+					Status:    "error",
+					CreatedAt: rec.Timestamp,
+					Model:     stats.Model,
+				})
+				runState = "error"
+			} else if len(tools) > 0 {
 				items = append(items, AgyChatItem{
 					Seq:       seq,
 					ID:        fmt.Sprintf("pi-%d", seq),
@@ -2008,8 +2073,9 @@ func parseCodexJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyCon
 		switch rec.Type {
 		case "event_msg":
 			var ev struct {
-				Type           string `json:"type"`
-				Message        string `json:"message"`
+				Type           string          `json:"type"`
+				Message        string          `json:"message"`
+				Error          json.RawMessage `json:"error"`
 				ThreadSettings *struct {
 					Model string `json:"model"`
 				} `json:"thread_settings"`
@@ -2098,7 +2164,31 @@ func parseCodexJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyCon
 				}
 			case "task_complete", "turn_aborted":
 				runState = "idle"
+			case "error", "task_failed":
+				errMsg := strings.TrimSpace(ev.Message)
+				if errMsg == "" {
+					errMsg = extractRawErrorMessage(ev.Error)
+				}
+				if errMsg == "" {
+					errMsg = "执行出错"
+				}
+				items = append(items, AgyChatItem{
+					Seq: seq, ID: fmt.Sprintf("cx-%d", seq), Role: "system",
+					Content: errMsg, Status: "error", CreatedAt: rec.Timestamp, Model: stats.Model,
+				})
+				runState = "error"
 			}
+
+		case "error", "task_failed":
+			errMsg := extractRawErrorMessage(rec.Payload)
+			if errMsg == "" {
+				errMsg = "执行出错"
+			}
+			items = append(items, AgyChatItem{
+				Seq: seq, ID: fmt.Sprintf("cx-%d", seq), Role: "system",
+				Content: errMsg, Status: "error", CreatedAt: rec.Timestamp, Model: stats.Model,
+			})
+			runState = "error"
 
 		case "response_item":
 			var ri struct {
@@ -2264,12 +2354,13 @@ func summarizeConversationMetaFastWithToolState(convID string, fi os.FileInfo) (
 		return s, false
 	}
 	if fi.Size() <= 512*1024 {
-		items, runState, _, err := parseTranscriptByConvID(convID, 0)
+		items, runState, lastSeq, err := parseTranscriptByConvID(convID, 0)
 		if err != nil {
 			return s, false
 		}
 		runningTool := hasActiveRunningTool(items)
-		s.RunState = deriveRichRunState(items, runState, fi.ModTime())
+		s.RunState, s.StateReason = deriveRichRunStateWithReason(items, runState, fi.ModTime())
+		s.StateSeq = lastSeq
 		s.MessageCount = len(items)
 		s.Title, s.Preview = deriveTitleAndPreview(convID, items)
 		return s, runningTool
@@ -2305,31 +2396,25 @@ func summarizeConversationMetaFastWithToolState(convID string, fi os.FileInfo) (
 			tailBuf = tailBuf[idx+1:]
 		}
 	}
-	preview, tailState, tailRunningTool := quickExtractTailPreviewWithTool(prov, tailBuf)
-	if preview != "" {
-		s.Preview = preview
+	tailMeta := quickExtractTailMeta(prov, tailBuf)
+	if tailMeta.preview != "" {
+		s.Preview = tailMeta.preview
 	}
-	switch tailState {
-	case "needs_review":
-		if time.Since(fi.ModTime()) <= 30*time.Minute {
-			s.RunState = "needs_review"
+	if tailMeta.state == stateIdle && tailMeta.lastAssistantText != "" && time.Since(fi.ModTime()) <= richStateStaleCutoff {
+		if detectNaturalLanguageNeedsReview(tailMeta.lastAssistantText) {
+			tailMeta.state = stateNeedsReview
+			tailMeta.reason = reasonDecisionPending
 		}
-	case "error":
-		if time.Since(fi.ModTime()) <= 30*time.Minute {
-			s.RunState = "error"
-		}
-	case "running":
-		s.RunState = applyTranscriptIdleCutoff("running", fi.ModTime(), tailRunningTool)
-	default:
-		s.RunState = "idle"
 	}
+	s.RunState, s.StateReason = applyRichStateCutoff(tailMeta.state, tailMeta.reason, fi.ModTime(), tailMeta.runningTool)
+	s.StateSeq = tailMeta.lastSeq
 	// Estimate message count roughly from file size so UI shows a sensible non-zero count.
 	est := int(fi.Size() / 4096)
 	if est < 10 {
 		est = 10
 	}
 	s.MessageCount = est
-	return s, tailRunningTool
+	return s, tailMeta.runningTool
 }
 
 func quickExtractFirstUserText(prov string, chunk []byte) string {
@@ -2410,27 +2495,17 @@ func isReviewToolName(name string) bool {
 }
 
 func deriveRichRunState(items []AgyChatItem, baseState string, modTime time.Time) string {
-	if len(items) == 0 {
-		return "idle"
-	}
-	if findPendingQuestion(items) != nil && time.Since(modTime) <= 30*time.Minute {
-		return "needs_review"
-	}
-	last := items[len(items)-1]
-	if last.Role == "tool" {
-		for _, t := range last.Tools {
-			if isReviewToolName(t.Name) && (last.Status == "running" || baseState == "running") && time.Since(modTime) <= 30*time.Minute {
-				return "needs_review"
-			}
-		}
-		if last.Status == "error" && baseState != "running" && time.Since(modTime) <= 30*time.Minute {
-			return "error"
-		}
-	}
-	if baseState == "running" {
-		return applyTranscriptIdleCutoff("running", modTime, hasActiveRunningTool(items))
-	}
-	return "idle"
+	st, _ := deriveRichRunStateWithReason(items, baseState, modTime)
+	return st
+}
+
+type quickTailMeta struct {
+	preview           string
+	state             string
+	reason            string
+	runningTool       bool
+	lastAssistantText string
+	lastSeq           int
 }
 
 func quickExtractTailPreview(prov string, chunk []byte) (preview string, state string) {
@@ -2439,7 +2514,12 @@ func quickExtractTailPreview(prov string, chunk []byte) (preview string, state s
 }
 
 func quickExtractTailPreviewWithTool(prov string, chunk []byte) (preview string, state string, runningTool bool) {
-	state = "idle"
+	m := quickExtractTailMeta(prov, chunk)
+	return m.preview, m.state, m.runningTool
+}
+
+func quickExtractTailMeta(prov string, chunk []byte) quickTailMeta {
+	res := quickTailMeta{state: stateIdle}
 	sc := bufio.NewScanner(bytes.NewReader(chunk))
 	sc.Buffer(make([]byte, 32*1024), 2*1024*1024)
 	for sc.Scan() {
@@ -2451,54 +2531,93 @@ func quickExtractTailPreviewWithTool(prov string, chunk []byte) (preview string,
 		case providerAgy:
 			var st rawAgyStep
 			if json.Unmarshal(line, &st) == nil {
+				if st.StepIndex > res.lastSeq {
+					res.lastSeq = st.StepIndex
+				}
 				stUp := strings.ToUpper(strings.TrimSpace(st.Status))
-				if stUp == "ERROR" || stUp == "FAILED" {
-					state = "error"
-					runningTool = false
-					if strings.TrimSpace(st.Content) != "" {
-						preview = "出错: " + truncateRunes(strings.ReplaceAll(strings.TrimSpace(st.Content), "\n", " "), 64)
+				errDetail := extractRawErrorMessage(st.Error)
+				if st.Type == "ERROR_MESSAGE" || (st.Type != "GENERIC" && (stUp == "ERROR" || stUp == "FAILED" || errDetail != "")) {
+					res.state = stateError
+					res.runningTool = false
+					res.lastAssistantText = ""
+					msg := errDetail
+					if msg == "" {
+						msg = strings.TrimSpace(st.Content)
+					}
+					res.reason = classifyErrorReason(msg)
+					if msg != "" {
+						res.preview = "出错: " + truncateRunes(strings.ReplaceAll(msg, "\n", " "), 64)
 					}
 					continue
 				}
 				if st.Type == "PLANNER_RESPONSE" && strings.TrimSpace(st.Content) != "" && len(st.ToolCalls) == 0 {
-					preview = truncateRunes(strings.ReplaceAll(strings.TrimSpace(st.Content), "\n", " "), 72)
-					runningTool = false
+					trimmedContent := strings.TrimSpace(st.Content)
+					res.preview = truncateRunes(strings.ReplaceAll(trimmedContent, "\n", " "), 72)
+					res.runningTool = false
 					if stUp == "RUNNING" {
-						state = "running"
+						res.state = stateRunning
+						res.reason = ""
+						res.lastAssistantText = ""
 					} else {
-						state = "idle"
+						res.state = stateIdle
+						res.reason = ""
+						res.lastAssistantText = trimmedContent
 					}
 				} else if st.Type == "USER_INPUT" && st.Source == "USER_EXPLICIT" {
 					if txt, isSum := cleanUserInputContent(st.Content); !isSum && txt != "" {
-						preview = truncateRunes("我: "+strings.ReplaceAll(txt, "\n", " "), 72)
-						state = "running"
-						runningTool = false
+						res.preview = truncateRunes("我: "+strings.ReplaceAll(txt, "\n", " "), 72)
+						res.state = stateRunning
+						res.reason = ""
+						res.runningTool = false
+						res.lastAssistantText = ""
 					}
 				} else if st.Type == "PLANNER_RESPONSE" && len(st.ToolCalls) > 0 {
+					res.lastAssistantText = ""
 					lastTool := st.ToolCalls[len(st.ToolCalls)-1].Name
-					if isReviewToolName(lastTool) {
-						preview = "等待确认: " + lastTool
-						state = "needs_review"
-						runningTool = false
+					allTimers := true
+					reviewName := ""
+					for _, tc := range st.ToolCalls {
+						if isReviewToolName(tc.Name) {
+							reviewName = tc.Name
+						}
+						if !isTimerToolName(tc.Name) {
+							allTimers = false
+						}
+					}
+					if reviewName != "" {
+						res.preview = "等待确认: " + reviewName
+						res.state = stateNeedsReview
+						res.reason = reviewToolReason(reviewName)
+						res.runningTool = false
+					} else if allTimers {
+						res.preview = "定时等待中"
+						res.state = stateWaiting
+						res.reason = reasonTimerWaiting
+						res.runningTool = false
 					} else {
-						preview = "正在执行: " + lastTool
-						state = "running"
-						runningTool = true
+						res.preview = "正在执行: " + lastTool
+						res.state = stateRunning
+						res.reason = ""
+						res.runningTool = true
 					}
 				} else if st.Type == "PLANNER_RESPONSE" && (stUp == "RUNNING" || strings.TrimSpace(st.Thinking) != "") {
-					state = "running"
-					runningTool = false
+					res.state = stateRunning
+					res.reason = ""
+					res.runningTool = false
+					res.lastAssistantText = ""
 				} else if st.Type == "SYSTEM_MESSAGE" || st.Type == "GENERIC" {
-					// Tool output returned or background/subagent wakeup arrived -> model is actively thinking next step.
-					state = "running"
-					runningTool = st.Type == "GENERIC" && stUp == "RUNNING"
+					res.lastAssistantText = ""
+					res.state = stateRunning
+					res.reason = ""
+					res.runningTool = st.Type == "GENERIC" && stUp == "RUNNING"
 				}
 			}
 		case providerClaude:
 			var rec struct {
-				Type    string `json:"type"`
-				Subtype string `json:"subtype"`
-				IsError bool   `json:"isError"`
+				Type    string          `json:"type"`
+				Subtype string          `json:"subtype"`
+				IsError bool            `json:"isError"`
+				Error   json.RawMessage `json:"error"`
 				Message *struct {
 					StopReason string          `json:"stop_reason"`
 					Content    json.RawMessage `json:"content"`
@@ -2508,93 +2627,148 @@ func quickExtractTailPreviewWithTool(prov string, chunk []byte) (preview string,
 				if rec.Message == nil {
 					switch rec.Type {
 					case "api-request", "call-started":
-						state = "running"
-						runningTool = false
+						res.state = stateRunning
+						res.reason = ""
+						res.runningTool = false
+						res.lastAssistantText = ""
 					case "system":
 						if rec.Subtype == "turn_duration" || rec.Subtype == "stop_hook_summary" {
-							state = "idle"
-							runningTool = false
+							res.state = stateIdle
+							res.reason = ""
+							res.runningTool = false
 						}
+					case "error":
+						res.state = stateError
+						res.reason = classifyErrorReason(extractRawErrorMessage(rec.Error))
+						res.runningTool = false
+						res.lastAssistantText = ""
+					}
+					if rec.IsError {
+						res.state = stateError
+						res.reason = classifyErrorReason(extractRawErrorMessage(rec.Error))
+						res.runningTool = false
+						res.lastAssistantText = ""
 					}
 					continue
 				}
 				rawStr := string(rec.Message.Content)
 				if rec.Type == "assistant" {
-					if strings.Contains(rawStr, `"ExitPlanMode"`) || strings.Contains(rawStr, `"AskUserQuestion"`) {
-						state = "needs_review"
-						runningTool = false
-						preview = "等待确认/审核..."
+					if strings.Contains(rawStr, `"ExitPlanMode"`) {
+						res.state = stateNeedsReview
+						res.reason = reasonPlanReview
+						res.runningTool = false
+						res.lastAssistantText = ""
+						res.preview = "等待确认: 计划审批"
+					} else if strings.Contains(rawStr, `"AskUserQuestion"`) {
+						res.state = stateNeedsReview
+						res.reason = reasonQuestionSelect
+						res.runningTool = false
+						res.lastAssistantText = ""
+						res.preview = "等待确认: 问题选择"
 					} else if strings.Contains(rawStr, `"tool_use"`) {
-						state = "running"
-						runningTool = true
+						res.state = stateRunning
+						res.reason = ""
+						res.runningTool = true
+						res.lastAssistantText = ""
 						if txt := strings.TrimSpace(extractFlexContentText(rec.Message.Content)); txt != "" {
-							preview = truncateRunes(strings.ReplaceAll(txt, "\n", " "), 72)
+							res.preview = truncateRunes(strings.ReplaceAll(txt, "\n", " "), 72)
 						} else {
-							preview = "正在调用工具..."
+							res.preview = "正在调用工具..."
 						}
 					} else if txt := strings.TrimSpace(extractFlexContentText(rec.Message.Content)); txt != "" {
-						preview = truncateRunes(strings.ReplaceAll(txt, "\n", " "), 72)
-						runningTool = false
+						res.preview = truncateRunes(strings.ReplaceAll(txt, "\n", " "), 72)
+						res.runningTool = false
 						if rec.Message.StopReason == "tool_use" {
-							state = "running"
+							res.state = stateRunning
+							res.reason = ""
+							res.lastAssistantText = ""
 						} else {
-							state = "idle"
+							res.state = stateIdle
+							res.reason = ""
+							res.lastAssistantText = txt
 						}
 					} else if strings.Contains(rawStr, `"thinking"`) {
-						state = "running"
-						runningTool = false
-						preview = "思考中..."
+						res.state = stateRunning
+						res.reason = ""
+						res.runningTool = false
+						res.lastAssistantText = ""
+						res.preview = "思考中..."
 					}
 				} else if rec.Type == "user" {
-					runningTool = false
+					res.runningTool = false
+					res.lastAssistantText = ""
 					if strings.Contains(rawStr, `"tool_result"`) {
-						state = "running"
+						res.state = stateRunning
+						res.reason = ""
 					} else if txt := strings.TrimSpace(extractFlexContentText(rec.Message.Content)); txt != "" {
-						preview = truncateRunes("我: "+strings.ReplaceAll(txt, "\n", " "), 72)
-						state = "running"
+						res.preview = truncateRunes("我: "+strings.ReplaceAll(txt, "\n", " "), 72)
+						res.state = stateRunning
+						res.reason = ""
 					}
 				}
 				if rec.IsError {
-					state = "error"
-					runningTool = false
+					res.state = stateError
+					res.reason = classifyErrorReason(extractRawErrorMessage(rec.Error))
+					res.runningTool = false
+					res.lastAssistantText = ""
 				}
 			}
 		case providerPi:
 			var rec struct {
 				Type    string `json:"type"`
 				Message *struct {
-					Role    string          `json:"role"`
-					Content json.RawMessage `json:"content"`
+					Role         string          `json:"role"`
+					StopReason   string          `json:"stopReason"`
+					ErrorMessage string          `json:"errorMessage"`
+					Content      json.RawMessage `json:"content"`
 				} `json:"message"`
 			}
 			if json.Unmarshal(line, &rec) == nil && rec.Type == "message" && rec.Message != nil {
 				rawStr := string(rec.Message.Content)
 				if rec.Message.Role == "assistant" {
-					if strings.Contains(rawStr, `"toolCall"`) || strings.Contains(rawStr, `"tool_use"`) {
-						state = "running"
-						runningTool = true
+					if strings.EqualFold(strings.TrimSpace(rec.Message.StopReason), "error") || strings.TrimSpace(rec.Message.ErrorMessage) != "" {
+						res.state = stateError
+						res.reason = classifyErrorReason(rec.Message.ErrorMessage)
+						res.runningTool = false
+						res.lastAssistantText = ""
+						if msg := strings.TrimSpace(rec.Message.ErrorMessage); msg != "" {
+							res.preview = "出错: " + truncateRunes(strings.ReplaceAll(msg, "\n", " "), 64)
+						}
+					} else if strings.Contains(rawStr, `"toolCall"`) || strings.Contains(rawStr, `"tool_use"`) {
+						res.state = stateRunning
+						res.reason = ""
+						res.runningTool = true
+						res.lastAssistantText = ""
 						if txt := strings.TrimSpace(extractFlexContentText(rec.Message.Content)); txt != "" {
-							preview = truncateRunes(strings.ReplaceAll(txt, "\n", " "), 72)
+							res.preview = truncateRunes(strings.ReplaceAll(txt, "\n", " "), 72)
 						} else {
-							preview = "正在调用工具..."
+							res.preview = "正在调用工具..."
 						}
 					} else if txt := strings.TrimSpace(extractFlexContentText(rec.Message.Content)); txt != "" {
-						preview = truncateRunes(strings.ReplaceAll(txt, "\n", " "), 72)
-						state = "idle"
-						runningTool = false
+						res.preview = truncateRunes(strings.ReplaceAll(txt, "\n", " "), 72)
+						res.state = stateIdle
+						res.reason = ""
+						res.runningTool = false
+						res.lastAssistantText = txt
 					} else if strings.Contains(rawStr, `"thinking"`) {
-						state = "running"
-						runningTool = false
-						preview = "思考中..."
+						res.state = stateRunning
+						res.reason = ""
+						res.runningTool = false
+						res.lastAssistantText = ""
+						res.preview = "思考中..."
 					}
 				} else if rec.Message.Role == "toolResult" {
-					state = "running"
-					runningTool = false
+					res.state = stateRunning
+					res.reason = ""
+					res.runningTool = false
+					res.lastAssistantText = ""
 				} else if rec.Message.Role == "user" {
 					if txt := strings.TrimSpace(extractFlexContentText(rec.Message.Content)); txt != "" {
-						preview = truncateRunes("我: "+strings.ReplaceAll(txt, "\n", " "), 72)
-						state = "running"
-						runningTool = false
+						res.preview = truncateRunes("我: "+strings.ReplaceAll(txt, "\n", " "), 72)
+						res.state = stateRunning
+						res.reason = ""
+						res.runningTool = false
+						res.lastAssistantText = ""
 					}
 				}
 			}
@@ -2607,26 +2781,48 @@ func quickExtractTailPreviewWithTool(prov string, chunk []byte) (preview string,
 				switch rec.Type {
 				case "event_msg":
 					var ev struct {
-						Type    string `json:"type"`
-						Message string `json:"message"`
+						Type    string          `json:"type"`
+						Message string          `json:"message"`
+						Error   json.RawMessage `json:"error"`
 					}
 					if json.Unmarshal(rec.Payload, &ev) == nil {
 						if ev.Type == "agent_message" && strings.TrimSpace(ev.Message) != "" {
-							preview = truncateRunes(strings.ReplaceAll(ev.Message, "\n", " "), 72)
-							state = "idle"
-							runningTool = false
+							txt := strings.TrimSpace(ev.Message)
+							res.preview = truncateRunes(strings.ReplaceAll(txt, "\n", " "), 72)
+							res.state = stateIdle
+							res.reason = ""
+							res.runningTool = false
+							res.lastAssistantText = txt
 						} else if ev.Type == "user_message" && strings.TrimSpace(ev.Message) != "" {
-							preview = truncateRunes("我: "+strings.ReplaceAll(ev.Message, "\n", " "), 72)
-							state = "running"
-							runningTool = false
+							res.preview = truncateRunes("我: "+strings.ReplaceAll(ev.Message, "\n", " "), 72)
+							res.state = stateRunning
+							res.reason = ""
+							res.runningTool = false
+							res.lastAssistantText = ""
 						} else if ev.Type == "task_complete" || ev.Type == "turn_aborted" {
-							state = "idle"
-							runningTool = false
+							res.state = stateIdle
+							res.reason = ""
+							res.runningTool = false
 						} else if ev.Type == "error" || ev.Type == "task_failed" {
-							state = "error"
-							runningTool = false
+							errMsg := strings.TrimSpace(ev.Message)
+							if errMsg == "" {
+								errMsg = extractRawErrorMessage(ev.Error)
+							}
+							res.state = stateError
+							res.reason = classifyErrorReason(errMsg)
+							res.runningTool = false
+							res.lastAssistantText = ""
+							if errMsg != "" {
+								res.preview = "出错: " + truncateRunes(strings.ReplaceAll(errMsg, "\n", " "), 64)
+							}
 						}
 					}
+				case "error", "task_failed":
+					errMsg := extractRawErrorMessage(rec.Payload)
+					res.state = stateError
+					res.reason = classifyErrorReason(errMsg)
+					res.runningTool = false
+					res.lastAssistantText = ""
 				case "response_item":
 					var ri struct {
 						Type string `json:"type"`
@@ -2635,19 +2831,30 @@ func quickExtractTailPreviewWithTool(prov string, chunk []byte) (preview string,
 					if json.Unmarshal(rec.Payload, &ri) == nil {
 						switch ri.Type {
 						case "function_call", "custom_tool_call":
-							state = "running"
-							runningTool = true
-							if ri.Name != "" {
-								preview = "正在执行: " + ri.Name
+							res.lastAssistantText = ""
+							if isReviewToolName(ri.Name) {
+								res.state = stateNeedsReview
+								res.reason = reviewToolReason(ri.Name)
+								res.runningTool = false
+								res.preview = "等待确认: " + ri.Name
+							} else {
+								res.state = stateRunning
+								res.reason = ""
+								res.runningTool = true
+								if ri.Name != "" {
+									res.preview = "正在执行: " + ri.Name
+								}
 							}
 						case "function_call_output", "custom_tool_call_output", "reasoning":
-							state = "running"
-							runningTool = false
+							res.state = stateRunning
+							res.reason = ""
+							res.runningTool = false
+							res.lastAssistantText = ""
 						}
 					}
 				}
 			}
 		}
 	}
-	return preview, state, runningTool
+	return res
 }

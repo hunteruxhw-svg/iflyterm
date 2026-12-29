@@ -66,6 +66,7 @@ type AgyBgTask struct {
 	Description string `json:"description"`
 	Status      string `json:"status"` // "running" | "done" | "failed"
 	IsDaemon    bool   `json:"is_daemon,omitempty"`
+	IsTimer     bool   `json:"is_timer,omitempty"`
 	ExitCode    *int   `json:"exit_code,omitempty"`
 	Duration    string `json:"duration,omitempty"`
 	LogPath     string `json:"log_path,omitempty"`
@@ -420,6 +421,7 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 	type pendingRunCall struct {
 		summary  string
 		isDaemon bool
+		isTimer  bool
 	}
 	var pendingRunCalls []pendingRunCall
 	var pendingSubCalls []pendingSubagentCall
@@ -505,6 +507,20 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 						summary:  summary,
 						isDaemon: isDaemon,
 					})
+				case "schedule":
+					summary := cleanArgString(tc.Args["Prompt"])
+					if summary == "" {
+						summary = "定时任务"
+					}
+					isDaemon := false
+					if d, ok := tc.Args["IsDaemon"].(bool); ok {
+						isDaemon = d
+					}
+					pendingRunCalls = append(pendingRunCalls, pendingRunCall{
+						summary:  summary,
+						isDaemon: isDaemon,
+						isTimer:  true,
+					})
 				case "manage_task":
 					action := strings.ToLower(cleanArgString(tc.Args["Action"]))
 					if action == "kill" {
@@ -549,10 +565,48 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 				}
 				fallbackSum := ""
 				isDaemon := false
+				isTimer := false
+				lowContent := strings.ToLower(st.Content)
+				contentLooksTimer := strings.Contains(lowContent, "timer (") ||
+					strings.Contains(lowContent, "cron (") ||
+					strings.Contains(lowContent, "scheduled timer") ||
+					strings.Contains(lowContent, "schedule tool") ||
+					strings.Contains(lowContent, "one-shot timer")
 				if len(pendingRunCalls) > 0 {
-					fallbackSum = pendingRunCalls[0].summary
-					isDaemon = pendingRunCalls[0].isDaemon
-					pendingRunCalls = pendingRunCalls[1:]
+					matchIdx := -1
+					rawDesc := extractTaskDescription(st.Content, "", "")
+					if rawDesc != "" {
+						lowDesc := strings.ToLower(rawDesc)
+						for idx, cand := range pendingRunCalls {
+							if cand.summary == "" {
+								continue
+							}
+							lowSum := strings.ToLower(cand.summary)
+							if lowDesc == lowSum || strings.Contains(lowDesc, lowSum) || strings.Contains(lowSum, lowDesc) {
+								matchIdx = idx
+								break
+							}
+						}
+					}
+					if matchIdx < 0 && contentLooksTimer {
+						for idx, cand := range pendingRunCalls {
+							if cand.isTimer {
+								matchIdx = idx
+								break
+							}
+						}
+					}
+					if matchIdx < 0 {
+						matchIdx = 0
+					}
+					picked := pendingRunCalls[matchIdx]
+					fallbackSum = picked.summary
+					isDaemon = picked.isDaemon
+					isTimer = picked.isTimer
+					pendingRunCalls = append(pendingRunCalls[:matchIdx], pendingRunCalls[matchIdx+1:]...)
+				}
+				if !isTimer && contentLooksTimer {
+					isTimer = true
 				}
 				desc := extractTaskDescription(st.Content, fallbackSum, tid)
 				logPath := filepath.Join(agyBrainDir(), convID, ".system_generated", "tasks", tid+".log")
@@ -571,6 +625,7 @@ func parseFullAgyTelemetry(convID, path string) (AgyContextStats, []AgyBgTask, a
 					Description: desc,
 					Status:      "running",
 					IsDaemon:    isDaemon,
+					IsTimer:     isTimer,
 					LogPath:     logPath,
 					StartedAt:   st.CreatedAt,
 					UpdatedAt:   st.CreatedAt,
@@ -1146,8 +1201,14 @@ func refreshTaskLogStats(tasks []AgyBgTask, transcriptMod time.Time) {
 			lastTouch = transcriptMod
 		}
 		// Prevent historical stale/killed tasks (including missing timestamps) from staying stuck in "running".
-		if tasks[i].Status == "running" && !tasks[i].IsDaemon && !lastTouch.IsZero() && now.Sub(lastTouch) > staleBgTaskCutoff {
-			tasks[i].Status = "done"
+		if tasks[i].Status == "running" && !tasks[i].IsDaemon && !lastTouch.IsZero() {
+			cutoff := staleBgTaskCutoff
+			if tasks[i].IsTimer {
+				cutoff = staleTimerTaskCutoff
+			}
+			if now.Sub(lastTouch) > cutoff {
+				tasks[i].Status = "done"
+			}
 		}
 	}
 	// Keep genuinely running tasks at top after stale-status cleanup.
@@ -1161,7 +1222,17 @@ func refreshTaskLogStats(tasks []AgyBgTask, transcriptMod time.Time) {
 func countRunningTasks(tasks []AgyBgTask) int {
 	n := 0
 	for _, t := range tasks {
-		if t.Status == "running" && !t.IsDaemon {
+		if t.Status == "running" && !t.IsDaemon && !t.IsTimer {
+			n++
+		}
+	}
+	return n
+}
+
+func countWaitingTimers(tasks []AgyBgTask) int {
+	n := 0
+	for _, t := range tasks {
+		if t.Status == "running" && !t.IsDaemon && t.IsTimer {
 			n++
 		}
 	}
@@ -1192,27 +1263,42 @@ func (ts *telemetryStore) countRunningSubagentsFromMeta(rawRootID string, rootMe
 
 // getActivitySummary fetches telemetry, background tasks, and running task/subagent counts in a single pass.
 func (ts *telemetryStore) getActivitySummary(convID string) (AgyContextStats, []AgyBgTask, int, int) {
+	ctxStats, bgTasks, runningTasks, runningSubagents, _ := ts.getActivitySummaryWithTimers(convID)
+	return ctxStats, bgTasks, runningTasks, runningSubagents
+}
+
+// getActivitySummaryWithTimers fetches telemetry, background tasks, active running task/subagent counts,
+// and active waiting timer counts in a single pass.
+func (ts *telemetryStore) getActivitySummaryWithTimers(convID string) (AgyContextStats, []AgyBgTask, int, int, int) {
 	ctxStats, bgTasks, rootMeta := ts.getFullForConversation(convID)
 	runningTasks := countRunningTasks(bgTasks)
+	waitingTimers := countWaitingTimers(bgTasks)
 	prov, rawRootID := splitConvID(convID)
 	runningSubagents := 0
 	if prov == providerAgy {
 		runningSubagents = ts.countRunningSubagentsFromMeta(rawRootID, rootMeta)
 	}
-	return ctxStats, bgTasks, runningTasks, runningSubagents
+	return ctxStats, bgTasks, runningTasks, runningSubagents, waitingTimers
 }
 
 // getActivityCounts returns active non-daemon background task & subagent counts with zero work for non-agy providers.
 func (ts *telemetryStore) getActivityCounts(convID string) (int, int) {
+	rt, rs, _ := ts.getActivityCountsWithTimers(convID)
+	return rt, rs
+}
+
+// getActivityCountsWithTimers returns active non-daemon/non-timer running tasks, running subagents,
+// and active waiting schedule timers with zero work for non-agy providers.
+func (ts *telemetryStore) getActivityCountsWithTimers(convID string) (int, int, int) {
 	if ts == nil || !isValidConvID(convID) {
-		return 0, 0
+		return 0, 0, 0
 	}
 	prov, rawRootID := splitConvID(convID)
 	if prov != providerAgy || rawRootID == "" {
-		return 0, 0
+		return 0, 0, 0
 	}
 	_, bgTasks, rootMeta := ts.getFullForConversation(convID)
-	return countRunningTasks(bgTasks), ts.countRunningSubagentsFromMeta(rawRootID, rootMeta)
+	return countRunningTasks(bgTasks), ts.countRunningSubagentsFromMeta(rawRootID, rootMeta), countWaitingTimers(bgTasks)
 }
 
 func promoteRunStateForActivity(runState string, runningTasks, runningSubagents int) string {

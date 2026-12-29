@@ -9,6 +9,7 @@ import {
   resumeChat,
   closeSession,
   setPin,
+  dismissSessionState,
   updateTitle,
   fetchAutoRetryConfig,
   updateAutoRetryConfig,
@@ -41,6 +42,9 @@ import {
 } from './store.js';
 import {
   renderSidebarHtml,
+  renderAttentionBarHtml,
+  runStateBadge,
+  isHardBlockStateReason,
   buildMessageNodeSpecs,
   renderPendingQuestionHtml,
   renderPendingAuthHtml,
@@ -77,6 +81,7 @@ const hostSubEl = $('hostSub');
 const connDot = $('connDot');
 const globalSearchInput = $('globalSearchInput');
 const btnClearGlobalSearch = $('btnClearGlobalSearch');
+const attentionBar = $('attentionBar');
 const sidebarList = $('sidebarList');
 const btnNewChat = $('btnNewChat');
 const btnSidebarTerminal = $('btnSidebarTerminal');
@@ -199,6 +204,9 @@ let convPollCount = 0;
 let convRefreshSeq = 0;
 let lastTabSig = '';
 let lastSidebarHtml = '';
+let lastAttentionHtml = '';
+const attentionCycleIdx = { needs_review: -1, error: -1 };
+const dismissingStateKeys = new Set();
 let lastGapBackfillAt = 0;
 let activeSocketGen = 0;
 let openSessionSeq = 0;
@@ -271,11 +279,52 @@ function isFocusInTerminal() {
   return !!(el && el.closest && el.closest('#wbTermMount, .xterm'));
 }
 
+function buildTabTitlePrefix(activeRunState = '') {
+  let reviewCnt = 0;
+  let errorCnt = 0;
+  for (const t of store.tabs) {
+    if (!t.has_agy && t.run_state !== 'needs_review' && t.run_state !== 'error') continue;
+    if (t.run_state === 'needs_review') reviewCnt++;
+    else if (t.run_state === 'error') errorCnt++;
+  }
+  if (reviewCnt > 0 && errorCnt > 0) return '(' + reviewCnt + '待确认·' + errorCnt + '出错) ';
+  if (reviewCnt > 0) return '(' + reviewCnt + '待确认) ';
+  if (errorCnt > 0) return '(' + errorCnt + '出错) ';
+  if (activeRunState === 'running') return '⟳ ';
+  return '';
+}
+
+function updateDocumentTitle(customTitle = '') {
+  const a = store.active;
+  const hasSession = !!(a.conversationId || a.boundPid > 0);
+  const prefix = buildTabTitlePrefix(hasSession ? a.runState : '');
+  if (customTitle) {
+    document.title = prefix + customTitle + ' - iFlyTerm';
+    return;
+  }
+  if (!hasSession) {
+    document.title = prefix + 'iFlyTerm 对话';
+    return;
+  }
+  document.title = prefix + (a.title || 'iFlyTerm') + ' - iFlyTerm';
+}
+
 function syncPureTerminalHeader(tab, { confirmedGone = false } = {}) {
   if (!pureTermMode) return;
   const pid = store.active.boundPid || 0;
   const title = (tab && tab.title) || store.active.title || ('终端 #' + pid);
+  if (tab) {
+    store.active.runState = tab.run_state || 'idle';
+    store.active.stateReason = tab.state_reason || '';
+    store.active.stateSeq = Number(tab.state_seq || 0);
+  }
   const parts = [];
+  const curRunState = (tab && tab.run_state) || store.active.runState || 'idle';
+  const curReason = String((tab && tab.state_reason) || store.active.stateReason || '').trim();
+  if (curRunState === 'needs_review' || curRunState === 'error' || curRunState === 'waiting') {
+    const b = runStateBadge(curRunState, true, false);
+    parts.push(curReason ? (b.label + ' · ' + curReason) : b.label);
+  }
   if (pid > 0) parts.push('PID ' + pid);
   if (tab && tab.cwd) parts.push(tab.cwd);
   else if (confirmedGone && pid > 0) parts.push('终端已关闭');
@@ -288,9 +337,7 @@ function syncPureTerminalHeader(tab, { confirmedGone = false } = {}) {
     btnWbSwitchToChat.dataset.convId = tab.conversation_id || '';
     btnWbSwitchToChat.dataset.pid = String(tab.wt_pid || pid);
   }
-  const reviewTabs = store.tabs.filter(t => t.has_agy && (t.run_state === 'needs_review' || t.run_state === 'error')).length;
-  const prefix = reviewTabs > 0 ? ('(' + reviewTabs + '待审) ') : '';
-  document.title = prefix + title + ' - iFlyTerm';
+  updateDocumentTitle(title);
 }
 
 function exitPureTerminalMode({ keepWorkbench = false } = {}) {
@@ -322,6 +369,8 @@ function leavePureTerminalToWelcome() {
   a.provider = '';
   a.cwd = '';
   a.runState = 'idle';
+  a.stateReason = '';
+  a.stateSeq = 0;
   a.items = [];
   a.hasMore = false;
   a.loadedOlder = false;
@@ -369,7 +418,9 @@ function openPureTerminal(pid, tabHint = null) {
   a.title = (tab && tab.title) || ('终端 #' + numPid);
   a.provider = '';
   a.cwd = (tab && tab.cwd) || '';
-  a.runState = 'idle';
+  a.runState = (tab && tab.run_state) || 'idle';
+  a.stateReason = (tab && tab.state_reason) || '';
+  a.stateSeq = Number((tab && tab.state_seq) || 0);
   a.items = [];
   a.hasMore = false;
   a.loadedOlder = false;
@@ -646,11 +697,23 @@ function renderHostHeader() {
   connDot.className = 'conn-dot ' + (store.host.connected ? 'ok' : 'warn');
 }
 
+function renderAttentionBar() {
+  if (!attentionBar) return;
+  const html = renderAttentionBarHtml(store);
+  if (html === lastAttentionHtml) return;
+  lastAttentionHtml = html;
+  attentionBar.innerHTML = html;
+  attentionBar.classList.toggle('hidden', !html);
+}
+
 function renderSidebar() {
+  renderAttentionBar();
   const html = renderSidebarHtml(store);
-  if (html === lastSidebarHtml) return;
-  lastSidebarHtml = html;
-  sidebarList.innerHTML = html;
+  if (html !== lastSidebarHtml) {
+    lastSidebarHtml = html;
+    sidebarList.innerHTML = html;
+  }
+  if (!pureTermMode) updateDocumentTitle();
 }
 
 function renderChatHeader() {
@@ -662,7 +725,7 @@ function renderChatHeader() {
     chatSubtitleEl.className = 'chat-subtitle';
     btnChatTeamBadge.classList.add('hidden');
     btnChatMonitor.classList.add('hidden');
-    document.title = 'iFlyTerm 对话';
+    updateDocumentTitle();
     return;
   }
 
@@ -674,11 +737,20 @@ function renderChatHeader() {
     subHtmlParts.push(escapeHtml('子会话 · 只读'));
   } else if (a.boundPid <= 0) {
     subHtmlParts.push(escapeHtml('历史只读'));
-  } else if (a.runState === 'running') {
-    subHtmlParts.push('<span class="header-run-indicator"><span class="status-dot running" aria-hidden="true"></span>运行中</span>');
   } else {
-    const stateLabel = { needs_review: '待审核', error: '出错', idle: '空闲' }[a.runState] || '空闲';
-    subHtmlParts.push(escapeHtml(stateLabel));
+    const badge = runStateBadge(a.runState, true, false);
+    const reason = String(a.stateReason || '').trim();
+    const stateText = reason ? (badge.label + ' · ' + reason) : badge.label;
+    const canDismiss = a.runState === 'needs_review' && !a.pendingAuthPrompt && !isHardBlockStateReason(reason);
+    let pillHtml = '<span class="header-run-indicator">'
+      + '<span class="status-badge header-state-pill ' + badge.cls + '">'
+      + '<span class="badge-dot" aria-hidden="true"></span>'
+      + '<span>' + escapeHtml(stateText) + '</span></span>';
+    if (canDismiss) {
+      pillHtml += '<button type="button" class="header-dismiss-btn" data-act="dismiss-active-state" title="已确认或无需处理，标记为空闲">标为空闲</button>';
+    }
+    pillHtml += '</span>';
+    subHtmlParts.push(pillHtml);
   }
   if (a.context && a.context.context_limit > 0) {
     const rawPct = Number(a.context.context_percent || 0);
@@ -694,7 +766,10 @@ function renderChatHeader() {
   chatSubtitleEl.innerHTML = subHtmlParts.join(' · ');
   chatSubtitleEl.className = 'chat-subtitle'
     + (a.wsStatus === 'closed' || a.wsStatus === 'error' ? ' warn'
-      : (a.runState === 'error' ? ' error' : (a.runState === 'running' ? ' running' : '')));
+      : (a.runState === 'error' ? ' error'
+        : (a.runState === 'needs_review' ? ' review'
+          : (a.runState === 'waiting' ? ' waiting'
+            : (a.runState === 'running' ? ' running' : '')))));
 
   // Team chip
   const tab = store.tabs.find(t => (a.conversationId && t.conversation_id === a.conversationId) || (a.boundPid > 0 && t.wt_pid === a.boundPid));
@@ -723,9 +798,7 @@ function renderChatHeader() {
   }
 
   // Dynamic browser tab title
-  const reviewTabs = store.tabs.filter(t => t.has_agy && (t.run_state === 'needs_review' || t.run_state === 'error')).length;
-  const prefix = reviewTabs > 0 ? ('(' + reviewTabs + '待审) ') : (a.runState === 'running' ? '⟳ ' : '');
-  document.title = prefix + (a.title || 'iFlyTerm') + ' - iFlyTerm';
+  updateDocumentTitle();
 }
 
 function hydrateDeliverableSizes(roots = [chatMessages]) {
@@ -1200,6 +1273,31 @@ const chatSocket = new ChatSocket({
     const res = mergeChatFrame(store.active, frame);
     const isSide = !!store.active.rootConversationId;
 
+    // Sync active main session's real-time 5-state back into store.tabs so sidebar badges,
+    // top attention bar, and browser tab title update immediately without waiting for poll.
+    if (!isSide && frame.run_state !== undefined) {
+      const targetCid = store.active.conversationId || '';
+      const targetPid = Number(store.active.boundPid || 0);
+      let tabUpdated = false;
+      for (const t of store.tabs) {
+        if ((targetCid && t.conversation_id === targetCid) || (targetPid > 0 && Number(t.wt_pid || 0) === targetPid)) {
+          const nextSt = store.active.runState || 'idle';
+          const nextRs = store.active.stateReason || '';
+          const nextSq = Number(store.active.stateSeq || 0);
+          if (t.run_state !== nextSt || (t.state_reason || '') !== nextRs || Number(t.state_seq || 0) !== nextSq) {
+            t.run_state = nextSt;
+            t.state_reason = nextRs;
+            t.state_seq = nextSq;
+            tabUpdated = true;
+          }
+          break;
+        }
+      }
+      if (tabUpdated) {
+        renderSidebar();
+      }
+    }
+
     if (res.cleared || res.convSwitched) {
       store.ui.expandedThinkings.clear();
       store.ui.expandedTools.clear();
@@ -1329,6 +1427,8 @@ async function openConversation({
     a.provider = (rootTab && rootTab.provider) || '';
     a.cwd = (rootTab && rootTab.cwd) || '';
     a.runState = 'idle';
+    a.stateReason = '';
+    a.stateSeq = 0;
   } else {
     tab = store.tabs.find(t => (conversationId && t.conversation_id === conversationId) || (pid > 0 && t.wt_pid === pid));
     hist = store.conversations.find(c => conversationId && c.conversation_id === conversationId);
@@ -1337,6 +1437,8 @@ async function openConversation({
       a.provider = tab.provider || '';
       a.cwd = tab.cwd || '';
       a.runState = tab.run_state || 'idle';
+      a.stateReason = tab.state_reason || '';
+      a.stateSeq = Number(tab.state_seq || 0);
       if (!a.conversationId && tab.conversation_id) a.conversationId = tab.conversation_id;
       if (!a.boundPid && tab.wt_pid) a.boundPid = tab.wt_pid;
     } else if (hist) {
@@ -1344,12 +1446,16 @@ async function openConversation({
       a.provider = hist.provider || '';
       a.cwd = '';
       a.runState = hist.run_state || 'idle';
+      a.stateReason = hist.state_reason || '';
+      a.stateSeq = Number(hist.state_seq || 0);
       if (!a.boundPid && hist.bound_pid) a.boundPid = hist.bound_pid;
     } else {
       a.title = shortConvId(conversationId) || '新对话';
       a.provider = '';
       a.cwd = '';
       a.runState = 'idle';
+      a.stateReason = '';
+      a.stateSeq = 0;
     }
   }
 
@@ -1456,8 +1562,14 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
         ));
         const prev = (nt.conversation_id && prevByCid.get(nt.conversation_id)) || (sameConvOnPid ? prevPidTab : null);
         if (!prev) return nt;
+        const preserveTranscriptState = (nt.run_state === 'idle' || !nt.run_state) &&
+          !Number(nt.state_seq || 0) &&
+          (prev.run_state === 'needs_review' || prev.run_state === 'error' || prev.run_state === 'waiting');
         return {
           ...nt,
+          run_state: preserveTranscriptState ? prev.run_state : nt.run_state,
+          state_reason: preserveTranscriptState ? (prev.state_reason || '') : (nt.state_reason || ''),
+          state_seq: preserveTranscriptState ? Number(prev.state_seq || 0) : Number(nt.state_seq || 0),
           pinned: nt.pinned !== undefined ? nt.pinned : prev.pinned,
           pinned_at: nt.pinned_at !== undefined ? nt.pinned_at : prev.pinned_at,
           team: nt.team !== undefined ? nt.team : prev.team,
@@ -1930,8 +2042,8 @@ async function populateAtSuggest(query) {
     return;
   }
 
-  // Active agent sessions sorted by urgency (needs_review > error > running > idle)
-  const rank = { needs_review: 0, error: 1, running: 2, idle: 3 };
+  // Active agent sessions sorted by urgency (needs_review > error > running > waiting > idle)
+  const rank = { needs_review: 0, error: 1, running: 2, waiting: 3, idle: 4 };
   const lowQ = query.toLowerCase();
   const candidates = store.tabs
     .filter(t => t.has_agy && t.conversation_id && t.conversation_id !== store.active.conversationId)
@@ -2829,7 +2941,59 @@ btnChatMonitor.onclick = () => {
   if (workbenchOpen && workbenchTab === 'monitor') closeWorkbench();
   else openWorkbench('monitor');
 };
-chatTitleWrap.onclick = () => {
+async function handleDismissState({ conversationId = '', wtPid = 0, seq = 0, triggerBtn = null }) {
+  const lockKey = conversationId ? ('cid:' + conversationId) : (wtPid > 0 ? ('pid:' + wtPid) : '');
+  if (lockKey && dismissingStateKeys.has(lockKey)) return;
+  if (lockKey) dismissingStateKeys.add(lockKey);
+  if (triggerBtn) triggerBtn.disabled = true;
+  try {
+    const res = await dismissSessionState({ conversationId, wtPid, seq });
+    const nextState = (res && res.run_state) || 'idle';
+    const nextReason = (res && res.state_reason) || '';
+    const nextSeq = Number((res && res.state_seq) || seq || 0);
+    const a = store.active;
+    if ((conversationId && a.conversationId === conversationId) || (wtPid > 0 && a.boundPid === wtPid)) {
+      a.runState = nextState;
+      a.stateReason = nextReason;
+      if (nextSeq > 0) a.stateSeq = nextSeq;
+      renderChatHeader();
+    }
+    for (const t of store.tabs) {
+      if ((conversationId && t.conversation_id === conversationId) || (wtPid > 0 && Number(t.wt_pid || 0) === wtPid)) {
+        t.run_state = nextState;
+        t.state_reason = nextReason;
+        if (nextSeq > 0) t.state_seq = nextSeq;
+        break;
+      }
+    }
+    renderSidebar();
+    await refreshConversationsList(false);
+    if (nextState === 'needs_review' && nextReason) {
+      showToast('当前存在待处理的「' + nextReason + '」，请先完成确认');
+    } else {
+      showToast('已标记为空闲');
+    }
+  } catch (err) {
+    showToast('标为空闲失败：' + err.message);
+  } finally {
+    if (lockKey) dismissingStateKeys.delete(lockKey);
+    if (triggerBtn) triggerBtn.disabled = false;
+  }
+}
+
+chatTitleWrap.onclick = e => {
+  const dismissBtn = e.target && e.target.closest && e.target.closest('[data-act="dismiss-active-state"]');
+  if (dismissBtn) {
+    e.stopPropagation();
+    const a = store.active;
+    handleDismissState({
+      conversationId: a.conversationId,
+      wtPid: a.boundPid,
+      seq: a.stateSeq || (a.items.length ? a.items[a.items.length - 1].seq : 0),
+      triggerBtn: dismissBtn
+    });
+    return;
+  }
   if (store.active.conversationId || store.active.boundPid > 0) openWorkbench('monitor');
 };
 btnToggleSidebar.onclick = toggleSidebarCollapsed;
@@ -3127,6 +3291,73 @@ btnClearGlobalSearch.onclick = () => {
   renderSidebar();
 };
 
+if (attentionBar) {
+  attentionBar.onclick = e => {
+    const chip = e.target.closest('[data-attn-state]');
+    if (!chip) return;
+    const targetState = chip.dataset.attnState;
+    if (targetState !== 'needs_review' && targetState !== 'error') return;
+    const sortedTabs = store.stabilizer.sortTabs(store.tabs, store.prefs.dynamicSort);
+    const matching = sortedTabs.filter(t => t.run_state === targetState && (t.has_agy || t.run_state === 'needs_review' || t.run_state === 'error'));
+    if (matching.length === 0) return;
+
+    // Advance cyclic pointer while keeping list static order untouched.
+    const curCid = store.active.rootConversationId || store.active.conversationId;
+    const curPid = store.active.rootBoundPid || store.active.boundPid;
+    let curMatchIdx = matching.findIndex(t =>
+      (t.conversation_id && curCid && t.conversation_id === curCid) ||
+      (t.wt_pid > 0 && curPid > 0 && t.wt_pid === curPid)
+    );
+    let nextIdx;
+    if (curMatchIdx >= 0) {
+      nextIdx = (curMatchIdx + 1) % matching.length;
+    } else {
+      nextIdx = (attentionCycleIdx[targetState] + 1) % matching.length;
+    }
+    attentionCycleIdx[targetState] = nextIdx;
+    const target = matching[nextIdx];
+    if (!target) return;
+
+    // Clear search filter if active so the target card is visible in sidebar.
+    if (store.globalSearch.query) {
+      globalSearchInput.value = '';
+      store.globalSearch.query = '';
+      store.globalSearch.hits = [];
+      store.globalSearch.loading = false;
+      btnClearGlobalSearch.classList.add('hidden');
+      renderSidebar();
+    }
+
+    const isSameOpenMain = !pureTermMode && !store.active.rootConversationId && target.has_agy && (
+      (target.conversation_id && store.active.conversationId && target.conversation_id === store.active.conversationId) ||
+      (!target.conversation_id && target.wt_pid > 0 && target.wt_pid === store.active.boundPid)
+    );
+    const isSameOpenPure = pureTermMode && !target.has_agy && target.wt_pid > 0 && target.wt_pid === store.active.boundPid;
+
+    if (isSameOpenMain || isSameOpenPure) {
+      document.body.classList.add('mobile-chat-open');
+    } else if (!target.has_agy && target.wt_pid > 0) {
+      openPureTerminal(target.wt_pid, target);
+    } else {
+      openConversation({ conversationId: target.conversation_id || '', pid: target.wt_pid || 0 });
+    }
+    requestAnimationFrame(() => {
+      const cards = sidebarList.querySelectorAll('.conv-card');
+      for (const el of cards) {
+        const matchCid = target.conversation_id && el.dataset.cid === target.conversation_id;
+        const matchPid = target.wt_pid > 0 && Number(el.dataset.pid || '0') === target.wt_pid;
+        if (matchCid || matchPid) {
+          el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+          el.classList.remove('attn-flash');
+          void el.offsetWidth;
+          el.classList.add('attn-flash');
+          break;
+        }
+      }
+    });
+  };
+}
+
 // Sidebar click delegation
 sidebarList.onclick = async e => {
   const toggleBtn = e.target.closest('[data-act]');
@@ -3149,7 +3380,10 @@ sidebarList.onclick = async e => {
   if (actBtn) {
     e.stopPropagation();
     const act = actBtn.dataset.cardAct;
-    if (act === 'pin') {
+    if (act === 'dismiss-state') {
+      const seq = Number(card.dataset.stateSeq || '0');
+      await handleDismissState({ conversationId: cid, wtPid: pid, seq, triggerBtn: actBtn });
+    } else if (act === 'pin') {
       const nextPin = card.dataset.pinned !== '1';
       try {
         await setPin({ conversationId: cid, pid, pinned: nextPin });

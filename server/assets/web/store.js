@@ -169,6 +169,8 @@ export function createInitialStore() {
       cwd: '',
       team: null,
       runState: 'idle',
+      stateReason: '',
+      stateSeq: 0,
       items: [],
       hasMore: false,
       totalCount: 0,
@@ -263,7 +265,19 @@ export function mergeChatFrame(active, frame) {
       active.title = frame.title;
     }
   } else if (cleared) active.title = '新对话';
-  if (frame.run_state !== undefined) active.runState = frame.run_state || 'idle';
+  if (frame.run_state !== undefined) {
+    active.runState = frame.run_state || 'idle';
+    active.stateReason = frame.state_reason || '';
+  } else if (frame.state_reason !== undefined) {
+    active.stateReason = frame.state_reason || '';
+  }
+  if (frame.state_seq !== undefined || frame.last_seq !== undefined) {
+    active.stateSeq = Number(frame.state_seq || frame.last_seq || 0);
+  }
+  if (cleared) {
+    active.stateReason = '';
+    active.stateSeq = 0;
+  }
   if (frame.total_count !== undefined) active.totalCount = Number(frame.total_count || 0);
   if (Array.isArray(frame.queued_prompts)) active.queuedPrompts = frame.queued_prompts;
   if (frame.draft_text !== undefined) {

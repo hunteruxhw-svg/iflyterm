@@ -161,6 +161,24 @@ func (h *diagHub) broadcastJSON(msg map[string]any) {
 	}
 }
 
+// classifySessionNotificationEvent returns the push notification event type for a state transition.
+// Silent states such as "waiting" MUST NEVER emit disruptive notifications.
+func classifySessionNotificationEvent(prev, cur string) string {
+	if prev == cur || cur == stateWaiting {
+		return ""
+	}
+	switch {
+	case cur == stateNeedsReview:
+		return "needs_review"
+	case cur == stateError:
+		return "error"
+	case prev == stateRunning && cur == stateIdle:
+		return "completed"
+	default:
+		return ""
+	}
+}
+
 // startSessionEventWatcher pushes real-time session completion / needs_review / error
 // notifications to connected Android clients over /ws/diag/agent.
 func (h *diagHub) startSessionEventWatcher(ctx context.Context, mgr *agyManager, getCachedTitle func(uint32) string) {
@@ -191,23 +209,15 @@ func (h *diagHub) startSessionEventWatcher(ctx context.Context, mgr *agyManager,
 				prev, existed := prevStates[t.WTPID]
 				cur := t.RunState
 				if cur == "" {
-					cur = "idle"
+					cur = stateIdle
 				}
 				prevStates[t.WTPID] = cur
 				if !seeded || !existed || prev == cur {
 					continue
 				}
-				var evType string
-				switch {
-				case cur == "needs_review":
-					evType = "needs_review"
-				case cur == "error":
-					evType = "error"
-				case prev == "running" && cur == "idle":
-					evType = "completed"
-				}
+				evType := classifySessionNotificationEvent(prev, cur)
 				if evType != "" {
-					h.broadcastJSON(map[string]any{
+					msg := map[string]any{
 						"type":            "session_event",
 						"event":           evType,
 						"wt_pid":          t.WTPID,
@@ -216,7 +226,11 @@ func (h *diagHub) startSessionEventWatcher(ctx context.Context, mgr *agyManager,
 						"preview":         t.Preview,
 						"cwd":             t.Cwd,
 						"ts":              time.Now().UTC().Format(time.RFC3339),
-					})
+					}
+					if t.StateReason != "" {
+						msg["state_reason"] = t.StateReason
+					}
+					h.broadcastJSON(msg)
 				}
 			}
 			for pid := range prevStates {
