@@ -49,7 +49,7 @@ import {
 } from './components.js';
 import { escapeHtml, shortConvId, formatFileSize, formatShortClock, extractUserImages } from './markdown.js';
 import { InlineTerminalController } from './inline_term.js';
-import { FilePreviewController, MonitorPanelController, openCommandPalette } from './workbench.js';
+import { FilePreviewController, MonitorPanelController, openCommandPalette, contextUsageLevel } from './workbench.js';
 import { openShareModal } from './share.js';
 
 const store = createInitialStore();
@@ -507,26 +507,29 @@ function renderChatHeader() {
   }
 
   chatTitleEl.textContent = a.title || shortConvId(a.conversationId) || '新对话';
-  const subParts = [];
+  const subHtmlParts = [];
   if (a.wsStatus === 'closed' || a.wsStatus === 'error') {
-    subParts.push('连接重连中...');
+    subHtmlParts.push(escapeHtml('连接重连中...'));
   } else if (a.rootConversationId) {
-    subParts.push('子会话 · 只读');
+    subHtmlParts.push(escapeHtml('子会话 · 只读'));
   } else if (a.boundPid <= 0) {
-    subParts.push('历史只读');
+    subHtmlParts.push(escapeHtml('历史只读'));
   } else {
     const stateLabel = { running: '运行中', needs_review: '待审核', error: '出错', idle: '空闲' }[a.runState] || '空闲';
-    subParts.push(stateLabel);
+    subHtmlParts.push(escapeHtml(stateLabel));
   }
   if (a.context && a.context.context_limit > 0) {
-    const pct = Math.round(Number(a.context.context_percent || 0));
-    subParts.push('Ctx ' + pct + '%');
+    const rawPct = Number(a.context.context_percent || 0);
+    const pct = Number.isFinite(rawPct) ? Math.min(100, Math.max(0, Math.round(rawPct))) : 0;
+    const lvl = contextUsageLevel(rawPct);
+    const ctxTip = (a.context.context_used || 0).toLocaleString() + ' / ' + (a.context.context_limit || 0).toLocaleString() + ' tokens';
+    subHtmlParts.push('<span class="ctx-badge ctx-' + lvl + '" title="' + escapeHtml(ctxTip) + '">Ctx ' + pct + '%</span>');
   }
-  if (a.runningSubagentsCount > 0) subParts.push(a.runningSubagentsCount + ' 个子Agent');
-  if (a.runningTasksCount > 0) subParts.push(a.runningTasksCount + ' 个后台任务');
-  if (a.cwd) subParts.push(a.cwd);
+  if (a.runningSubagentsCount > 0) subHtmlParts.push(escapeHtml(a.runningSubagentsCount + ' 个子Agent'));
+  if (a.runningTasksCount > 0) subHtmlParts.push(escapeHtml(a.runningTasksCount + ' 个后台任务'));
+  if (a.cwd) subHtmlParts.push(escapeHtml(a.cwd));
 
-  chatSubtitleEl.textContent = subParts.join(' · ');
+  chatSubtitleEl.innerHTML = subHtmlParts.join(' · ');
   chatSubtitleEl.className = 'chat-subtitle'
     + (a.wsStatus === 'closed' || a.wsStatus === 'error' ? ' warn'
       : (a.runState === 'error' ? ' error' : (a.runState === 'running' ? ' running' : '')));

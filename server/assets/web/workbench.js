@@ -11,6 +11,19 @@ const FORCE_TEXT_XSS_RE = /\.(html?|svg|xhtml)$/i;
 const MARKDOWN_EXT_RE = /\.(md|markdown)$/i;
 const BINARY_EXT_RE = /\.(apk|aab|ipa|exe|msi|dll|so|dylib|dmg|pkg|deb|rpm|zip|tar|gz|tgz|7z|rar|pdf|docx?|xlsx?|pptx?|mp4|mov|mp3|wav|woff2?|ttf|otf)$/i;
 
+// 4-tier terminal-aligned context usage severity: green (<50%) -> yellow (50-69%) -> orange (70-84%) -> red (>=85%).
+export function contextUsageLevel(pct) {
+  const n = Number(pct || 0);
+  if (!Number.isFinite(n) || n < 50) return 'green';
+  if (n < 70) return 'yellow';
+  if (n < 85) return 'orange';
+  return 'red';
+}
+
+export function contextUsageColorVar(pct) {
+  return 'var(--ctx-' + contextUsageLevel(pct) + ')';
+}
+
 // Safe streaming reader with strict 1 MiB byte cap when Content-Length is missing.
 async function fetchTextCapped(filePath, signal) {
   const res = await fetch(fileDownloadUrl(filePath), { credentials: 'same-origin', signal });
@@ -352,7 +365,11 @@ export class MonitorPanelController {
     const scopeShort = shortConvId(activeCid);
     const rawPct = Number(ctx.context_percent || 0);
     const pctNum = Number.isFinite(rawPct) ? Math.min(100, Math.max(0, rawPct)) : 0;
-    const ctxTabLabel = (ctx.context_used > 0 && ctx.context_limit > 0) ? ('Context ' + Math.round(pctNum) + '%') : 'Context';
+    const hasCtxUsage = ctx.context_used > 0 && ctx.context_limit > 0;
+    const ctxLvl = contextUsageLevel(pctNum);
+    const ctxTabHtml = hasCtxUsage
+      ? ('Context <span class="ctx-text-' + ctxLvl + '" style="font-weight:700">' + Math.round(pctNum) + '%</span>')
+      : 'Context';
 
     let html = '<div class="mon-scope-bar">'
       + '<span class="mon-scope-tag">会话监控</span>'
@@ -361,7 +378,7 @@ export class MonitorPanelController {
       + '<div class="mon-subtabs">'
       + '<button type="button" class="mon-subtab' + (this.subTab === 'sessions' ? ' active' : '') + '" data-mtab="sessions">会话 (' + sessions.length + ')</button>'
       + '<button type="button" class="mon-subtab' + (this.subTab === 'tasks' ? ' active' : '') + '" data-mtab="tasks">任务' + (runningTasksCount > 0 ? ' (' + runningTasksCount + ')' : (tasks.length ? ' (' + tasks.length + ')' : '')) + '</button>'
-      + '<button type="button" class="mon-subtab' + (this.subTab === 'context' ? ' active' : '') + '" data-mtab="context">' + escapeHtml(ctxTabLabel) + '</button>'
+      + '<button type="button" class="mon-subtab' + (this.subTab === 'context' ? ' active' : '') + '" data-mtab="context">' + ctxTabHtml + '</button>'
       + '<button type="button" class="mini-btn" data-mact="refresh" title="刷新（任务页同时查询远端构建）" style="margin-left:auto">↻</button>'
       + '</div><div class="mon-body">';
 
@@ -431,10 +448,10 @@ export class MonitorPanelController {
         html += '<div class="empty-hint" style="padding:12px">' + (this.lastRbuildLoaded ? '当前无活跃远端构建任务' : '点击「查询构建机」获取 rbuild / winbuild 状态') + '</div>';
       }
     } else {
-      const barCol = pctNum >= 85 ? 'var(--status-red)' : (pctNum >= 65 ? 'var(--status-amber)' : 'var(--accent-blue)');
+      const barCol = contextUsageColorVar(pctNum);
       html += '<div class="ctx-box">'
         + '<div style="display:flex;justify-content:space-between;font-size:13px;font-weight:600;margin-bottom:6px">'
-        + '<span>当前会话上下文使用率</span><span>' + pctNum.toFixed(1) + '%</span></div>'
+        + '<span>当前会话上下文使用率</span><span class="ctx-text-' + ctxLvl + '">' + pctNum.toFixed(1) + '%</span></div>'
         + '<div class="ctx-bar-track"><div class="ctx-bar-fill" style="width:' + pctNum.toFixed(1) + '%;background:' + barCol + '"></div></div>'
         + '<div style="font-size:12px;color:var(--text-muted);margin-top:6px">'
         + escapeHtml((ctx.context_used || 0).toLocaleString() + ' / ' + (ctx.context_limit || 1000000).toLocaleString() + ' tokens')
