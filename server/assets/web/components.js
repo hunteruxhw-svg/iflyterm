@@ -243,19 +243,6 @@ export function renderSidebarHtml(store) {
     const hitSeqAttr = hit && hit.best_seq ? ' data-include-seq="' + Number(hit.best_seq) + '"' : '';
     const teamHtml = renderTeamPillHtml(item.team);
 
-    let hoverBtns = '<div class="conv-hover-actions">';
-    hoverBtns += '<button type="button" class="hover-act-btn" data-card-act="pin" title="' + (item.pinned ? '取消置顶' : '置顶') + '">' + (item.pinned ? '📍' : '📌') + '</button>';
-    if (!isTermOnly) {
-      hoverBtns += '<button type="button" class="hover-act-btn" data-card-act="monitor" title="查看该会话监控">📊</button>';
-      hoverBtns += '<button type="button" class="hover-act-btn" data-card-act="new-tab" title="在新标签页打开">↗</button>';
-    }
-    if (!isHistory && pid > 0) {
-      hoverBtns += '<button type="button" class="hover-act-btn danger" data-card-act="close-tab" title="关闭电脑终端标签">×</button>';
-    } else if (isHistory) {
-      hoverBtns += '<button type="button" class="hover-act-btn" data-card-act="hide-hist" title="标记完成并收起">✓</button>';
-    }
-    hoverBtns += '</div>';
-
     const badgeTitle = stateReason ? (badge.label + ' · ' + stateReason) : badge.label;
     return '<div class="conv-card' + (isSelected ? ' selected' : '') + (badge.isFiveState ? (' state-' + badge.cls) : '') + '"'
       + ' data-kind="' + kind + '"'
@@ -274,8 +261,9 @@ export function renderSidebarHtml(store) {
       + '</div>'
       + stateBarHtml
       + '<div class="conv-preview">' + previewHtml + '</div>'
-      + '<div class="conv-meta">' + teamHtml + '<span class="conv-meta-text">' + escapeHtml(metaParts.join(' · ')) + '</span></div>'
-      + hoverBtns
+      + '<div class="conv-meta">' + teamHtml + '<span class="conv-meta-text">' + escapeHtml(metaParts.join(' · ')) + '</span>'
+      + '<button type="button" class="conv-menu-btn" data-card-act="menu" title="更多操作（也可右键卡片）" aria-label="更多操作">⋯</button>'
+      + '</div>'
       + '</div>';
   };
 

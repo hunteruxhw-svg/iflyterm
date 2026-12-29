@@ -2085,25 +2085,102 @@ function applySuggestItem(idx) {
 }
 
 // Popover & Modals
+let activeCardMenuTarget = null;
+
 function closePopover() {
+  activeCardMenuTarget = null;
   popoverRoot.classList.add('hidden');
   popoverRoot.innerHTML = '';
 }
 
 function openPopover(anchorEl, html) {
-  const rect = anchorEl.getBoundingClientRect();
+  activeCardMenuTarget = null;
   popoverRoot.innerHTML = '<div class="popover-menu" id="activePopoverMenu">' + html + '</div>';
   popoverRoot.classList.remove('hidden');
   const menu = $('activePopoverMenu');
   const mw = menu.offsetWidth || 220;
   const mh = menu.offsetHeight || 200;
-  let left = Math.min(window.innerWidth - mw - 10, Math.max(10, rect.right - mw));
-  let top = rect.bottom + 6;
-  if (top + mh > window.innerHeight - 10) {
-    top = Math.max(10, rect.top - mh - 6);
+  let left;
+  let top;
+  if (anchorEl && typeof anchorEl.getBoundingClientRect === 'function') {
+    const rect = anchorEl.getBoundingClientRect();
+    left = Math.min(window.innerWidth - mw - 10, Math.max(10, rect.right - mw));
+    top = rect.bottom + 6;
+    if (top + mh > window.innerHeight - 10) {
+      top = Math.max(10, rect.top - mh - 6);
+    }
+  } else {
+    const px = Number((anchorEl && anchorEl.x) || 12);
+    const py = Number((anchorEl && anchorEl.y) || 12);
+    left = Math.min(window.innerWidth - mw - 10, Math.max(10, px));
+    top = Math.min(window.innerHeight - mh - 10, Math.max(10, py));
   }
   menu.style.left = left + 'px';
   menu.style.top = top + 'px';
+}
+
+function openConvCardMenu(card, anchorOrPoint) {
+  if (!card) return;
+  const cid = card.dataset.cid || '';
+  const pid = Number(card.dataset.pid || '0');
+  const kind = card.dataset.kind || '';
+  const pinned = card.dataset.pinned === '1';
+  const isHistory = kind === 'history';
+  const isTermOnly = kind === 'other';
+
+  let html = '<button type="button" class="popover-item" data-card-pop="pin">'
+    + '<span>' + (pinned ? '📍 取消置顶' : '📌 置顶对话') + '</span></button>';
+  if (!isTermOnly) {
+    html += '<button type="button" class="popover-item" data-card-pop="monitor"><span>📊 查看该会话监控</span></button>'
+      + '<button type="button" class="popover-item" data-card-pop="new-tab"><span>↗ 在新标签页打开</span></button>';
+  }
+  if (!isHistory && pid > 0) {
+    html += '<div class="popover-sep"></div>'
+      + '<button type="button" class="popover-item danger" data-card-pop="close-tab"><span>× 关闭电脑终端标签</span></button>';
+  } else if (isHistory && cid) {
+    html += '<div class="popover-sep"></div>'
+      + '<button type="button" class="popover-item" data-card-pop="hide-hist"><span>✓ 标记完成并收起</span></button>';
+  }
+  openPopover(anchorOrPoint, html);
+  activeCardMenuTarget = { cid, pid, kind, pinned };
+}
+
+async function runConvCardAction(act, ctx) {
+  if (!act || !ctx) return;
+  const { cid, pid, pinned } = ctx;
+  if (act === 'pin') {
+    const nextPin = !pinned;
+    try {
+      await setPin({ conversationId: cid, pid, pinned: nextPin });
+      await refreshConversationsList(false);
+      showToast(nextPin ? '已置顶' : '已取消置顶');
+    } catch (err) { showToast('置顶失败：' + err.message); }
+  } else if (act === 'monitor') {
+    await openConversation({ conversationId: cid, pid, includeSeq: 0 });
+    if (!workbenchOpen || workbenchTab !== 'monitor') {
+      openWorkbench('monitor');
+    }
+  } else if (act === 'new-tab') {
+    const sp = new URLSearchParams();
+    if (cid) sp.set('conv', cid);
+    if (pid > 0) sp.set('pid', String(pid));
+    window.open('/?' + sp.toString(), '_blank', 'noopener');
+  } else if (act === 'close-tab' && pid > 0) {
+    if (!confirm('确认关闭电脑终端标签 (PID ' + pid + ') 吗？\n\n仅结束终端进程，对话历史记录会完整保留。')) return;
+    try {
+      await closeSession(pid);
+      showToast('已关闭终端标签');
+      if (pureTermMode && store.active.boundPid === pid) {
+        leavePureTerminalToWelcome();
+      }
+      await refreshConversationsList(false);
+    } catch (err) { showToast('关闭失败：' + err.message); }
+  } else if (act === 'hide-hist' && cid) {
+    store.hiddenHistory.add(cid);
+    persistHiddenHistory(store);
+    renderSidebar();
+    showToast('已收起该历史对话');
+  }
 }
 
 function closeModal() {
@@ -3212,10 +3289,17 @@ popoverRoot.onclick = async e => {
   const btn = e.target.closest('button');
   if (!btn) return;
   const pop = btn.dataset.pop;
+  const cardPop = btn.dataset.cardPop;
+  const cardCtx = activeCardMenuTarget;
   const ctrl = btn.dataset.ctrl;
   const teamOpen = btn.dataset.teamOpen;
   const teamMention = btn.dataset.teamMention;
   closePopover();
+
+  if (cardPop && cardCtx) {
+    await runConvCardAction(cardPop, cardCtx);
+    return;
+  }
 
   if (ctrl && store.active.boundPid > 0) {
     try {
@@ -3245,6 +3329,16 @@ popoverRoot.onclick = async e => {
   else if (pop === 'rename') openTitleModal();
   else if (pop === 'chat-search') openInChatSearch();
   else if (pop === 'monitor') openWorkbench('monitor');
+};
+
+popoverRoot.oncontextmenu = e => {
+  e.preventDefault();
+  closePopover();
+  const under = document.elementFromPoint(e.clientX, e.clientY);
+  const nextCard = under && under.closest ? under.closest('.conv-card') : null;
+  if (nextCard) {
+    openConvCardMenu(nextCard, { x: e.clientX, y: e.clientY });
+  }
 };
 
 modalRoot.onclick = e => { if (e.target === modalRoot) closeModal(); };
@@ -3383,38 +3477,8 @@ sidebarList.onclick = async e => {
     if (act === 'dismiss-state') {
       const seq = Number(card.dataset.stateSeq || '0');
       await handleDismissState({ conversationId: cid, wtPid: pid, seq, triggerBtn: actBtn });
-    } else if (act === 'pin') {
-      const nextPin = card.dataset.pinned !== '1';
-      try {
-        await setPin({ conversationId: cid, pid, pinned: nextPin });
-        await refreshConversationsList(false);
-        showToast(nextPin ? '已置顶' : '已取消置顶');
-      } catch (err) { showToast('置顶失败：' + err.message); }
-    } else if (act === 'monitor') {
-      await openConversation({ conversationId: cid, pid, includeSeq: 0 });
-      if (!workbenchOpen || workbenchTab !== 'monitor') {
-        openWorkbench('monitor');
-      }
-    } else if (act === 'new-tab') {
-      const sp = new URLSearchParams();
-      if (cid) sp.set('conv', cid);
-      if (pid > 0) sp.set('pid', String(pid));
-      window.open('/?' + sp.toString(), '_blank', 'noopener');
-    } else if (act === 'close-tab' && pid > 0) {
-      if (!confirm('确认关闭电脑终端标签 (PID ' + pid + ') 吗？\n\n仅结束终端进程，对话历史记录会完整保留。')) return;
-      try {
-        await closeSession(pid);
-        showToast('已关闭终端标签');
-        if (pureTermMode && store.active.boundPid === pid) {
-          leavePureTerminalToWelcome();
-        }
-        await refreshConversationsList(false);
-      } catch (err) { showToast('关闭失败：' + err.message); }
-    } else if (act === 'hide-hist' && cid) {
-      store.hiddenHistory.add(cid);
-      persistHiddenHistory(store);
-      renderSidebar();
-      showToast('已收起该历史对话');
+    } else if (act === 'menu') {
+      openConvCardMenu(card, actBtn);
     }
     return;
   }
@@ -3424,6 +3488,16 @@ sidebarList.onclick = async e => {
     return;
   }
   openConversation({ conversationId: cid, pid, includeSeq });
+};
+
+sidebarList.oncontextmenu = e => {
+  const card = e.target.closest('.conv-card');
+  if (!card) return;
+  e.preventDefault();
+  const anchor = (e.clientX === 0 && e.clientY === 0)
+    ? (card.querySelector('.conv-menu-btn') || card)
+    : { x: e.clientX, y: e.clientY };
+  openConvCardMenu(card, anchor);
 };
 
 // Graceful fallback when a lazy thumbnail image fails to load (CSP-compliant, no inline onerror)
