@@ -153,8 +153,20 @@ func TestSecurityHeadersAndFetchMetadata(t *testing.T) {
 	if rec.Header().Get("X-Frame-Options") != "DENY" {
 		t.Fatalf("missing X-Frame-Options=DENY, got %q", rec.Header().Get("X-Frame-Options"))
 	}
-	if rec.Header().Get("Content-Security-Policy") != "frame-ancestors 'none'" {
-		t.Fatalf("missing CSP frame-ancestors 'none', got %q", rec.Header().Get("Content-Security-Policy"))
+	gotCSP := rec.Header().Get("Content-Security-Policy")
+	if gotCSP != webChatCSP {
+		t.Fatalf("unexpected default CSP: got %q, want %q", gotCSP, webChatCSP)
+	}
+	for _, directive := range []string{
+		"default-src 'self'",
+		"script-src 'self'",
+		"object-src 'none'",
+		"base-uri 'none'",
+		"frame-ancestors 'none'",
+	} {
+		if !strings.Contains(gotCSP, directive) {
+			t.Fatalf("CSP missing directive %q: %q", directive, gotCSP)
+		}
 	}
 	if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatalf("missing X-Content-Type-Options=nosniff, got %q", rec.Header().Get("X-Content-Type-Options"))

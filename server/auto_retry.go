@@ -734,11 +734,15 @@ type vtTextScreen struct {
 const maxScreenScrollback = 32
 
 func newVTTextScreen(cols, rows int) *vtTextScreen {
-	if cols < 20 {
+	if cols < minTerminalCols {
 		cols = 120
+	} else if cols > maxTerminalCols {
+		cols = maxTerminalCols
 	}
-	if rows < 5 {
+	if rows < minTerminalRows {
 		rows = 40
+	} else if rows > maxTerminalRows {
+		rows = maxTerminalRows
 	}
 	s := &vtTextScreen{
 		cols: cols,
@@ -760,12 +764,7 @@ func makeScreenGrid(rows, cols int) [][]rune {
 }
 
 func (s *vtTextScreen) Resize(cols, rows int) {
-	if cols < 20 {
-		cols = 20
-	}
-	if rows < 5 {
-		rows = 5
-	}
+	cols, rows = clampTerminalSize(cols, rows)
 	if cols == s.cols && rows == s.rows {
 		return
 	}

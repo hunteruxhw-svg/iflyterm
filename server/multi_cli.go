@@ -31,24 +31,95 @@ type discoveredSession struct {
 	Info     os.FileInfo
 }
 
+const (
+	maxSessionPathIndexEntries = 2000
+	maxSessionCwdIndexEntries  = 2000
+	maxSessionCwdCacheEntries  = 2000
+)
+
 type cachedSessionCwd struct {
 	path    string
 	cwd     string
 	modNano int64
 	size    int64
 	found   bool
-	negDone bool // scanned beyond header threshold with no cwd; avoid re-reading large legacy files
+	negDone bool // true only when scan exhausted leading line/byte window without finding cwd
+	seq     uint64
 }
 
 var (
 	sessionPathMu      sync.RWMutex
+	sessionCacheSeq    uint64
 	sessionPathIndex   = make(map[string]string)           // convID -> abs file path
+	sessionPathSeq     = make(map[string]uint64)           // convID -> recency seq for independent trimming
 	sessionCwdIndex    = make(map[string]string)           // convID -> cwd (if known)
+	sessionCwdSeq      = make(map[string]uint64)           // convID -> recency seq for independent trimming
 	sessionCwdCache    = make(map[string]cachedSessionCwd) // convID -> cached extraction result
 	discoverCacheMu    sync.Mutex
 	discoverCacheItems []discoveredSession
 	discoverCacheAt    time.Time
 )
+
+func nextSessionCacheSeqLocked() uint64 {
+	sessionCacheSeq++
+	return sessionCacheSeq
+}
+
+func trimStringMapBySeqLocked(vals map[string]string, seqs map[string]uint64, maxEntries int) {
+	if len(vals) <= maxEntries {
+		return
+	}
+	keep := maxEntries / 2
+	if keep < 1 {
+		keep = 1
+	}
+	type keySeq struct {
+		key string
+		seq uint64
+	}
+	items := make([]keySeq, 0, len(vals))
+	for k := range vals {
+		items = append(items, keySeq{key: k, seq: seqs[k]})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].seq < items[j].seq
+	})
+	dropCount := len(items) - keep
+	for i := 0; i < dropCount; i++ {
+		delete(vals, items[i].key)
+		delete(seqs, items[i].key)
+	}
+	for k := range seqs {
+		if _, ok := vals[k]; !ok {
+			delete(seqs, k)
+		}
+	}
+}
+
+func trimSessionCwdCacheLocked(maxEntries int) {
+	if len(sessionCwdCache) <= maxEntries {
+		return
+	}
+	keep := maxEntries / 2
+	if keep < 1 {
+		keep = 1
+	}
+	type keySeq struct {
+		key string
+		seq uint64
+	}
+	items := make([]keySeq, 0, len(sessionCwdCache))
+	for k, v := range sessionCwdCache {
+		items = append(items, keySeq{key: k, seq: v.seq})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].seq < items[j].seq
+	})
+	dropCount := len(items) - keep
+	for i := 0; i < dropCount; i++ {
+		delete(sessionCwdCache, items[i].key)
+	}
+}
 
 func splitConvID(convID string) (provider, rawID string) {
 	s := strings.TrimSpace(convID)
@@ -79,9 +150,16 @@ func isValidMultiConvID(id string) bool {
 
 func registerSessionPath(convID, absPath, cwd string) {
 	sessionPathMu.Lock()
-	sessionPathIndex[convID] = absPath
-	if clean := sanitizeStoredCwd(cwd); clean != "" {
-		sessionCwdIndex[convID] = clean
+	if convID != "" {
+		seq := nextSessionCacheSeqLocked()
+		sessionPathIndex[convID] = absPath
+		sessionPathSeq[convID] = seq
+		trimStringMapBySeqLocked(sessionPathIndex, sessionPathSeq, maxSessionPathIndexEntries)
+		if clean := sanitizeStoredCwd(cwd); clean != "" {
+			sessionCwdIndex[convID] = clean
+			sessionCwdSeq[convID] = seq
+			trimStringMapBySeqLocked(sessionCwdIndex, sessionCwdSeq, maxSessionCwdIndexEntries)
+		}
 	}
 	sessionPathMu.Unlock()
 }
@@ -96,6 +174,8 @@ func rememberSessionCwd(convID, cwd string) {
 	}
 	sessionPathMu.Lock()
 	sessionCwdIndex[convID] = clean
+	sessionCwdSeq[convID] = nextSessionCacheSeqLocked()
+	trimStringMapBySeqLocked(sessionCwdIndex, sessionCwdSeq, maxSessionCwdIndexEntries)
 	sessionPathMu.Unlock()
 }
 
@@ -153,12 +233,17 @@ func readJSONLLineBounded(r *bufio.Reader, maxKeep, maxDrain int) (line []byte, 
 // extractSessionCwdFromFile scans the leading lines of a Claude/Codex/Pi JSONL transcript for its
 // original working directory without failing on >64KB attachment/base64 lines.
 func extractSessionCwdFromFile(provider, absPath string) string {
+	cwd, _ := extractSessionCwdFromFileWithStatus(provider, absPath)
+	return cwd
+}
+
+func extractSessionCwdFromFileWithStatus(provider, absPath string) (cwd string, windowExhausted bool) {
 	if absPath == "" || provider == providerAgy {
-		return ""
+		return "", false
 	}
 	f, err := os.Open(absPath)
 	if err != nil {
-		return ""
+		return "", false
 	}
 	defer f.Close()
 
@@ -176,10 +261,14 @@ func extractSessionCwdFromFile(provider, absPath string) string {
 
 	r := bufio.NewReaderSize(f, 32*1024)
 	totalRead := 0
+	completeLines := 0
 	for lineIdx := 0; lineIdx < maxLines && totalRead < maxTotalBytes; lineIdx++ {
 		remaining := maxTotalBytes - totalRead
 		line, skipped, n, rerr := readJSONLLineBounded(r, maxLineKeep, remaining)
 		totalRead += n
+		if rerr == nil {
+			completeLines++
+		}
 		if !skipped && len(line) > 0 && line[0] == '{' {
 			var rec struct {
 				Type    string          `json:"type"`
@@ -200,7 +289,7 @@ func extractSessionCwdFromFile(provider, absPath string) string {
 					}
 				}
 				if clean := sanitizeStoredCwd(cand); clean != "" {
-					return clean
+					return clean, false
 				}
 			}
 		}
@@ -208,7 +297,7 @@ func extractSessionCwdFromFile(provider, absPath string) string {
 			break
 		}
 	}
-	return ""
+	return "", totalRead >= maxTotalBytes || completeLines >= maxLines
 }
 
 func extractSessionCwdCached(provider, convID, absPath string, fi os.FileInfo) string {
@@ -236,28 +325,30 @@ func extractSessionCwdCached(provider, convID, absPath string, fi os.FileInfo) s
 		if cached.found {
 			return cached.cwd
 		}
-		if cached.negDone || (cached.modNano == modNano && cached.size == size) {
+		if (cached.negDone && size >= cached.size) || (cached.modNano == modNano && cached.size == size) {
 			return existingCwd
 		}
 	}
 
-	cwd := extractSessionCwdFromFile(provider, absPath)
+	cwd, exhausted := extractSessionCwdFromFileWithStatus(provider, absPath)
+
+	sessionPathMu.Lock()
+	seq := nextSessionCacheSeqLocked()
 	entry := cachedSessionCwd{
 		path:    absPath,
 		cwd:     cwd,
 		modNano: modNano,
 		size:    size,
 		found:   cwd != "",
-		negDone: cwd == "" && size >= 64*1024,
-	}
-
-	sessionPathMu.Lock()
-	if len(sessionCwdCache) > 1000 {
-		sessionCwdCache = make(map[string]cachedSessionCwd)
+		negDone: cwd == "" && exhausted,
+		seq:     seq,
 	}
 	sessionCwdCache[convID] = entry
+	trimSessionCwdCacheLocked(maxSessionCwdCacheEntries)
 	if cwd != "" {
 		sessionCwdIndex[convID] = cwd
+		sessionCwdSeq[convID] = seq
+		trimStringMapBySeqLocked(sessionCwdIndex, sessionCwdSeq, maxSessionCwdIndexEntries)
 	}
 	sessionPathMu.Unlock()
 
@@ -416,7 +507,6 @@ func discoverProviderSessions(provider string, limit int) []discoveredSession {
 				return nil
 			}
 			cid := providerClaude + ":" + base
-			registerSessionPath(cid, p, "")
 			out = append(out, discoveredSession{
 				ConvID:   cid,
 				Provider: providerClaude,
@@ -444,7 +534,6 @@ func discoverProviderSessions(provider string, limit int) []discoveredSession {
 				return nil
 			}
 			cid := providerCodex + ":" + m[1]
-			registerSessionPath(cid, p, "")
 			out = append(out, discoveredSession{
 				ConvID:   cid,
 				Provider: providerCodex,
@@ -472,7 +561,6 @@ func discoverProviderSessions(provider string, limit int) []discoveredSession {
 				return nil
 			}
 			cid := providerPi + ":" + m[1]
-			registerSessionPath(cid, p, "")
 			out = append(out, discoveredSession{
 				ConvID:   cid,
 				Provider: providerPi,
@@ -486,6 +574,24 @@ func discoverProviderSessions(provider string, limit int) []discoveredSession {
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Info.ModTime().After(out[j].Info.ModTime())
 	})
+	if provider != providerAgy && len(out) > 0 {
+		// Batch-register newest session paths (oldest-to-newest so newest get highest recency seq)
+		// without thrashing sessionPathIndex across thousands of historical JSONL files.
+		regCount := len(out)
+		if regCount > maxSessionPathIndexEntries/4 {
+			regCount = maxSessionPathIndexEntries / 4
+		}
+		if limit > regCount && limit <= len(out) {
+			regCount = limit
+		}
+		sessionPathMu.Lock()
+		for i := regCount - 1; i >= 0; i-- {
+			sessionPathIndex[out[i].ConvID] = out[i].Path
+			sessionPathSeq[out[i].ConvID] = nextSessionCacheSeqLocked()
+		}
+		trimStringMapBySeqLocked(sessionPathIndex, sessionPathSeq, maxSessionPathIndexEntries)
+		sessionPathMu.Unlock()
+	}
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
 	}
@@ -525,14 +631,6 @@ func discoverAllSessions(maxTotal int) []discoveredSession {
 	}
 	discoverCacheMu.Unlock()
 
-	sessionPathMu.Lock()
-	if len(sessionPathIndex) > 1000 {
-		sessionPathIndex = make(map[string]string)
-		sessionCwdIndex = make(map[string]string)
-		sessionCwdCache = make(map[string]cachedSessionCwd)
-	}
-	sessionPathMu.Unlock()
-
 	var all []discoveredSession
 	all = append(all, discoverProviderSessions(providerAgy, 30)...)
 	all = append(all, discoverProviderSessions(providerClaude, 20)...)
@@ -541,6 +639,30 @@ func discoverAllSessions(maxTotal int) []discoveredSession {
 	sort.Slice(all, func(i, j int) bool {
 		return all[i].Info.ModTime().After(all[j].Info.ModTime())
 	})
+
+	// Refresh recency seq for the active top-N sessions so independent capacity trimming
+	// always protects currently visible sessions without coupled full-table wipes.
+	if len(all) > 0 {
+		sessionPathMu.Lock()
+		for i := len(all) - 1; i >= 0; i-- {
+			cid := all[i].ConvID
+			seq := nextSessionCacheSeqLocked()
+			if _, ok := sessionPathIndex[cid]; ok {
+				sessionPathSeq[cid] = seq
+			}
+			if _, ok := sessionCwdIndex[cid]; ok {
+				sessionCwdSeq[cid] = seq
+			}
+			if ce, ok := sessionCwdCache[cid]; ok {
+				ce.seq = seq
+				sessionCwdCache[cid] = ce
+			}
+		}
+		trimStringMapBySeqLocked(sessionPathIndex, sessionPathSeq, maxSessionPathIndexEntries)
+		trimStringMapBySeqLocked(sessionCwdIndex, sessionCwdSeq, maxSessionCwdIndexEntries)
+		trimSessionCwdCacheLocked(maxSessionCwdCacheEntries)
+		sessionPathMu.Unlock()
+	}
 
 	discoverCacheMu.Lock()
 	discoverCacheItems = all

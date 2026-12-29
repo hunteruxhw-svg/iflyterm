@@ -827,3 +827,81 @@ func TestBrokerHeadlessReportsFlagAndSkipsLocalRestoreHook(t *testing.T) {
 		t.Fatalf("headless broker must not invoke local restore hook, got %d", restoreCalls.Load())
 	}
 }
+
+func TestTerminalResizeUpperBoundClamping(t *testing.T) {
+	// 1. Helper boundary checks.
+	if c, r := clampTerminalSizeU16(65535, 65535); c != maxTerminalCols || r != maxTerminalRows {
+		t.Fatalf("expected 65535x65535 clamped to %dx%d, got %dx%d", maxTerminalCols, maxTerminalRows, c, r)
+	}
+	if c, r := clampTerminalSizeU16(1, 1); c != minTerminalCols || r != minTerminalRows {
+		t.Fatalf("expected 1x1 clamped to %dx%d, got %dx%d", minTerminalCols, minTerminalRows, c, r)
+	}
+
+	// 2. vtTextScreen constructor & Resize must clamp extreme dimensions without OOM.
+	scr := newVTTextScreen(65535, 65535)
+	if scr.cols != maxTerminalCols || scr.rows != maxTerminalRows {
+		t.Fatalf("newVTTextScreen(65535, 65535) got %dx%d, want %dx%d", scr.cols, scr.rows, maxTerminalCols, maxTerminalRows)
+	}
+	scr.Resize(80, 24)
+	if scr.cols != 80 || scr.rows != 24 {
+		t.Fatalf("expected 80x24, got %dx%d", scr.cols, scr.rows)
+	}
+	scr.Resize(65535, 65535)
+	if scr.cols != maxTerminalCols || scr.rows != maxTerminalRows {
+		t.Fatalf("vtTextScreen.Resize(65535, 65535) got %dx%d, want %dx%d", scr.cols, scr.rows, maxTerminalCols, maxTerminalRows)
+	}
+
+	// 3. Broker msgResize must clamp oversized dimensions before PTY.Resize & broadcastSizeNotify.
+	pty := &fakeBrokerPTY{cols: 120, rows: 30}
+	b := newTestBroker(t, pty)
+	b.autoRetry = newAutoRetryWatcher(120, 30, autoRetryConfig{Enabled: false}, nil, nil, nil)
+
+	dial := func(name string) net.Conn {
+		t.Helper()
+		conn, err := net.DialTimeout("tcp", b.ln.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial %s: %v", name, err)
+		}
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		authBytes, _ := json.Marshal(authRequest{Token: b.token, NoSnap: true, Client: name})
+		if err := writeFrame(conn, msgAuth, authBytes); err != nil {
+			t.Fatalf("auth %s: %v", name, err)
+		}
+		if ft, _, err := readFrame(conn); err != nil || ft != msgAuthOK {
+			t.Fatalf("authOK %s: typ=%d err=%v", name, ft, err)
+		}
+		return conn
+	}
+	c1 := dial("resizer")
+	defer c1.Close()
+	c2 := dial("observer")
+	defer c2.Close()
+
+	var huge [4]byte
+	binary.BigEndian.PutUint16(huge[0:2], 65535)
+	binary.BigEndian.PutUint16(huge[2:4], 65535)
+	if err := writeFrame(c1, msgResize, huge[:]); err != nil {
+		t.Fatalf("write huge msgResize: %v", err)
+	}
+	for {
+		ft, pay, err := readFrame(c2)
+		if err != nil {
+			t.Fatalf("observer readFrame: %v", err)
+		}
+		if ft == msgSizeNotify && len(pay) == 4 {
+			nc := binary.BigEndian.Uint16(pay[0:2])
+			nr := binary.BigEndian.Uint16(pay[2:4])
+			if nc != maxTerminalCols || nr != maxTerminalRows {
+				t.Fatalf("expected observer notify clamped to %dx%d, got %dx%d", maxTerminalCols, maxTerminalRows, nc, nr)
+			}
+			break
+		}
+	}
+	if pc, pr := pty.Size(); pc != maxTerminalCols || pr != maxTerminalRows {
+		t.Fatalf("expected PTY clamped to %dx%d, got %dx%d", maxTerminalCols, maxTerminalRows, pc, pr)
+	}
+	_, _, snapCols := b.autoRetry.SnapshotScreenLines()
+	if snapCols != maxTerminalCols {
+		t.Fatalf("expected autoRetry virtual screen cols clamped to %d, got %d", maxTerminalCols, snapCols)
+	}
+}

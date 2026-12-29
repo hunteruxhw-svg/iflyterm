@@ -2,12 +2,16 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -26,12 +30,18 @@ import (
 //go:embed assets/xterm/xterm.js.gz assets/xterm/xterm.css assets/xterm/addon-fit.js assets/xterm/addon-webgl.js.gz
 var xtermFS embed.FS
 
-//go:embed assets/web/index.html assets/web/styles.css assets/web/api.js assets/web/markdown.js assets/web/store.js assets/web/components.js assets/web/inline_term.js assets/web/workbench.js assets/web/app.js
+//go:embed assets/web/index.html assets/web/theme.js assets/web/styles.css assets/web/api.js assets/web/markdown.js assets/web/store.js assets/web/components.js assets/web/inline_term.js assets/web/workbench.js assets/web/app.js
 var webChatFS embed.FS
+
+const (
+	webChatCSP      = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+	terminalPageCSP = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+)
 
 // webChatAssetTypes defines an explicit allowlist and fixed Content-Type for /assets/web/*
 // so ES Modules never break on Windows registries that map .js to text/plain under nosniff.
 var webChatAssetTypes = map[string]string{
+	"theme.js":       "application/javascript; charset=utf-8",
 	"styles.css":     "text/css; charset=utf-8",
 	"api.js":         "application/javascript; charset=utf-8",
 	"markdown.js":    "application/javascript; charset=utf-8",
@@ -40,6 +50,199 @@ var webChatAssetTypes = map[string]string{
 	"inline_term.js": "application/javascript; charset=utf-8",
 	"workbench.js":   "application/javascript; charset=utf-8",
 	"app.js":         "application/javascript; charset=utf-8",
+}
+
+type preparedStaticAsset struct {
+	contentType string
+	raw         []byte
+	gz          []byte
+	etag        string
+}
+
+var (
+	webChatAssetsOnce sync.Once
+	webChatAssets     map[string]preparedStaticAsset
+
+	xtermAssetsOnce sync.Once
+	xtermAssets     map[string]preparedStaticAsset
+)
+
+func computeTruncatedWeakETag(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	return fmt.Sprintf(`W/"%x"`, sum[:8])
+}
+
+func compressGzipBytes(raw []byte) []byte {
+	var buf bytes.Buffer
+	zw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	if err != nil {
+		return nil
+	}
+	if _, err := zw.Write(raw); err != nil {
+		_ = zw.Close()
+		return nil
+	}
+	if err := zw.Close(); err != nil {
+		return nil
+	}
+	return buf.Bytes()
+}
+
+func decompressGzipBytes(gz []byte) ([]byte, error) {
+	zr, err := gzip.NewReader(bytes.NewReader(gz))
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+	return io.ReadAll(zr)
+}
+
+func ensureWebChatAssetCache() map[string]preparedStaticAsset {
+	webChatAssetsOnce.Do(func() {
+		m := make(map[string]preparedStaticAsset, len(webChatAssetTypes))
+		for name, ct := range webChatAssetTypes {
+			raw, err := webChatFS.ReadFile("assets/web/" + name)
+			if err != nil {
+				continue
+			}
+			m[name] = preparedStaticAsset{
+				contentType: ct,
+				raw:         raw,
+				gz:          compressGzipBytes(raw),
+				etag:        computeTruncatedWeakETag(raw),
+			}
+		}
+		webChatAssets = m
+	})
+	return webChatAssets
+}
+
+func ensureXtermAssetCache() map[string]preparedStaticAsset {
+	xtermAssetsOnce.Do(func() {
+		specs := []struct {
+			route       string
+			embedPath   string
+			contentType string
+			preGzipped  bool
+		}{
+			{"/assets/xterm/xterm.js", "assets/xterm/xterm.js.gz", "application/javascript; charset=utf-8", true},
+			{"/assets/xterm/addon-fit.js", "assets/xterm/addon-fit.js", "application/javascript; charset=utf-8", false},
+			{"/assets/xterm/addon-webgl.js", "assets/xterm/addon-webgl.js.gz", "application/javascript; charset=utf-8", true},
+			{"/assets/xterm/xterm.css", "assets/xterm/xterm.css", "text/css; charset=utf-8", false},
+		}
+		m := make(map[string]preparedStaticAsset, len(specs))
+		for _, sp := range specs {
+			data, err := xtermFS.ReadFile(sp.embedPath)
+			if err != nil {
+				continue
+			}
+			var raw, gz []byte
+			if sp.preGzipped {
+				gz = data
+				raw, err = decompressGzipBytes(data)
+				if err != nil {
+					continue
+				}
+			} else {
+				raw = data
+				gz = compressGzipBytes(data)
+			}
+			m[sp.route] = preparedStaticAsset{
+				contentType: sp.contentType,
+				raw:         raw,
+				gz:          gz,
+				etag:        computeTruncatedWeakETag(raw),
+			}
+		}
+		xtermAssets = m
+	})
+	return xtermAssets
+}
+
+func acceptsGzip(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	for _, rawPart := range strings.Split(r.Header.Get("Accept-Encoding"), ",") {
+		part := strings.TrimSpace(rawPart)
+		if part == "" {
+			continue
+		}
+		enc, params, hasParams := strings.Cut(part, ";")
+		enc = strings.ToLower(strings.TrimSpace(enc))
+		if enc != "gzip" && enc != "*" {
+			continue
+		}
+		if !hasParams {
+			return true
+		}
+		qAllowed := true
+		for _, param := range strings.Split(params, ";") {
+			k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
+			if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
+				if q, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && q <= 0 {
+					qAllowed = false
+				}
+			}
+		}
+		if qAllowed {
+			return true
+		}
+	}
+	return false
+}
+
+func stripWeakETag(tag string) string {
+	t := strings.TrimSpace(tag)
+	if strings.HasPrefix(t, "W/") || strings.HasPrefix(t, "w/") {
+		t = strings.TrimSpace(t[2:])
+	}
+	return t
+}
+
+func ifNoneMatchHit(headerVal, etag string) bool {
+	if headerVal == "" || etag == "" {
+		return false
+	}
+	target := stripWeakETag(etag)
+	for _, part := range strings.Split(headerVal, ",") {
+		cand := strings.TrimSpace(part)
+		if cand == "*" {
+			return true
+		}
+		if stripWeakETag(cand) == target {
+			return true
+		}
+	}
+	return false
+}
+
+func servePreparedStaticAsset(w http.ResponseWriter, r *http.Request, asset preparedStaticAsset, cacheControl string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", asset.contentType)
+	w.Header().Set("Cache-Control", cacheControl)
+	if asset.etag != "" {
+		w.Header().Set("ETag", asset.etag)
+	}
+	w.Header().Add("Vary", "Accept-Encoding")
+	if ifNoneMatchHit(r.Header.Get("If-None-Match"), asset.etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	payload := asset.raw
+	if acceptsGzip(r) && len(asset.gz) > 0 {
+		w.Header().Set("Content-Encoding", "gzip")
+		payload = asset.gz
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	_, _ = w.Write(payload)
 }
 
 func isTopLevelWebDocPath(p string) bool {
@@ -93,6 +296,7 @@ func shouldServeTerminalPage(r *http.Request) bool {
 }
 
 func serveTerminalHTML(w http.ResponseWriter) {
+	w.Header().Set("Content-Security-Policy", terminalPageCSP)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
 	_, _ = w.Write([]byte(webIndexHTML))
@@ -106,6 +310,7 @@ func serveWebChatHTML(w http.ResponseWriter) {
 	}
 	ver := url.QueryEscape(currentVersion())
 	html := strings.ReplaceAll(string(raw), "{{ASSET_VER}}", ver)
+	w.Header().Set("Content-Security-Policy", webChatCSP)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
 	_, _ = w.Write([]byte(html))
@@ -117,23 +322,35 @@ func serveWebChatAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := strings.TrimPrefix(r.URL.Path, "/assets/web/")
-	contentType, ok := webChatAssetTypes[name]
+	asset, ok := ensureWebChatAssetCache()[name]
 	if !ok {
 		http.NotFound(w, r)
 		return
 	}
-	data, err := webChatFS.ReadFile("assets/web/" + name)
-	if err != nil {
-		http.NotFound(w, r)
-		return
+	servePreparedStaticAsset(w, r, asset, "no-cache")
+}
+
+func registerXtermAssetRoutes(mux *http.ServeMux, checkAuth func(http.ResponseWriter, *http.Request) bool) {
+	assets := ensureXtermAssetCache()
+	for _, route := range []string{
+		"/assets/xterm/xterm.js",
+		"/assets/xterm/addon-fit.js",
+		"/assets/xterm/addon-webgl.js",
+		"/assets/xterm/xterm.css",
+	} {
+		routePath := route
+		mux.HandleFunc(routePath, func(w http.ResponseWriter, r *http.Request) {
+			if !checkAuth(w, r) {
+				return
+			}
+			asset, ok := assets[routePath]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			servePreparedStaticAsset(w, r, asset, "private, max-age=86400")
+		})
 	}
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Cache-Control", "no-cache")
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	_, _ = w.Write(data)
 }
 
 func registerWebPageRoutes(mux *http.ServeMux, checkAuth func(http.ResponseWriter, *http.Request) bool) {
@@ -379,12 +596,12 @@ func isTrustedRequestWithLAN(r *http.Request, allowLAN bool) bool {
 	return isTrustedRemoteForLocalWithLAN(r.RemoteAddr, localAddr, detectTailscaleIPv4Cached(), allowLAN)
 }
 
-// withSecurityHeaders adds clickjacking and MIME-sniffing defenses to all HTTP responses.
+// withSecurityHeaders adds clickjacking, CSP, and MIME-sniffing defenses to all HTTP responses.
 func withSecurityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("X-Frame-Options", "DENY")
-		h.Set("Content-Security-Policy", "frame-ancestors 'none'")
+		h.Set("Content-Security-Policy", webChatCSP)
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
 		next.ServeHTTP(w, r)
@@ -561,6 +778,77 @@ func resolveSpawnCwd(cwd string) string {
 	return "."
 }
 
+func newWebCheckAuth(token string, noAuth, allowLAN bool, allowedHosts map[string]bool, relayMgr *RelayManager) func(http.ResponseWriter, *http.Request) bool {
+	return func(w http.ResponseWriter, r *http.Request) bool {
+		if !isSafeFetchMetadata(r) {
+			http.Error(w, "Forbidden: unsafe cross-site or embedded fetch blocked", http.StatusForbidden)
+			return false
+		}
+		if ra, ok := RelayAuthFromContext(r.Context()); ok {
+			if relayMgr == nil || !relayMgr.IsDeviceAuthorized(ra.DeviceFP) {
+				http.Error(w, "Forbidden: relay device revoked", http.StatusForbidden)
+				return false
+			}
+			if !isSameOrigin(r) {
+				http.Error(w, "Forbidden: cross-origin blocked", http.StatusForbidden)
+				return false
+			}
+			return true
+		}
+		if !isTrustedRequestWithLAN(r, allowLAN) {
+			if allowLAN {
+				http.Error(w, "Forbidden: LAN/Tailscale/loopback only", http.StatusForbidden)
+			} else {
+				http.Error(w, "Forbidden: Tailscale/loopback only (start with --allow-lan for private LAN direct mode)", http.StatusForbidden)
+			}
+			return false
+		}
+		if !isSameOrigin(r) {
+			http.Error(w, "Forbidden: cross-origin blocked", http.StatusForbidden)
+			return false
+		}
+		if noAuth {
+			if !isAllowedHost(r.Host, allowedHosts) {
+				http.Error(w, "Forbidden: host not allowed in --no-auth mode (configure IFLYTERM_ALLOWED_HOSTS or enable token auth)", http.StatusForbidden)
+				return false
+			}
+			return true
+		}
+		if q := r.URL.Query().Get("token"); q != "" {
+			if subtle.ConstantTimeCompare([]byte(q), []byte(token)) == 1 {
+				isSecure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+				http.SetCookie(w, &http.Cookie{
+					Name:     "wt_mirror_token",
+					Value:    token,
+					Path:     "/",
+					HttpOnly: true,
+					Secure:   isSecure,
+					SameSite: http.SameSiteLaxMode,
+					MaxAge:   86400 * 30,
+				})
+				if target, ok := buildTokenStrippedRedirectTarget(r); ok {
+					w.Header().Set("Cache-Control", "no-store")
+					http.Redirect(w, r, target, http.StatusFound)
+					return false
+				}
+				return true
+			}
+		}
+		if c, err := r.Cookie("wt_mirror_token"); err == nil {
+			if subtle.ConstantTimeCompare([]byte(c.Value), []byte(token)) == 1 {
+				return true
+			}
+		}
+		if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+			if subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(auth, "Bearer ")), []byte(token)) == 1 {
+				return true
+			}
+		}
+		http.Error(w, "Unauthorized: append ?token=<web-token> to URL", http.StatusUnauthorized)
+		return false
+	}
+}
+
 func runWebServer(args []string) (exitCode int) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -686,118 +974,12 @@ func runWebServer(args []string) (exitCode int) {
 		return t, true
 	}
 
+	ensureWebChatAssetCache()
+	ensureXtermAssetCache()
+
 	mux := http.NewServeMux()
-
-	checkAuth := func(w http.ResponseWriter, r *http.Request) bool {
-		if !isSafeFetchMetadata(r) {
-			http.Error(w, "Forbidden: unsafe cross-site or embedded fetch blocked", http.StatusForbidden)
-			return false
-		}
-		if ra, ok := RelayAuthFromContext(r.Context()); ok {
-			if relayMgr == nil || !relayMgr.IsDeviceAuthorized(ra.DeviceFP) {
-				http.Error(w, "Forbidden: relay device revoked", http.StatusForbidden)
-				return false
-			}
-			if !isSameOrigin(r) {
-				http.Error(w, "Forbidden: cross-origin blocked", http.StatusForbidden)
-				return false
-			}
-			return true
-		}
-		if !isTrustedRequestWithLAN(r, allowLAN) {
-			if allowLAN {
-				http.Error(w, "Forbidden: LAN/Tailscale/loopback only", http.StatusForbidden)
-			} else {
-				http.Error(w, "Forbidden: Tailscale/loopback only (start with --allow-lan for private LAN direct mode)", http.StatusForbidden)
-			}
-			return false
-		}
-		if !isSameOrigin(r) {
-			http.Error(w, "Forbidden: cross-origin blocked", http.StatusForbidden)
-			return false
-		}
-		if noAuth {
-			if !isAllowedHost(r.Host, allowedHosts) {
-				http.Error(w, "Forbidden: host not allowed in --no-auth mode (configure IFLYTERM_ALLOWED_HOSTS or enable token auth)", http.StatusForbidden)
-				return false
-			}
-			return true
-		}
-		if q := r.URL.Query().Get("token"); q != "" {
-			if subtle.ConstantTimeCompare([]byte(q), []byte(token)) == 1 {
-				isSecure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
-				http.SetCookie(w, &http.Cookie{
-					Name:     "wt_mirror_token",
-					Value:    token,
-					Path:     "/",
-					HttpOnly: true,
-					Secure:   isSecure,
-					SameSite: http.SameSiteStrictMode,
-					MaxAge:   86400 * 30,
-				})
-				if target, ok := buildTokenStrippedRedirectTarget(r); ok {
-					http.Redirect(w, r, target, http.StatusFound)
-					return false
-				}
-				return true
-			}
-		}
-		if c, err := r.Cookie("wt_mirror_token"); err == nil {
-			if subtle.ConstantTimeCompare([]byte(c.Value), []byte(token)) == 1 {
-				return true
-			}
-		}
-		if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
-			if subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(auth, "Bearer ")), []byte(token)) == 1 {
-				return true
-			}
-		}
-		http.Error(w, "Unauthorized: append ?token=<web-token> to URL", http.StatusUnauthorized)
-		return false
-	}
-
-	mux.HandleFunc("/assets/xterm/xterm.js", func(w http.ResponseWriter, r *http.Request) {
-		data, err := xtermFS.ReadFile("assets/xterm/xterm.js.gz")
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-		w.Header().Set("Content-Encoding", "gzip")
-		w.Header().Set("Cache-Control", "public, max-age=86400")
-		_, _ = w.Write(data)
-	})
-	mux.HandleFunc("/assets/xterm/addon-fit.js", func(w http.ResponseWriter, r *http.Request) {
-		data, err := xtermFS.ReadFile("assets/xterm/addon-fit.js")
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-		w.Header().Set("Cache-Control", "public, max-age=86400")
-		_, _ = w.Write(data)
-	})
-	mux.HandleFunc("/assets/xterm/addon-webgl.js", func(w http.ResponseWriter, r *http.Request) {
-		data, err := xtermFS.ReadFile("assets/xterm/addon-webgl.js.gz")
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-		w.Header().Set("Content-Encoding", "gzip")
-		w.Header().Set("Cache-Control", "public, max-age=86400")
-		_, _ = w.Write(data)
-	})
-	mux.HandleFunc("/assets/xterm/xterm.css", func(w http.ResponseWriter, r *http.Request) {
-		data, err := xtermFS.ReadFile("assets/xterm/xterm.css")
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "text/css; charset=utf-8")
-		w.Header().Set("Cache-Control", "public, max-age=86400")
-		_, _ = w.Write(data)
-	})
+	checkAuth := newWebCheckAuth(token, noAuth, allowLAN, allowedHosts, relayMgr)
+	registerXtermAssetRoutes(mux, checkAuth)
 
 	mux.HandleFunc("/api/sessions", func(w http.ResponseWriter, r *http.Request) {
 		if !checkAuth(w, r) {
@@ -1211,11 +1393,12 @@ func runWebServer(args []string) (exitCode int) {
 						// Protect desktop terminal layout by default: readonly clients can never resize,
 						// and only headless sessions or explicit user opt-in ("force": true) may resize host PTY.
 						if !wsReadOnly && (authInfo.Headless || ctrl.Force) && ctrl.Cols > 0 && ctrl.Rows > 0 {
+							cols, rows := clampTerminalSizeU16(ctrl.Cols, ctrl.Rows)
 							var b [4]byte
-							binary.BigEndian.PutUint16(b[0:2], ctrl.Cols)
-							binary.BigEndian.PutUint16(b[2:4], ctrl.Rows)
+							binary.BigEndian.PutUint16(b[0:2], cols)
+							binary.BigEndian.PutUint16(b[2:4], rows)
 							if !brokerRetryCapable {
-								legacyRetry.OnResize(chosen.Info.PID, int(ctrl.Cols), int(ctrl.Rows))
+								legacyRetry.OnResize(chosen.Info.PID, int(cols), int(rows))
 							}
 							_ = sendBroker(msgResize, b[:])
 						}
@@ -1345,16 +1528,19 @@ func runWebServer(args []string) (exitCode int) {
 			confirmCurrentVersionHealthy()
 		}
 	}()
+	effectiveNoAuth := noAuth || token == ""
 	urls := buildWebAccessURLs(webURLBuildOpts{
 		Addrs:    boundAddrs,
 		Port:     port,
 		Token:    token,
-		NoAuth:   noAuth || token == "",
+		NoAuth:   effectiveNoAuth,
 		AllowLAN: allowLAN,
+		NoToken:  true,
 	})
 	printWebAccessURLs(os.Stdout, urls, webURLPrintOpts{
-		NoAuth:       noAuth || token == "",
-		ShowTermHint: true,
+		NoAuth:        effectiveNoAuth,
+		RedactedToken: !effectiveNoAuth,
+		ShowTermHint:  true,
 	})
 
 	securedHandler := withSecurityHeaders(mux)

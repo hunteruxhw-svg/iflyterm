@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 )
@@ -183,5 +184,28 @@ func TestPickOpenablePriorityAndRedactedFailureHint(t *testing.T) {
 	}
 	if !addrsNeedTailscaleLookup([]string{"0.0.0.0:7681"}) {
 		t.Fatal("wildcard addr must trigger Tailscale lookup")
+	}
+}
+
+func TestPrintWebAccessURLsRedactedGuidance(t *testing.T) {
+	urls := buildWebAccessURLsWithEnv(webURLBuildOpts{
+		Addrs:   []string{"127.0.0.1:7681"},
+		Port:    7681,
+		Token:   "super-secret-token-value-123456",
+		NoAuth:  false,
+		NoToken: true,
+	}, "", nil)
+	var buf bytes.Buffer
+	printWebAccessURLs(&buf, urls, webURLPrintOpts{
+		NoAuth:        false,
+		RedactedToken: true,
+		ShowTermHint:  true,
+	})
+	out := buf.String()
+	if strings.Contains(out, "super-secret-token-value-123456") || strings.Contains(out, "?token=") {
+		t.Fatalf("redacted startup output must never leak plaintext token: %q", out)
+	}
+	if !strings.Contains(out, "iflyterm url --open") || !strings.Contains(out, "iflyterm url") {
+		t.Fatalf("redacted startup output should guide user to iflyterm url: %q", out)
 	}
 }

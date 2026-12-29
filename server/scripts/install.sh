@@ -503,7 +503,7 @@ EOF
       daemon_args+=("--allow-lan")
     fi
     LAST_DAEMON_RESTART_CMD="iflyterm ${daemon_args[*]}"
-    "${TARGET_BIN}" "${daemon_args[@]}"
+    "${TARGET_BIN}" "${daemon_args[@]}" >/dev/null
   fi
 
   local ready="0" st=""

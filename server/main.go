@@ -376,10 +376,12 @@ func runWebDaemon(args []string) int {
 			Token:    token,
 			NoAuth:   effectiveNoAuth,
 			AllowLAN: allowLAN,
+			NoToken:  true,
 		})
 		printWebAccessURLs(os.Stdout, urls, webURLPrintOpts{
-			NoAuth:       effectiveNoAuth,
-			ShowTermHint: true,
+			NoAuth:        effectiveNoAuth,
+			RedactedToken: !effectiveNoAuth,
+			ShowTermHint:  true,
 		})
 	}
 

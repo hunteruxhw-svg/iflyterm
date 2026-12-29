@@ -1207,3 +1207,131 @@ func TestTUIConfirmRegressionsP1S2S3S4(t *testing.T) {
 		t.Fatalf("2-line wrapped Codex title with trailing note must match, got %+v", got)
 	}
 }
+
+func TestSessionCacheIndependentGovernanceAndNegDoneWindow(t *testing.T) {
+	invalidateDiscoverCache()
+	t.Cleanup(func() {
+		invalidateDiscoverCache()
+		sessionPathMu.Lock()
+		sessionPathIndex = make(map[string]string)
+		sessionPathSeq = make(map[string]uint64)
+		sessionCwdIndex = make(map[string]string)
+		sessionCwdSeq = make(map[string]uint64)
+		sessionCwdCache = make(map[string]cachedSessionCwd)
+		sessionPathMu.Unlock()
+	})
+
+	tmp := t.TempDir()
+	projDir := filepath.Join(tmp, "repo-alpha")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. P1-8: Overflowing sessionPathIndex (>2000) trims ONLY sessionPathIndex independently
+	// and MUST NOT wipe sessionCwdIndex or sessionCwdCache.
+	keepCwdID := "claude:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	keepFile := filepath.Join(tmp, "keep.jsonl")
+	if err := os.WriteFile(keepFile, []byte(fmt.Sprintf("{\"type\":\"user\",\"cwd\":%q}\n", projDir)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fiKeep, err := os.Stat(keepFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := extractSessionCwdCached(providerClaude, keepCwdID, keepFile, fiKeep); got != projDir {
+		t.Fatalf("expected initial cached cwd %q, got %q", projDir, got)
+	}
+	rememberSessionCwd("agy-keep-cwd", projDir)
+
+	for i := 0; i < maxSessionPathIndexEntries+120; i++ {
+		id := fmt.Sprintf("claude:%08x-0000-4000-8000-000000000000", i)
+		registerSessionPath(id, filepath.Join(tmp, fmt.Sprintf("f-%d.jsonl", i)), "")
+	}
+	sessionPathMu.RLock()
+	pathLen := len(sessionPathIndex)
+	_, cacheStillPresent := sessionCwdCache[keepCwdID]
+	agyCwd := sessionCwdIndex["agy-keep-cwd"]
+	latestID := fmt.Sprintf("claude:%08x-0000-4000-8000-000000000000", maxSessionPathIndexEntries+119)
+	_, newestPathPresent := sessionPathIndex[latestID]
+	sessionPathMu.RUnlock()
+
+	if pathLen > maxSessionPathIndexEntries {
+		t.Fatalf("sessionPathIndex exceeded cap: %d > %d", pathLen, maxSessionPathIndexEntries)
+	}
+	if !newestPathPresent {
+		t.Fatal("independent trim of sessionPathIndex must retain newest entries")
+	}
+	if !cacheStillPresent {
+		t.Fatal("sessionPathIndex trim must NOT wipe sessionCwdCache")
+	}
+	if agyCwd != projDir {
+		t.Fatalf("sessionPathIndex trim must NOT wipe sessionCwdIndex, got %q", agyCwd)
+	}
+
+	// 2. P1-9: A >64KB file with only 1 attachment line (window NOT exhausted) must NOT lock negDone=true;
+	// appending line 2 with cwd later must resolve cleanly.
+	bigHeaderFile := filepath.Join(tmp, "big-attach-then-cwd.jsonl")
+	attachLine := fmt.Sprintf("{\"type\":\"attachment\",\"blob\":\"%s\"}\n", strings.Repeat("Z", 80*1024))
+	if err := os.WriteFile(bigHeaderFile, []byte(attachLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fi1, _ := os.Stat(bigHeaderFile)
+	bigConv := "claude:bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+	if got := extractSessionCwdCached(providerClaude, bigConv, bigHeaderFile, fi1); got != "" {
+		t.Fatalf("expected empty cwd before user line, got %q", got)
+	}
+	sessionPathMu.RLock()
+	ce1 := sessionCwdCache[bigConv]
+	sessionPathMu.RUnlock()
+	if ce1.negDone {
+		t.Fatal("80KB single-line file did not exhaust scan window; negDone must be false")
+	}
+
+	// Append line 2 carrying cwd -> must refresh and extract projDir.
+	withCwd := attachLine + fmt.Sprintf("{\"type\":\"user\",\"cwd\":%q}\n", projDir)
+	if err := os.WriteFile(bigHeaderFile, []byte(withCwd), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fi2, _ := os.Stat(bigHeaderFile)
+	if got := extractSessionCwdCached(providerClaude, bigConv, bigHeaderFile, fi2); got != projDir {
+		t.Fatalf("expected refreshed cwd %q after append on >64KB file, got %q", projDir, got)
+	}
+
+	// 3. P1-9: Exhausting maxLines (Pi=16 complete lines without cwd) MUST set negDone=true.
+	piExhaustFile := filepath.Join(tmp, "pi-exhaust.jsonl")
+	var piBuf strings.Builder
+	for i := 0; i < 16; i++ {
+		piBuf.WriteString("{\"type\":\"event\"}\n")
+	}
+	if err := os.WriteFile(piExhaustFile, []byte(piBuf.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fiPi, _ := os.Stat(piExhaustFile)
+	piConv := "pi:cccccccc-dddd-4eee-8fff-000000000000"
+	if got := extractSessionCwdCached(providerPi, piConv, piExhaustFile, fiPi); got != "" {
+		t.Fatalf("expected empty cwd for exhausted pi file, got %q", got)
+	}
+	sessionPathMu.RLock()
+	cePi := sessionCwdCache[piConv]
+	sessionPathMu.RUnlock()
+	if !cePi.negDone {
+		t.Fatal("expected negDone=true once Pi 16-line window is exhausted")
+	}
+
+	// 4. P1-9: Exhausting maxTotalBytes (>=2MB without cwd) MUST set negDone=true.
+	twoMBFile := filepath.Join(tmp, "two-mb-no-cwd.jsonl")
+	if err := os.WriteFile(twoMBFile, bytes.Repeat([]byte("X"), 2*1024*1024+128), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fi2M, _ := os.Stat(twoMBFile)
+	twoMBConv := "claude:dddddddd-eeee-4fff-8000-111111111111"
+	if got := extractSessionCwdCached(providerClaude, twoMBConv, twoMBFile, fi2M); got != "" {
+		t.Fatalf("expected empty cwd for 2MB file, got %q", got)
+	}
+	sessionPathMu.RLock()
+	ce2M := sessionCwdCache[twoMBConv]
+	sessionPathMu.RUnlock()
+	if !ce2M.negDone {
+		t.Fatal("expected negDone=true once 2MB byte window is exhausted")
+	}
+}

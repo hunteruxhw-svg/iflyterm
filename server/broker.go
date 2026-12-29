@@ -12,6 +12,32 @@ import (
 	"time"
 )
 
+const (
+	minTerminalCols = 20
+	maxTerminalCols = 500
+	minTerminalRows = 5
+	maxTerminalRows = 200
+)
+
+func clampTerminalSize(cols, rows int) (int, int) {
+	if cols < minTerminalCols {
+		cols = minTerminalCols
+	} else if cols > maxTerminalCols {
+		cols = maxTerminalCols
+	}
+	if rows < minTerminalRows {
+		rows = minTerminalRows
+	} else if rows > maxTerminalRows {
+		rows = maxTerminalRows
+	}
+	return cols, rows
+}
+
+func clampTerminalSizeU16(cols, rows uint16) (uint16, uint16) {
+	c, r := clampTerminalSize(int(cols), int(rows))
+	return uint16(c), uint16(r)
+}
+
 type brokerFrame struct {
 	typ     byte
 	data    []byte
@@ -729,12 +755,7 @@ func (b *sessionBroker) handleConn(conn net.Conn) {
 			if len(mpay) == 4 {
 				cols := binary.BigEndian.Uint16(mpay[0:2])
 				rows := binary.BigEndian.Uint16(mpay[2:4])
-				if cols < 20 {
-					cols = 20
-				}
-				if rows < 5 {
-					rows = 5
-				}
+				cols, rows = clampTerminalSizeU16(cols, rows)
 				b.resizeMu.Lock()
 				b.mu.Lock()
 				if client.readonly {
