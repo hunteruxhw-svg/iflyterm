@@ -549,12 +549,29 @@ func sameSessionStart(a, b time.Time) bool {
 	return d <= 2*time.Second
 }
 
-func inferLaunchProvider(launchCmd string) string {
-	fields := strings.Fields(strings.TrimSpace(launchCmd))
+func firstLaunchToken(launchCmd string) string {
+	s := strings.TrimSpace(launchCmd)
+	if s == "" {
+		return ""
+	}
+	if s[0] == '"' || s[0] == '\'' {
+		quote := s[0]
+		if end := strings.IndexByte(s[1:], quote); end >= 0 {
+			return s[1 : 1+end]
+		}
+	}
+	fields := strings.Fields(s)
 	if len(fields) == 0 {
 		return ""
 	}
-	bin := strings.Trim(fields[0], "\"'")
+	return strings.Trim(fields[0], "\"'")
+}
+
+func inferLaunchProvider(launchCmd string) string {
+	bin := firstLaunchToken(launchCmd)
+	if bin == "" {
+		return ""
+	}
 	bin = strings.ToLower(baseNameAnyOS(bin))
 	for _, ext := range []string{".exe", ".cmd", ".bat", ".ps1", ".mjs", ".js"} {
 		bin = strings.TrimSuffix(bin, ext)
@@ -4596,6 +4613,23 @@ func defaultAgyLaunchCommand() string {
 	return "agy"
 }
 
+func defaultLaunchCommandForProvider(prov string) string {
+	switch prov {
+	case providerClaude:
+		return "claude"
+	case providerCodex:
+		return "codex"
+	case providerPi:
+		return "pi"
+	default:
+		defCmd := defaultAgyLaunchCommand()
+		if defProv := inferLaunchProvider(defCmd); defProv != "" && defProv != providerAgy {
+			return "agy"
+		}
+		return defCmd
+	}
+}
+
 func buildAgyLaunchCommand(command, extraArgs, convID string) (string, error) {
 	cmd := sanitizeSingleLine(command)
 	args := sanitizeSingleLine(extraArgs)
@@ -4605,49 +4639,37 @@ func buildAgyLaunchCommand(command, extraArgs, convID string) (string, error) {
 
 	if isValidConvID(convID) {
 		prov, rawID := splitConvID(convID)
+		cmdProv := inferLaunchProvider(cmd)
+		if cmd == "" {
+			cmd = defaultLaunchCommandForProvider(prov)
+		} else if cmdProv != "" && cmdProv != prov {
+			// Cross-CLI mismatch (e.g. resuming an agy session while client passed "pi"/"claude"):
+			// replace the entire command (dropping foreign inline flags) and drop foreign extraArgs.
+			cmd = defaultLaunchCommandForProvider(prov)
+			args = ""
+		}
+		if args != "" {
+			cmd = cmd + " " + args
+		}
 		lower := strings.ToLower(cmd)
 		switch prov {
 		case providerClaude:
-			if cmd == "" || strings.HasPrefix(lower, "agy") || strings.HasPrefix(lower, "agx") {
-				cmd = "claude"
-			}
-			if args != "" {
-				cmd = cmd + " " + args
-			}
-			if !strings.Contains(strings.ToLower(cmd), "--resume") && !strings.Contains(strings.ToLower(cmd), " -r ") {
+			if !strings.Contains(lower, "--resume") && !strings.Contains(lower, " -r ") {
 				cmd = fmt.Sprintf("%s --resume %s", cmd, rawID)
 			}
 			return cmd, nil
 		case providerCodex:
-			if cmd == "" || strings.HasPrefix(lower, "agy") || strings.HasPrefix(lower, "agx") {
-				cmd = "codex"
-			}
-			if args != "" {
-				cmd = cmd + " " + args
-			}
-			if !strings.Contains(strings.ToLower(cmd), "resume") {
+			if !strings.Contains(lower, "resume") {
 				cmd = fmt.Sprintf("%s resume %s", cmd, rawID)
 			}
 			return cmd, nil
 		case providerPi:
-			if cmd == "" || strings.HasPrefix(lower, "agy") || strings.HasPrefix(lower, "agx") {
-				cmd = "pi"
-			}
-			if args != "" {
-				cmd = cmd + " " + args
-			}
-			if !strings.Contains(strings.ToLower(cmd), "--session") {
+			if !strings.Contains(lower, "--session") {
 				cmd = fmt.Sprintf("%s --session %s", cmd, rawID)
 			}
 			return cmd, nil
 		default:
-			if cmd == "" {
-				cmd = defaultAgyLaunchCommand()
-			}
-			if args != "" {
-				cmd = cmd + " " + args
-			}
-			if !strings.Contains(strings.ToLower(cmd), "--conversation") && !strings.Contains(strings.ToLower(cmd), "--resume") && !strings.Contains(strings.ToLower(cmd), " -r ") {
+			if !strings.Contains(lower, "--conversation") && !strings.Contains(lower, "--resume") && !strings.Contains(lower, " -r ") {
 				cmd = fmt.Sprintf("%s --conversation %s", cmd, rawID)
 			}
 			return cmd, nil

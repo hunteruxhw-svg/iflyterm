@@ -208,30 +208,87 @@ func TestParseTelemetryFromTranscript(t *testing.T) {
 }
 
 func TestBuildAgyLaunchCommand(t *testing.T) {
+	t.Setenv("IFLYTERM_DEFAULT_CMD", "")
 	cid := "00000000-0000-4000-8000-000000000003"
 	cases := []struct {
+		name   string
 		cmd    string
 		args   string
 		convID string
 		want   string
 	}{
-		{"", "", "", "agy"},
-		{"my-agy", "", "", "my-agy"},
-		{"my-agy", "--model demo-model-pro", "", "my-agy --model demo-model-pro"},
-		{"my-agy", "", cid, "my-agy --conversation " + cid},
-		{"my-agy", "--foo bar", cid, "my-agy --foo bar --conversation " + cid},
-		{"my-agy\r\necho pwn", "--a\nb", "", "my-agy  echo pwn --a b"},
-		{"my-agy --resume " + cid, "", cid, "my-agy --resume " + cid},
-		{"agy", "", "claude:" + cid, "claude --resume " + cid},
-		{"agy", "", "codex:" + cid, "codex resume " + cid},
-		{"agy", "", "pi:" + cid, "pi --session " + cid},
+		{"new default", "", "", "", "agy"},
+		{"new custom wrapper", "my-agy", "", "", "my-agy"},
+		{"new custom wrapper with args", "my-agy", "--model demo-model-pro", "", "my-agy --model demo-model-pro"},
+		{"resume agy custom wrapper", "my-agy", "", cid, "my-agy --conversation " + cid},
+		{"resume agy custom wrapper with args", "my-agy", "--foo bar", cid, "my-agy --foo bar --conversation " + cid},
+		{"sanitize newlines", "my-agy\r\necho pwn", "--a\nb", "", "my-agy  echo pwn --a b"},
+		{"resume agy already has resume flag", "my-agy --resume " + cid, "", cid, "my-agy --resume " + cid},
+
+		// Cross-CLI mismatch -> target providerAgy: must override foreign CLI and drop foreign args.
+		{"agy receives pi", "pi", "", cid, "agy --conversation " + cid},
+		{"agy receives pi with extraArgs", "pi", "--model demo-pi --thinking high", cid, "agy --conversation " + cid},
+		{"agy receives pi inline args", "pi --model demo-pi", "--verbose", cid, "agy --conversation " + cid},
+		{"agy receives pi exe path", `C:\Tools\pi.exe`, "--foo bar", cid, "agy --conversation " + cid},
+		{"agy receives quoted pi path with spaces", `"C:\Program Files\Demo Tools\pi.exe" --model demo`, "--foo bar", cid, "agy --conversation " + cid},
+		{"agy receives claude", "claude", "--model sonnet", cid, "agy --conversation " + cid},
+		{"agy receives claude unix path", "/usr/local/bin/claude --resume 11111111-1111-4111-8111-111111111111", "--print", cid, "agy --conversation " + cid},
+		{"agy receives codex", "codex", "--model o3", cid, "agy --conversation " + cid},
+		{"agy receives codex cmd path", `C:\bin\codex.cmd`, "--full-auto", cid, "agy --conversation " + cid},
+
+		// Cross-CLI mismatch -> target providerClaude: must override foreign CLI and drop foreign args.
+		{"claude receives agy", "agy", "--dangerously-skip-permissions", "claude:" + cid, "claude --resume " + cid},
+		{"claude receives agx", "agx --model demo", "--foo bar", "claude:" + cid, "claude --resume " + cid},
+		{"claude receives pi", "pi", "--model demo-pi", "claude:" + cid, "claude --resume " + cid},
+		{"claude receives codex", `C:\Tools\codex.exe`, "--model o3", "claude:" + cid, "claude --resume " + cid},
+
+		// Cross-CLI mismatch -> target providerCodex: must override foreign CLI and drop foreign args.
+		{"codex receives agy", "agy", "--foo bar", "codex:" + cid, "codex resume " + cid},
+		{"codex receives pi", "pi --model demo", "--thinking low", "codex:" + cid, "codex resume " + cid},
+		{"codex receives claude", "/opt/bin/claude.exe", "--model sonnet", "codex:" + cid, "codex resume " + cid},
+
+		// Cross-CLI mismatch -> target providerPi: must override foreign CLI and drop foreign args.
+		{"pi receives agy", "agy", "--foo bar", "pi:" + cid, "pi --session " + cid},
+		{"pi receives claude", "claude --model sonnet", "--dangerously-skip-permissions", "pi:" + cid, "pi --session " + cid},
+		{"pi receives codex", "codex", "--full-auto", "pi:" + cid, "pi --session " + cid},
+
+		// Matching provider & custom wrappers must preserve user command, path, and args.
+		{"agy matching with args", "agy --model demo-pro", "--dangerously-skip-permissions", cid, "agy --model demo-pro --dangerously-skip-permissions --conversation " + cid},
+		{"agx matching with args", "agx", "--model demo-fast", cid, "agx --model demo-fast --conversation " + cid},
+		{"agy path matching", `"C:\Program Files\Demo\agy.exe"`, "--model demo", cid, `"C:\Program Files\Demo\agy.exe" --model demo --conversation ` + cid},
+		{"claude matching with args", "claude", "--model sonnet", "claude:" + cid, "claude --model sonnet --resume " + cid},
+		{"claude custom wrapper preserved", "my-claude-wrapper", "--profile team", "claude:" + cid, "my-claude-wrapper --profile team --resume " + cid},
+		{"codex matching with args", "codex", "--model o3", "codex:" + cid, "codex --model o3 resume " + cid},
+		{"codex custom wrapper preserved", "/opt/wrappers/my-codex", "--profile dev", "codex:" + cid, "/opt/wrappers/my-codex --profile dev resume " + cid},
+		{"pi matching with args", "pi", "--model demo-pi", "pi:" + cid, "pi --model demo-pi --session " + cid},
+		{"pi custom wrapper preserved", "my-pi-wrapper", "--profile demo", "pi:" + cid, "my-pi-wrapper --profile demo --session " + cid},
 	}
 	for _, tc := range cases {
-		got, err := buildAgyLaunchCommand(tc.cmd, tc.args, tc.convID)
-		if err != nil || got != tc.want {
-			t.Fatalf("buildAgyLaunchCommand(%q, %q, %q) = (%q, %v), want %q", tc.cmd, tc.args, tc.convID, got, err, tc.want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := buildAgyLaunchCommand(tc.cmd, tc.args, tc.convID)
+			if err != nil || got != tc.want {
+				t.Fatalf("buildAgyLaunchCommand(%q, %q, %q) = (%q, %v), want %q", tc.cmd, tc.args, tc.convID, got, err, tc.want)
+			}
+		})
 	}
+
+	t.Run("env default cmd foreign cli does not hijack agy resume", func(t *testing.T) {
+		t.Setenv("IFLYTERM_DEFAULT_CMD", "pi")
+		got, err := buildAgyLaunchCommand("pi", "--model demo", cid)
+		want := "agy --conversation " + cid
+		if err != nil || got != want {
+			t.Fatalf("got (%q, %v), want %q", got, err, want)
+		}
+	})
+
+	t.Run("env default cmd custom wrapper used on agy fallback", func(t *testing.T) {
+		t.Setenv("IFLYTERM_DEFAULT_CMD", "my-agy")
+		got, err := buildAgyLaunchCommand("pi", "--model demo", cid)
+		want := "my-agy --conversation " + cid
+		if err != nil || got != want {
+			t.Fatalf("got (%q, %v), want %q", got, err, want)
+		}
+	})
 }
 
 func TestParseClaudePiCodexJSONL(t *testing.T) {

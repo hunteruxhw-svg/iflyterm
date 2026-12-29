@@ -421,14 +421,7 @@ class ChatActivity : AppCompatActivity() {
             } else false
         }
         binding.btnResumeConv.setOnClickListener {
-            val app = AgyChatApp.instance
-            val defaultCmd = when {
-                conversationId.startsWith("claude:") -> "claude"
-                conversationId.startsWith("codex:") -> "codex"
-                conversationId.startsWith("pi:") -> "pi"
-                else -> app.getLaunchCommand()
-            }
-            val defaultArgs = if (conversationId.contains(':')) "" else app.getLaunchArgs()
+            val (defaultCmd, defaultArgs) = resolveOneTapResumeLaunch(conversationId)
             // Pass empty cwd on 1-tap resume so server authoritatively restores the session's original directory.
             resumeConversation(defaultCmd, defaultArgs, "")
         }
@@ -3927,8 +3920,10 @@ class ChatActivity : AppCompatActivity() {
             )
         )
 
-        val etCmd = ThemeHelper.createStyledEditText(this, "例如 claude / codex / pi / agy", app.getLaunchCommand())
-        val etArgs = ThemeHelper.createStyledEditText(this, "例如 --model ...", app.getLaunchArgs())
+        val targetProvider = resumeProviderForConversation(conversationId)
+        val (prefillCmd, prefillArgs) = resolveCustomResumePrefill(conversationId)
+        val etCmd = ThemeHelper.createStyledEditText(this, "例如 claude / codex / pi / agy", prefillCmd)
+        val etArgs = ThemeHelper.createStyledEditText(this, "例如 --model ...", prefillArgs)
         val etCwd = ThemeHelper.createStyledEditText(this, "留空将自动使用原会话目录", cwd)
 
         val box = LinearLayout(this).apply {
@@ -4029,10 +4024,11 @@ class ChatActivity : AppCompatActivity() {
                     Toast.makeText(this@ChatActivity, "主机已切换，已取消恢复", Toast.LENGTH_SHORT).show()
                     return@setOnClickListener
                 }
-                val cmd = etCmd.text.toString().trim().ifEmpty { AgyChatApp.DEFAULT_LAUNCH_CMD }
+                val cmd = etCmd.text.toString().trim().ifEmpty { targetProvider }
                 val args = etArgs.text.toString().trim()
                 val targetCwd = etCwd.text.toString().trim()
-                app.saveLaunchDefaults(cmd, args, app.getLaunchCwd())
+                // Record preset for quick reuse without overwriting the host's global default launch command.
+                app.recordRecentLaunchPreset(cmd, args, boundHostId)
                 resumeConversation(cmd, args, targetCwd)
             }
         }
@@ -4048,12 +4044,86 @@ class ChatActivity : AppCompatActivity() {
         sheet.show()
     }
 
+    private fun resumeProviderForConversation(convId: String): String {
+        val clean = convId.trim()
+        return when {
+            clean.startsWith("claude:") -> "claude"
+            clean.startsWith("codex:") -> "codex"
+            clean.startsWith("pi:") -> "pi"
+            else -> "agy"
+        }
+    }
+
+    private fun inferKnownCliProvider(command: String): String? {
+        val trimmed = command.trim()
+        if (trimmed.isEmpty()) return null
+        val firstToken = if (trimmed[0] == '"' || trimmed[0] == '\'') {
+            val quote = trimmed[0]
+            val end = trimmed.indexOf(quote, startIndex = 1)
+            if (end > 0) {
+                trimmed.substring(1, end)
+            } else {
+                trimmed.split(Regex("\\s+"), limit = 2).firstOrNull().orEmpty().trim('"', '\'')
+            }
+        } else {
+            trimmed.split(Regex("\\s+"), limit = 2).firstOrNull().orEmpty().trim('"', '\'')
+        }
+        if (firstToken.isEmpty()) return null
+        val baseWithExt = firstToken.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
+        var bin = baseWithExt.lowercase(Locale.US)
+        for (ext in listOf(".exe", ".cmd", ".bat", ".ps1", ".mjs", ".js")) {
+            if (bin.endsWith(ext)) {
+                bin = bin.removeSuffix(ext)
+            }
+        }
+        return when {
+            bin == "agy" || bin == "agx" || bin == "agxy" || bin.startsWith("antigravity") -> "agy"
+            bin == "claude" || bin == "claude-code" -> "claude"
+            bin == "codex" -> "codex"
+            bin == "pi" -> "pi"
+            else -> null
+        }
+    }
+
+    private fun resolveOneTapResumeLaunch(convId: String): Pair<String, String> {
+        val targetProvider = resumeProviderForConversation(convId)
+        if (targetProvider != "agy") {
+            return targetProvider to ""
+        }
+        val app = AgyChatApp.instance
+        val savedCmd = app.getLaunchCommand().trim()
+        val savedProv = inferKnownCliProvider(savedCmd)
+        if (savedCmd.isEmpty() || (savedProv != null && savedProv != "agy")) {
+            // Global default points to another CLI (e.g. pi/claude/codex); pass empty command & args
+            // so the server launches via its authoritative agy default command without foreign flags.
+            return "" to ""
+        }
+        return savedCmd to app.getLaunchArgs().trim()
+    }
+
+    private fun resolveCustomResumePrefill(convId: String): Pair<String, String> {
+        val targetProvider = resumeProviderForConversation(convId)
+        val app = AgyChatApp.instance
+        val savedCmd = app.getLaunchCommand().trim()
+        val savedProv = inferKnownCliProvider(savedCmd)
+        val compatible = when (targetProvider) {
+            "agy" -> savedCmd.isNotEmpty() && (savedProv == null || savedProv == "agy")
+            else -> savedProv == targetProvider
+        }
+        return if (compatible) {
+            savedCmd to app.getLaunchArgs().trim()
+        } else {
+            targetProvider to ""
+        }
+    }
+
     private fun resumeConversation(command: String, args: String, targetCwd: String) {
         if (conversationId.isBlank()) return
         val targetConv = conversationId
         val targetSession = warmSession
+        val displayCmd = command.trim().ifEmpty { resumeProviderForConversation(targetConv) }
         binding.btnResumeConv.isEnabled = false
-        binding.btnResumeConv.text = "正在电脑终端恢复 ($command)..."
+        binding.btnResumeConv.text = "正在电脑终端恢复 ($displayCmd)..."
         val reqTag = HostTag(boundHostId, boundEpoch)
         scope.launch {
             try {
