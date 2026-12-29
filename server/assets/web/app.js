@@ -82,6 +82,7 @@ const btnNewChat = $('btnNewChat');
 const btnSidebarTerminal = $('btnSidebarTerminal');
 const btnGlobalMore = $('btnGlobalMore');
 
+const appShellEl = $('appShell');
 const btnMobileBack = $('btnMobileBack');
 const btnToggleSidebar = $('btnToggleSidebar');
 const btnQuickPalette = $('btnQuickPalette');
@@ -89,6 +90,12 @@ const sidebarEl = $('sidebar');
 const resizerLeft = $('resizerLeft');
 const resizerRight = $('resizerRight');
 const workbenchEl = $('workbench');
+const btnWbMobileBack = $('btnWbMobileBack');
+const btnWbToggleSidebar = $('btnWbToggleSidebar');
+const wbPureTitleWrap = $('wbPureTitleWrap');
+const wbPureTitle = $('wbPureTitle');
+const wbPureSub = $('wbPureSub');
+const btnWbSwitchToChat = $('btnWbSwitchToChat');
 const btnCloseWorkbench = $('btnCloseWorkbench');
 const wbPaneTerm = $('wbPaneTerm');
 const wbPaneMonitor = $('wbPaneMonitor');
@@ -100,6 +107,9 @@ const btnWbRO = $('btnWbRO');
 const btnWbFullscreen = $('btnWbFullscreen');
 const wbMonitorMount = $('wbMonitorMount');
 const wbPreviewMount = $('wbPreviewMount');
+const chatMainEl = $('chatMain');
+const pendingCardsEl = $('pendingCards');
+const chatFooterEl = $('chatFooter');
 const chatTitleWrap = $('chatTitleWrap');
 const chatTitleEl = $('chatTitle');
 const chatSubtitleEl = $('chatSubtitle');
@@ -195,6 +205,7 @@ let openSessionSeq = 0;
 let suppressDraftSync = false;
 let workbenchOpen = false;
 let workbenchTab = 'term'; // 'term' | 'monitor' | 'preview'
+let pureTermMode = false;
 let frameRenderTimer = null;
 let frameRenderRaf = 0;
 let lastFrameRenderAt = 0;
@@ -260,11 +271,148 @@ function isFocusInTerminal() {
   return !!(el && el.closest && el.closest('#wbTermMount, .xterm'));
 }
 
+function syncPureTerminalHeader(tab, { confirmedGone = false } = {}) {
+  if (!pureTermMode) return;
+  const pid = store.active.boundPid || 0;
+  const title = (tab && tab.title) || store.active.title || ('终端 #' + pid);
+  const parts = [];
+  if (pid > 0) parts.push('PID ' + pid);
+  if (tab && tab.cwd) parts.push(tab.cwd);
+  else if (confirmedGone && pid > 0) parts.push('终端已关闭');
+  else if (store.active.cwd) parts.push(store.active.cwd);
+  wbPureTitle.textContent = title;
+  wbPureSub.textContent = parts.join(' · ');
+  const canSwitchToChat = !!(tab && tab.has_agy);
+  btnWbSwitchToChat.classList.toggle('hidden', !canSwitchToChat);
+  if (canSwitchToChat) {
+    btnWbSwitchToChat.dataset.convId = tab.conversation_id || '';
+    btnWbSwitchToChat.dataset.pid = String(tab.wt_pid || pid);
+  }
+  const reviewTabs = store.tabs.filter(t => t.has_agy && (t.run_state === 'needs_review' || t.run_state === 'error')).length;
+  const prefix = reviewTabs > 0 ? ('(' + reviewTabs + '待审) ') : '';
+  document.title = prefix + title + ' - iFlyTerm';
+}
+
+function exitPureTerminalMode({ keepWorkbench = false } = {}) {
+  if (!pureTermMode) return;
+  pureTermMode = false;
+  appShellEl.classList.remove('pure-term-mode');
+  wbPureTitleWrap.classList.add('hidden');
+  btnWbMobileBack.classList.add('hidden');
+  btnWbToggleSidebar.classList.add('hidden');
+  btnWbSwitchToChat.classList.add('hidden');
+  // Restore pendingCards slot back into chatMain right above chatFooter.
+  if (pendingCardsEl && chatMainEl && chatFooterEl && pendingCardsEl.parentElement !== chatMainEl) {
+    chatMainEl.insertBefore(pendingCardsEl, chatFooterEl);
+  }
+  if (!keepWorkbench) {
+    closeWorkbench();
+  }
+}
+
+function leavePureTerminalToWelcome() {
+  exitPureTerminalMode();
+  const a = store.active;
+  a.conversationId = '';
+  a.rootConversationId = '';
+  a.rootBoundPid = 0;
+  a.sideLabel = '';
+  a.boundPid = 0;
+  a.title = '';
+  a.provider = '';
+  a.cwd = '';
+  a.runState = 'idle';
+  a.items = [];
+  a.hasMore = false;
+  a.loadedOlder = false;
+  a.loadingMore = false;
+  a.queuedPrompts = [];
+  a.pendingQuestion = null;
+  a.pendingAuthPrompt = null;
+  a.context = null;
+  a.team = null;
+  a.runningTasksCount = 0;
+  a.runningSubagentsCount = 0;
+  a.optimistic = [];
+  a.highlightSeq = 0;
+  a.wsStatus = 'idle';
+  document.body.classList.remove('mobile-chat-open');
+  syncUrl('', 0);
+  renderSidebar();
+  renderChatHeader();
+  renderMessages();
+  renderPendingCards();
+  renderFooterMode();
+}
+
+function openPureTerminal(pid, tabHint = null) {
+  const numPid = Number(pid || 0);
+  if (numPid <= 0) return;
+  openSessionSeq++;
+  cancelPendingDraftSync();
+  draftPendingClear = false;
+  lastClearedDraftNorm = '';
+  lastClearedDraftAt = 0;
+  cancelScheduledFrameRender();
+  chatSocket.disconnect();
+  closeSuggest();
+  closePopover();
+  closeInChatSearch({ skipRender: true });
+
+  const tab = tabHint || store.tabs.find(t => t.wt_pid === numPid) || null;
+  const a = store.active;
+  a.conversationId = '';
+  a.rootConversationId = '';
+  a.rootBoundPid = 0;
+  a.sideLabel = '';
+  a.boundPid = numPid;
+  a.title = (tab && tab.title) || ('终端 #' + numPid);
+  a.provider = '';
+  a.cwd = (tab && tab.cwd) || '';
+  a.runState = 'idle';
+  a.items = [];
+  a.hasMore = false;
+  a.loadedOlder = false;
+  a.loadingMore = false;
+  a.queuedPrompts = [];
+  a.pendingQuestion = null;
+  a.pendingAuthPrompt = null;
+  a.context = null;
+  a.team = null;
+  a.runningTasksCount = 0;
+  a.runningSubagentsCount = 0;
+  a.optimistic = [];
+  a.highlightSeq = 0;
+  a.wsStatus = 'idle';
+
+  pureTermMode = true;
+  appShellEl.classList.add('pure-term-mode');
+  wbPureTitleWrap.classList.remove('hidden');
+  btnWbMobileBack.classList.remove('hidden');
+  btnWbToggleSidebar.classList.remove('hidden');
+  // Move pendingCards into wbPaneTerm so AskPass/sudo prompts remain visible in pure terminal mode.
+  if (pendingCardsEl && wbPaneTerm && pendingCardsEl.parentElement !== wbPaneTerm) {
+    wbPaneTerm.insertBefore(pendingCardsEl, wbTermMount);
+  }
+  syncPureTerminalHeader(tab);
+  renderPendingCards();
+
+  document.body.classList.add('mobile-chat-open');
+  syncUrl('', numPid);
+  renderSidebar();
+  openWorkbench('term');
+  requestAnimationFrame(() => {
+    if (pureTermMode && workbenchOpen && workbenchTab === 'term') {
+      inlineTerm.applyResize(false, 40);
+    }
+  });
+}
+
 function openWorkbench(tab, opts = {}) {
   workbenchOpen = true;
-  workbenchTab = tab || workbenchTab;
+  workbenchTab = pureTermMode ? 'term' : (tab || workbenchTab);
   workbenchEl.classList.remove('hidden');
-  resizerRight.classList.remove('hidden');
+  resizerRight.classList.toggle('hidden', pureTermMode);
 
   workbenchEl.querySelectorAll('[data-wb-tab]').forEach(b => {
     b.classList.toggle('active', b.dataset.wbTab === workbenchTab);
@@ -298,6 +446,7 @@ function openWorkbench(tab, opts = {}) {
 }
 
 function closeWorkbench() {
+  if (pureTermMode) return;
   workbenchOpen = false;
   inlineTerm.detach();
   monitorPanel.stop();
@@ -368,11 +517,18 @@ function triggerQuickPalette() {
     actions: {
       newChat: () => openLaunchModal({ isResume: false }),
       toggleTerm: () => {
+        if (pureTermMode) return;
         if (window.innerWidth < 768) openTerminalUrl(activeTerminalPid());
         else if (workbenchOpen && workbenchTab === 'term') closeWorkbench();
         else openWorkbench('term');
       },
-      openMonitor: () => openWorkbench('monitor'),
+      openMonitor: () => {
+        if (pureTermMode) {
+          showToast('当前为空终端，启动 AI 对话后可查看监控');
+          return;
+        }
+        openWorkbench('monitor');
+      },
       toggleSidebar: toggleSidebarCollapsed,
       toggleTheme: () => {
         const curDark = document.documentElement.getAttribute('data-theme') === 'dark';
@@ -388,7 +544,7 @@ function triggerQuickPalette() {
         showToast(store.prefs.dynamicSort ? '已切为动态排序' : '已切为静态排序');
       },
       openTab: t => {
-        if (!t.has_agy) openTerminalUrl(t.wt_pid);
+        if (!t.has_agy) openPureTerminal(t.wt_pid, t);
         else openConversation({ conversationId: t.conversation_id || '', pid: t.wt_pid || 0 });
       },
       openHistory: c => openConversation({ conversationId: c.conversation_id, pid: 0 })
@@ -1119,6 +1275,7 @@ async function openConversation({
   sideLabel = ''
 }) {
   const openSeq = ++openSessionSeq;
+  exitPureTerminalMode();
   cancelPendingDraftSync();
   draftPendingClear = false;
   lastClearedDraftNorm = '';
@@ -1320,21 +1477,30 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
     lastTabSig = nextTabSig;
 
     // Sync active cwd/team if open
-    const lookupCid = store.active.rootConversationId || store.active.conversationId;
-    const lookupPid = store.active.rootBoundPid || store.active.boundPid;
-    if (lookupCid || lookupPid > 0) {
-      const t = store.tabs.find(x =>
-        (lookupCid && x.conversation_id === lookupCid) ||
-        (lookupPid > 0 && x.wt_pid === lookupPid)
-      );
+    if (pureTermMode && store.active.boundPid > 0) {
+      const t = store.tabs.find(x => x.wt_pid === store.active.boundPid) || null;
       if (t) {
+        store.active.title = t.title || store.active.title;
         store.active.cwd = t.cwd || store.active.cwd;
-        store.active.team = store.active.rootConversationId ? null : (t.team || null);
+      }
+      syncPureTerminalHeader(t, { confirmedGone: !t });
+    } else {
+      const lookupCid = store.active.rootConversationId || store.active.conversationId;
+      const lookupPid = store.active.rootBoundPid || store.active.boundPid;
+      if (lookupCid || lookupPid > 0) {
+        const t = store.tabs.find(x =>
+          (lookupCid && x.conversation_id === lookupCid) ||
+          (lookupPid > 0 && x.wt_pid === lookupPid)
+        );
+        if (t) {
+          store.active.cwd = t.cwd || store.active.cwd;
+          store.active.team = store.active.rootConversationId ? null : (t.team || null);
+        }
       }
     }
     renderHostHeader();
     renderSidebar();
-    renderChatHeader();
+    if (!pureTermMode) renderChatHeader();
 
     if (tabsOnly && tabsChanged) {
       refreshConversationsList(false, { tabsOnly: false });
@@ -1347,13 +1513,21 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
       if (qConv || qPid > 0) {
         const matchedTab = store.tabs.find(t => (qConv && t.conversation_id === qConv) || (qPid > 0 && t.wt_pid === qPid));
         if (matchedTab && !matchedTab.has_agy && !qConv) {
-          // Pure shell pid passed back: stay on list or pick first agy tab
-          openTerminalUrl(matchedTab.wt_pid);
+          // Pure shell pid passed from /terminal or deep link: keep sidebar selected & show terminal only on the right.
+          openPureTerminal(matchedTab.wt_pid, matchedTab);
           return;
         }
-        await openConversation({ conversationId: qConv, pid: qPid });
-      } else if (window.innerWidth >= 768) {
-        // On desktop, auto-select the top active agy conversation (or first history)
+        if (!matchedTab && qPid > 0 && !qConv) {
+          // Stale/closed terminal PID: fall back gracefully instead of opening a broken chat socket.
+          syncUrl('', 0);
+          showToast('目标终端已关闭，已切换到会话列表');
+        } else {
+          await openConversation({ conversationId: qConv, pid: qPid });
+          return;
+        }
+      }
+      if (window.innerWidth >= 768) {
+        // On desktop, auto-select the top active agy conversation (or first history, or first pure terminal)
         const sortedAgy = store.stabilizer.sortTabs(store.tabs, store.prefs.dynamicSort).filter(t => t.has_agy);
         if (sortedAgy.length > 0) {
           await openConversation({ conversationId: sortedAgy[0].conversation_id, pid: sortedAgy[0].wt_pid });
@@ -1361,6 +1535,11 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
           const sortedHist = store.stabilizer.sortHistory(store.conversations, store.prefs.dynamicSort);
           if (sortedHist.length > 0) {
             await openConversation({ conversationId: sortedHist[0].conversation_id, pid: 0 });
+          } else {
+            const sortedOther = store.stabilizer.sortTabs(store.tabs, store.prefs.dynamicSort).filter(t => !t.has_agy);
+            if (sortedOther.length > 0) {
+              openPureTerminal(sortedOther[0].wt_pid, sortedOther[0]);
+            }
           }
         }
       }
@@ -2304,7 +2483,14 @@ function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '
             const resp = await createNewChat({ cwd, command, args });
             closeModal();
             if (PURE_SHELLS.has(command.toLowerCase())) {
-              openTerminalUrl(resp.wt_pid);
+              showToast('新终端已启动 (PID ' + resp.wt_pid + ')');
+              await refreshConversationsList(false);
+              const freshTab = store.tabs.find(t => t.wt_pid === resp.wt_pid) || {
+                wt_pid: resp.wt_pid,
+                title: command,
+                cwd: resp.cwd || cwd || ''
+              };
+              openPureTerminal(resp.wt_pid, freshTab);
               return;
             }
             showToast('新对话已启动 (PID ' + resp.wt_pid + ')');
@@ -2644,6 +2830,21 @@ chatTitleWrap.onclick = () => {
 btnToggleSidebar.onclick = toggleSidebarCollapsed;
 btnQuickPalette.onclick = triggerQuickPalette;
 btnCloseWorkbench.onclick = closeWorkbench;
+if (btnWbMobileBack) {
+  btnWbMobileBack.onclick = () => { leavePureTerminalToWelcome(); };
+}
+if (btnWbToggleSidebar) {
+  btnWbToggleSidebar.onclick = toggleSidebarCollapsed;
+}
+if (btnWbSwitchToChat) {
+  btnWbSwitchToChat.onclick = () => {
+    const cid = btnWbSwitchToChat.dataset.convId || '';
+    const pid = Number(btnWbSwitchToChat.dataset.pid || store.active.boundPid || 0);
+    if (cid || pid > 0) {
+      openConversation({ conversationId: cid, pid });
+    }
+  };
+}
 btnWbFitMode.onclick = () => inlineTerm.toggleFitMode();
 btnWbRO.onclick = () => inlineTerm.toggleReadOnly();
 btnWbFullscreen.onclick = () => openTerminalUrl(activeTerminalPid());
@@ -2965,6 +3166,9 @@ sidebarList.onclick = async e => {
       try {
         await closeSession(pid);
         showToast('已关闭终端标签');
+        if (pureTermMode && store.active.boundPid === pid) {
+          leavePureTerminalToWelcome();
+        }
         await refreshConversationsList(false);
       } catch (err) { showToast('关闭失败：' + err.message); }
     } else if (act === 'hide-hist' && cid) {
@@ -2977,7 +3181,7 @@ sidebarList.onclick = async e => {
   }
 
   if (kind === 'other' && pid > 0) {
-    openTerminalUrl(pid);
+    openPureTerminal(pid);
     return;
   }
   openConversation({ conversationId: cid, pid, includeSeq });
@@ -3559,7 +3763,7 @@ window.addEventListener('keydown', e => {
   if (k === 'k') {
     e.preventDefault();
     triggerQuickPalette();
-  } else if (k === 'j') {
+  } else if (k === 'j' && !pureTermMode) {
     e.preventDefault();
     if (window.innerWidth < 768) openTerminalUrl(activeTerminalPid());
     else if (workbenchOpen && workbenchTab === 'term') closeWorkbench();
@@ -3567,7 +3771,7 @@ window.addEventListener('keydown', e => {
   } else if (k === 'b' && !e.shiftKey) {
     e.preventDefault();
     toggleSidebarCollapsed();
-  } else if (k === 'f' && (store.active.conversationId || store.active.boundPid > 0)) {
+  } else if (k === 'f' && !pureTermMode && (store.active.conversationId || store.active.boundPid > 0)) {
     e.preventDefault();
     openInChatSearch();
   }

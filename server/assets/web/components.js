@@ -159,10 +159,12 @@ export function renderSidebarHtml(store) {
     const isTermOnly = kind === 'other';
     const cid = item.conversation_id || '';
     const pid = isHistory ? (item.bound_pid || 0) : (item.wt_pid || 0);
-    const isSelected = (!isTermOnly) && (
-      (cid && activeConv && cid === activeConv) ||
-      (!cid && pid > 0 && pid === activePid && !activeConv)
-    );
+    const isSelected = isTermOnly
+      ? (pid > 0 && pid === activePid && !activeConv)
+      : (
+        (cid && activeConv && cid === activeConv) ||
+        (!isHistory && pid > 0 && pid === activePid && !activeConv)
+      );
     const badge = runStateBadge(item.run_state, !isTermOnly, isHistory);
     const hit = cid ? hitByConv.get(cid) : null;
     const pinPrefix = item.pinned ? '📌 ' : '';
