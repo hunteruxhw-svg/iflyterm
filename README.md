@@ -1,5 +1,7 @@
 # iFlyTerm
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
+
 **Carry your active desktop AI CLI & terminal sessions in your pocket.**
 
 iFlyTerm consists of a lightweight cross-platform terminal mirror daemon (`iflyterm`, supporting Windows / macOS / Linux) + optional zero-trust E2EE relay (`iflyterm-relay`) in `server/`, and a native Android client (`android/`) with an embedded Go transport engine (`tsnet-bridge`).
@@ -234,4 +236,6 @@ git push origin v0.7.3
 
 ## License
 
-[MIT](LICENSE)
+[MIT + No Capture License (MITNC-1.1)](LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.1`, Source-Available License).
+
+> Commercial use, forks, and redistribution remain 100% free for everyone who is not an Excluded Party under Section 2 of [`LICENSE`](LICENSE). Third-party bundled components (such as xterm.js) retain their original upstream licenses.
