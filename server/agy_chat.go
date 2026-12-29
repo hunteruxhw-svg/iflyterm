@@ -148,6 +148,7 @@ type agyManager struct {
 	teams           *agyTeamTracker
 	authPrompts     *authPromptManager
 	peerState       *peerCollabStore
+	titleGen        *titleSummarizer
 	bindingsByWT    map[uint32]agyBinding // wt_pid -> binding
 	liveTitleByWT   map[uint32]string     // wt_pid -> latest live OSC title
 	liveTitleAtByWT map[uint32]time.Time  // wt_pid -> timestamp of liveTitleByWT entry
@@ -182,6 +183,7 @@ func newAgyManager() *agyManager {
 	}
 	m.authPrompts = newAuthPromptManager(m.notify)
 	m.peerState = newPeerCollabStore("")
+	m.titleGen = newTitleSummarizer()
 	m.loadBindings()
 	m.loadCustomTitles()
 	return m
@@ -406,20 +408,32 @@ func (m *agyManager) setCustomTitle(convID, title string) string {
 	return clean
 }
 
-// summarizeLatestTopicTitle extracts a concise title from the most recent meaningful user prompt
-// in the conversation transcript (skipping attachment markers and trivial 1-3 rune acknowledgments
-// when a more descriptive prompt exists).
+// summarizeLatestTopicTitle extracts a fallback title from the most recent meaningful user prompt
+// in the conversation transcript (skipping attachment markers, slash commands, and trivial
+// acknowledgments/follow-ups when a more descriptive prompt exists).
 func summarizeLatestTopicTitle(items []AgyChatItem) string {
 	stripAttachmentLines := func(raw string) string {
 		var lines []string
 		for _, ln := range strings.Split(raw, "\n") {
 			t := strings.TrimSpace(ln)
-			if t == "" || strings.HasPrefix(t, "[附图路径:") {
+			if t == "" || strings.HasPrefix(t, "[附图路径:") || strings.HasPrefix(t, "[附件:") {
 				continue
 			}
 			lines = append(lines, t)
 		}
 		return sanitizeSingleLine(strings.Join(lines, " "))
+	}
+	isTrivialFollowUp := func(s string) bool {
+		norm := strings.ToLower(strings.Trim(strings.TrimSpace(s), "。.!！?？,，~～ "))
+		if len([]rune(norm)) < 4 {
+			return true
+		}
+		switch norm {
+		case "再试一下", "改好了吗", "怎么样了", "不行还是卡", "还是不行", "帮我提交",
+			"continue", "okay", "thanks", "thank you", "go ahead", "try again":
+			return true
+		}
+		return false
 	}
 	fallback := ""
 	for i := len(items) - 1; i >= 0; i-- {
@@ -434,7 +448,7 @@ func summarizeLatestTopicTitle(items []AgyChatItem) string {
 		if fallback == "" {
 			fallback = clean
 		}
-		if len([]rune(clean)) >= 4 {
+		if !isTrivialFollowUp(clean) {
 			return truncateRunes(clean, 44)
 		}
 	}
@@ -5787,9 +5801,11 @@ func registerAgyChatRoutes(
 		mode := strings.ToLower(strings.TrimSpace(req.Mode))
 		var effectiveTitle string
 		isCustom := false
+		titleSource := ""
 		switch mode {
 		case "reset":
 			mgr.setCustomTitle(req.ConversationID, "")
+			titleSource = "reset"
 			if parsed, err := mgr.getParsedTranscript(req.ConversationID); err == nil && parsed.title != "" {
 				effectiveTitle = parsed.title
 			} else {
@@ -5802,13 +5818,27 @@ func registerAgyChatRoutes(
 				http.Error(w, "读取对话内容失败: "+err.Error(), http.StatusNotFound)
 				return
 			}
-			autoTitle := summarizeLatestTopicTitle(parsed.items)
+			curTitle := mgr.getCustomTitle(req.ConversationID)
+			if curTitle == "" {
+				curTitle = parsed.title
+			}
+			autoTitle := ""
+			if mgr.titleGen != nil {
+				autoTitle, titleSource = mgr.titleGen.Summarize(r.Context(), req.ConversationID, parsed.items, curTitle)
+			} else {
+				autoTitle = summarizeLatestTopicTitle(parsed.items)
+				titleSource = "fallback"
+			}
+			if r.Context().Err() != nil {
+				return
+			}
 			if autoTitle == "" {
 				autoTitle = parsed.title
 			}
 			effectiveTitle = mgr.setCustomTitle(req.ConversationID, autoTitle)
 			isCustom = effectiveTitle != ""
 		default:
+			titleSource = "manual"
 			effectiveTitle = mgr.setCustomTitle(req.ConversationID, req.Title)
 			isCustom = effectiveTitle != ""
 			if effectiveTitle == "" {
@@ -5821,12 +5851,16 @@ func registerAgyChatRoutes(
 			}
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		resp := map[string]any{
 			"ok":              true,
 			"conversation_id": req.ConversationID,
 			"title":           effectiveTitle,
 			"is_custom":       isCustom,
-		})
+		}
+		if titleSource != "" {
+			resp["source"] = titleSource
+		}
+		_ = json.NewEncoder(w).Encode(resp)
 	})
 
 	// Manually bind a wt_pid to an agy conversation_id.
