@@ -234,6 +234,8 @@ git tag v0.8.0
 git push origin v0.8.0
 ```
 
+> **Server-only releases**: If `android/` has no changes since the previous stable release tag, do **not** bump `android/app/build.gradle.kts`. Simply push a new `vX.Y.Z` tag — CI automatically skips the Android NDK/Gradle build, cryptographically verifies the previous release's Ed25519-signed `SHA256SUMS.txt.sig` and APK SHA-256, and carries the signed APK forward unchanged (existing Android users on that APK version will not be prompted to reinstall). See [`AGENTS.md`](AGENTS.md) for full release rules.
+
 ---
 
 ## Security & Privacy Notes
