@@ -153,6 +153,10 @@ let followBottom = true;
 let fabIdleTimer = null;
 let draftSyncTimer = null;
 let draftSyncSeq = 0;
+let draftAbortCtrl = null;
+let draftPendingClear = false;
+let lastClearedDraftNorm = '';
+let lastClearedDraftAt = 0;
 let localDraftDirty = false;
 let globalSearchTimer = null;
 let convPollTimer = null;
@@ -887,8 +891,65 @@ function cancelPendingDraftSync() {
     clearTimeout(draftSyncTimer);
     draftSyncTimer = null;
   }
+  if (draftAbortCtrl) {
+    try { draftAbortCtrl.abort(); } catch {}
+    draftAbortCtrl = null;
+  }
   draftSyncSeq++;
   localDraftDirty = false;
+}
+
+function clearCachedSessionDraft(cid, pid, serverTs = 0) {
+  for (const t of store.tabs) {
+    if ((cid && t.conversation_id === cid) || (pid > 0 && t.wt_pid === pid)) {
+      t.draft_text = '';
+      if (serverTs > Number(t.draft_updated_at || 0)) t.draft_updated_at = serverTs;
+    }
+  }
+  for (const c of store.conversations) {
+    if (cid && c.conversation_id === cid) {
+      c.draft_text = '';
+      if (serverTs > Number(c.draft_updated_at || 0)) c.draft_updated_at = serverTs;
+    }
+  }
+}
+
+function clearDraftLocallyAndRemote(sentRawText = '') {
+  const a = store.active;
+  const cid = a.conversationId;
+  const pid = a.boundPid;
+  cancelPendingDraftSync();
+  const clearSeq = draftSyncSeq;
+  suppressDraftSync = true;
+  composerInput.value = '';
+  autoGrowComposer();
+  suppressDraftSync = false;
+  a.draftText = '';
+  draftPendingClear = true;
+  lastClearedDraftNorm = normalizePromptText(sentRawText);
+  lastClearedDraftAt = Date.now();
+  clearCachedSessionDraft(cid, pid, 0);
+  updateComposerButtons();
+
+  if (pid <= 0 && !cid) {
+    draftPendingClear = false;
+    return;
+  }
+  deleteDraft({ pid, conversationId: cid }).then(resp => {
+    if (clearSeq !== draftSyncSeq) return;
+    const serverTs = Number((resp && resp.draft_updated_at) || 0);
+    clearCachedSessionDraft(cid, pid, serverTs);
+    if (store.active.boundPid === pid && store.active.conversationId === cid) {
+      store.active.draftText = '';
+      if (serverTs > (store.active.draftUpdatedAt || 0)) {
+        store.active.draftUpdatedAt = serverTs;
+      }
+    }
+  }).catch(() => {}).finally(() => {
+    if (clearSeq === draftSyncSeq) {
+      draftPendingClear = false;
+    }
+  });
 }
 
 function scheduleDraftSync() {
@@ -896,18 +957,27 @@ function scheduleDraftSync() {
   const a = store.active;
   if (a.boundPid <= 0 || a.rootConversationId) return;
   if (draftSyncTimer) clearTimeout(draftSyncTimer);
+  if (draftAbortCtrl) {
+    try { draftAbortCtrl.abort(); } catch {}
+    draftAbortCtrl = null;
+  }
+  draftPendingClear = false;
   localDraftDirty = true;
   const seq = ++draftSyncSeq;
   const text = composerInput.value;
+  if (text) lastClearedDraftNorm = '';
   const cid = a.conversationId;
   const pid = a.boundPid;
   draftSyncTimer = setTimeout(() => {
     draftSyncTimer = null;
     if (seq !== draftSyncSeq) return;
+    const ac = new AbortController();
+    draftAbortCtrl = ac;
     const req = !text
-      ? deleteDraft({ pid, conversationId: cid })
-      : saveDraft({ pid, conversationId: cid, text });
+      ? deleteDraft({ pid, conversationId: cid, signal: ac.signal })
+      : saveDraft({ pid, conversationId: cid, text, signal: ac.signal });
     req.then(resp => {
+      if (draftAbortCtrl === ac) draftAbortCtrl = null;
       if (seq !== draftSyncSeq) return;
       localDraftDirty = false;
       if (store.active.boundPid === pid && store.active.conversationId === cid) {
@@ -917,6 +987,7 @@ function scheduleDraftSync() {
         }
       }
     }).catch(() => {
+      if (draftAbortCtrl === ac) draftAbortCtrl = null;
       if (seq === draftSyncSeq) localDraftDirty = false;
     });
   }, 400);
@@ -967,12 +1038,19 @@ const chatSocket = new ChatSocket({
 
     // Apply cross-device draft sync on both snapshot & tail frames when server draft_updated_at is strictly newer
     if (!isSide && frame.draft_text !== undefined) {
+      const nextDraft = frame.draft_text || '';
       const incomingAt = Number(frame.draft_updated_at || 0);
       const isEditingLocally = localDraftDirty || !!draftSyncTimer || (document.activeElement === composerInput && composerInput.value !== prevDraftText);
+      const isStaleJustSentEcho = !!nextDraft && (
+        draftPendingClear ||
+        (!!lastClearedDraftNorm && (Date.now() - lastClearedDraftAt < 6000) && normalizePromptText(nextDraft) === lastClearedDraftNorm)
+      );
       const isStrictlyNewer = incomingAt > prevDraftUpdatedAt;
-      const isInitialFallback = frame.type === 'snapshot' && prevDraftUpdatedAt === 0 && incomingAt === 0 && !composerInput.value && !!frame.draft_text;
-      if (!isEditingLocally && (isStrictlyNewer || isInitialFallback)) {
-        const nextDraft = frame.draft_text || '';
+      const isInitialFallback = frame.type === 'snapshot' && prevDraftUpdatedAt === 0 && incomingAt === 0 && !composerInput.value && !!nextDraft;
+      if (isStaleJustSentEcho) {
+        // Keep active draft state cleared so a racing in-flight saveDraft WS frame never revives sent text.
+        store.active.draftText = '';
+      } else if (!isEditingLocally && (isStrictlyNewer || isInitialFallback)) {
         if (composerInput.value !== nextDraft) {
           suppressDraftSync = true;
           composerInput.value = nextDraft;
@@ -1013,6 +1091,9 @@ async function openConversation({
 }) {
   const openSeq = ++openSessionSeq;
   cancelPendingDraftSync();
+  draftPendingClear = false;
+  lastClearedDraftNorm = '';
+  lastClearedDraftAt = 0;
   cancelScheduledFrameRender();
   chatSocket.disconnect();
   closeSuggest();
@@ -1164,11 +1245,40 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
   try {
     const data = await fetchConversations(tabsOnly);
     if (reqSeq !== convRefreshSeq || !data) return;
-    store.host.os = data.host_os || '';
-    store.host.name = data.host_name || 'iFlyTerm';
-    store.host.version = data.server_version || '';
+    if (data.host_os) store.host.os = data.host_os;
+    if (data.host_name) store.host.name = data.host_name;
+    if (data.server_version) store.host.version = data.server_version;
     store.host.connected = true;
-    store.tabs = Array.isArray(data.tabs) ? data.tabs : [];
+    const incomingTabs = Array.isArray(data.tabs) ? data.tabs : [];
+    if (tabsOnly && store.tabs.length > 0) {
+      // /api/agy/conversations?tabs_only=1 omits pinned/pinned_at/team/preview/updated_at/draft fields.
+      // Preserve only those fields onto fresh `nt` when the tab still represents the same session,
+      // avoiding stale omitempty resurrection on /clear or cross-session leakage on the same PID.
+      const prevByPid = new Map(store.tabs.filter(t => Number(t.wt_pid || 0) > 0).map(t => [Number(t.wt_pid), t]));
+      const prevByCid = new Map(store.tabs.filter(t => t.conversation_id).map(t => [t.conversation_id, t]));
+      store.tabs = incomingTabs.map(nt => {
+        const pid = Number(nt.wt_pid || 0);
+        const prevPidTab = pid > 0 ? prevByPid.get(pid) : null;
+        const sameConvOnPid = !!(prevPidTab && (
+          (!nt.conversation_id && !prevPidTab.conversation_id) ||
+          (nt.conversation_id && (!prevPidTab.conversation_id || prevPidTab.conversation_id === nt.conversation_id))
+        ));
+        const prev = (nt.conversation_id && prevByCid.get(nt.conversation_id)) || (sameConvOnPid ? prevPidTab : null);
+        if (!prev) return nt;
+        return {
+          ...nt,
+          pinned: nt.pinned !== undefined ? nt.pinned : prev.pinned,
+          pinned_at: nt.pinned_at !== undefined ? nt.pinned_at : prev.pinned_at,
+          team: nt.team !== undefined ? nt.team : prev.team,
+          preview: nt.preview || prev.preview || '',
+          updated_at: nt.updated_at || prev.updated_at || '',
+          draft_text: nt.draft_text !== undefined ? nt.draft_text : prev.draft_text,
+          draft_updated_at: nt.draft_updated_at !== undefined ? nt.draft_updated_at : prev.draft_updated_at
+        };
+      });
+    } else {
+      store.tabs = incomingTabs;
+    }
     if (!tabsOnly) {
       store.conversations = Array.isArray(data.conversations) ? data.conversations : [];
     }
@@ -1385,14 +1495,7 @@ async function handlePrimaryAction(forceMode = '') {
     if (arg && a.conversationId) {
       try {
         await updateTitle({ conversationId: a.conversationId, title: arg });
-        cancelPendingDraftSync();
-        suppressDraftSync = true;
-        composerInput.value = '';
-        autoGrowComposer();
-        suppressDraftSync = false;
-        a.draftText = '';
-        updateComposerButtons();
-        deleteDraft({ pid: a.boundPid, conversationId: a.conversationId }).catch(() => {});
+        clearDraftLocallyAndRemote(rawText);
         showToast('已更新标题');
         refreshConversationsList(false, { tabsOnly: false });
       } catch (e) { showToast('修改失败：' + e.message); }
@@ -1417,15 +1520,9 @@ async function handlePrimaryAction(forceMode = '') {
     return;
   }
 
-  cancelPendingDraftSync();
-  suppressDraftSync = true;
-  composerInput.value = '';
-  autoGrowComposer();
-  suppressDraftSync = false;
-  a.draftText = '';
+  clearDraftLocallyAndRemote(rawText);
   clearPendingImages();
   closeSuggest();
-  deleteDraft({ pid: a.boundPid, conversationId: a.conversationId }).catch(() => {});
 
   if (forceMode === 'steer') {
     await sendPromptNow(finalText, 'steer');

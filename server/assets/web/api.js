@@ -168,18 +168,31 @@ export function queueDelete({ pid = 0, conversationId = '', id = '', clearAll = 
 }
 
 // Draft API
-export function saveDraft({ pid = 0, conversationId = '', text }) {
+export function saveDraft({ pid = 0, conversationId = '', text, signal } = {}) {
   const body = { text };
   if (pid > 0) body.pid = Number(pid);
   if (conversationId) body.conversation_id = conversationId;
-  return requestJson('/api/agy/draft', { method: 'POST', body: JSON.stringify(body) });
+  return requestJson('/api/agy/draft', { method: 'POST', body: JSON.stringify(body), signal });
 }
 
-export function deleteDraft({ pid = 0, conversationId = '' }) {
+export function deleteDraft({ pid = 0, conversationId = '', signal } = {}) {
   const body = {};
-  if (pid > 0) body.pid = Number(pid);
-  if (conversationId) body.conversation_id = conversationId;
-  return requestJson('/api/agy/draft', { method: 'DELETE', body: JSON.stringify(body) });
+  const sp = new URLSearchParams();
+  if (pid > 0) {
+    body.pid = Number(pid);
+    sp.set('pid', String(pid));
+  }
+  if (conversationId) {
+    body.conversation_id = conversationId;
+    sp.set('conversation_id', conversationId);
+  }
+  const qs = sp.toString();
+  // Send target in both query string and JSON body so proxies stripping DELETE bodies still succeed.
+  return requestJson('/api/agy/draft' + (qs ? ('?' + qs) : ''), {
+    method: 'DELETE',
+    body: JSON.stringify(body),
+    signal
+  });
 }
 
 // Auth prompt API
