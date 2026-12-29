@@ -175,6 +175,7 @@ const filePreview = new FilePreviewController({
 
 const monitorPanel = new MonitorPanelController({
   mountEl: wbMonitorMount,
+  onCopy: copyText,
   onOpenSubSession({ conversationId, isMain, title }) {
     if (isMain) {
       openConversation({ conversationId, pid: store.active.boundPid });
@@ -220,7 +221,8 @@ function openWorkbench(tab, opts = {}) {
       monitorPanel.start(() => ({
         conversationId: store.active.conversationId,
         rootConversationId: store.active.rootConversationId || store.active.conversationId,
-        boundPid: store.active.boundPid
+        boundPid: store.active.boundPid,
+        title: store.active.title
       }));
     } else {
       monitorPanel.stop();
@@ -476,9 +478,9 @@ function renderChatHeader() {
     btnChatTeamBadge.classList.add('hidden');
   }
 
-  // Monitor badge
+  // Monitor badge (show whenever a conversation OR bound active PID is selected)
   const bgTotal = (a.runningTasksCount || 0) + (a.runningSubagentsCount || 0);
-  btnChatMonitor.classList.toggle('hidden', !a.conversationId);
+  btnChatMonitor.classList.toggle('hidden', !hasSession);
   btnChatMonitor.classList.toggle('active', bgTotal > 0);
   if (bgTotal > 0) {
     monitorBadge.textContent = bgTotal > 9 ? '9+' : String(bgTotal);
@@ -698,7 +700,7 @@ const chatSocket = new ChatSocket({
     const prevDraft = store.active.draftText;
     const res = mergeChatFrame(store.active, frame);
 
-    if (res.promoted || res.cleared || res.pidChanged) {
+    if (res.promoted || res.cleared || res.pidChanged || res.convSwitched) {
       chatSocket.updateTarget({
         conversationId: store.active.conversationId,
         pid: store.active.boundPid
@@ -706,6 +708,9 @@ const chatSocket = new ChatSocket({
       syncUrl(store.active.conversationId, store.active.boundPid);
       if (res.pidChanged && workbenchOpen && workbenchTab === 'term') {
         inlineTerm.attach(store.active.boundPid);
+      }
+      if (workbenchOpen && workbenchTab === 'monitor') {
+        monitorPanel.resetForSessionChange();
       }
       if (res.promoted && composerInput.value) {
         scheduleDraftSync();
@@ -761,6 +766,9 @@ async function openConversation({ conversationId = '', pid = 0, includeSeq = 0, 
   a.queuedPrompts = [];
   a.pendingQuestion = null;
   a.pendingAuthPrompt = null;
+  a.context = null;
+  a.runningTasksCount = 0;
+  a.runningSubagentsCount = 0;
   a.optimistic = [];
   a.highlightSeq = Number(includeSeq || 0);
   a.wsStatus = 'connecting';
@@ -809,7 +817,7 @@ async function openConversation({ conversationId = '', pid = 0, includeSeq = 0, 
     if (workbenchTab === 'term') {
       inlineTerm.attach(a.boundPid);
     } else if (workbenchTab === 'monitor') {
-      monitorPanel.refresh(false);
+      monitorPanel.resetForSessionChange();
     }
   }
 
@@ -1753,7 +1761,7 @@ btnChatMonitor.onclick = () => {
   else openWorkbench('monitor');
 };
 chatTitleWrap.onclick = () => {
-  if (store.active.conversationId) openWorkbench('monitor');
+  if (store.active.conversationId || store.active.boundPid > 0) openWorkbench('monitor');
 };
 btnToggleSidebar.onclick = toggleSidebarCollapsed;
 btnQuickPalette.onclick = triggerQuickPalette;
@@ -1949,6 +1957,11 @@ sidebarList.onclick = async e => {
         await refreshConversationsList(false);
         showToast(nextPin ? '已置顶' : '已取消置顶');
       } catch (err) { showToast('置顶失败：' + err.message); }
+    } else if (act === 'monitor') {
+      await openConversation({ conversationId: cid, pid, includeSeq: 0 });
+      if (!workbenchOpen || workbenchTab !== 'monitor') {
+        openWorkbench('monitor');
+      }
     } else if (act === 'new-tab') {
       const sp = new URLSearchParams();
       if (cid) sp.set('conv', cid);

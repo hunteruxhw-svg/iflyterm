@@ -180,12 +180,16 @@ export class FilePreviewController {
 }
 
 export class MonitorPanelController {
-  constructor({ mountEl, onOpenSubSession, onPreviewFile }) {
+  constructor({ mountEl, onOpenSubSession, onPreviewFile, onCopy }) {
     this.mountEl = mountEl;
     this.onOpenSubSession = onOpenSubSession;
     this.onPreviewFile = onPreviewFile;
+    this.onCopy = onCopy;
     this.subTab = 'sessions'; // sessions | tasks | context
     this.data = null;
+    this.lastScopeKey = '';
+    this.lastRbuildLoaded = false;
+    this.loadingBuilds = false;
     this.pollTimer = null;
     this.active = false;
     this.refreshGen = 0;
@@ -196,106 +200,201 @@ export class MonitorPanelController {
     this.getTarget = getTarget;
     this.active = true;
     // Initial fetch does NOT carry include_rbuild=1 unless user is on tasks tab
-    this.refresh(this.subTab === 'tasks');
+    this.refresh(this.subTab === 'tasks', false);
     if (this.pollTimer) clearInterval(this.pollTimer);
     this.pollTimer = setInterval(() => {
-      if (this.active && !document.hidden) {
-        // Routine polling never carries include_rbuild=1 to keep backend light
-        this.refresh(false);
+      if (this.active && !document.hidden && !this.loadingBuilds) {
+        // Routine polling never carries include_rbuild=1 and pauses while rbuild query is inflight
+        this.refresh(false, false);
       }
     }, 5000);
   }
 
   stop() {
     this.active = false;
+    this.loadingBuilds = false;
     this.refreshGen++;
     if (this.pollTimer) { clearInterval(this.pollTimer); this.pollTimer = null; }
   }
 
-  async refresh(includeRbuild = false) {
+  resetForSessionChange() {
+    this.refreshGen++;
+    this.data = null;
+    this.lastScopeKey = '';
+    this.lastRbuildLoaded = false;
+    this.loadingBuilds = false;
+    if (this.active) {
+      this.mountEl.innerHTML = '<div class="empty-hint">正在切换会话监控数据...</div>';
+      this.refresh(this.subTab === 'tasks', true);
+    }
+  }
+
+  async refresh(includeRbuild = false, forceLoading = false) {
     if (!this.getTarget || !this.active) return;
     const t = this.getTarget();
-    if (!t || !t.conversationId) {
-      this.mountEl.innerHTML = '<div class="empty-hint">请选择已绑定对话的会话查看监控</div>';
+    if (!t || (!t.conversationId && !(t.boundPid > 0))) {
+      this.refreshGen++;
+      this.data = null;
+      this.lastScopeKey = '';
+      this.lastRbuildLoaded = false;
+      this.loadingBuilds = false;
+      this.mountEl.innerHTML = '<div class="empty-hint">请选择左侧任意会话查看会话级监控（子 Agent / 后台任务 / Context）</div>';
       return;
+    }
+    const scopeKey = (t.conversationId || '') + '|' + (t.rootConversationId || '') + '|' + (t.boundPid || 0);
+    if (scopeKey !== this.lastScopeKey) {
+      this.lastScopeKey = scopeKey;
+      this.data = null;
+      this.lastRbuildLoaded = false;
+      this.loadingBuilds = false;
+      forceLoading = true;
+    }
+    if (forceLoading && !this.data) {
+      this.mountEl.innerHTML = '<div class="empty-hint">正在加载「' + escapeHtml(t.title || shortConvId(t.conversationId) || ('PID ' + t.boundPid)) + '」监控数据...</div>';
+    }
+    if (includeRbuild) {
+      this.loadingBuilds = true;
+      if (this.data && this.subTab === 'tasks') this.render();
     }
     const gen = ++this.refreshGen;
     try {
-      const data = await fetchMonitor({
-        conversationId: t.conversationId,
-        rootConversationId: t.rootConversationId || t.conversationId,
-        pid: t.boundPid,
+      const data = (await fetchMonitor({
+        conversationId: t.conversationId || '',
+        rootConversationId: t.rootConversationId || t.conversationId || '',
+        pid: t.boundPid || 0,
         includeRbuild
-      });
+      })) || {};
       if (!this.active || gen !== this.refreshGen) return;
+      if (includeRbuild) {
+        this.lastRbuildLoaded = true;
+      }
+      this.loadingBuilds = false;
+      // Preserve previously loaded external build statuses on lightweight 5s refreshes
+      if (!includeRbuild && this.data &&
+        (!data.external_builds || data.external_builds.length === 0) &&
+        !data.rbuild_status
+      ) {
+        data.external_builds = this.data.external_builds || [];
+        data.rbuild_status = this.data.rbuild_status || '';
+      }
       this.data = data;
       this.render();
     } catch (e) {
       if (!this.active || gen !== this.refreshGen) return;
-      this.mountEl.innerHTML = '<div class="empty-hint">监控加载失败：' + escapeHtml(e.message) + '</div>';
+      this.loadingBuilds = false;
+      const errMsg = (e && e.message) ? e.message : String(e || '未知错误');
+      this.mountEl.innerHTML = '<div class="empty-hint">监控加载失败：' + escapeHtml(errMsg) + '</div>';
     }
   }
 
   render() {
     const d = this.data;
     if (!d) return;
-    const sessions = d.sessions || [];
-    const tasks = d.tasks || [];
+    const t = this.getTarget ? this.getTarget() : null;
+    const activeCid = (t && t.conversationId) || d.conversation_id || '';
     const ctx = d.context || {};
+    let sessions = Array.isArray(d.sessions) ? d.sessions : [];
+    if (sessions.length === 0 && activeCid) {
+      sessions = [{
+        conversation_id: activeCid,
+        kind: 'main',
+        title: ctx.active_title || (t && t.title) || '当前主会话',
+        status: 'idle',
+        model: ctx.model || '',
+        step_count: ctx.total_steps || 0
+      }];
+    }
+    const tasks = Array.isArray(d.tasks) ? d.tasks : [];
+    const localBuilds = Array.isArray(d.local_builds) ? d.local_builds : [];
+    const runningTasksCount = tasks.filter(x => x.status === 'running').length + localBuilds.length;
+    const scopeTitle = ctx.active_title || (t && t.title) || shortConvId(activeCid) || (t && t.boundPid ? ('终端 #' + t.boundPid) : '当前会话');
+    const scopeShort = shortConvId(activeCid);
+    const rawPct = Number(ctx.context_percent || 0);
+    const pctNum = Number.isFinite(rawPct) ? Math.min(100, Math.max(0, rawPct)) : 0;
+    const ctxTabLabel = (ctx.context_used > 0 && ctx.context_limit > 0) ? ('Context ' + Math.round(pctNum) + '%') : 'Context';
 
-    let html = '<div class="mon-subtabs">'
+    let html = '<div class="mon-scope-bar">'
+      + '<span class="mon-scope-tag">会话监控</span>'
+      + '<span class="mon-scope-title" title="' + escapeHtml(scopeTitle) + '">' + escapeHtml(scopeTitle) + (scopeShort ? ' · ' + escapeHtml(scopeShort) : '') + '</span>'
+      + '</div>'
+      + '<div class="mon-subtabs">'
       + '<button type="button" class="mon-subtab' + (this.subTab === 'sessions' ? ' active' : '') + '" data-mtab="sessions">会话 (' + sessions.length + ')</button>'
-      + '<button type="button" class="mon-subtab' + (this.subTab === 'tasks' ? ' active' : '') + '" data-mtab="tasks">任务 (' + tasks.length + ')</button>'
-      + '<button type="button" class="mon-subtab' + (this.subTab === 'context' ? ' active' : '') + '" data-mtab="context">Context</button>'
-      + '<button type="button" class="mini-btn" data-mact="refresh" title="刷新（Task 页同时刷新远端构建）" style="margin-left:auto">↻</button>'
+      + '<button type="button" class="mon-subtab' + (this.subTab === 'tasks' ? ' active' : '') + '" data-mtab="tasks">任务' + (runningTasksCount > 0 ? ' (' + runningTasksCount + ')' : (tasks.length ? ' (' + tasks.length + ')' : '')) + '</button>'
+      + '<button type="button" class="mon-subtab' + (this.subTab === 'context' ? ' active' : '') + '" data-mtab="context">' + escapeHtml(ctxTabLabel) + '</button>'
+      + '<button type="button" class="mini-btn" data-mact="refresh" title="刷新（任务页同时查询远端构建）" style="margin-left:auto">↻</button>'
       + '</div><div class="mon-body">';
 
     if (this.subTab === 'sessions') {
+      const subCnt = sessions.filter(s => s.kind === 'subagent').length;
+      const btwCnt = sessions.filter(s => s.kind === 'btw').length;
+      const runCnt = sessions.filter(s => s.status === 'running').length;
+      const bits = [];
+      if (subCnt > 0) bits.push(subCnt + ' 个子 Agent');
+      if (btwCnt > 0) bits.push(btwCnt + ' 条 /btw');
+      if (runCnt > 0) bits.push(runCnt + ' 运行中');
+      html += '<div class="section-header" style="padding-top:2px"><span>当前会话家族（点击切换视图）</span>'
+        + (bits.length ? '<span>' + escapeHtml(bits.join(' · ')) + '</span>' : '') + '</div>';
       if (!sessions.length) {
-        html += '<div class="empty-hint">暂无子 Agent 或 /btw 会话</div>';
+        html += '<div class="empty-hint">当前为空白新会话，发送首条消息后即可查看主会话、子 Agent 与 /btw 分支。</div>';
       } else {
-        html += sessions.map(s =>
-          '<button type="button" class="mon-card" data-sub-cid="' + escapeHtml(s.conversation_id)
-          + '" data-sub-kind="' + escapeHtml(s.kind) + '" data-sub-title="' + escapeHtml(s.title || s.role || s.kind) + '">'
-          + '<div class="mon-card-top"><span>' + (s.kind === 'main' ? '🏠 主会话 · ' : (s.kind === 'btw' ? '💬 /btw · ' : '🤖 '))
-          + escapeHtml(s.title || s.role || shortConvId(s.conversation_id)) + '</span>'
-          + '<span class="status-badge ' + escapeHtml(s.status || 'done') + '">' + escapeHtml(s.status || 'done') + '</span></div>'
-          + (s.preview ? '<div class="mon-card-sub">' + escapeHtml(s.preview) + '</div>' : '')
-          + '<div class="mon-card-meta">' + escapeHtml([shortConvId(s.conversation_id), s.model, s.step_count ? (s.step_count + ' 步') : ''].filter(Boolean).join(' · ')) + '</div>'
-          + '</button>'
-        ).join('');
+        html += sessions.map(s => {
+          const isCur = activeCid && s.conversation_id === activeCid;
+          return '<button type="button" class="mon-card' + (isCur ? ' current' : '') + '" data-sub-cid="' + escapeHtml(s.conversation_id)
+            + '" data-sub-kind="' + escapeHtml(s.kind) + '" data-sub-title="' + escapeHtml(s.title || s.role || s.kind) + '">'
+            + '<div class="mon-card-top"><span>' + (s.kind === 'main' ? '🏠 主会话 · ' : (s.kind === 'btw' ? '💬 /btw · ' : '🤖 '))
+            + escapeHtml(s.title || s.role || shortConvId(s.conversation_id)) + '</span>'
+            + '<span class="status-badge ' + escapeHtml(s.status || 'done') + '">' + (isCur ? '当前 · ' : '') + escapeHtml(s.status || 'done') + '</span></div>'
+            + (s.preview ? '<div class="mon-card-sub">' + escapeHtml(s.preview) + '</div>' : '')
+            + '<div class="mon-card-meta">' + escapeHtml([shortConvId(s.conversation_id), s.role, s.model, s.step_count ? (s.step_count + ' 步') : ''].filter(Boolean).join(' · ')) + '</div>'
+            + '</button>';
+        }).join('');
       }
     } else if (this.subTab === 'tasks') {
+      html += '<div class="section-header" style="padding-top:2px"><span>本会话后台任务 (' + tasks.length + ')</span></div>';
       if (!tasks.length) {
-        html += '<div class="empty-hint" style="padding:18px">当前无后台任务</div>';
+        html += '<div class="empty-hint" style="padding:14px">当前会话暂无后台任务</div>';
       } else {
-        html += tasks.map(t =>
+        html += tasks.map(tk =>
           '<div class="mon-card" style="cursor:default">'
-          + '<div class="mon-card-top"><span>' + escapeHtml(t.description || t.task_id) + '</span>'
-          + '<span class="status-badge ' + (t.status === 'failed' ? 'error' : (t.status === 'running' ? 'running' : 'idle')) + '">' + escapeHtml(t.status || '') + '</span></div>'
+          + '<div class="mon-card-top"><span>' + escapeHtml(tk.description || tk.task_id) + '</span>'
+          + '<span class="status-badge ' + (tk.status === 'failed' ? 'error' : (tk.status === 'running' ? 'running' : 'idle')) + '">' + escapeHtml(tk.status || '') + '</span></div>'
           + '<div class="mon-card-meta">'
-          + '<span>' + escapeHtml([t.duration, t.log_bytes ? formatFileSize(t.log_bytes) : ''].filter(Boolean).join(' · ')) + '</span>'
-          + (t.log_path ? ' <button type="button" class="mini-btn" data-log-path="' + escapeHtml(t.log_path) + '">查看日志</button>' : '')
+          + '<span>' + escapeHtml([tk.duration, tk.log_bytes ? formatFileSize(tk.log_bytes) : ''].filter(Boolean).join(' · ')) + '</span>'
+          + (tk.log_path ? ' <button type="button" class="mini-btn" data-log-path="' + escapeHtml(tk.log_path) + '">查看日志</button>' : '')
           + '</div></div>'
         ).join('');
       }
+
+      if (localBuilds.length > 0) {
+        html += '<div class="section-header"><span>本机构建进程 (' + localBuilds.length + ')</span></div>';
+        html += localBuilds.map(lb =>
+          '<div class="mon-card" style="cursor:default"><div class="mon-card-top"><span>⚙ ' + escapeHtml(lb.name || lb.kind || 'build') + '</span>'
+          + '<span class="status-badge running">PID ' + Number(lb.pid || 0) + '</span></div></div>'
+        ).join('');
+      }
+
+      html += '<div class="section-header"><span>远端构建节点 (rbuild / winbuild)</span>'
+        + '<button type="button" class="mini-btn" data-mact="query-rbuild"' + (this.loadingBuilds ? ' disabled' : '') + '>'
+        + (this.loadingBuilds ? '查询中...' : '查询构建机') + '</button></div>';
       const extBuilds = d.external_builds || [];
       if (extBuilds.length > 0) {
-        html += '<div class="section-header"><span>远端构建节点</span></div>';
         html += extBuilds.map(b =>
           '<div class="mon-card" style="cursor:default"><div class="mon-card-top"><span>' + escapeHtml(b.name) + '</span>'
           + '<span class="status-badge">' + escapeHtml(b.status) + '</span></div>'
-          + (b.output ? '<pre class="tool-pre" style="max-height:110px">' + escapeHtml(b.output) + '</pre>' : '')
+          + (b.output ? '<pre class="tool-pre" style="max-height:120px">' + escapeHtml(b.output) + '</pre>' : '')
           + '</div>'
         ).join('');
+      } else if (d.rbuild_status) {
+        html += '<div class="mon-card" style="cursor:default"><pre class="tool-pre" style="max-height:140px">' + escapeHtml(d.rbuild_status) + '</pre></div>';
+      } else if (!this.loadingBuilds) {
+        html += '<div class="empty-hint" style="padding:12px">' + (this.lastRbuildLoaded ? '当前无活跃远端构建任务' : '点击「查询构建机」获取 rbuild / winbuild 状态') + '</div>';
       }
     } else {
-      const pct = Math.min(100, Math.max(0, Number(ctx.context_percent || 0)));
-      const barCol = pct >= 85 ? 'var(--status-red)' : (pct >= 65 ? 'var(--status-amber)' : 'var(--accent-blue)');
+      const barCol = pctNum >= 85 ? 'var(--status-red)' : (pctNum >= 65 ? 'var(--status-amber)' : 'var(--accent-blue)');
       html += '<div class="ctx-box">'
         + '<div style="display:flex;justify-content:space-between;font-size:13px;font-weight:600;margin-bottom:6px">'
-        + '<span>上下文使用率</span><span>' + pct.toFixed(1) + '%</span></div>'
-        + '<div class="ctx-bar-track"><div class="ctx-bar-fill" style="width:' + pct.toFixed(1) + '%;background:' + barCol + '"></div></div>'
+        + '<span>当前会话上下文使用率</span><span>' + pctNum.toFixed(1) + '%</span></div>'
+        + '<div class="ctx-bar-track"><div class="ctx-bar-fill" style="width:' + pctNum.toFixed(1) + '%;background:' + barCol + '"></div></div>'
         + '<div style="font-size:12px;color:var(--text-muted);margin-top:6px">'
         + escapeHtml((ctx.context_used || 0).toLocaleString() + ' / ' + (ctx.context_limit || 1000000).toLocaleString() + ' tokens')
         + (ctx.model ? ' · ' + escapeHtml(ctx.model) : '') + '</div></div>'
@@ -305,7 +404,13 @@ export class MonitorPanelController {
         + '<div class="ctx-stat"><div class="ctx-val">' + (ctx.tool_calls_count || 0) + '</div><div class="ctx-lbl">工具调用</div></div>'
         + '<div class="ctx-stat"><div class="ctx-val">' + Math.round(Number(ctx.cache_hit_percent || 0)) + '%</div><div class="ctx-lbl">缓存命中</div></div>'
         + '<div class="ctx-stat"><div class="ctx-val">' + (ctx.compact_count || 0) + '</div><div class="ctx-lbl">压缩次数</div></div>'
-        + '<div class="ctx-stat"><div class="ctx-val">' + (ctx.subagent_count || 0) + '</div><div class="ctx-lbl">子 Agent</div></div>'
+        + '<div class="ctx-stat"><div class="ctx-val">' + (ctx.subagent_count || 0) + ' / ' + (ctx.btw_count || 0) + '</div><div class="ctx-lbl">子Agent / btw</div></div>'
+        + '</div>'
+        + '<div class="ctx-meta-list">'
+        + '<div class="ctx-meta-row"><span>输入 / 缓存读 / 输出</span><span class="ctx-meta-val">'
+        + escapeHtml((ctx.input_tokens || 0).toLocaleString() + ' / ' + (ctx.cache_read_tokens || 0).toLocaleString() + ' / ' + (ctx.output_tokens || 0).toLocaleString()) + '</span></div>'
+        + (activeCid ? '<div class="ctx-meta-row"><span>会话 ID</span><span class="ctx-meta-val" data-copy-val="' + escapeHtml(activeCid) + '" style="cursor:pointer;color:var(--accent-blue)" title="点击复制">' + escapeHtml(activeCid) + '</span></div>' : '')
+        + (ctx.cwd ? '<div class="ctx-meta-row"><span>工作目录</span><span class="ctx-meta-val" data-copy-val="' + escapeHtml(ctx.cwd) + '" style="cursor:pointer" title="点击复制">' + escapeHtml(ctx.cwd) + '</span></div>' : '')
         + '</div>';
     }
 
@@ -316,11 +421,15 @@ export class MonitorPanelController {
       btn.onclick = () => {
         this.subTab = btn.dataset.mtab;
         this.render();
-        if (this.subTab === 'tasks') this.refresh(true);
+        if (this.subTab === 'tasks' && !this.lastRbuildLoaded && !this.loadingBuilds) {
+          this.refresh(true, false);
+        }
       };
     });
     const refBtn = this.mountEl.querySelector('[data-mact="refresh"]');
-    if (refBtn) refBtn.onclick = () => this.refresh(this.subTab === 'tasks');
+    if (refBtn) refBtn.onclick = () => this.refresh(this.subTab === 'tasks' || this.lastRbuildLoaded, false);
+    const qBuildBtn = this.mountEl.querySelector('[data-mact="query-rbuild"]');
+    if (qBuildBtn) qBuildBtn.onclick = () => this.refresh(true, false);
     this.mountEl.querySelectorAll('[data-sub-cid]').forEach(btn => {
       btn.onclick = () => this.onOpenSubSession && this.onOpenSubSession({
         conversationId: btn.dataset.subCid,
@@ -330,6 +439,9 @@ export class MonitorPanelController {
     });
     this.mountEl.querySelectorAll('[data-log-path]').forEach(btn => {
       btn.onclick = () => this.onPreviewFile && this.onPreviewFile(btn.dataset.logPath);
+    });
+    this.mountEl.querySelectorAll('[data-copy-val]').forEach(el => {
+      el.onclick = () => this.onCopy && this.onCopy(el.dataset.copyVal, '已复制');
     });
   }
 }

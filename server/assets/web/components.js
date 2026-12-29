@@ -173,6 +173,7 @@ export function renderSidebarHtml(store) {
     let hoverBtns = '<div class="conv-hover-actions">';
     hoverBtns += '<button type="button" class="hover-act-btn" data-card-act="pin" title="' + (item.pinned ? '取消置顶' : '置顶') + '">' + (item.pinned ? '📍' : '📌') + '</button>';
     if (!isTermOnly) {
+      hoverBtns += '<button type="button" class="hover-act-btn" data-card-act="monitor" title="查看该会话监控">📊</button>';
       hoverBtns += '<button type="button" class="hover-act-btn" data-card-act="new-tab" title="在新标签页打开">↗</button>';
     }
     if (!isHistory && pid > 0) {
