@@ -1088,7 +1088,7 @@ function buildCardLayout(ctx, payload, options, palette) {
 
         c.font = '400 10.5px ' + FONT_SANS;
         c.fillStyle = palette.mutedText;
-        c.fillText('扫码访问官网了解开源项目', contentX, footerTopY + 58);
+        c.fillText('随时随地掌控你的 AI 编码终端 · 扫码即用', contentX, footerTopY + 58);
 
         // QR Code pad on right
         const qrPadSize = 62;

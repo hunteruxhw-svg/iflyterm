@@ -11,8 +11,8 @@ android {
         applicationId = "io.qzz.ifly.term"
         minSdk = 24
         targetSdk = 35
-        versionCode = 38
-        versionName = "0.7.3"
+        versionCode = 39
+        versionName = "0.8.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
