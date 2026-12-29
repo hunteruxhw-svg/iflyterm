@@ -54,6 +54,11 @@ class ZoomableImageView @JvmOverloads constructor(
     private var lastReportedScale = -1f
     private var lastFocusX = 0f
     private var lastFocusY = 0f
+    private var lastTouchX = 0f
+    private var lastTouchY = 0f
+    private var activePointerId = MotionEvent.INVALID_POINTER_ID
+    private var allowEdgeHandoffLeft = false
+    private var allowEdgeHandoffRight = false
     private var activeScaleGesture = false
     private var suppressScrollUntilUp = false
 
@@ -222,22 +227,95 @@ class ZoomableImageView @JvmOverloads constructor(
         return if (s.isFinite() && s > 0f) s else 1f
     }
 
+    override fun canScrollHorizontally(direction: Int): Boolean {
+        if (drawable == null || currentScale() <= MIN_SCALE + 0.01f) return false
+        if (!computeDisplayRect()) return false
+        val vw = contentWidth()
+        if (displayRect.width() <= vw + 0.5f) return false
+        return if (direction < 0) {
+            displayRect.left < -1f
+        } else {
+            displayRect.right > vw + 1f
+        }
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (drawable == null) return super.onTouchEvent(event)
 
         val action = event.actionMasked
-        if (action == MotionEvent.ACTION_DOWN) {
-            // Cancel any in-flight zoom/fling animation before GestureDetector dispatches onDoubleTap.
-            cancelAnimations()
-            suppressScrollUntilUp = false
+        var dx = 0f
+        var dy = 0f
+
+        when (action) {
+            MotionEvent.ACTION_DOWN -> {
+                // Cancel any in-flight zoom/fling animation before GestureDetector dispatches onDoubleTap.
+                cancelAnimations()
+                suppressScrollUntilUp = false
+                activePointerId = event.getPointerId(0)
+                lastTouchX = event.x
+                lastTouchY = event.y
+                if (currentScale() > MIN_SCALE + 0.01f && computeDisplayRect()) {
+                    val vw = contentWidth()
+                    allowEdgeHandoffLeft = displayRect.width() <= vw + 0.5f || displayRect.left >= -1f
+                    allowEdgeHandoffRight = displayRect.width() <= vw + 0.5f || displayRect.right <= vw + 1f
+                } else {
+                    allowEdgeHandoffLeft = true
+                    allowEdgeHandoffRight = true
+                }
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                allowEdgeHandoffLeft = false
+                allowEdgeHandoffRight = false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val pIdx = event.findPointerIndex(activePointerId)
+                if (pIdx >= 0) {
+                    val x = event.getX(pIdx)
+                    val y = event.getY(pIdx)
+                    dx = x - lastTouchX
+                    dy = y - lastTouchY
+                    lastTouchX = x
+                    lastTouchY = y
+                }
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                val liftedIdx = event.actionIndex
+                if (event.getPointerId(liftedIdx) == activePointerId) {
+                    val newIdx = if (liftedIdx == 0) 1 else 0
+                    if (newIdx < event.pointerCount) {
+                        activePointerId = event.getPointerId(newIdx)
+                        lastTouchX = event.getX(newIdx)
+                        lastTouchY = event.getY(newIdx)
+                    } else {
+                        activePointerId = MotionEvent.INVALID_POINTER_ID
+                    }
+                }
+            }
         }
 
+        // Check edge-handoff BEFORE gestureDetector.onScroll runs, and only allow handoff
+        // when the gesture started already at the edge (prevents abrupt mid-pan page jumps).
+        val preZoomed = currentScale() > MIN_SCALE + 0.01f
+        val shouldHandoffToPager = preZoomed &&
+            !activeScaleGesture &&
+            !scaleDetector.isInProgress &&
+            !suppressScrollUntilUp &&
+            event.pointerCount == 1 &&
+            action == MotionEvent.ACTION_MOVE &&
+            abs(dx) > abs(dy) * 1.15f &&
+            ((dx > 0f && allowEdgeHandoffLeft) || (dx < 0f && allowEdgeHandoffRight))
+
         scaleDetector.onTouchEvent(event)
-        gestureDetector.onTouchEvent(event)
+        if (!shouldHandoffToPager) {
+            gestureDetector.onTouchEvent(event)
+        }
 
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
             activeScaleGesture = false
             suppressScrollUntilUp = false
+            activePointerId = MotionEvent.INVALID_POINTER_ID
+            allowEdgeHandoffLeft = false
+            allowEdgeHandoffRight = false
             val cur = currentScale()
             if (cur < MIN_SCALE) {
                 animateToReset()
@@ -245,12 +323,17 @@ class ZoomableImageView @JvmOverloads constructor(
                 clampSuppMatrix(centerOnly = false)
                 applyMatrix()
             }
+            parent?.requestDisallowInterceptTouchEvent(false)
+            return true
         }
 
-        val disallowParent = currentScale() > MIN_SCALE + 0.01f ||
-            activeScaleGesture ||
-            scaleDetector.isInProgress ||
-            event.pointerCount > 1
+        val zoomed = currentScale() > MIN_SCALE + 0.01f
+        val disallowParent = when {
+            activeScaleGesture || scaleDetector.isInProgress || event.pointerCount > 1 || suppressScrollUntilUp -> true
+            !zoomed -> false
+            shouldHandoffToPager -> false
+            else -> true
+        }
         parent?.requestDisallowInterceptTouchEvent(disallowParent)
         return true
     }

@@ -327,9 +327,9 @@ class ChatActivity : AppCompatActivity() {
             expandedToolIds = warmSession.expandedToolIds,
             expandedThinkingIds = warmSession.expandedThinkingIds,
             onDownloadFile = { remotePath -> confirmAndDownloadFile(remotePath) },
-            onPreviewImage = { remotePath ->
+            onPreviewImage = { remotePath, galleryPaths ->
                 val name = formatDisplayPath(remotePath).substringAfterLast('\\').substringAfterLast('/').ifBlank { "image.png" }
-                openInAppPreviewRemote(remotePath, name)
+                openInAppPreviewRemote(remotePath, name, galleryRemotePaths = galleryPaths)
             },
             onOpenUrl = { url -> handleMarkdownLink(this, url) },
             onCopyText = { text -> copyToClipboard(text) },
@@ -1770,7 +1770,7 @@ class ChatActivity : AppCompatActivity() {
                     val now = System.currentTimeMillis()
                     if (now - lastImagePreviewClickMs < 350L) return@setOnClickListener
                     lastImagePreviewClickMs = now
-                    openInAppPreviewLocal(uri, "", forceImage = true)
+                    openInAppPreviewLocal(uri, "", forceImage = true, galleryUris = pendingImageUris.toList())
                 }
             }
             frame.addView(iv, FrameLayout.LayoutParams(sizePx, sizePx))
@@ -2221,23 +2221,53 @@ class ChatActivity : AppCompatActivity() {
         }
     }
 
-    private fun openInAppPreviewRemote(remotePath: String, fileName: String) {
+    private fun openInAppPreviewRemote(
+        remotePath: String,
+        fileName: String,
+        galleryRemotePaths: List<String> = emptyList()
+    ) {
         previewFileLauncher.launch(Intent(this, FilePreviewActivity::class.java).apply {
             putExtra(FilePreviewActivity.EXTRA_HOST_ID, boundHostId)
             putExtra(FilePreviewActivity.EXTRA_REMOTE_PATH, remotePath)
             putExtra(FilePreviewActivity.EXTRA_FILE_NAME, fileName)
             putExtra(FilePreviewActivity.EXTRA_ALLOW_QUOTE, true)
+            val scoped = galleryRemotePaths.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+            if (scoped.size > 1) {
+                putStringArrayListExtra(FilePreviewActivity.EXTRA_GALLERY_REMOTE_PATHS, ArrayList(scoped))
+                val idx = scoped.indexOf(remotePath.trim()).coerceAtLeast(0)
+                putExtra(FilePreviewActivity.EXTRA_GALLERY_INDEX, idx)
+            }
         })
     }
 
-    private fun openInAppPreviewLocal(uri: Uri, fileName: String, forceImage: Boolean = false) {
+    private fun openInAppPreviewLocal(
+        uri: Uri,
+        fileName: String,
+        forceImage: Boolean = false,
+        galleryUris: List<Uri> = emptyList()
+    ) {
         previewFileLauncher.launch(Intent(this, FilePreviewActivity::class.java).apply {
             putExtra(FilePreviewActivity.EXTRA_LOCAL_URI, uri.toString())
             if (fileName.isNotBlank()) {
                 putExtra(FilePreviewActivity.EXTRA_FILE_NAME, fileName)
             }
             putExtra(FilePreviewActivity.EXTRA_FORCE_IMAGE, forceImage)
-            clipData = ClipData.newRawUri(fileName.ifBlank { "image" }, uri)
+            val scoped = galleryUris.distinct()
+            if (scoped.size > 1) {
+                putStringArrayListExtra(
+                    FilePreviewActivity.EXTRA_GALLERY_LOCAL_URIS,
+                    ArrayList(scoped.map { it.toString() })
+                )
+                putExtra(FilePreviewActivity.EXTRA_GALLERY_INDEX, scoped.indexOf(uri).coerceAtLeast(0))
+                val clip = ClipData.newUri(contentResolver, fileName.ifBlank { "image" }, scoped[0]).apply {
+                    for (i in 1 until scoped.size) {
+                        addItem(ClipData.Item(scoped[i]))
+                    }
+                }
+                clipData = clip
+            } else {
+                clipData = ClipData.newUri(contentResolver, fileName.ifBlank { "image" }, uri)
+            }
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         })
     }
@@ -4253,7 +4283,7 @@ class ChatMessageAdapter(
     private var expandedToolIds: MutableSet<String>,
     private var expandedThinkingIds: MutableSet<String>,
     private val onDownloadFile: (String) -> Unit,
-    private val onPreviewImage: (String) -> Unit,
+    private val onPreviewImage: (String, List<String>) -> Unit,
     private val onOpenUrl: (String) -> Unit,
     private val onCopyText: (String) -> Unit,
     private val onFreeSelectText: (String, String) -> Unit,
@@ -4667,7 +4697,7 @@ class ChatMessageAdapter(
                     val item = row.item
                     when (holder) {
                         is UserVH -> holder.bindReal(item, scope, hostTagProvider(), onPreviewImage, onOpenUrl, onUserLongPress)
-                        is AssistantVH -> holder.bind(item, markwon, scope, hostTagProvider(), expandedThinkingIds, onDownloadFile, onOpenUrl, onCopyText, onFreeSelectText, onShareReply)
+                        is AssistantVH -> holder.bind(item, markwon, scope, hostTagProvider(), expandedThinkingIds, onDownloadFile, onPreviewImage, onOpenUrl, onCopyText, onFreeSelectText, onShareReply)
                         is ToolVH -> holder.bind(item, expandedToolIds, onCopyText, onFreeSelectText)
                     }
                 }
@@ -4692,7 +4722,7 @@ class ChatMessageAdapter(
             imagePaths: List<String>,
             scope: CoroutineScope,
             hostTag: HostTag,
-            onPreviewImage: (String) -> Unit
+            onPreviewImage: (String, List<String>) -> Unit
         ) {
             if (imagePaths.isEmpty()) {
                 boundImageKey = ""
@@ -4717,7 +4747,7 @@ class ChatMessageAdapter(
                 val frame = FrameLayout(ctx).apply {
                     setBackgroundResource(R.drawable.bg_code_card)
                     clipToOutline = true
-                    setOnClickListener { onPreviewImage(remotePath) }
+                    setOnClickListener { onPreviewImage(remotePath, imagePaths) }
                 }
                 val iv = ImageView(ctx).apply {
                     scaleType = ImageView.ScaleType.CENTER_CROP
@@ -4763,7 +4793,7 @@ class ChatMessageAdapter(
             item: AgyChatItem,
             scope: CoroutineScope,
             hostTag: HostTag,
-            onPreviewImage: (String) -> Unit,
+            onPreviewImage: (String, List<String>) -> Unit,
             onOpenUrl: (String) -> Unit,
             onUserLongPress: (AgyChatItem) -> Unit
         ) {
@@ -4798,7 +4828,7 @@ class ChatMessageAdapter(
             opt: OptimisticPrompt,
             scope: CoroutineScope,
             hostTag: HostTag,
-            onPreviewImage: (String) -> Unit,
+            onPreviewImage: (String, List<String>) -> Unit,
             onOptimisticClick: (OptimisticPrompt) -> Unit
         ) {
             val (imagePaths, cleanText) = ChatImageHelper.extractUserImageRefs(opt.text)
@@ -4882,6 +4912,7 @@ class ChatMessageAdapter(
             hostTag: HostTag,
             expandedSet: MutableSet<String>,
             onDownloadFile: (String) -> Unit,
+            onPreviewImage: (String, List<String>) -> Unit,
             onOpenUrl: (String) -> Unit,
             onCopyText: (String) -> Unit,
             onFreeSelectText: (String, String) -> Unit,
@@ -4904,6 +4935,38 @@ class ChatMessageAdapter(
 
             val ctx = b.root.context
             val dp = ctx.resources.displayMetrics.density
+            val fileRefs = ChatFileExtractor.extract(item.content)
+            val messageImagePaths = fileRefs
+                .filter { CodeHighlighter.isImage(it.label) || CodeHighlighter.isImage(it.remotePath) }
+                .map { it.remotePath }
+                .distinct()
+            fun normalizePathKey(raw: String): String {
+                var s = raw.trim().substringBefore('#')
+                if (s.startsWith("file://", ignoreCase = true)) {
+                    s = s.substring(7)
+                    s = runCatching { URLDecoder.decode(s, "UTF-8") }.getOrDefault(s)
+                    if (s.length >= 3 && s[0] == '/' && s[2] == ':') {
+                        s = s.substring(1)
+                    }
+                }
+                return s.replace('\\', '/')
+            }
+            val scopedOpenUrl: (String) -> Unit = { url ->
+                if (messageImagePaths.size > 1) {
+                    val trimmed = url.trim()
+                    val key = normalizePathKey(trimmed)
+                    val matched = messageImagePaths.firstOrNull { path ->
+                        path == trimmed || normalizePathKey(path).equals(key, ignoreCase = true)
+                    }
+                    if (matched != null) {
+                        onPreviewImage(matched, messageImagePaths)
+                    } else {
+                        onOpenUrl(url)
+                    }
+                } else {
+                    onOpenUrl(url)
+                }
+            }
             val segments = MarkdownRichSegmenter.splitSegments(item.content)
             b.llAssistantBlocks.removeAllViews()
             b.scrollCodeChips.visibility = View.GONE
@@ -4913,7 +4976,7 @@ class ChatMessageAdapter(
                 b.tvAssistantContent.visibility = View.VISIBLE
                 b.tvAssistantContent.highlightColor = ContextCompat.getColor(ctx, R.color.text_highlight)
                 markwon.setMarkdown(b.tvAssistantContent, item.content)
-                SelectableLinkMovementMethod.applyTo(b.tvAssistantContent, onOpenUrl)
+                SelectableLinkMovementMethod.applyTo(b.tvAssistantContent, scopedOpenUrl)
             } else {
                 b.tvAssistantContent.visibility = View.GONE
                 b.llAssistantBlocks.visibility = View.VISIBLE
@@ -4928,7 +4991,7 @@ class ChatMessageAdapter(
                                 setTextIsSelectable(true)
                             }
                             markwon.setMarkdown(tv, seg.markdown)
-                            SelectableLinkMovementMethod.applyTo(tv, onOpenUrl)
+                            SelectableLinkMovementMethod.applyTo(tv, scopedOpenUrl)
                             val lp = LinearLayout.LayoutParams(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -4942,7 +5005,7 @@ class ChatMessageAdapter(
                                 context = ctx,
                                 table = seg,
                                 markwon = markwon,
-                                onOpenUrl = onOpenUrl,
+                                onOpenUrl = scopedOpenUrl,
                                 onCopyMarkdown = onCopyText
                             )
                             val cardLp = LinearLayout.LayoutParams(
@@ -5032,9 +5095,17 @@ class ChatMessageAdapter(
                 }
             }
 
-            val fileRefs = ChatFileExtractor.extract(item.content)
             val cardRefs = fileRefs.filter { it.tier == 0 }
             val chipRefs = fileRefs.filter { it.tier > 0 }
+            val onRefClick: (ChatFileExtractor.FileRef) -> Unit = { ref ->
+                if (messageImagePaths.size > 1 &&
+                    (CodeHighlighter.isImage(ref.label) || CodeHighlighter.isImage(ref.remotePath))
+                ) {
+                    onPreviewImage(ref.remotePath, messageImagePaths)
+                } else {
+                    onDownloadFile(ref.remotePath)
+                }
+            }
 
             b.llFileCards.removeAllViews()
             if (cardRefs.isEmpty()) {
@@ -5054,7 +5125,7 @@ class ChatMessageAdapter(
                         setPadding((10 * dp).toInt(), (9 * dp).toInt(), (10 * dp).toInt(), (9 * dp).toInt())
                         isClickable = true
                         isFocusable = true
-                        setOnClickListener { onDownloadFile(ref.remotePath) }
+                        setOnClickListener { onRefClick(ref) }
                     }
 
                     val tvExt = TextView(ctx).apply {
@@ -5163,7 +5234,7 @@ class ChatMessageAdapter(
                         setPadding((10 * dp).toInt(), (5 * dp).toInt(), (12 * dp).toInt(), (5 * dp).toInt())
                         isClickable = true
                         isFocusable = true
-                        setOnClickListener { onDownloadFile(ref.remotePath) }
+                        setOnClickListener { onRefClick(ref) }
                     }
                     val lp = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.WRAP_CONTENT,

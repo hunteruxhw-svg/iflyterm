@@ -9,9 +9,14 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
-import android.provider.MediaStore
+import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.webkit.MimeTypeMap
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -20,6 +25,9 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.PagerSnapHelper
+import androidx.recyclerview.widget.RecyclerView
 import io.noties.markwon.AbstractMarkwonPlugin
 import io.noties.markwon.Markwon
 import io.noties.markwon.MarkwonConfiguration
@@ -30,10 +38,12 @@ import io.qzz.ifly.agychat.databinding.ActivityFilePreviewBinding
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -50,12 +60,43 @@ class FilePreviewActivity : AppCompatActivity() {
         const val EXTRA_FORCE_IMAGE = "force_image"
         const val EXTRA_ALLOW_QUOTE = "allow_quote"
         const val EXTRA_QUOTED_PATH = "quoted_path"
+        const val EXTRA_GALLERY_REMOTE_PATHS = "gallery_remote_paths"
+        const val EXTRA_GALLERY_LOCAL_URIS = "gallery_local_uris"
+        const val EXTRA_GALLERY_INDEX = "gallery_index"
+        private const val STATE_GALLERY_INDEX = "state_gallery_index"
+        private const val MAX_GALLERY_ITEMS = 24
+        private const val MAX_GALLERY_CACHE_PAGES = 3
         private const val MAX_TEXT_PREVIEW_BYTES = 1024 * 1024 // 1 MB cap for smooth mobile rendering
         private const val MAX_IMAGE_PREVIEW_BYTES = 12 * 1024 * 1024 // 12 MB cap for safe image decoding
         private const val MAX_IMAGE_EDGE_PX = 3072
     }
 
     private data class ReadResult(val bytes: ByteArray, val truncated: Boolean)
+
+    private data class GalleryItem(
+        val remotePath: String = "",
+        val localUriStr: String = "",
+        var displayName: String = "图片预览"
+    )
+
+    private sealed class GalleryPageState {
+        object Loading : GalleryPageState()
+        data class Ready(
+            val bitmap: android.graphics.Bitmap,
+            val resolvedName: String,
+            val byteSize: Long,
+            val rawBytes: ByteArray?
+        ) : GalleryPageState()
+        data class Error(val message: String) : GalleryPageState()
+    }
+
+    private data class ShareFileSnapshot(
+        val fileName: String,
+        val remotePath: String,
+        val localUriStr: String,
+        val loadedBytes: ByteArray?,
+        val loadedTruncated: Boolean
+    )
 
     private lateinit var binding: ActivityFilePreviewBinding
     private lateinit var markwon: Markwon
@@ -77,9 +118,19 @@ class FilePreviewActivity : AppCompatActivity() {
     private var showMarkdownRendered: Boolean = true
     private var highlightedCache: CharSequence? = null
 
+    // Strictly closed-allowlist image gallery (never scans directories or MediaStore).
+    private var galleryItems: List<GalleryItem> = emptyList()
+    private var currentGalleryIndex: Int = 0
+    private var galleryAdapter: ImageGalleryAdapter? = null
+    private val galleryStates = HashMap<Int, GalleryPageState>()
+    private val galleryLoadJobs = HashMap<Int, Job>()
+
+    private fun hasRemoteSource(): Boolean =
+        remotePath.isNotBlank() || galleryItems.any { it.remotePath.isNotBlank() }
+
     private val hostSwitchListener = object : HostSwitchListener {
         override fun onHostSwitched(newHostId: String, newEpoch: Long) {
-            if (remotePath.isNotBlank() && !isFinishing && !isDestroyed) {
+            if (hasRemoteSource() && !isFinishing && !isDestroyed) {
                 finish()
             }
         }
@@ -92,7 +143,8 @@ class FilePreviewActivity : AppCompatActivity() {
         localUriStr = intent.getStringExtra(EXTRA_LOCAL_URI).orEmpty()
         forceImage = intent.getBooleanExtra(EXTRA_FORCE_IMAGE, false)
         allowQuote = intent.getBooleanExtra(EXTRA_ALLOW_QUOTE, false)
-        if (remotePath.isNotBlank()) {
+        initScopedGalleryFromIntent(savedInstanceState)
+        if (hasRemoteSource()) {
             boundHostId = intent.getStringExtra(EXTRA_HOST_ID).orEmpty().ifBlank { app.getActiveHostId() }
             boundEpoch = app.currentHostEpoch()
             if (boundHostId.isNotBlank() && boundHostId != app.getActiveHostId()) {
@@ -183,12 +235,23 @@ class FilePreviewActivity : AppCompatActivity() {
             })
             .build()
 
-        loadFileContent()
+        if (galleryItems.size > 1) {
+            setupMultiImageGallery()
+        } else {
+            loadFileContent()
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (galleryItems.size > 1) {
+            outState.putInt(STATE_GALLERY_INDEX, currentGalleryIndex)
+        }
     }
 
     override fun onStart() {
         super.onStart()
-        if (remotePath.isNotBlank()) {
+        if (hasRemoteSource()) {
             val app = AgyChatApp.instance
             if (app.getActiveHostId() != boundHostId || app.currentHostEpoch() != boundEpoch) {
                 finish()
@@ -197,9 +260,447 @@ class FilePreviewActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        galleryLoadJobs.values.forEach { it.cancel() }
+        galleryLoadJobs.clear()
+        galleryStates.clear()
         AgyChatApp.instance.removeHostSwitchListener(hostSwitchListener)
         super.onDestroy()
         scope.cancel()
+    }
+
+    private fun extractDisplayNameFromPath(path: String): String {
+        return path.substringBefore('#')
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .trim()
+            .ifBlank { "图片预览" }
+    }
+
+    private fun isAllowedLocalGalleryUri(uriStr: String): Boolean {
+        val parsed = runCatching { Uri.parse(uriStr) }.getOrNull() ?: return false
+        val scheme = parsed.scheme?.lowercase(Locale.ROOT).orEmpty()
+        if (scheme == "content") {
+            return !parsed.authority.isNullOrBlank()
+        }
+        if (scheme == "file") {
+            if (!parsed.authority.isNullOrEmpty()) return false
+            val path = parsed.path?.takeIf { it.isNotBlank() } ?: return false
+            val targetFile = File(path)
+            val targetCanon = runCatching { targetFile.canonicalPath }.getOrNull() ?: return false
+            if (!File(targetCanon).isFile) return false
+            val allowedRoots = listOfNotNull(
+                runCatching { cacheDir.canonicalPath }.getOrNull(),
+                runCatching { filesDir.canonicalPath }.getOrNull(),
+                runCatching { getExternalFilesDir(null)?.canonicalPath }.getOrNull()
+            )
+            return allowedRoots.any { root -> targetCanon.startsWith(root + File.separator) }
+        }
+        return false
+    }
+
+    /**
+     * Builds a strictly closed-allowlist image gallery ONLY from explicit Intent extras passed
+     * for the current message or composer attachment strip. Never scans directories or MediaStore.
+     */
+    private fun initScopedGalleryFromIntent(savedInstanceState: Bundle?) {
+        val remoteList = intent.getStringArrayListExtra(EXTRA_GALLERY_REMOTE_PATHS).orEmpty()
+        val localList = intent.getStringArrayListExtra(EXTRA_GALLERY_LOCAL_URIS).orEmpty()
+        if (remoteList.isNotEmpty() && localList.isNotEmpty()) {
+            // Never mix remote and local sources in a single gallery.
+            return
+        }
+        val built = mutableListOf<GalleryItem>()
+        if (remoteList.isNotEmpty()) {
+            val seen = LinkedHashSet<String>()
+            for (raw in remoteList) {
+                val p = raw.orEmpty().trim()
+                if (p.isEmpty() || !seen.add(p)) continue
+                val name = extractDisplayNameFromPath(p)
+                if (!forceImage && !CodeHighlighter.isImage(name)) continue
+                built.add(GalleryItem(remotePath = p, displayName = name))
+                if (built.size >= MAX_GALLERY_ITEMS) break
+            }
+        } else if (localList.isNotEmpty()) {
+            val seen = LinkedHashSet<String>()
+            for (raw in localList) {
+                val u = raw.orEmpty().trim()
+                if (u.isEmpty() || !seen.add(u) || !isAllowedLocalGalleryUri(u)) continue
+                built.add(GalleryItem(localUriStr = u, displayName = "图片预览"))
+                if (built.size >= MAX_GALLERY_ITEMS) break
+            }
+        }
+        if (built.size <= 1) {
+            galleryItems = emptyList()
+            return
+        }
+
+        galleryItems = built
+        val restoredIdx = savedInstanceState?.getInt(STATE_GALLERY_INDEX, -1) ?: -1
+        val explicitIdx = intent.getIntExtra(EXTRA_GALLERY_INDEX, -1)
+        val explicitMatchesTarget = explicitIdx in built.indices && (
+            (remotePath.isNotBlank() && built[explicitIdx].remotePath == remotePath) ||
+                (localUriStr.isNotBlank() && built[explicitIdx].localUriStr == localUriStr) ||
+                (remotePath.isBlank() && localUriStr.isBlank())
+            )
+        currentGalleryIndex = when {
+            restoredIdx in built.indices -> restoredIdx
+            explicitMatchesTarget -> explicitIdx
+            remotePath.isNotBlank() -> built.indexOfFirst { it.remotePath == remotePath }.takeIf { it >= 0 }
+                ?: explicitIdx.coerceIn(0, built.lastIndex)
+            localUriStr.isNotBlank() -> built.indexOfFirst { it.localUriStr == localUriStr }.takeIf { it >= 0 }
+                ?: explicitIdx.coerceIn(0, built.lastIndex)
+            explicitIdx in built.indices -> explicitIdx
+            else -> 0
+        }
+        val active = built[currentGalleryIndex]
+        remotePath = active.remotePath
+        localUriStr = active.localUriStr
+        forceImage = true
+    }
+
+    private fun safeNotifyGalleryItemChanged(index: Int) {
+        if (isFinishing || isDestroyed || index !in galleryItems.indices) return
+        val rv = binding.rvImagePager
+        if (rv.isComputingLayout || rv.scrollState != RecyclerView.SCROLL_STATE_IDLE) {
+            rv.post {
+                if (!isFinishing && !isDestroyed && index in galleryItems.indices) {
+                    galleryAdapter?.notifyItemChanged(index)
+                }
+            }
+        } else {
+            galleryAdapter?.notifyItemChanged(index)
+        }
+    }
+
+    private fun resetOffscreenGalleryZoom(activeIndex: Int) {
+        for (i in 0 until binding.rvImagePager.childCount) {
+            val child = binding.rvImagePager.getChildAt(i)
+            val vh = binding.rvImagePager.getChildViewHolder(child) as? ImageGalleryAdapter.PageVH ?: continue
+            if (vh.bindingAdapterPosition != activeIndex) {
+                vh.zoomView.resetZoom()
+            }
+        }
+    }
+
+    private fun setupMultiImageGallery() {
+        binding.viewPreviewLoading.visibility = View.GONE
+        binding.btnPreviewCopy.visibility = View.GONE
+        binding.btnToggleMode.visibility = View.GONE
+        binding.ivPreviewImage.visibility = View.GONE
+        binding.imagePreviewContainer.visibility = View.VISIBLE
+        binding.rvImagePager.visibility = View.VISIBLE
+        binding.tvImageIndexBadge.visibility = View.VISIBLE
+
+        val lm = LinearLayoutManager(this, LinearLayoutManager.HORIZONTAL, false)
+        binding.rvImagePager.layoutManager = lm
+        val snapHelper = PagerSnapHelper()
+        snapHelper.attachToRecyclerView(binding.rvImagePager)
+
+        val adapter = ImageGalleryAdapter(
+            items = galleryItems,
+            stateProvider = { idx -> galleryStates[idx] ?: GalleryPageState.Loading },
+            onEnsureLoad = { idx -> ensureGalleryPageLoaded(idx, notifyLoading = false) },
+            onRetry = { idx -> ensureGalleryPageLoaded(idx, forceRetry = true, notifyLoading = true) },
+            onScaleChanged = { idx, scale ->
+                if (idx == currentGalleryIndex) {
+                    updateGalleryHeaderMeta(idx, scale)
+                }
+            }
+        )
+        galleryAdapter = adapter
+        binding.rvImagePager.adapter = adapter
+        binding.rvImagePager.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrollStateChanged(rv: RecyclerView, newState: Int) {
+                if (newState == RecyclerView.SCROLL_STATE_IDLE) {
+                    val snapped = snapHelper.findSnapView(lm)?.let { lm.getPosition(it) } ?: currentGalleryIndex
+                    if (snapped in galleryItems.indices) {
+                        if (snapped != currentGalleryIndex) {
+                            onGalleryPageSelected(snapped)
+                        }
+                        resetOffscreenGalleryZoom(snapped)
+                    }
+                }
+            }
+
+            override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
+                if (dx == 0) return
+                val snapped = snapHelper.findSnapView(lm)?.let { lm.getPosition(it) } ?: return
+                if (snapped in galleryItems.indices && snapped != currentGalleryIndex) {
+                    onGalleryPageSelected(snapped)
+                }
+            }
+        })
+
+        binding.rvImagePager.scrollToPosition(currentGalleryIndex)
+        onGalleryPageSelected(currentGalleryIndex)
+    }
+
+    private fun onGalleryPageSelected(index: Int) {
+        if (index !in galleryItems.indices) return
+        currentGalleryIndex = index
+        val item = galleryItems[index]
+        remotePath = item.remotePath
+        localUriStr = item.localUriStr
+        fileName = item.displayName
+        isMarkdownFile = false
+
+        val state = galleryStates[index]
+        loadedBytes = (state as? GalleryPageState.Ready)?.rawBytes
+        loadedTruncated = false
+
+        binding.tvPreviewTitle.text = fileName
+        binding.btnPreviewDownload.visibility = if (remotePath.isNotBlank()) View.VISIBLE else View.GONE
+        binding.tvImageIndexBadge.text = "${index + 1} / ${galleryItems.size}"
+        updateGalleryHeaderMeta(index, 1f)
+
+        ensureGalleryPageLoaded(index, notifyLoading = false)
+        if (index + 1 in galleryItems.indices) ensureGalleryPageLoaded(index + 1, notifyLoading = false)
+        if (index - 1 in galleryItems.indices) ensureGalleryPageLoaded(index - 1, notifyLoading = false)
+        evictDistantGalleryCache(index)
+    }
+
+    private fun updateGalleryHeaderMeta(index: Int, scale: Float) {
+        val prefix = "${index + 1} / ${galleryItems.size}"
+        when (val st = galleryStates[index]) {
+            is GalleryPageState.Ready -> {
+                val base = if (st.byteSize >= 0L) {
+                    "$prefix · ${st.bitmap.width}×${st.bitmap.height} · ${formatSize(st.byteSize)}"
+                } else {
+                    "$prefix · ${st.bitmap.width}×${st.bitmap.height}"
+                }
+                imageBaseMeta = base
+                binding.tvPreviewMeta.text = if (scale >= 1.05f) {
+                    String.format(Locale.US, "%s · %.1f×", base, scale)
+                } else {
+                    base
+                }
+            }
+            is GalleryPageState.Error -> {
+                binding.tvPreviewMeta.text = "$prefix · 加载失败"
+            }
+            else -> {
+                binding.tvPreviewMeta.text = "$prefix · 加载中..."
+            }
+        }
+    }
+
+    private fun evictDistantGalleryCache(activeIdx: Int) {
+        val readyIndices = galleryStates.entries
+            .filter { it.value is GalleryPageState.Ready }
+            .map { it.key }
+        if (readyIndices.size <= MAX_GALLERY_CACHE_PAGES) return
+        val toEvict = readyIndices
+            .filter { it != activeIdx && abs(it - activeIdx) > 1 }
+            .sortedByDescending { abs(it - activeIdx) }
+            .take(readyIndices.size - MAX_GALLERY_CACHE_PAGES)
+        for (idx in toEvict) {
+            galleryStates.remove(idx)
+        }
+    }
+
+    private fun ensureGalleryPageLoaded(
+        index: Int,
+        forceRetry: Boolean = false,
+        notifyLoading: Boolean = false
+    ) {
+        if (index !in galleryItems.indices) return
+        val existing = galleryStates[index]
+        if (!forceRetry && (existing is GalleryPageState.Ready || galleryLoadJobs[index]?.isActive == true)) {
+            return
+        }
+        galleryLoadJobs[index]?.cancel()
+        galleryStates[index] = GalleryPageState.Loading
+        if (notifyLoading) {
+            safeNotifyGalleryItemChanged(index)
+        }
+        if (index == currentGalleryIndex) {
+            updateGalleryHeaderMeta(index, 1f)
+        }
+
+        val item = galleryItems[index]
+        var job: Job? = null
+        job = scope.launch {
+            try {
+                val ready: GalleryPageState.Ready = if (item.localUriStr.isNotBlank()) {
+                    val uri = Uri.parse(item.localUriStr)
+                    withContext(Dispatchers.IO) {
+                        val resolvedName = if (item.displayName.isBlank() || item.displayName == "图片预览") {
+                            ChatImageHelper.queryImageDisplayName(this@FilePreviewActivity, uri).ifBlank { "图片 ${index + 1}" }
+                        } else {
+                            item.displayName
+                        }
+                        val sz = ChatImageHelper.queryUriFileSize(this@FilePreviewActivity, uri)
+                        val bmp = ChatImageHelper.decodeOrientedBitmapFromUri(
+                            this@FilePreviewActivity,
+                            uri,
+                            MAX_IMAGE_EDGE_PX
+                        ) ?: throw IOException("无法解码该本地图片")
+                        GalleryPageState.Ready(bmp, resolvedName, sz, null)
+                    }
+                } else {
+                    val readRes = withContext(Dispatchers.IO) {
+                        readFileBytesCappedForSource(item.remotePath, "", MAX_IMAGE_PREVIEW_BYTES)
+                    }
+                    if (readRes.truncated) {
+                        throw IOException("图片超过 12 MB，请点击右上角下载保存后查看")
+                    }
+                    val bmp = withContext(Dispatchers.Default) {
+                        ChatImageHelper.decodeOrientedBitmap(readRes.bytes, MAX_IMAGE_EDGE_PX)
+                    } ?: throw IOException("无法解码该图片格式")
+                    GalleryPageState.Ready(bmp, item.displayName, readRes.bytes.size.toLong(), readRes.bytes)
+                }
+
+                if (isFinishing || isDestroyed) return@launch
+                if (ready.resolvedName.isNotBlank()) {
+                    item.displayName = ready.resolvedName
+                }
+                galleryStates[index] = ready
+                safeNotifyGalleryItemChanged(index)
+                if (index == currentGalleryIndex) {
+                    fileName = item.displayName
+                    loadedBytes = ready.rawBytes
+                    loadedTruncated = false
+                    binding.tvPreviewTitle.text = fileName
+                    updateGalleryHeaderMeta(index, 1f)
+                }
+                evictDistantGalleryCache(currentGalleryIndex)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                if (isFinishing || isDestroyed || t is HostSwitchingException) return@launch
+                galleryStates[index] = GalleryPageState.Error(t.message.orEmpty().ifBlank { "图片加载失败" })
+                safeNotifyGalleryItemChanged(index)
+                if (index == currentGalleryIndex) {
+                    updateGalleryHeaderMeta(index, 1f)
+                }
+            } finally {
+                if (galleryLoadJobs[index] === job) {
+                    galleryLoadJobs.remove(index)
+                }
+            }
+        }
+        galleryLoadJobs[index] = job
+    }
+
+    private class ImageGalleryAdapter(
+        private val items: List<GalleryItem>,
+        private val stateProvider: (Int) -> GalleryPageState,
+        private val onEnsureLoad: (Int) -> Unit,
+        private val onRetry: (Int) -> Unit,
+        private val onScaleChanged: (Int, Float) -> Unit
+    ) : RecyclerView.Adapter<ImageGalleryAdapter.PageVH>() {
+
+        class PageVH(
+            root: FrameLayout,
+            val zoomView: ZoomableImageView,
+            val progress: ProgressBar,
+            val errorBox: LinearLayout,
+            val tvError: TextView
+        ) : RecyclerView.ViewHolder(root)
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): PageVH {
+            val ctx = parent.context
+            val dp = ctx.resources.displayMetrics.density
+            val root = FrameLayout(ctx).apply {
+                layoutParams = RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            }
+            val zoomView = ZoomableImageView(ctx).apply {
+                contentDescription = "图片预览"
+            }
+            val progress = ProgressBar(ctx).apply {
+                isIndeterminate = true
+            }
+            val errorBox = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding((24 * dp).toInt(), (16 * dp).toInt(), (24 * dp).toInt(), (16 * dp).toInt())
+                visibility = View.GONE
+            }
+            val tvError = TextView(ctx).apply {
+                textSize = 13f
+                gravity = Gravity.CENTER
+                setTextColor(ContextCompat.getColor(ctx, R.color.text_secondary))
+            }
+            val tvRetry = TextView(ctx).apply {
+                text = "点击重试"
+                textSize = 12.5f
+                setTextColor(ContextCompat.getColor(ctx, R.color.accent_blue))
+                setBackgroundResource(R.drawable.bg_pill)
+                setPadding((14 * dp).toInt(), (7 * dp).toInt(), (14 * dp).toInt(), (7 * dp).toInt())
+            }
+            errorBox.addView(tvError)
+            errorBox.addView(
+                tvRetry,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = (10 * dp).toInt() }
+            )
+
+            root.addView(
+                zoomView,
+                FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            )
+            root.addView(
+                progress,
+                FrameLayout.LayoutParams((34 * dp).toInt(), (34 * dp).toInt(), Gravity.CENTER)
+            )
+            root.addView(
+                errorBox,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.CENTER
+                )
+            )
+            return PageVH(root, zoomView, progress, errorBox, tvError)
+        }
+
+        override fun getItemCount(): Int = items.size
+
+        override fun onBindViewHolder(holder: PageVH, position: Int) {
+            holder.zoomView.onScaleChanged = { scale ->
+                val pos = holder.bindingAdapterPosition
+                if (pos != RecyclerView.NO_POSITION) {
+                    onScaleChanged(pos, scale)
+                }
+            }
+            when (val st = stateProvider(position)) {
+                is GalleryPageState.Ready -> {
+                    holder.progress.visibility = View.GONE
+                    holder.errorBox.visibility = View.GONE
+                    holder.zoomView.visibility = View.VISIBLE
+                    holder.zoomView.setImageBitmap(st.bitmap)
+                }
+                is GalleryPageState.Error -> {
+                    holder.progress.visibility = View.GONE
+                    holder.zoomView.visibility = View.GONE
+                    holder.zoomView.setImageDrawable(null)
+                    holder.errorBox.visibility = View.VISIBLE
+                    holder.tvError.text = "加载失败：${st.message}"
+                    holder.errorBox.setOnClickListener {
+                        val pos = holder.bindingAdapterPosition
+                        if (pos != RecyclerView.NO_POSITION) onRetry(pos)
+                    }
+                }
+                GalleryPageState.Loading -> {
+                    holder.zoomView.visibility = View.GONE
+                    holder.zoomView.setImageDrawable(null)
+                    holder.errorBox.visibility = View.GONE
+                    holder.progress.visibility = View.VISIBLE
+                    onEnsureLoad(position)
+                }
+            }
+        }
+
+        override fun onViewRecycled(holder: PageVH) {
+            holder.zoomView.resetZoom()
+            holder.zoomView.setImageDrawable(null)
+            super.onViewRecycled(holder)
+        }
     }
 
     private fun loadFileContent() {
@@ -314,9 +815,16 @@ class FilePreviewActivity : AppCompatActivity() {
         binding.ivPreviewImage.setImageBitmap(bmp)
     }
 
-    private fun readFileBytesCapped(maxBytes: Int): ReadResult {
-        if (localUriStr.isNotBlank()) {
-            val uri = Uri.parse(localUriStr)
+    private fun readFileBytesCapped(maxBytes: Int): ReadResult =
+        readFileBytesCappedForSource(remotePath, localUriStr, maxBytes)
+
+    private fun readFileBytesCappedForSource(
+        srcRemotePath: String,
+        srcLocalUriStr: String,
+        maxBytes: Int
+    ): ReadResult {
+        if (srcLocalUriStr.isNotBlank()) {
+            val uri = Uri.parse(srcLocalUriStr)
             contentResolver.openInputStream(uri)?.use { input ->
                 val baos = ByteArrayOutputStream()
                 val buf = ByteArray(16 * 1024)
@@ -337,7 +845,7 @@ class FilePreviewActivity : AppCompatActivity() {
                 return ReadResult(baos.toByteArray(), truncated)
             } ?: throw IOException("无法读取本地文件")
         }
-        if (remotePath.isNotBlank()) {
+        if (srcRemotePath.isNotBlank()) {
             val baos = ByteArrayOutputStream()
             var activeCall: okhttp3.Call? = null
             var truncated = false
@@ -369,7 +877,7 @@ class FilePreviewActivity : AppCompatActivity() {
             }
             try {
                 AgyChatApp.instance.api.downloadFile(
-                    remotePath = remotePath,
+                    remotePath = srcRemotePath,
                     outputFactory = { _, _ -> cappedOut },
                     onProgress = { _, _ -> },
                     onCallCreated = { activeCall = it },
@@ -526,21 +1034,36 @@ class FilePreviewActivity : AppCompatActivity() {
         Toast.makeText(this, "已复制全文到剪贴板", Toast.LENGTH_SHORT).show()
     }
 
-    private fun shareCurrentFile() {
+    private fun captureCurrentSnapshot(): ShareFileSnapshot {
+        if (galleryItems.size > 1) {
+            binding.rvImagePager.stopScroll()
+        }
+        return ShareFileSnapshot(
+            fileName = fileName,
+            remotePath = remotePath,
+            localUriStr = localUriStr,
+            loadedBytes = loadedBytes,
+            loadedTruncated = loadedTruncated
+        )
+    }
+
+    private fun shareCurrentFile(explicitSnap: ShareFileSnapshot? = null) {
         if (isSharing) return
-        if (loadedBytes == null && localUriStr.isBlank() && remotePath.isBlank()) {
+        val snap = explicitSnap ?: captureCurrentSnapshot()
+        if (snap.loadedBytes == null && snap.localUriStr.isBlank() && snap.remotePath.isBlank()) {
             Toast.makeText(this, "文件尚未加载完成", Toast.LENGTH_SHORT).show()
             return
         }
         isSharing = true
         binding.btnPreviewShare.isEnabled = false
-        val needFullDownload = loadedTruncated || loadedBytes == null
-        if (needFullDownload && remotePath.isNotBlank()) {
+        val needFullDownload = snap.loadedTruncated || snap.loadedBytes == null
+        if (needFullDownload && snap.remotePath.isNotBlank()) {
             Toast.makeText(this, "正在准备完整文件用于分享...", Toast.LENGTH_SHORT).show()
         }
         scope.launch {
             try {
-                val outFile = withContext(Dispatchers.IO) { prepareShareFile(needFullDownload) }
+                val outFile = withContext(Dispatchers.IO) { prepareShareFile(snap, needFullDownload) }
+                if (isFinishing || isDestroyed) return@launch
                 val ext = outFile.extension.lowercase(Locale.ROOT)
                 val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: when {
                     forceImage || CodeHighlighter.isImage(outFile.name) -> "image/*"
@@ -556,22 +1079,29 @@ class FilePreviewActivity : AppCompatActivity() {
                     type = mime
                     putExtra(Intent.EXTRA_STREAM, contentUri)
                     putExtra(Intent.EXTRA_SUBJECT, outFile.name)
-                    clipData = ClipData.newRawUri(outFile.name, contentUri)
+                    clipData = ClipData.newUri(contentResolver, outFile.name, contentUri)
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
-                startActivity(Intent.createChooser(shareIntent, "分享 ${outFile.name}"))
+                val chooser = Intent.createChooser(shareIntent, "分享 ${outFile.name}").apply {
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(chooser)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
-                Toast.makeText(this@FilePreviewActivity, "分享失败：${t.message}", Toast.LENGTH_LONG).show()
+                if (!isFinishing && !isDestroyed) {
+                    Toast.makeText(this@FilePreviewActivity, "分享失败：${t.message}", Toast.LENGTH_LONG).show()
+                }
             } finally {
                 isSharing = false
-                binding.btnPreviewShare.isEnabled = true
+                if (!isFinishing && !isDestroyed) {
+                    binding.btnPreviewShare.isEnabled = true
+                }
             }
         }
     }
 
-    private fun prepareShareFile(needFullDownload: Boolean): File {
+    private fun prepareShareFile(snap: ShareFileSnapshot, needFullDownload: Boolean): File {
         val sharedDir = File(cacheDir, "shared").apply { mkdirs() }
         // Evict stale temporary shared files older than 2 hours.
         val cutoff = System.currentTimeMillis() - 2L * 3600L * 1000L
@@ -580,7 +1110,7 @@ class FilePreviewActivity : AppCompatActivity() {
                 runCatching { f.delete() }
             }
         }
-        val safeName = fileName
+        val safeName = snap.fileName
             .substringAfterLast('/')
             .substringAfterLast('\\')
             .replace(Regex("""[<>:"/\\|?*\x00-\x1F]"""), "_")
@@ -590,21 +1120,21 @@ class FilePreviewActivity : AppCompatActivity() {
         if (!outFile.canonicalPath.startsWith(sharedDir.canonicalPath + File.separator)) {
             throw IOException("非法文件名")
         }
-        val cached = loadedBytes
+        val cached = snap.loadedBytes
         if (!needFullDownload && cached != null) {
             FileOutputStream(outFile).use { it.write(cached) }
             return outFile
         }
-        if (localUriStr.isNotBlank()) {
-            contentResolver.openInputStream(Uri.parse(localUriStr))?.use { input ->
+        if (snap.localUriStr.isNotBlank()) {
+            contentResolver.openInputStream(Uri.parse(snap.localUriStr))?.use { input ->
                 FileOutputStream(outFile).use { output -> input.copyTo(output) }
             } ?: throw IOException("无法读取本地文件")
             return outFile
         }
-        if (remotePath.isNotBlank()) {
+        if (snap.remotePath.isNotBlank()) {
             try {
                 AgyChatApp.instance.api.downloadFile(
-                    remotePath = remotePath,
+                    remotePath = snap.remotePath,
                     outputFactory = { _, _ -> FileOutputStream(outFile) },
                     onProgress = { _, _ -> },
                     hostTag = HostTag(boundHostId, boundEpoch)
@@ -619,8 +1149,9 @@ class FilePreviewActivity : AppCompatActivity() {
     }
 
     private fun showPreviewMoreMenu() {
+        val snap = captureCurrentSnapshot()
         val fileItems = mutableListOf<GlobalMoreSheetHelper.MenuItem>()
-        if (remotePath.isNotBlank()) {
+        if (snap.remotePath.isNotBlank()) {
             if (allowQuote) {
                 fileItems.add(
                     GlobalMoreSheetHelper.MenuItem.Action(
@@ -631,7 +1162,7 @@ class FilePreviewActivity : AppCompatActivity() {
                             RESULT_OK,
                             Intent().apply {
                                 putExtra(EXTRA_HOST_ID, boundHostId)
-                                putExtra(EXTRA_QUOTED_PATH, remotePath)
+                                putExtra(EXTRA_QUOTED_PATH, snap.remotePath)
                             }
                         )
                         finish()
@@ -641,10 +1172,10 @@ class FilePreviewActivity : AppCompatActivity() {
             fileItems.add(
                 GlobalMoreSheetHelper.MenuItem.Action(
                     title = "复制电脑路径",
-                    subtitle = remotePath
+                    subtitle = snap.remotePath
                 ) {
                     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("remote_path", remotePath))
+                    cm.setPrimaryClip(ClipData.newPlainText("remote_path", snap.remotePath))
                     Toast.makeText(this, "已复制电脑路径", Toast.LENGTH_SHORT).show()
                 }
             )
@@ -652,7 +1183,7 @@ class FilePreviewActivity : AppCompatActivity() {
                 GlobalMoreSheetHelper.MenuItem.Action(
                     title = "保存到下载目录",
                     subtitle = "保存至手机 Download/iFlyTerm/"
-                ) { saveRemoteFileToDownloads() }
+                ) { saveRemoteFileToDownloads(snap) }
             )
         }
         if (rawText.isNotEmpty()) {
@@ -665,7 +1196,7 @@ class FilePreviewActivity : AppCompatActivity() {
         fileItems.add(
             GlobalMoreSheetHelper.MenuItem.Action(
                 title = "分享文件"
-            ) { shareCurrentFile() }
+            ) { shareCurrentFile(snap) }
         )
         fileItems.add(
             GlobalMoreSheetHelper.MenuItem.Action(
@@ -679,7 +1210,7 @@ class FilePreviewActivity : AppCompatActivity() {
         GlobalMoreSheetHelper.show(
             context = this,
             scope = scope,
-            pageSubtitle = "文件预览 · $fileName",
+            pageSubtitle = "文件预览 · ${snap.fileName}",
             pageGroups = listOf(
                 GlobalMoreSheetHelper.MenuGroup(title = "当前文件", items = fileItems)
             ),
@@ -687,13 +1218,14 @@ class FilePreviewActivity : AppCompatActivity() {
         )
     }
 
-    private fun saveRemoteFileToDownloads() {
-        if (remotePath.isBlank()) return
+    private fun saveRemoteFileToDownloads(explicitSnap: ShareFileSnapshot? = null) {
+        val snap = explicitSnap ?: captureCurrentSnapshot()
+        if (snap.remotePath.isBlank()) return
         val knownBytes = when {
-            !loadedTruncated && loadedBytes != null -> loadedBytes!!.size.toLong()
-            else -> AgyChatApp.instance.api.getCachedFileSize(boundHostId, remotePath)?.takeIf { it > 0L } ?: -1L
+            !snap.loadedTruncated && snap.loadedBytes != null -> snap.loadedBytes.size.toLong()
+            else -> AgyChatApp.instance.api.getCachedFileSize(boundHostId, snap.remotePath)?.takeIf { it > 0L } ?: -1L
         }
-        val task = DownloadTaskStore.enqueue(this, remotePath, fileName, knownBytes)
+        val task = DownloadTaskStore.enqueue(this, snap.remotePath, snap.fileName, knownBytes)
         val tip = if (task.downloadedBytes > 0L) {
             "继续断点续传：${task.fileName}（已下 ${DownloadTaskStore.formatBytes(task.downloadedBytes)}）"
         } else {
