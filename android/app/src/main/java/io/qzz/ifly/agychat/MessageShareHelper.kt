@@ -20,11 +20,14 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.text.InputType
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
@@ -36,6 +39,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
+import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
@@ -87,12 +91,34 @@ object MessageShareHelper {
     private const val MAX_PREVIEW_HEIGHT_PX = 3600
     private const val MAX_QUESTION_CHARS = 500
     private const val MAX_CODE_CHARS = 8000
+    private const val LONG_REPLY_CHAR_THRESHOLD = 900
+    private const val LONG_REPLY_LINE_THRESHOLD = 22
+    private const val DIGEST_TARGET_CHARS = 1150
+    private const val DIGEST_RESERVE_TAIL_CHARS = 280
+    private const val DIGEST_MAX_CODE_LINES = 5
+    private const val DIGEST_MAX_CODE_CHARS = 260
+    private const val DIGEST_MAX_TABLE_ROWS = 4
+    private const val DIGEST_MAX_BULLETS_PER_SECTION = 3
+
+    private val HEADING_RE = Regex("""^(#{1,6})\s+(.+?)\s*$""")
+    private val BULLET_RE = Regex("""^\s*(?:[-*+]|(?:\d{1,3}[.)]))\s+(.+)$""")
+    private val CONCLUSION_HINT_RE = Regex(
+        """结论|总结|核心|要点|根因|修复|方案|改动|结果|验证|建议|下一步|对比|影响|收益|tl;dr|summary|conclusion|root cause|result|fix|takeaway""",
+        RegexOption.IGNORE_CASE
+    )
+    private val SENTENCE_SPLIT_RE = Regex("""(?<=[。！？!?；;])\s*|(?<=\.)\s+(?=[A-Z\u4E00-\u9FFF])""")
 
     private val shareFileSeq = AtomicInteger(0)
 
     enum class CardTheme(val prefValue: String) {
         LIGHT("light"),
         DARK("dark")
+    }
+
+    private enum class ContentMode {
+        FULL,
+        DIGEST,
+        CUSTOM
     }
 
     data class SharePayload(
@@ -103,11 +129,29 @@ object MessageShareHelper {
         val timestampLabel: String = ""
     )
 
+    private data class DigestResult(
+        val markdown: String,
+        val originalChars: Int,
+        val digestChars: Int,
+        val wasCompacted: Boolean
+    )
+
+    private data class SelectableBlock(
+        val id: Int,
+        val kindLabel: String,
+        val preview: String,
+        val markdown: String,
+        val isKeyPoint: Boolean
+    )
+
     private data class ShareOptions(
         var theme: CardTheme,
         var includeQuestion: Boolean,
         var showTitle: Boolean,
-        var showFooter: Boolean
+        var showFooter: Boolean,
+        var contentMode: ContentMode = ContentMode.FULL,
+        var customMarkdown: String = "",
+        var digestNote: String = ""
     )
 
     private data class CardPalette(
@@ -234,12 +278,25 @@ object MessageShareHelper {
         }
         val hasQuestion = normalized.questionText.isNotEmpty()
         val hasTitle = normalized.sessionTitle.isNotEmpty()
+        val digest = buildDigestMarkdown(normalized.answerMarkdown)
+        val autoDigest = digest.wasCompacted && isLongReply(normalized.answerMarkdown)
         val options = ShareOptions(
             theme = defaultTheme,
             includeQuestion = hasQuestion && prefs.getBoolean(PREF_KEY_INCLUDE_QUESTION, false),
             showTitle = hasTitle && prefs.getBoolean(PREF_KEY_SHOW_TITLE, true),
-            showFooter = prefs.getBoolean(PREF_KEY_SHOW_FOOTER, true)
+            showFooter = prefs.getBoolean(PREF_KEY_SHOW_FOOTER, true),
+            contentMode = if (autoDigest) ContentMode.DIGEST else ContentMode.FULL,
+            digestNote = if (digest.wasCompacted) "已智能摘取核心要点 · 原文 ${digest.originalChars} 字" else ""
         )
+
+        fun resolveActivePayload(): SharePayload {
+            val md = when (options.contentMode) {
+                ContentMode.DIGEST -> if (digest.wasCompacted) digest.markdown else normalized.answerMarkdown
+                ContentMode.CUSTOM -> options.customMarkdown.ifBlank { normalized.answerMarkdown }
+                ContentMode.FULL -> normalized.answerMarkdown
+            }
+            return normalized.copy(answerMarkdown = md)
+        }
 
         val dp = activity.resources.displayMetrics.density
         val (sheet, root) = ThemeHelper.createStyledSheet(activity)
@@ -358,12 +415,16 @@ object MessageShareHelper {
             )
         }
 
-        val chipLight = makeChip("浅色卡片")
-        val chipDark = makeChip("深色极客")
+        val chipDigest = if (digest.wasCompacted) makeChip("精简要点") else null
+        val chipExcerpt = makeChip("节选/编辑")
+        val chipLight = makeChip("浅色")
+        val chipDark = makeChip("深色")
         val chipQuestion = if (hasQuestion) makeChip("附带提问") else null
         val chipTitle = if (hasTitle) makeChip("显示标题") else null
         val chipFooter = makeChip("官网二维码")
 
+        chipDigest?.let { addChipView(it) }
+        addChipView(chipExcerpt)
         addChipView(chipLight)
         addChipView(chipDark)
         chipQuestion?.let { addChipView(it) }
@@ -373,17 +434,22 @@ object MessageShareHelper {
         var isExporting = false
         var sheetDismissed = false
         var exportJob: Job? = null
+        var excerptSelectedIds: MutableSet<Int>? = null
+        var activeExcerptSheet: BottomSheetDialog? = null
 
         fun refreshChipsAndPreview() {
             if (sheetDismissed || activity.isFinishing || activity.isDestroyed) return
+            chipDigest?.let { styleChip(it, options.contentMode == ContentMode.DIGEST) }
+            styleChip(chipExcerpt, options.contentMode == ContentMode.CUSTOM)
             styleChip(chipLight, options.theme == CardTheme.LIGHT)
             styleChip(chipDark, options.theme == CardTheme.DARK)
             chipQuestion?.let { styleChip(it, options.includeQuestion) }
             chipTitle?.let { styleChip(it, options.showTitle) }
             styleChip(chipFooter, options.showFooter)
 
+            val activePayload = resolveActivePayload()
             val rendered = runCatching {
-                renderPreviewBitmap(activity, normalized, options)
+                renderPreviewBitmap(activity, activePayload, options)
             }.onFailure { err ->
                 Toast.makeText(activity, "生成预览失败：${err.message ?: "渲染异常"}", Toast.LENGTH_SHORT).show()
             }.getOrNull()
@@ -392,15 +458,65 @@ object MessageShareHelper {
                 // instead of synchronous recycle(), avoiding hardware RenderThread draw races.
                 ivPreview.setImageBitmap(rendered.bitmap)
                 previewScroll.scrollTo(0, 0)
-                if (rendered.pageCount > 1) {
-                    tvPreviewMeta.text = "较长内容 · 导出自动分页 ${rendered.pageCount} 张"
-                    tvPreviewMeta.visibility = View.VISIBLE
-                } else if (rendered.truncatedForPreview) {
-                    tvPreviewMeta.text = "预览已截取前段 · 导出为完整长图"
+                val metaLabel = when {
+                    rendered.pageCount > 1 && options.contentMode == ContentMode.DIGEST ->
+                        "已摘取要点 · 导出 ${rendered.pageCount} 张"
+                    rendered.pageCount > 1 && digest.wasCompacted ->
+                        "较长内容 · 导出分页 ${rendered.pageCount} 张（可切精简要点）"
+                    rendered.pageCount > 1 ->
+                        "较长内容 · 导出自动分页 ${rendered.pageCount} 张"
+                    options.contentMode == ContentMode.DIGEST && digest.wasCompacted ->
+                        "已摘取要点 · 原文 ${digest.originalChars} 字"
+                    options.contentMode == ContentMode.CUSTOM ->
+                        "已自选节选内容"
+                    rendered.truncatedForPreview ->
+                        "预览已截取前段 · 导出为完整长图"
+                    else -> ""
+                }
+                if (metaLabel.isNotEmpty()) {
+                    tvPreviewMeta.text = metaLabel
                     tvPreviewMeta.visibility = View.VISIBLE
                 } else {
                     tvPreviewMeta.visibility = View.GONE
                 }
+            }
+        }
+
+        chipDigest?.setOnClickListener {
+            if (!isExporting) {
+                options.contentMode = if (options.contentMode == ContentMode.DIGEST) {
+                    ContentMode.FULL
+                } else {
+                    ContentMode.DIGEST
+                }
+                refreshChipsAndPreview()
+            }
+        }
+        chipExcerpt.setOnClickListener {
+            if (!isExporting && !sheetDismissed && activeExcerptSheet?.isShowing != true) {
+                val isCustomFreeText = options.contentMode == ContentMode.CUSTOM && excerptSelectedIds == null
+                activeExcerptSheet = showExcerptEditorSheet(
+                    activity = activity,
+                    fullMarkdown = normalized.answerMarkdown,
+                    currentMarkdown = resolveActivePayload().answerMarkdown,
+                    initialSelectedIds = excerptSelectedIds,
+                    isCustomFreeText = isCustomFreeText,
+                    onApply = { selectedText, selectedIds ->
+                        excerptSelectedIds = selectedIds
+                        options.customMarkdown = selectedText
+                        options.contentMode = ContentMode.CUSTOM
+                        refreshChipsAndPreview()
+                    },
+                    onResetFull = {
+                        excerptSelectedIds = null
+                        options.customMarkdown = ""
+                        options.contentMode = ContentMode.FULL
+                        refreshChipsAndPreview()
+                    },
+                    onDismissed = {
+                        activeExcerptSheet = null
+                    }
+                )
             }
         }
 
@@ -469,7 +585,7 @@ object MessageShareHelper {
                         // Allow the loading indicator to render before measuring/drawing off-screen views.
                         yield()
                         if (sheetDismissed || activity.isFinishing || activity.isDestroyed) return@launch
-                        val uris = renderAndWriteShareCacheStreaming(activity, normalized, options)
+                        val uris = renderAndWriteShareCacheStreaming(activity, resolveActivePayload(), options)
                         if (sheetDismissed || activity.isFinishing || activity.isDestroyed) return@launch
                         launchImageShareIntent(activity, uris)
                         sheet.dismiss()
@@ -503,7 +619,7 @@ object MessageShareHelper {
                     try {
                         yield()
                         if (sheetDismissed || activity.isFinishing || activity.isDestroyed) return@launch
-                        val savedDesc = renderAndSaveToGalleryStreaming(activity, normalized, options)
+                        val savedDesc = renderAndSaveToGalleryStreaming(activity, resolveActivePayload(), options)
                         if (!sheetDismissed && !activity.isFinishing && !activity.isDestroyed) {
                             Toast.makeText(activity, savedDesc, Toast.LENGTH_LONG).show()
                             sheet.dismiss()
@@ -532,7 +648,7 @@ object MessageShareHelper {
             textSize = 12.5f
             setOnClickListener {
                 if (isExporting) return@setOnClickListener
-                val textBody = buildSharePlainText(normalized, options)
+                val textBody = buildSharePlainText(resolveActivePayload(), options)
                 val intent = Intent(Intent.ACTION_SEND).apply {
                     type = "text/plain"
                     putExtra(Intent.EXTRA_TEXT, textBody)
@@ -572,6 +688,10 @@ object MessageShareHelper {
             override fun onDestroy(owner: LifecycleOwner) {
                 sheetDismissed = true
                 exportJob?.cancel()
+                activeExcerptSheet?.let { sub ->
+                    if (sub.isShowing) runCatching { sub.dismiss() }
+                }
+                activeExcerptSheet = null
                 if (sheet.isShowing) {
                     runCatching { sheet.dismiss() }
                 }
@@ -583,6 +703,10 @@ object MessageShareHelper {
             sheetDismissed = true
             exportJob?.cancel()
             exportJob = null
+            activeExcerptSheet?.let { sub ->
+                if (sub.isShowing) runCatching { sub.dismiss() }
+            }
+            activeExcerptSheet = null
             lifecycleOwner?.lifecycle?.removeObserver(destroyObserver)
             ivPreview.setImageDrawable(null)
         }
@@ -992,6 +1116,26 @@ object MessageShareHelper {
                     )
                 }
             }
+        }
+
+        if (options.contentMode == ContentMode.DIGEST && options.digestNote.isNotBlank()) {
+            val tvDigestNote = TextView(context).apply {
+                text = "✦ ${options.digestNote}"
+                setTextSize(TypedValue.COMPLEX_UNIT_PX, 11f * UNIT_PX)
+                setTextColor(palette.mutedText)
+                background = GradientDrawable().apply {
+                    setColor(palette.questionBg)
+                    cornerRadius = 8f * UNIT_PX
+                    setStroke(u(1f).coerceAtLeast(1), palette.questionBorder)
+                }
+                setPadding(u(10f), u(6f), u(10f), u(6f))
+            }
+            body.addView(
+                tvDigestNote,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = u(14f)
+                }
+            )
         }
 
         card.addView(
@@ -1456,6 +1600,7 @@ object MessageShareHelper {
                 try {
                     val suffix = if (measured.pageCount > 1) "_p${idx + 1}" else ""
                     val file = File(sharedDir, "iflyterm_share_${stamp}${suffix}.png")
+                    writtenFiles.add(file)
                     withContext(Dispatchers.IO) {
                         FileOutputStream(file).use { out ->
                             if (!bmp.compress(Bitmap.CompressFormat.PNG, 100, out)) {
@@ -1463,7 +1608,6 @@ object MessageShareHelper {
                             }
                         }
                     }
-                    writtenFiles.add(file)
                     uris.add(FileProvider.getUriForFile(context, authority, file))
                 } finally {
                     if (!bmp.isRecycled) bmp.recycle()
@@ -1576,6 +1720,7 @@ object MessageShareHelper {
                 try {
                     val suffix = if (measured.pageCount > 1) "_p${idx + 1}" else ""
                     val file = File(dir, "iFlyTerm_${stamp}${suffix}.png")
+                    writtenFiles.add(file)
                     withContext(Dispatchers.IO) {
                         FileOutputStream(file).use { out ->
                             if (!bmp.compress(Bitmap.CompressFormat.PNG, 100, out)) {
@@ -1583,7 +1728,6 @@ object MessageShareHelper {
                             }
                         }
                     }
-                    writtenFiles.add(file)
                 } finally {
                     if (!bmp.isRecycled) bmp.recycle()
                 }
@@ -1599,5 +1743,733 @@ object MessageShareHelper {
             writtenFiles.forEach { f -> runCatching { f.delete() } }
             throw t
         }
+    }
+
+    // =========================================================================
+    // Local Smart Key-Point Digest & Excerpt Picker (Zero-Latency, Offline)
+    // =========================================================================
+
+    private fun isLongReply(markdown: String): Boolean {
+        val text = markdown.trim()
+        if (text.length >= LONG_REPLY_CHAR_THRESHOLD) return true
+        if (text.count { it == '\n' } + 1 >= LONG_REPLY_LINE_THRESHOLD) return true
+        val segments = MarkdownRichSegmenter.splitSegments(text)
+        return segments.any { seg ->
+            when (seg) {
+                is MarkdownRichSegmenter.Segment.Code -> seg.code.count { it == '\n' } + 1 >= 14
+                is MarkdownRichSegmenter.Segment.Table -> seg.rows.size >= 7
+                else -> false
+            }
+        }
+    }
+
+    private fun balanceTruncatedInlineMarkdown(text: String): String {
+        var s = text.trimEnd()
+        // Close or strip dangling inline code backtick if truncated mid-span.
+        if (s.count { it == '`' } % 2 != 0) {
+            s = if (s.endsWith("`")) s.dropLast(1).trimEnd() else "$s`"
+        }
+        // Close or strip dangling bold ** marker if truncated mid-span.
+        var boldCount = 0
+        var idx = 0
+        while (idx < s.length - 1) {
+            if (s[idx] == '*' && s[idx + 1] == '*') {
+                boldCount++
+                idx += 2
+            } else {
+                idx++
+            }
+        }
+        if (boldCount % 2 != 0) {
+            s = if (s.endsWith("**")) s.dropLast(2).trimEnd() else "$s**"
+        }
+        return s
+    }
+
+    private fun truncateSentence(raw: String, maxChars: Int): String {
+        val s = raw.trim()
+        if (s.length <= maxChars) return s
+        val sub = s.substring(0, maxChars)
+        val cutAt = listOf('。', '！', '？', '；', ';', '.', '!', '?')
+            .map { sub.lastIndexOf(it) }
+            .maxOrNull() ?: -1
+        return if (cutAt >= maxChars / 2) {
+            balanceTruncatedInlineMarkdown(sub.substring(0, cutAt + 1).trimEnd())
+        } else {
+            balanceTruncatedInlineMarkdown(sub.trimEnd()) + "…"
+        }
+    }
+
+    private fun compactCodeSegmentForDigest(seg: MarkdownRichSegmenter.Segment.Code): Pair<String, Boolean> {
+        val lines = seg.code.split('\n')
+        val lineCount = lines.size
+        val lang = seg.lang.trim()
+        if (lineCount <= DIGEST_MAX_CODE_LINES && seg.code.length <= DIGEST_MAX_CODE_CHARS) {
+            return "```$lang\n${seg.code}\n```" to false
+        }
+        val langLabel = if (lang.isNotEmpty()) "${lang.uppercase(Locale.US)} · " else ""
+        return "> `</>` 代码片段（${langLabel}共 ${lineCount} 行，精简要点已略）" to true
+    }
+
+    private fun compactTableSegmentForDigest(seg: MarkdownRichSegmenter.Segment.Table): Pair<String, Boolean> {
+        if (seg.rows.size <= DIGEST_MAX_TABLE_ROWS) return seg.rawMarkdown.trim() to false
+        // Slice rawMarkdown lines directly so escaped pipes (\|) and original column alignments remain intact.
+        val rawLines = seg.rawMarkdown.replace("\r\n", "\n").trim().lines()
+        val kept = rawLines.take(2 + DIGEST_MAX_TABLE_ROWS).joinToString("\n")
+        return "$kept\n\n*…表格共 ${seg.rows.size} 行，精简模式仅展示前 ${DIGEST_MAX_TABLE_ROWS} 行*" to true
+    }
+
+    private fun splitProseIntoSections(proseMarkdown: String): List<Pair<String?, List<String>>> {
+        val sections = mutableListOf<Pair<String?, MutableList<String>>>()
+        var currentHeading: String? = null
+        var currentLines = mutableListOf<String>()
+
+        fun flush() {
+            if (currentHeading != null || currentLines.any { it.isNotBlank() }) {
+                sections.add(currentHeading to currentLines)
+            }
+            currentLines = mutableListOf()
+        }
+
+        for (line in proseMarkdown.split('\n')) {
+            val trimmed = line.trimEnd()
+            if (HEADING_RE.matches(trimmed.trim())) {
+                flush()
+                currentHeading = trimmed.trim()
+            } else {
+                currentLines.add(trimmed)
+            }
+        }
+        flush()
+        return sections
+    }
+
+    private fun distillProseSection(
+        heading: String?,
+        lines: List<String>,
+        isOpening: Boolean,
+        isConclusion: Boolean
+    ): Pair<String, Boolean> {
+        val bullets = mutableListOf<String>()
+        val paragraphs = mutableListOf<String>()
+        val paraBuf = StringBuilder()
+        val quoteBuf = StringBuilder()
+        var compacted = false
+
+        fun flushPara() {
+            val p = paraBuf.toString().trim()
+            if (p.isNotEmpty()) paragraphs.add(p)
+            paraBuf.setLength(0)
+        }
+
+        fun flushQuote() {
+            val q = quoteBuf.toString().trim()
+            if (q.isNotEmpty()) paragraphs.add(q)
+            quoteBuf.setLength(0)
+        }
+
+        for (raw in lines) {
+            val t = raw.trim()
+            if (t.isEmpty() || t == "---" || t == "***") {
+                flushPara()
+                flushQuote()
+                continue
+            }
+            val bm = BULLET_RE.matchEntire(t)
+            if (bm != null) {
+                flushPara()
+                flushQuote()
+                bullets.add(t)
+            } else if (t.startsWith(">")) {
+                flushPara()
+                if (quoteBuf.isNotEmpty()) quoteBuf.append('\n')
+                quoteBuf.append(t)
+            } else {
+                flushQuote()
+                if (paraBuf.isNotEmpty()) paraBuf.append(' ')
+                paraBuf.append(t)
+            }
+        }
+        flushPara()
+        flushQuote()
+
+        val blocksOut = mutableListOf<String>()
+        if (heading != null) {
+            blocksOut.add(heading)
+        }
+
+        // Keep concise lead paragraph if present
+        if (paragraphs.isNotEmpty()) {
+            val leadBudget = when {
+                isOpening -> 220
+                isConclusion -> 200
+                bullets.isNotEmpty() -> 110
+                else -> 180
+            }
+            val lead = paragraphs.first()
+            val trimmedLead = truncateSentence(lead, leadBudget)
+            if (trimmedLead.length < lead.length) compacted = true
+            blocksOut.add(trimmedLead)
+
+            // For unstructured prose without heading/bullets (either multi-paragraph or one very long paragraph),
+            // extract key cue sentences + closing sentence so the ending conclusion is never lost.
+            if (heading == null && bullets.isEmpty() && (paragraphs.size > 1 || lead.length > 360)) {
+                compacted = true
+                val extraSentences = mutableListOf<String>()
+                val candidateParagraphs = if (paragraphs.size > 1) {
+                    paragraphs.drop(1)
+                } else {
+                    listOf(lead)
+                }
+                val leadSentences = if (paragraphs.size == 1) {
+                    SENTENCE_SPLIT_RE.split(lead).map { it.trim() }.filter { it.length >= 8 }
+                } else {
+                    emptyList()
+                }
+                val scanSentences = if (paragraphs.size == 1) {
+                    if (leadSentences.size > 2) leadSentences.drop(1) else emptyList()
+                } else {
+                    candidateParagraphs.flatMap { p ->
+                        SENTENCE_SPLIT_RE.split(p).map { it.trim() }.filter { it.length >= 8 }
+                    }
+                }
+                for (sent in scanSentences) {
+                    if (CONCLUSION_HINT_RE.containsMatchIn(sent) || sent.contains("**")) {
+                        extraSentences.add("- " + truncateSentence(sent, 130))
+                        if (extraSentences.size >= 4) break
+                    }
+                }
+                if (extraSentences.isEmpty()) {
+                    val tailCandidate = if (paragraphs.size > 1) paragraphs.last() else leadSentences.lastOrNull().orEmpty()
+                    if (tailCandidate.isNotBlank() && !trimmedLead.contains(tailCandidate.take(24))) {
+                        blocksOut.add(truncateSentence(tailCandidate, 160))
+                    }
+                } else {
+                    blocksOut.add(extraSentences.joinToString("\n"))
+                }
+            } else if (paragraphs.size > 1) {
+                compacted = true
+            }
+        }
+
+        // Prioritize high-signal bullets (bold lead-ins / metrics / conclusion cues), preserving original order
+        if (bullets.isNotEmpty()) {
+            val maxKeep = if (isConclusion) 4 else DIGEST_MAX_BULLETS_PER_SECTION
+            val chosenIndices = if (bullets.size <= maxKeep) {
+                bullets.indices.toList()
+            } else {
+                compacted = true
+                bullets.mapIndexed { idx, line ->
+                    var score = 0
+                    if (idx == 0) score += 3
+                    if (line.contains("**")) score += 4
+                    if (CONCLUSION_HINT_RE.containsMatchIn(line)) score += 3
+                    if (line.contains("✓") || line.contains("✅") || line.contains("⚠")) score += 2
+                    idx to score
+                }
+                    .sortedWith(compareByDescending<Pair<Int, Int>> { it.second }.thenBy { it.first })
+                    .take(maxKeep)
+                    .map { it.first }
+                    .sorted()
+            }
+            val renderedBullets = chosenIndices.map { idx ->
+                val rawB = bullets[idx]
+                val trimmedB = truncateSentence(rawB, 150)
+                if (trimmedB.length < rawB.length) compacted = true
+                trimmedB
+            }
+            // Keep consecutive bullets tight with single newlines.
+            blocksOut.add(renderedBullets.joinToString("\n"))
+        }
+
+        return blocksOut.joinToString("\n\n").trim() to compacted
+    }
+
+    private fun buildDigestMarkdown(rawMarkdown: String): DigestResult {
+        val clean = rawMarkdown.trim()
+        val origLen = clean.length
+        if (origLen < 260) {
+            return DigestResult(clean, origLen, origLen, wasCompacted = false)
+        }
+
+        val segments = MarkdownRichSegmenter.splitSegments(clean)
+        data class Chunk(val text: String, val isConclusion: Boolean, val priority: Int)
+        val chunks = mutableListOf<Chunk>()
+        var structuralCompacted = false
+
+        segments.forEachIndexed { segIdx, seg ->
+            when (seg) {
+                is MarkdownRichSegmenter.Segment.Code -> {
+                    val (compacted, didCompact) = compactCodeSegmentForDigest(seg)
+                    if (didCompact) structuralCompacted = true
+                    chunks.add(Chunk(compacted, isConclusion = false, priority = 1))
+                }
+                is MarkdownRichSegmenter.Segment.Table -> {
+                    val (compacted, didCompact) = compactTableSegmentForDigest(seg)
+                    if (didCompact) structuralCompacted = true
+                    chunks.add(Chunk(compacted, isConclusion = false, priority = 3))
+                }
+                is MarkdownRichSegmenter.Segment.Prose -> {
+                    val sections = splitProseIntoSections(seg.markdown)
+                    sections.forEachIndexed { sIdx, (heading, lines) ->
+                        val isOpening = segIdx == 0 && sIdx == 0
+                        val isConcl = heading != null && CONCLUSION_HINT_RE.containsMatchIn(heading)
+                        val (distilled, didCompact) = distillProseSection(heading, lines, isOpening, isConcl)
+                        if (didCompact) structuralCompacted = true
+                        if (distilled.isNotBlank()) {
+                            val prio = when {
+                                isOpening -> 5
+                                isConcl -> 4
+                                heading != null -> 3
+                                else -> 2
+                            }
+                            chunks.add(Chunk(distilled, isConclusion = isConcl, priority = prio))
+                        }
+                    }
+                }
+            }
+        }
+
+        if (chunks.isEmpty()) {
+            return DigestResult(clean, origLen, origLen, wasCompacted = false)
+        }
+
+        // Reserve space for the last conclusion/summary chunk so the punchline is never truncated.
+        val tailConclusionIdx = chunks.indexOfLast { it.isConclusion }.takeIf { it > 0 }
+        val mainBudget = if (tailConclusionIdx != null) {
+            (DIGEST_TARGET_CHARS - DIGEST_RESERVE_TAIL_CHARS).coerceAtLeast(600)
+        } else {
+            DIGEST_TARGET_CHARS
+        }
+
+        val picked = LinkedHashSet<Int>()
+        var usedChars = 0
+        for (i in chunks.indices) {
+            if (i == tailConclusionIdx) continue
+            val chunk = chunks[i]
+            val nextLen = usedChars + chunk.text.length + 2
+            if (picked.isEmpty() || nextLen <= mainBudget || (chunk.priority >= 4 && usedChars < DIGEST_TARGET_CHARS - 120)) {
+                picked.add(i)
+                usedChars = nextLen
+            } else {
+                structuralCompacted = true
+            }
+        }
+        if (tailConclusionIdx != null) {
+            picked.add(tailConclusionIdx)
+        }
+
+        val resultMd = picked.sorted().joinToString("\n\n") { chunks[it].text }.trim()
+        val shrunkMeaningfully = resultMd.length < origLen && (
+            resultMd.length <= (origLen * 0.85f).roundToInt() ||
+                origLen - resultMd.length >= 160
+            )
+        val compacted = resultMd.isNotBlank() && (structuralCompacted || shrunkMeaningfully)
+        return if (compacted) {
+            DigestResult(resultMd, origLen, resultMd.length, wasCompacted = true)
+        } else {
+            DigestResult(clean, origLen, origLen, wasCompacted = false)
+        }
+    }
+
+    private fun parseSelectableBlocks(rawMarkdown: String): List<SelectableBlock> {
+        val segments = MarkdownRichSegmenter.splitSegments(rawMarkdown.trim())
+        val blocks = mutableListOf<SelectableBlock>()
+        var nextId = 1
+
+        segments.forEach { seg ->
+            when (seg) {
+                is MarkdownRichSegmenter.Segment.Code -> {
+                    val lineCount = seg.code.count { it == '\n' } + 1
+                    val lang = seg.lang.trim()
+                    val label = if (lang.isNotEmpty()) "代码块 · ${lang.uppercase(Locale.US)} · ${lineCount}行" else "代码块 · ${lineCount}行"
+                    val preview = seg.code.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty().trim().take(80)
+                    blocks.add(
+                        SelectableBlock(
+                            id = nextId++,
+                            kindLabel = label,
+                            preview = preview.ifBlank { "(代码片段)" },
+                            markdown = "```$lang\n${seg.code}\n```",
+                            isKeyPoint = lineCount <= DIGEST_MAX_CODE_LINES
+                        )
+                    )
+                }
+                is MarkdownRichSegmenter.Segment.Table -> {
+                    val cols = seg.headers.size
+                    val rows = seg.rows.size
+                    val hdrPreview = seg.headers.joinToString(" | ") { MarkdownRichSegmenter.stripMarkdownForMeasure(it) }.take(80)
+                    blocks.add(
+                        SelectableBlock(
+                            id = nextId++,
+                            kindLabel = "表格 · ${cols}列×${rows}行",
+                            preview = hdrPreview.ifBlank { "(Markdown 表格)" },
+                            markdown = seg.rawMarkdown.trim(),
+                            isKeyPoint = true
+                        )
+                    )
+                }
+                is MarkdownRichSegmenter.Segment.Prose -> {
+                    val sections = splitProseIntoSections(seg.markdown)
+                    sections.forEach { (heading, lines) ->
+                        val bodyText = lines.joinToString("\n").trim()
+                        val full = listOfNotNull(heading, bodyText.takeIf { it.isNotEmpty() }).joinToString("\n\n").trim()
+                        if (full.isNotEmpty()) {
+                            val cleanHeading = heading?.replace(Regex("""^#{1,6}\s+"""), "")?.trim().orEmpty()
+                            val kind = if (cleanHeading.isNotEmpty()) "章节 · ${cleanHeading.take(18)}" else "正文段落"
+                            val previewSource = bodyText.ifBlank { cleanHeading }
+                            val preview = MarkdownRichSegmenter.stripMarkdownForMeasure(previewSource)
+                                .replace('\n', ' ')
+                                .replace(Regex("""\s+"""), " ")
+                                .trim()
+                                .take(90)
+                            val keyPoint = cleanHeading.isEmpty() ||
+                                CONCLUSION_HINT_RE.containsMatchIn(cleanHeading) ||
+                                full.length <= 360 ||
+                                blocks.isEmpty()
+                            blocks.add(
+                                SelectableBlock(
+                                    id = nextId++,
+                                    kindLabel = kind,
+                                    preview = preview.ifBlank { full.take(80) },
+                                    markdown = full,
+                                    isKeyPoint = keyPoint
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        return blocks
+    }
+
+    private fun showExcerptEditorSheet(
+        activity: Activity,
+        fullMarkdown: String,
+        currentMarkdown: String,
+        initialSelectedIds: Set<Int>?,
+        isCustomFreeText: Boolean,
+        onApply: (selectedMarkdown: String, selectedIds: MutableSet<Int>?) -> Unit,
+        onResetFull: () -> Unit,
+        onDismissed: () -> Unit
+    ): BottomSheetDialog? {
+        if (activity.isFinishing || activity.isDestroyed) return null
+        val blocks = parseSelectableBlocks(fullMarkdown)
+        val dp = activity.resources.displayMetrics.density
+        val (sheet, root) = ThemeHelper.createStyledSheet(activity)
+
+        root.addView(
+            ThemeHelper.createSheetHeader(
+                activity,
+                "节选与微调分享内容",
+                "勾选要保留的段落或直接修改文字，仅影响本次分享卡片"
+            )
+        )
+
+        // Two-mode switcher: 按段落勾选 | 自由编辑文字
+        var isEditTextMode = isCustomFreeText || blocks.size <= 1
+        var userEditedText = isCustomFreeText
+        var syncingEditorText = false
+        val selectedIds = LinkedHashSet<Int>().apply {
+            if (initialSelectedIds != null) {
+                addAll(initialSelectedIds.filter { id -> blocks.any { it.id == id } })
+            } else {
+                blocks.forEach { add(it.id) }
+            }
+        }
+
+        val tabRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, (8 * dp).toInt())
+        }
+        fun makeTabBtn(label: String): TextView = TextView(activity).apply {
+            text = label
+            textSize = 12.5f
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding((12 * dp).toInt(), (8 * dp).toInt(), (12 * dp).toInt(), (8 * dp).toInt())
+            isClickable = true
+            isFocusable = true
+        }
+        val tabBlocks = makeTabBtn("按段落勾选 (${blocks.size})")
+        val tabEditor = makeTabBtn("自由编辑文字")
+        tabRow.addView(tabBlocks, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (8 * dp).toInt() })
+        tabRow.addView(tabEditor, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        root.addView(tabRow)
+
+        // Panel 1: Checkbox block picker
+        val blocksPanel = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        val quickBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, (6 * dp).toInt())
+        }
+        val tvSelectedStat = TextView(activity).apply {
+            textSize = 11.5f
+            setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
+        }
+        fun makeQuickLink(label: String): TextView = TextView(activity).apply {
+            text = label
+            textSize = 12f
+            setTextColor(ContextCompat.getColor(activity, R.color.accent_blue))
+            setPadding((8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
+            isClickable = true
+            isFocusable = true
+        }
+        val btnAll = makeQuickLink("全选")
+        val btnKeyOnly = makeQuickLink("仅选要点")
+        val btnNone = makeQuickLink("清空")
+        quickBar.addView(tvSelectedStat, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        quickBar.addView(btnAll)
+        quickBar.addView(btnKeyOnly)
+        quickBar.addView(btnNone)
+        blocksPanel.addView(quickBar)
+
+        val blockListBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val maxListH = (activity.resources.displayMetrics.heightPixels * 0.42f).toInt()
+            .coerceIn((200 * dp).toInt(), (380 * dp).toInt())
+        val blocksScroll = MaxHeightScrollView(activity, maxListH).apply {
+            isVerticalScrollBarEnabled = true
+            addView(blockListBox)
+        }
+        blocksPanel.addView(blocksScroll)
+
+        // Panel 2: Free text editor
+        val editorPanel = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        val etCustom = EditText(activity).apply {
+            setText(currentMarkdown)
+            hint = "可自由删改文字、隐藏敏感路径或精简结论..."
+            textSize = 13f
+            setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
+            setHintTextColor(ContextCompat.getColor(activity, R.color.text_muted))
+            background = GradientDrawable().apply {
+                setColor(ContextCompat.getColor(activity, R.color.bg_card_tool))
+                cornerRadius = 12f * dp
+                setStroke((1 * dp).toInt().coerceAtLeast(1), ContextCompat.getColor(activity, R.color.border_subtle))
+            }
+            gravity = Gravity.TOP or Gravity.START
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+            setLineSpacing(0f, 1.35f)
+            minHeight = (180 * dp).toInt()
+            maxHeight = maxListH
+            isVerticalScrollBarEnabled = true
+        }
+        etCustom.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: android.text.Editable?) {
+                if (!syncingEditorText && isEditTextMode) {
+                    userEditedText = true
+                }
+            }
+        })
+        editorPanel.addView(etCustom, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        root.addView(blocksPanel)
+        root.addView(editorPanel)
+
+        fun buildSelectedBlocksMarkdown(): String {
+            return blocks.filter { it.id in selectedIds }.joinToString("\n\n") { it.markdown }.trim()
+        }
+
+        val rowViews = mutableListOf<Triple<SelectableBlock, LinearLayout, TextView>>()
+        fun updateBlocksUi() {
+            val totalChars = blocks.filter { it.id in selectedIds }.sumOf { it.markdown.length }
+            tvSelectedStat.text = "已选 ${selectedIds.size}/${blocks.size} 段 · 约 $totalChars 字"
+            val accentColor = ContextCompat.getColor(activity, R.color.accent_blue)
+            val mutedColor = ContextCompat.getColor(activity, R.color.text_muted)
+            for ((blk, card, tvCheck) in rowViews) {
+                val checked = blk.id in selectedIds
+                card.setBackgroundResource(if (checked) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
+                tvCheck.text = if (checked) "✓" else "○"
+                tvCheck.setTextColor(if (checked) accentColor else mutedColor)
+            }
+        }
+
+        for (blk in blocks) {
+            val card = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding((12 * dp).toInt(), (9 * dp).toInt(), (12 * dp).toInt(), (9 * dp).toInt())
+                isClickable = true
+                isFocusable = true
+            }
+            val tvCheck = TextView(activity).apply {
+                textSize = 15f
+                setTypeface(typeface, Typeface.BOLD)
+                gravity = Gravity.CENTER
+            }
+            val infoCol = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            val tvMeta = TextView(activity).apply {
+                text = "${blk.kindLabel}  ·  ${blk.markdown.length} 字"
+                textSize = 11.5f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            val tvPrev = TextView(activity).apply {
+                text = blk.preview
+                textSize = 12f
+                setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            infoCol.addView(tvMeta)
+            infoCol.addView(
+                tvPrev,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = (2 * dp).toInt()
+                }
+            )
+            card.addView(tvCheck, LinearLayout.LayoutParams((24 * dp).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (8 * dp).toInt() })
+            card.addView(infoCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            card.setOnClickListener {
+                if (blk.id in selectedIds) selectedIds.remove(blk.id) else selectedIds.add(blk.id)
+                userEditedText = false
+                updateBlocksUi()
+            }
+            rowViews.add(Triple(blk, card, tvCheck))
+            blockListBox.addView(
+                card,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = (6 * dp).toInt()
+                }
+            )
+        }
+
+        btnAll.setOnClickListener {
+            selectedIds.clear()
+            blocks.forEach { selectedIds.add(it.id) }
+            userEditedText = false
+            updateBlocksUi()
+        }
+        btnKeyOnly.setOnClickListener {
+            selectedIds.clear()
+            blocks.filter { it.isKeyPoint }.forEach { selectedIds.add(it.id) }
+            if (selectedIds.isEmpty() && blocks.isNotEmpty()) {
+                selectedIds.add(blocks.first().id)
+            }
+            userEditedText = false
+            updateBlocksUi()
+        }
+        btnNone.setOnClickListener {
+            selectedIds.clear()
+            userEditedText = false
+            updateBlocksUi()
+        }
+
+        fun hideIme() {
+            val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
+            val token = etCustom.windowToken ?: sheet.currentFocus?.windowToken ?: root.windowToken
+            imm.hideSoftInputFromWindow(token, 0)
+        }
+
+        fun setEditorTextSilently(text: String) {
+            syncingEditorText = true
+            try {
+                etCustom.setText(text)
+                etCustom.setSelection(text.length)
+            } finally {
+                syncingEditorText = false
+            }
+        }
+
+        fun updateModeUi() {
+            val accent = ContextCompat.getColor(activity, R.color.accent_blue)
+            val secondary = ContextCompat.getColor(activity, R.color.text_secondary)
+            tabBlocks.setBackgroundResource(if (!isEditTextMode) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
+            tabBlocks.setTextColor(if (!isEditTextMode) accent else secondary)
+            tabEditor.setBackgroundResource(if (isEditTextMode) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
+            tabEditor.setTextColor(if (isEditTextMode) accent else secondary)
+            blocksPanel.visibility = if (!isEditTextMode) View.VISIBLE else View.GONE
+            editorPanel.visibility = if (isEditTextMode) View.VISIBLE else View.GONE
+            if (!isEditTextMode) {
+                hideIme()
+                updateBlocksUi()
+            } else if (!userEditedText) {
+                val synced = buildSelectedBlocksMarkdown().ifBlank { currentMarkdown }
+                setEditorTextSilently(synced)
+            }
+        }
+
+        tabBlocks.setOnClickListener {
+            if (isEditTextMode) {
+                isEditTextMode = false
+                updateModeUi()
+            }
+        }
+        tabEditor.setOnClickListener {
+            if (!isEditTextMode) {
+                isEditTextMode = true
+                updateModeUi()
+            }
+        }
+
+        // Bottom buttons
+        val footerRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, (12 * dp).toInt(), 0, 0)
+        }
+        val btnReset = MaterialButton(
+            activity, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = "恢复全文"
+            textSize = 13f
+            setOnClickListener {
+                hideIme()
+                sheet.dismiss()
+                onResetFull()
+            }
+        }
+        val btnApply = MaterialButton(activity).apply {
+            text = "应用到卡片"
+            textSize = 13f
+            setOnClickListener {
+                val finalMd = if (isEditTextMode) {
+                    etCustom.text?.toString().orEmpty().trim()
+                } else {
+                    buildSelectedBlocksMarkdown()
+                }
+                if (finalMd.isEmpty()) {
+                    Toast.makeText(activity, "请至少保留一段内容", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                hideIme()
+                sheet.dismiss()
+                val keepIds = if (isEditTextMode) null else LinkedHashSet(selectedIds)
+                onApply(finalMd, keepIds)
+            }
+        }
+        footerRow.addView(btnReset, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (8 * dp).toInt() })
+        footerRow.addView(btnApply, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.4f))
+        root.addView(footerRow)
+
+        val lifecycleOwner = activity as? LifecycleOwner
+        val destroyObserver = object : DefaultLifecycleObserver {
+            override fun onDestroy(owner: LifecycleOwner) {
+                if (sheet.isShowing) runCatching { sheet.dismiss() }
+            }
+        }
+        lifecycleOwner?.lifecycle?.addObserver(destroyObserver)
+        sheet.setOnDismissListener {
+            hideIme()
+            lifecycleOwner?.lifecycle?.removeObserver(destroyObserver)
+            onDismissed()
+        }
+
+        updateBlocksUi()
+        updateModeUi()
+        sheet.setContentView(root)
+        sheet.show()
+        return sheet
     }
 }
