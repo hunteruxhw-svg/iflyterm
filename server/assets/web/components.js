@@ -59,7 +59,7 @@ export function runStateBadge(runState, hasAgy = true, isHistory = false) {
   switch (runState) {
     case 'needs_review': return { cls: 'needs_review', label: '✋ 待审核' };
     case 'error': return { cls: 'error', label: '⚠ 出错' };
-    case 'running': return { cls: 'running', label: '⟳ 运行中' };
+    case 'running': return { cls: 'running', label: '运行中' };
     default: return { cls: 'idle', label: '✓ 空闲' };
   }
 }
@@ -215,7 +215,9 @@ export function renderSidebarHtml(store) {
       + '<div class="conv-top">'
       + '<span class="status-dot ' + badge.cls + '"></span>'
       + '<div class="conv-title">' + escapeHtml(pinPrefix) + providerBadgeHtml(item.provider) + escapeHtml(rawTitle) + '</div>'
-      + '<span class="status-badge ' + badge.cls + '">' + escapeHtml(badge.label) + '</span>'
+      + '<span class="status-badge ' + badge.cls + '">'
+      + (badge.cls === 'running' ? '<span class="orbit-dot" aria-hidden="true"></span>' : '')
+      + escapeHtml(badge.label) + '</span>'
       + '</div>'
       + '<div class="conv-preview">' + previewHtml + '</div>'
       + '<div class="conv-meta">' + teamHtml + '<span class="conv-meta-text">' + escapeHtml(metaParts.join(' · ')) + '</span></div>'

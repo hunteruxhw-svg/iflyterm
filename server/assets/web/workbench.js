@@ -400,7 +400,9 @@ export class MonitorPanelController {
             + '" data-sub-kind="' + escapeHtml(s.kind) + '" data-sub-title="' + escapeHtml(s.title || s.role || s.kind) + '">'
             + '<div class="mon-card-top"><span>' + (s.kind === 'main' ? '🏠 主会话 · ' : (s.kind === 'btw' ? '💬 /btw · ' : '🤖 '))
             + escapeHtml(s.title || s.role || shortConvId(s.conversation_id)) + '</span>'
-            + '<span class="status-badge ' + escapeHtml(s.status || 'done') + '">' + (isCur ? '当前 · ' : '') + escapeHtml(s.status || 'done') + '</span></div>'
+            + '<span class="status-badge ' + escapeHtml(s.status || 'done') + '">'
+            + (s.status === 'running' ? '<span class="orbit-dot" aria-hidden="true"></span>' : '')
+            + (isCur ? '当前 · ' : '') + escapeHtml(s.status || 'done') + '</span></div>'
             + (s.preview ? '<div class="mon-card-sub">' + escapeHtml(s.preview) + '</div>' : '')
             + '<div class="mon-card-meta">' + escapeHtml([shortConvId(s.conversation_id), s.role, s.model, s.step_count ? (s.step_count + ' 步') : ''].filter(Boolean).join(' · ')) + '</div>'
             + '</button>';
@@ -414,7 +416,9 @@ export class MonitorPanelController {
         html += tasks.map(tk =>
           '<div class="mon-card" style="cursor:default">'
           + '<div class="mon-card-top"><span>' + escapeHtml(tk.description || tk.task_id) + '</span>'
-          + '<span class="status-badge ' + (tk.status === 'failed' ? 'error' : (tk.status === 'running' ? 'running' : 'idle')) + '">' + escapeHtml(tk.status || '') + '</span></div>'
+          + '<span class="status-badge ' + (tk.status === 'failed' ? 'error' : (tk.status === 'running' ? 'running' : 'idle')) + '">'
+          + (tk.status === 'running' ? '<span class="orbit-dot" aria-hidden="true"></span>' : '')
+          + escapeHtml(tk.status || '') + '</span></div>'
           + '<div class="mon-card-meta">'
           + '<span>' + escapeHtml([tk.duration, tk.log_bytes ? formatFileSize(tk.log_bytes) : ''].filter(Boolean).join(' · ')) + '</span>'
           + (tk.log_path ? ' <button type="button" class="mini-btn" data-log-path="' + escapeHtml(tk.log_path) + '">查看日志</button>' : '')

@@ -638,7 +638,10 @@ function renderHostHeader() {
   hostOsBadge.textContent = store.host.os ? store.host.os.toUpperCase() : 'PC';
   hostNameEl.textContent = store.host.name || 'iFlyTerm';
   const activeCount = store.tabs.filter(t => t.has_agy).length;
-  hostSubEl.textContent = (store.host.version ? 'v' + store.host.version + ' · ' : '')
+  const verDisp = store.host.version
+    ? ((/^v/i.test(store.host.version) ? store.host.version : 'v' + store.host.version) + ' · ')
+    : '';
+  hostSubEl.textContent = verDisp
     + activeCount + ' 个活跃对话 · ' + store.conversations.length + ' 条历史';
   connDot.className = 'conn-dot ' + (store.host.connected ? 'ok' : 'warn');
 }
@@ -671,8 +674,10 @@ function renderChatHeader() {
     subHtmlParts.push(escapeHtml('子会话 · 只读'));
   } else if (a.boundPid <= 0) {
     subHtmlParts.push(escapeHtml('历史只读'));
+  } else if (a.runState === 'running') {
+    subHtmlParts.push('<span class="header-run-indicator"><span class="status-dot running" aria-hidden="true"></span>运行中</span>');
   } else {
-    const stateLabel = { running: '运行中', needs_review: '待审核', error: '出错', idle: '空闲' }[a.runState] || '空闲';
+    const stateLabel = { needs_review: '待审核', error: '出错', idle: '空闲' }[a.runState] || '空闲';
     subHtmlParts.push(escapeHtml(stateLabel));
   }
   if (a.context && a.context.context_limit > 0) {
