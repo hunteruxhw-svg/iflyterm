@@ -45,6 +45,7 @@ import {
   renderAttentionBarHtml,
   runStateBadge,
   isHardBlockStateReason,
+  buildDisplayEntries,
   buildMessageNodeSpecs,
   renderPendingQuestionHtml,
   renderPendingAuthHtml,
@@ -928,15 +929,33 @@ function patchMessagesDom() {
   }
 }
 
-function renderMessages({ preserveScroll = false, scrollToSeq = 0 } = {}) {
+function renderMessages({ preserveScroll = false, scrollToSeq = 0, skipSearchMarkUpdate = false } = {}) {
   const prevTop = chatMessages.scrollTop;
   const prevHeight = chatMessages.scrollHeight;
   const shouldFollow = !preserveScroll && !scrollToSeq && followBottom;
 
+  if (activeSearchMarks.length > 0) {
+    clearChatSearchMarks();
+  }
+
   patchMessagesDom();
 
+  if (!skipSearchMarkUpdate && store.ui.inChatSearchOpen && activeSearchTerms.length > 0) {
+    applyChatSearchMarks(activeSearchTerms);
+    if (activeSearchMarks.length > 0) {
+      const clamped = activeSearchMarkIdx >= 0
+        ? Math.min(activeSearchMarkIdx, activeSearchMarks.length - 1)
+        : activeSearchMarks.length - 1;
+      markActiveSearchOccurrence(clamped, { scroll: false });
+    } else {
+      activeSearchMarkIdx = -1;
+      chatSearchCount.textContent = '0/0';
+    }
+  }
+
   if (scrollToSeq > 0) {
-    const target = chatMessages.querySelector('.msg-row[data-seq="' + scrollToSeq + '"]');
+    const target = chatMessages.querySelector('.tool-entry[data-seq="' + scrollToSeq + '"]')
+      || chatMessages.querySelector('.msg-row[data-seq="' + scrollToSeq + '"]');
     if (target) {
       target.scrollIntoView({ block: 'center', behavior: 'smooth' });
       followBottom = isNearBottom();
@@ -953,6 +972,20 @@ function renderMessages({ preserveScroll = false, scrollToSeq = 0 } = {}) {
   updateScrollFab(!isNearBottom());
 }
 
+function activatePendingSearchIfReady() {
+  if (!store.active.pendingSearchQuery || !store.active.highlightSeq) return false;
+  if (!store.active.items.some(x => x.seq === store.active.highlightSeq)) return false;
+  const pq = store.active.pendingSearchQuery;
+  const hitSeq = store.active.highlightSeq;
+  store.active.pendingSearchQuery = '';
+  store.active.highlightSeq = 0;
+  store.ui.inChatSearchOpen = true;
+  chatSearchBar.classList.remove('hidden');
+  chatSearchInput.value = pq;
+  runInChatSearch(0, { preferredSeq: hitSeq, multiTerm: true });
+  return true;
+}
+
 function flushScheduledFrameRender() {
   frameRenderRaf = 0;
   const req = pendingFrameRender;
@@ -960,7 +993,16 @@ function flushScheduledFrameRender() {
   if (!req || req.gen !== activeSocketGen) return;
   lastFrameRenderAt = performance.now();
   renderChatHeader();
-  renderMessages({ scrollToSeq: req.scrollToSeq });
+  if (activatePendingSearchIfReady()) {
+    renderPendingCards();
+    renderFooterMode();
+    return;
+  }
+  const effectiveScrollSeq = store.ui.inChatSearchOpen ? 0 : req.scrollToSeq;
+  if (effectiveScrollSeq > 0 && store.active.items.some(x => x.seq === effectiveScrollSeq)) {
+    expandToolGroupContainingSeq(effectiveScrollSeq);
+  }
+  renderMessages({ scrollToSeq: effectiveScrollSeq });
   if (store.active.highlightSeq && store.active.items.some(x => x.seq === store.active.highlightSeq)) {
     const hitSeq = store.active.highlightSeq;
     setTimeout(() => {
@@ -1350,7 +1392,7 @@ const chatSocket = new ChatSocket({
     }
 
     const immediate = frame.type === 'snapshot' || res.promoted || res.cleared || res.convSwitched;
-    scheduleFrameRender(gen, { scrollToSeq: store.active.highlightSeq, immediate });
+    scheduleFrameRender(gen, { scrollToSeq: store.ui.inChatSearchOpen ? 0 : store.active.highlightSeq, immediate });
 
     // Gap backfill protection if WS tail skipped seqs
     if (res.needsGapBackfill && Date.now() - lastGapBackfillAt > 1500) {
@@ -1373,6 +1415,7 @@ async function openConversation({
   conversationId = '',
   pid = 0,
   includeSeq = 0,
+  searchQuery = '',
   rootConversationId = '',
   rootBoundPid = 0,
   sideLabel = ''
@@ -1412,6 +1455,7 @@ async function openConversation({
   a.runningSubagentsCount = 0;
   a.optimistic = [];
   a.highlightSeq = Number(includeSeq || 0);
+  a.pendingSearchQuery = (searchQuery && Number(includeSeq || 0) > 0) ? String(searchQuery).trim() : '';
   a.wsStatus = 'connecting';
   followBottom = !includeSeq;
 
@@ -1495,7 +1539,10 @@ async function openConversation({
       if (snap) {
         mergeChatFrame(store.active, { ...snap, type: 'page' });
         store.active.loadedOlder = true;
-        renderMessages({ scrollToSeq: includeSeq });
+        if (!activatePendingSearchIfReady()) {
+          expandToolGroupContainingSeq(includeSeq);
+          renderMessages({ scrollToSeq: includeSeq });
+        }
       }
     } catch {}
     if (openSeq !== openSessionSeq) return;
@@ -2953,53 +3000,425 @@ function openSettingsModal() {
   });
 }
 
-// In-chat search
+// In-chat search (Chrome-style: auto-expand tools/thinking/truncated outputs + character <mark> stepping)
+const MAX_SEARCH_MARKS = 1500;
+const MAX_SEARCH_AUTO_EXPAND_TOOLS = 25;
+const MAX_SEARCH_AUTO_EXPAND_FULL_OUT = 10;
+const SEARCH_SKIP_SELECTOR = 'script, style, textarea, input, mark, .msg-footer-bar, .tool-group-footer, .thinking-actions, .load-more-row, .time-divider, .thinking-toggle, .tool-group-header, .md-code-head, .md-table-head, .file-card-actions, .opt-status, button.mini-btn';
+
+let activeSearchTerms = [];
+let activeSearchMarks = [];
+let activeSearchMarksCapped = false;
+let activeSearchMarkIdx = -1;
+let inChatSearchComposing = false;
+let inChatSearchDebounceTimer = null;
+
+function cancelInChatSearchDebounce() {
+  if (inChatSearchDebounceTimer) {
+    clearTimeout(inChatSearchDebounceTimer);
+    inChatSearchDebounceTimer = null;
+  }
+}
+
+function scheduleInChatSearch() {
+  cancelInChatSearchDebounce();
+  if (!chatSearchInput.value.trim()) {
+    runInChatSearch(0);
+    return;
+  }
+  inChatSearchDebounceTimer = setTimeout(() => {
+    inChatSearchDebounceTimer = null;
+    if (store.ui.inChatSearchOpen && !inChatSearchComposing) {
+      runInChatSearch(0);
+    }
+  }, 150);
+}
+
+function escapeSearchRegex(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function parseChatSearchTerms(rawQuery, multiTerm = false) {
+  const trimmed = String(rawQuery || '').trim();
+  if (!trimmed) return [];
+  if (!multiTerm || !/\s/.test(trimmed)) return [trimmed];
+  const seen = new Set();
+  const parts = [];
+  for (const raw of trimmed.split(/\s+/)) {
+    const low = raw.toLowerCase();
+    if (!low || seen.has(low)) continue;
+    seen.add(low);
+    parts.push(raw);
+    if (parts.length >= 8) break;
+  }
+  parts.sort((a, b) => b.length - a.length);
+  return parts;
+}
+
+function textMatchesAnyLowerTerm(text, lowerTerms) {
+  if (!text || lowerTerms.length === 0) return false;
+  const low = String(text).toLowerCase();
+  for (const t of lowerTerms) {
+    if (low.includes(t)) return true;
+  }
+  return false;
+}
+
+function flattenGroupTools(group) {
+  const allTools = [];
+  for (const it of group.items) {
+    if (Array.isArray(it.tools) && it.tools.length > 0) {
+      for (const t of it.tools) {
+        allTools.push({ seq: it.seq, thinking: it.thinking || '', ...t });
+      }
+    } else {
+      allTools.push({
+        seq: it.seq,
+        name: 'tool',
+        summary: (it.content || '').slice(0, 80),
+        args_preview: '',
+        output_preview: it.content || '',
+        status: it.status || 'done',
+        thinking: it.thinking || ''
+      });
+    }
+  }
+  return allTools;
+}
+
+function expandToolGroupContainingSeq(seq) {
+  if (!seq) return false;
+  const entries = buildDisplayEntries(store.active.items);
+  for (const entry of entries) {
+    if (entry.kind === 'tool_group' && entry.items.some(x => x.seq === seq)) {
+      if (!store.ui.expandedTools.has(entry.key)) {
+        store.ui.expandedTools.add(entry.key);
+        return true;
+      }
+      return false;
+    }
+  }
+  return false;
+}
+
+function expandContainersForChatSearch(terms, { preferredSeq = 0 } = {}) {
+  const lowerTerms = terms.map(t => t.toLowerCase()).filter(Boolean);
+  if (lowerTerms.length === 0) return;
+
+  const entries = buildDisplayEntries(store.active.items);
+  const fullOutLookback = Math.max(100, ...lowerTerms.map(t => t.length));
+  let expandedGroupsCount = 0;
+  let expandedFullOutCount = 0;
+
+  const processEntry = (entry, forceExpand) => {
+    if (entry.kind === 'tool_group') {
+      const allTools = flattenGroupTools(entry);
+      let groupMatched = false;
+      const fullOutKeys = [];
+      for (let idx = 0; idx < allTools.length; idx++) {
+        const t = allTools[idx];
+        const rawOut = String(t.output_preview || '');
+        const matched = textMatchesAnyLowerTerm(t.name, lowerTerms)
+          || textMatchesAnyLowerTerm(t.summary, lowerTerms)
+          || textMatchesAnyLowerTerm(t.thinking, lowerTerms)
+          || textMatchesAnyLowerTerm(t.args_preview, lowerTerms)
+          || textMatchesAnyLowerTerm(rawOut, lowerTerms);
+        if (matched) {
+          groupMatched = true;
+          if (rawOut.length > 8000 && textMatchesAnyLowerTerm(rawOut.slice(Math.max(0, 8000 - fullOutLookback)), lowerTerms)) {
+            fullOutKeys.push(entry.key + '_' + idx);
+          }
+        }
+      }
+      if (!groupMatched && !forceExpand) return;
+      const alreadyOpen = store.ui.expandedTools.has(entry.key);
+      if (alreadyOpen || forceExpand || expandedGroupsCount < MAX_SEARCH_AUTO_EXPAND_TOOLS) {
+        if (!alreadyOpen) {
+          store.ui.expandedTools.add(entry.key);
+          expandedGroupsCount++;
+        }
+        for (const outKey of fullOutKeys) {
+          if (!store.ui.expandedToolFullOutput.has(outKey) && (forceExpand || expandedFullOutCount < MAX_SEARCH_AUTO_EXPAND_FULL_OUT)) {
+            store.ui.expandedToolFullOutput.add(outKey);
+            expandedFullOutCount++;
+          }
+        }
+      }
+      return;
+    }
+    if (entry.kind === 'msg') {
+      const it = entry.item;
+      if (it.thinking && textMatchesAnyLowerTerm(it.thinking, lowerTerms)) {
+        store.ui.expandedThinkings.add('th_' + it.seq);
+      }
+    }
+  };
+
+  // First guarantee the preferredSeq container (e.g. from global search jump) is expanded.
+  if (preferredSeq > 0) {
+    for (const entry of entries) {
+      const isPreferred = (entry.kind === 'tool_group' && entry.items.some(x => x.seq === preferredSeq))
+        || (entry.kind === 'msg' && entry.item.seq === preferredSeq);
+      if (isPreferred) {
+        processEntry(entry, true);
+        break;
+      }
+    }
+  }
+
+  // Scan newest to oldest so the most recent matching tool groups are prioritized under cap.
+  for (let i = entries.length - 1; i >= 0; i--) {
+    processEntry(entries[i], false);
+  }
+}
+
+function clearChatSearchMarks(root = chatMessages) {
+  const marks = Array.from(root.querySelectorAll('mark.search-mark'));
+  if (marks.length > 0) {
+    const parents = new Set();
+    for (const m of marks) {
+      const p = m.parentNode;
+      if (!p) continue;
+      p.replaceChild(document.createTextNode(m.textContent || ''), m);
+      parents.add(p);
+    }
+    for (const p of parents) {
+      p.normalize();
+    }
+  }
+  activeSearchMarks = [];
+  activeSearchMarksCapped = false;
+  store.ui.inChatSearchMatches = [];
+}
+
+function applyChatSearchMarks(terms) {
+  clearChatSearchMarks();
+  if (!terms || terms.length === 0) return [];
+  const escaped = terms.map(escapeSearchRegex).filter(Boolean);
+  if (escaped.length === 0) return [];
+  const re = new RegExp(escaped.join('|'), 'gi');
+
+  const walker = document.createTreeWalker(chatMessages, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      const val = node.nodeValue;
+      if (!val || !val.trim()) return NodeFilter.FILTER_REJECT;
+      const el = node.parentElement;
+      if (!el || el.closest(SEARCH_SKIP_SELECTOR)) return NodeFilter.FILTER_REJECT;
+      re.lastIndex = 0;
+      return re.test(val) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+    }
+  });
+
+  const textNodes = [];
+  let cur;
+  while ((cur = walker.nextNode())) {
+    textNodes.push(cur);
+  }
+
+  const marks = [];
+  let capped = false;
+  for (const node of textNodes) {
+    if (marks.length >= MAX_SEARCH_MARKS) {
+      capped = true;
+      break;
+    }
+    const text = node.nodeValue || '';
+    re.lastIndex = 0;
+    const frag = document.createDocumentFragment();
+    let lastIdx = 0;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      if (m[0].length === 0) {
+        re.lastIndex++;
+        continue;
+      }
+      if (marks.length >= MAX_SEARCH_MARKS) {
+        capped = true;
+        break;
+      }
+      if (m.index > lastIdx) {
+        frag.appendChild(document.createTextNode(text.slice(lastIdx, m.index)));
+      }
+      const markEl = document.createElement('mark');
+      markEl.className = 'search-mark';
+      markEl.textContent = m[0];
+      frag.appendChild(markEl);
+      marks.push(markEl);
+      lastIdx = m.index + m[0].length;
+    }
+    if (lastIdx > 0) {
+      if (lastIdx < text.length) {
+        frag.appendChild(document.createTextNode(text.slice(lastIdx)));
+      }
+      if (node.parentNode) {
+        node.parentNode.replaceChild(frag, node);
+      }
+    }
+  }
+
+  activeSearchMarks = marks;
+  activeSearchMarksCapped = capped;
+  return marks;
+}
+
+function markActiveSearchOccurrence(idx, { scroll = true, smooth = true } = {}) {
+  const len = activeSearchMarks.length;
+  if (len === 0) {
+    activeSearchMarkIdx = -1;
+    chatSearchCount.textContent = '0/0';
+    return;
+  }
+  if (activeSearchMarkIdx >= 0 && activeSearchMarkIdx < len && activeSearchMarks[activeSearchMarkIdx]) {
+    activeSearchMarks[activeSearchMarkIdx].classList.remove('current');
+  }
+  const nextIdx = ((idx % len) + len) % len;
+  activeSearchMarkIdx = nextIdx;
+  const mark = activeSearchMarks[nextIdx];
+  mark.classList.add('current');
+  chatSearchCount.textContent = (nextIdx + 1) + '/' + len + (activeSearchMarksCapped ? '+' : '');
+  if (scroll) {
+    mark.scrollIntoView({ block: 'center', inline: 'nearest', behavior: smooth ? 'smooth' : 'auto' });
+    followBottom = isNearBottom();
+    updateScrollFab(!followBottom);
+  }
+}
+
+function findFirstMarkIndexForSeq(seq) {
+  if (!seq || activeSearchMarks.length === 0) return -1;
+  for (let i = 0; i < activeSearchMarks.length; i++) {
+    const owner = activeSearchMarks[i].closest('[data-seq]');
+    if (owner && Number(owner.dataset.seq || '0') === seq) {
+      return i;
+    }
+  }
+  return -1;
+}
+
 function openInChatSearch() {
   store.ui.inChatSearchOpen = true;
   chatSearchBar.classList.remove('hidden');
   chatSearchInput.focus();
   chatSearchInput.select();
+  if (chatSearchInput.value.trim()) {
+    runInChatSearch(0);
+  }
 }
 
 function closeInChatSearch({ skipRender = false } = {}) {
+  cancelInChatSearchDebounce();
+  inChatSearchComposing = false;
   store.ui.inChatSearchOpen = false;
   store.ui.inChatSearchQuery = '';
   store.ui.inChatSearchMatches = [];
   store.ui.inChatSearchIdx = -1;
+  activeSearchTerms = [];
+  activeSearchMarkIdx = -1;
   chatSearchInput.value = '';
   chatSearchCount.textContent = '0/0';
   chatSearchBar.classList.add('hidden');
   store.active.highlightSeq = 0;
+  store.active.pendingSearchQuery = '';
+  clearChatSearchMarks();
   if (!skipRender) renderMessages({ preserveScroll: true });
 }
 
-function runInChatSearch(dir = 0) {
-  const q = chatSearchInput.value.trim().toLowerCase();
-  if (!q) {
+function runInChatSearch(dir = 0, { preferredSeq = 0, multiTerm = false } = {}) {
+  cancelInChatSearchDebounce();
+  const raw = chatSearchInput.value.trim();
+  if (!raw) {
+    store.ui.inChatSearchQuery = '';
     store.ui.inChatSearchMatches = [];
     store.ui.inChatSearchIdx = -1;
+    activeSearchTerms = [];
+    activeSearchMarkIdx = -1;
+    store.active.highlightSeq = 0;
     chatSearchCount.textContent = '0/0';
+    clearChatSearchMarks();
+    renderMessages({ preserveScroll: true, skipSearchMarkUpdate: true });
     return;
   }
-  const matches = [];
-  for (const it of store.active.items) {
-    const hay = ((it.content || '') + '\n' + (it.thinking || '')).toLowerCase();
-    if (hay.includes(q)) matches.push(it.seq);
+
+  // Fast path: stepping prev/next when marks for this query are already mounted.
+  if (
+    dir !== 0 &&
+    !preferredSeq &&
+    store.ui.inChatSearchQuery === raw &&
+    activeSearchMarks.length > 0 &&
+    activeSearchMarks[0].isConnected
+  ) {
+    markActiveSearchOccurrence(activeSearchMarkIdx + dir, { scroll: true, smooth: true });
+    store.ui.inChatSearchIdx = activeSearchMarkIdx;
+    return;
   }
-  store.ui.inChatSearchMatches = matches;
-  if (matches.length === 0) {
+
+  const queryChanged = store.ui.inChatSearchQuery !== raw;
+  store.ui.inChatSearchQuery = raw;
+  if (queryChanged) {
+    activeSearchMarkIdx = -1;
+  }
+  store.active.highlightSeq = 0;
+
+  // Prefer exact full-phrase matching first (Chrome Ctrl+F semantics); fall back to
+  // multi-term split when global search jump phrase isn't contiguous (or preferredSeq missed).
+  let terms = parseChatSearchTerms(raw, false);
+  expandContainersForChatSearch(terms, { preferredSeq });
+  renderMessages({ preserveScroll: true, skipSearchMarkUpdate: true });
+  applyChatSearchMarks(terms);
+
+  if (
+    (activeSearchMarks.length === 0 || (preferredSeq > 0 && findFirstMarkIndexForSeq(preferredSeq) < 0)) &&
+    multiTerm &&
+    /\s/.test(raw)
+  ) {
+    terms = parseChatSearchTerms(raw, true);
+    expandContainersForChatSearch(terms, { preferredSeq });
+    renderMessages({ preserveScroll: true, skipSearchMarkUpdate: true });
+    applyChatSearchMarks(terms);
+  }
+
+  activeSearchTerms = terms;
+  store.ui.inChatSearchMatches = activeSearchMarks;
+  if (activeSearchMarks.length === 0) {
+    activeSearchMarkIdx = -1;
     store.ui.inChatSearchIdx = -1;
     chatSearchCount.textContent = '0/0';
+    if (preferredSeq > 0) {
+      const target = chatMessages.querySelector('.tool-entry[data-seq="' + preferredSeq + '"]')
+        || chatMessages.querySelector('.msg-row[data-seq="' + preferredSeq + '"]');
+      if (target) {
+        target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      }
+    }
     return;
   }
-  if (dir === 0 || store.ui.inChatSearchIdx < 0) {
-    store.ui.inChatSearchIdx = matches.length - 1;
-  } else {
-    store.ui.inChatSearchIdx = (store.ui.inChatSearchIdx + dir + matches.length) % matches.length;
+
+  if (preferredSeq > 0) {
+    const seqIdx = findFirstMarkIndexForSeq(preferredSeq);
+    if (seqIdx >= 0) {
+      markActiveSearchOccurrence(seqIdx, { scroll: true, smooth: true });
+      store.ui.inChatSearchIdx = activeSearchMarkIdx;
+      return;
+    }
+    // Preferred seq wasn't highlighted (e.g. beyond MAX_SEARCH_MARKS cap): show marks without
+    // yanking viewport away from preferredSeq, and scroll directly to the target seq node.
+    markActiveSearchOccurrence(activeSearchMarks.length - 1, { scroll: false });
+    store.ui.inChatSearchIdx = activeSearchMarkIdx;
+    const target = chatMessages.querySelector('.tool-entry[data-seq="' + preferredSeq + '"]')
+      || chatMessages.querySelector('.msg-row[data-seq="' + preferredSeq + '"]');
+    if (target) {
+      target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      followBottom = isNearBottom();
+      updateScrollFab(!followBottom);
+    }
+    return;
   }
-  chatSearchCount.textContent = (store.ui.inChatSearchIdx + 1) + '/' + matches.length;
-  store.active.highlightSeq = matches[store.ui.inChatSearchIdx];
-  renderMessages({ scrollToSeq: store.active.highlightSeq });
+
+  const targetIdx = (dir === 0 || queryChanged || activeSearchMarkIdx < 0)
+    ? (activeSearchMarks.length - 1)
+    : (activeSearchMarkIdx + dir);
+
+  markActiveSearchOccurrence(targetIdx, { scroll: true, smooth: true });
+  store.ui.inChatSearchIdx = activeSearchMarkIdx;
 }
 
 // Event Wiring
@@ -3487,7 +3906,8 @@ sidebarList.onclick = async e => {
     openPureTerminal(pid);
     return;
   }
-  openConversation({ conversationId: cid, pid, includeSeq });
+  const searchQuery = (store.globalSearch.query || '').trim();
+  openConversation({ conversationId: cid, pid, includeSeq, searchQuery });
 };
 
 sidebarList.oncontextmenu = e => {
@@ -4041,15 +4461,23 @@ btnSendAction.onclick = () => handlePrimaryAction('');
 btnSteerSend.onclick = () => handlePrimaryAction('steer');
 
 // In-chat search events
-chatSearchInput.oninput = () => runInChatSearch(0);
+chatSearchInput.addEventListener('compositionstart', () => { inChatSearchComposing = true; });
+chatSearchInput.addEventListener('compositionend', () => {
+  inChatSearchComposing = false;
+  scheduleInChatSearch();
+});
+chatSearchInput.oninput = () => {
+  if (inChatSearchComposing) return;
+  scheduleInChatSearch();
+};
 chatSearchInput.onkeydown = e => {
-  if (e.isComposing || e.keyCode === 229) return;
+  if (e.isComposing || e.keyCode === 229 || inChatSearchComposing) return;
   if (e.key === 'Enter') { e.preventDefault(); runInChatSearch(e.shiftKey ? -1 : 1); }
   else if (e.key === 'Escape') { e.preventDefault(); closeInChatSearch(); }
 };
 btnSearchPrev.onclick = () => runInChatSearch(-1);
 btnSearchNext.onclick = () => runInChatSearch(1);
-btnSearchClose.onclick = closeInChatSearch;
+btnSearchClose.onclick = () => closeInChatSearch();
 
 // Keyboard shortcuts (strictly isolated: NEVER hijack Ctrl+K/B/F/J when focus is inside xterm!)
 window.addEventListener('keydown', e => {

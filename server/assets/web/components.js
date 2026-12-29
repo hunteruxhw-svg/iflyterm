@@ -298,7 +298,7 @@ export function renderSidebarHtml(store) {
 }
 
 // Group consecutive tool items together while keeping user/assistant/system items individual.
-function buildDisplayEntries(items) {
+export function buildDisplayEntries(items) {
   const entries = [];
   let prevTimeMs = 0;
   let prevDayKey = '';
@@ -468,7 +468,7 @@ function renderToolGroupHtml(group, expandedTools, expandedFullOut, highlightSeq
       const truncated = rawOut.length > 8000 && !expandedFullOut.has(outKey);
       const shownOut = truncated ? rawOut.slice(0, 8000) + '\n...（已截断，共 ' + rawOut.length + ' 字符）' : rawOut;
 
-      bodyHtml += '<div class="tool-entry">'
+      bodyHtml += '<div class="tool-entry" data-seq="' + Number(t.seq || 0) + '">'
         + '<div class="tool-entry-head">'
         + '<span class="tool-state-icon ' + tCls + '">' + tIcon + '</span>'
         + '<span>' + escapeHtml(t.name || 'tool') + '</span>'
@@ -499,7 +499,7 @@ function renderToolGroupHtml(group, expandedTools, expandedFullOut, highlightSeq
       + '</div></div></div>';
   }
 
-  return '<div class="msg-row assistant' + (isHit ? ' highlight-hit' : '') + '" data-seq="' + group.items[0].seq + '">'
+  return '<div class="msg-row assistant' + (isHit ? ' highlight-hit' : '') + '" data-seq="' + group.items[0].seq + '" data-tool-group-key="' + escapeHtml(group.key) + '">'
     + '<div class="tool-group-card">'
     + '<button type="button" class="tool-group-header" data-act="toggle-tool" data-key="' + escapeHtml(group.key) + '"'
     + (headerTooltip ? (' title="' + escapeHtml(headerTooltip) + '"') : '') + '>'

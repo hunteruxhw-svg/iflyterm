@@ -186,7 +186,8 @@ export function createInitialStore() {
       runningSubagentsCount: 0,
       wsStatus: 'idle', // idle | connecting | open | closed | error
       optimistic: [], // { localId, text, norm, mode, status: 'sending'|'sent'|'unconfirmed'|'failed', createdAt, error }
-      highlightSeq: 0
+      highlightSeq: 0,
+      pendingSearchQuery: ''
     },
 
     // UI transient state preserved across WS updates
@@ -200,7 +201,7 @@ export function createInitialStore() {
       uploadingImages: false,
       inChatSearchOpen: false,
       inChatSearchQuery: '',
-      inChatSearchMatches: [], // seqs
+      inChatSearchMatches: [], // active <mark> elements
       inChatSearchIdx: -1
     }
   };
