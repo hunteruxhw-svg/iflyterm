@@ -332,9 +332,21 @@ function renderCodeCard(lang, code) {
     + '</div>';
 }
 
+const MARKDOWN_CACHE_LIMIT = 300;
+const MARKDOWN_CACHE_MAX_LEN = 65536;
+const markdownCache = new Map();
+
 export function renderMarkdown(raw) {
   const src = String(raw || '').replace(/\r\n/g, '\n');
   if (!src.trim()) return '';
+  const cacheable = src.length <= MARKDOWN_CACHE_MAX_LEN;
+  if (cacheable && markdownCache.has(src)) {
+    const cached = markdownCache.get(src);
+    // Refresh LRU order
+    markdownCache.delete(src);
+    markdownCache.set(src, cached);
+    return cached;
+  }
   const lines = src.split('\n');
   const out = [];
   let i = 0;
@@ -457,7 +469,15 @@ export function renderMarkdown(raw) {
       out.push('<p>' + pLines.join('<br>') + '</p>');
     }
   }
-  return out.join('\n');
+  const html = out.join('\n');
+  if (cacheable) {
+    if (markdownCache.size >= MARKDOWN_CACHE_LIMIT) {
+      const oldestKey = markdownCache.keys().next().value;
+      if (oldestKey !== undefined) markdownCache.delete(oldestKey);
+    }
+    markdownCache.set(src, html);
+  }
+  return html;
 }
 
 export function highlightSearchHtml(rawText, query) {

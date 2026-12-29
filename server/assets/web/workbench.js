@@ -4,6 +4,8 @@ import { fetchMonitor, headFile, fileDownloadUrl, fetchFileBlob } from './api.js
 import { escapeHtml, renderMarkdown, formatFileSize, shortConvId } from './markdown.js';
 
 const MAX_PREVIEW_BYTES = 1024 * 1024; // 1 MiB strict cap to prevent large-log OOM
+const MAX_IMAGE_PREVIEW_BYTES = 20 * 1024 * 1024; // 20 MiB cap for inline image preview
+const MAX_LINE_NUMBERED_LINES = 2000;
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif)$/i;
 const FORCE_TEXT_XSS_RE = /\.(html?|svg|xhtml)$/i;
 const MARKDOWN_EXT_RE = /\.(md|markdown)$/i;
@@ -100,6 +102,14 @@ export class FilePreviewController {
 
     try {
       if (IMAGE_EXT_RE.test(baseName)) {
+        const imgMeta = await headFile(this.currentPath).catch(() => null);
+        if (this.abortCtrl !== ac) return;
+        if (imgMeta && imgMeta.size > MAX_IMAGE_PREVIEW_BYTES) {
+          this.mountEl.innerHTML = headerBar('图片 · ' + formatFileSize(imgMeta.size) + ' · 超出 20 MB 预览上限')
+            + '<div class="empty-hint" style="padding:36px 16px">图片体积较大（' + escapeHtml(formatFileSize(imgMeta.size))
+            + '），已超出 20 MB 站内预览上限，请点击右上角「下载原文件」查看。</div>';
+          return;
+        }
         const blob = await fetchFileBlob(this.currentPath, ac.signal);
         if (this.abortCtrl !== ac) return;
         this.blobUrl = URL.createObjectURL(blob);
@@ -147,26 +157,37 @@ export class FilePreviewController {
       : '')
       + '<button type="button" class="mini-btn" id="btnPrevCopy">复制内容</button>';
 
-    const head = '<div class="preview-head">'
+    let bodyHtml;
+    let usePlainPre = false;
+    if (isMd && this.mdRenderMode) {
+      bodyHtml = '<div class="preview-md-body md-body">' + renderMarkdown(this.currentText) + '</div>';
+    } else {
+      // Strictly escaped plain-text code view (never injects HTML/SVG into DOM)
+      const lines = this.currentText.split('\n');
+      if (lines.length > MAX_LINE_NUMBERED_LINES) {
+        usePlainPre = true;
+        infoParts.push(lines.length + ' 行 · 快速文本模式');
+        bodyHtml = '<pre class="preview-code-pre" id="previewPlainPre"></pre>';
+      } else {
+        const numbered = lines.map((ln, i) =>
+          '<div class="code-ln"><span class="ln-no">' + (i + 1) + '</span><span class="ln-txt">' + escapeHtml(ln) + '</span></div>'
+        ).join('');
+        bodyHtml = '<div class="preview-code-body">' + numbered + '</div>';
+      }
+    }
+
+    const headFinal = '<div class="preview-head">'
       + '<div class="preview-title-wrap"><div class="preview-name" title="' + escapeHtml(this.currentPath) + '">' + escapeHtml(baseName) + '</div>'
       + '<div class="preview-path">' + escapeHtml(infoParts.join(' · ')) + '</div></div>'
       + '<div class="preview-actions">' + extraBtns
       + '<a class="mini-btn" style="text-decoration:none" href="' + escapeHtml(dlUrl) + '" download>下载</a>'
       + '</div></div>';
 
-    let bodyHtml;
-    if (isMd && this.mdRenderMode) {
-      bodyHtml = '<div class="preview-md-body md-body">' + renderMarkdown(this.currentText) + '</div>';
-    } else {
-      // Strictly escaped plain-text code view (never injects HTML/SVG into DOM)
-      const lines = this.currentText.split('\n');
-      const numbered = lines.map((ln, i) =>
-        '<div class="code-ln"><span class="ln-no">' + (i + 1) + '</span><span class="ln-txt">' + escapeHtml(ln) + '</span></div>'
-      ).join('');
-      bodyHtml = '<div class="preview-code-body">' + numbered + '</div>';
+    this.mountEl.innerHTML = headFinal + bodyHtml;
+    if (usePlainPre) {
+      const preEl = this.mountEl.querySelector('#previewPlainPre');
+      if (preEl) preEl.textContent = this.currentText;
     }
-
-    this.mountEl.innerHTML = head + bodyHtml;
     const copyBtn = this.mountEl.querySelector('#btnPrevCopy');
     if (copyBtn) copyBtn.onclick = () => this.onCopy && this.onCopy(this.currentText, '已复制文件内容');
     const mdBtn = this.mountEl.querySelector('#btnPrevToggleMd');
@@ -188,6 +209,7 @@ export class MonitorPanelController {
     this.subTab = 'sessions'; // sessions | tasks | context
     this.data = null;
     this.lastScopeKey = '';
+    this.lastRootKey = '';
     this.lastRbuildLoaded = false;
     this.loadingBuilds = false;
     this.pollTimer = null;
@@ -219,8 +241,21 @@ export class MonitorPanelController {
 
   resetForSessionChange() {
     this.refreshGen++;
+    const t = this.getTarget ? this.getTarget() : null;
+    const nextRootKey = t ? ((t.rootConversationId || t.conversationId || '') + '|' + (t.boundPid || 0)) : '';
+    const sameRoot = !!(this.data && nextRootKey && nextRootKey === this.lastRootKey);
+    if (sameRoot) {
+      // Switching within the same session family (main <-> subagent/btw):
+      // keep family list visible, move active highlight immediately, and refresh context in background.
+      if (this.active) {
+        this.render();
+        this.refresh(false, false);
+      }
+      return;
+    }
     this.data = null;
     this.lastScopeKey = '';
+    this.lastRootKey = '';
     this.lastRbuildLoaded = false;
     this.loadingBuilds = false;
     if (this.active) {
@@ -236,18 +271,24 @@ export class MonitorPanelController {
       this.refreshGen++;
       this.data = null;
       this.lastScopeKey = '';
+      this.lastRootKey = '';
       this.lastRbuildLoaded = false;
       this.loadingBuilds = false;
       this.mountEl.innerHTML = '<div class="empty-hint">请选择左侧任意会话查看会话级监控（子 Agent / 后台任务 / Context）</div>';
       return;
     }
     const scopeKey = (t.conversationId || '') + '|' + (t.rootConversationId || '') + '|' + (t.boundPid || 0);
+    const rootKey = (t.rootConversationId || t.conversationId || '') + '|' + (t.boundPid || 0);
+    const sameRoot = !!(this.data && rootKey && rootKey === this.lastRootKey);
     if (scopeKey !== this.lastScopeKey) {
       this.lastScopeKey = scopeKey;
-      this.data = null;
-      this.lastRbuildLoaded = false;
-      this.loadingBuilds = false;
-      forceLoading = true;
+      this.lastRootKey = rootKey;
+      if (!sameRoot) {
+        this.data = null;
+        this.lastRbuildLoaded = false;
+        this.loadingBuilds = false;
+        forceLoading = true;
+      }
     }
     if (forceLoading && !this.data) {
       this.mountEl.innerHTML = '<div class="empty-hint">正在加载「' + escapeHtml(t.title || shortConvId(t.conversationId) || ('PID ' + t.boundPid)) + '」监控数据...</div>';
@@ -534,6 +575,7 @@ export function openCommandPalette({ rootEl, store, actions }) {
   inp.focus();
   inp.oninput = () => { query = inp.value; activeIdx = 0; renderList(); };
   inp.onkeydown = e => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       if (items.length) { activeIdx = (activeIdx + 1) % items.length; renderList(); }

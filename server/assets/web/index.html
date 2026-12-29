@@ -4,15 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
 <title>iFlyTerm 对话</title>
-<script>
-(function(){
-  var pref = 'system';
-  try { pref = localStorage.getItem('ifly_theme') || 'system'; } catch (e) {}
-  var dark = pref === 'dark' || (pref !== 'light' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
-  document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
-})();
-</script>
+<script src="/assets/web/theme.js?v={{ASSET_VER}}"></script>
 <link rel="stylesheet" href="/assets/web/styles.css?v={{ASSET_VER}}">
+<link rel="modulepreload" href="/assets/web/api.js">
+<link rel="modulepreload" href="/assets/web/store.js">
+<link rel="modulepreload" href="/assets/web/markdown.js">
+<link rel="modulepreload" href="/assets/web/components.js">
+<link rel="modulepreload" href="/assets/web/workbench.js">
+<link rel="modulepreload" href="/assets/web/inline_term.js">
 </head>
 <body>
 <div class="app-shell" id="appShell">

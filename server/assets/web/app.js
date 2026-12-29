@@ -34,15 +34,17 @@ import {
   recordRecentLaunch,
   applyTheme,
   mergeChatFrame,
-  normalizePromptText
+  normalizePromptText,
+  setBoundedMap
 } from './store.js';
 import {
   renderSidebarHtml,
-  renderMessagesHtml,
+  buildMessageNodeSpecs,
   renderPendingQuestionHtml,
   renderPendingAuthHtml,
   renderQueueTrayHtml,
   renderSuggestTrayHtml,
+  isAuthPromptExpired,
   teamColor
 } from './components.js';
 import { escapeHtml, shortConvId, formatFileSize } from './markdown.js';
@@ -142,19 +144,33 @@ const modalRoot = $('modalRoot');
 const lightboxRoot = $('lightboxRoot');
 const toastRoot = $('toastRoot');
 
+const MAX_LIGHTBOX_IMAGE_BYTES = 20 * 1024 * 1024; // 20 MiB cap for lightbox preview
+const STREAM_RENDER_THROTTLE_MS = 80;
+
 let activeLightboxUrl = '';
 let activeLightboxAbort = null;
 let followBottom = true;
 let fabIdleTimer = null;
 let draftSyncTimer = null;
+let draftSyncSeq = 0;
+let localDraftDirty = false;
 let globalSearchTimer = null;
 let convPollTimer = null;
+let convPollCount = 0;
+let convRefreshSeq = 0;
+let lastTabSig = '';
+let lastSidebarHtml = '';
 let lastGapBackfillAt = 0;
 let activeSocketGen = 0;
 let openSessionSeq = 0;
 let suppressDraftSync = false;
 let workbenchOpen = false;
 let workbenchTab = 'term'; // 'term' | 'monitor' | 'preview'
+let frameRenderTimer = null;
+let frameRenderRaf = 0;
+let lastFrameRenderAt = 0;
+let pendingFrameRender = null;
+let authExpireTimer = null;
 
 const inlineTerm = new InlineTerminalController({
   mountEl: wbTermMount,
@@ -162,7 +178,14 @@ const inlineTerm = new InlineTerminalController({
   fitBtn: btnWbFitMode,
   roBtn: btnWbRO,
   onAuthPrompt(ap) {
-    if (ap && !store.active.pendingAuthPrompt) {
+    if (!ap || !ap.prompt_id || isAuthPromptExpired(ap)) return;
+    const cur = store.active.pendingAuthPrompt;
+    if (
+      !cur ||
+      cur.prompt_id !== ap.prompt_id ||
+      (cur.echo_state || '') !== (ap.echo_state || '') ||
+      cur.kind !== ap.kind
+    ) {
       store.active.pendingAuthPrompt = ap;
       renderPendingCards();
     }
@@ -261,11 +284,12 @@ function toggleSidebarCollapsed() {
 }
 
 function initResizers() {
+  const rootStyle = document.documentElement.style;
   try {
     const sw = Number(localStorage.getItem('ifly_sidebar_w') || '0');
-    if (sw >= 240 && sw <= 480) sidebarEl.style.width = sw + 'px';
+    if (sw >= 240 && sw <= 480) rootStyle.setProperty('--sidebar-w', sw + 'px');
     const ww = Number(localStorage.getItem('ifly_workbench_w') || '0');
-    if (ww >= 320 && ww <= 820) workbenchEl.style.width = ww + 'px';
+    if (ww >= 320 && ww <= 820) rootStyle.setProperty('--workbench-w', ww + 'px');
   } catch {}
 
   const bindDrag = (handle, onMove, onEnd) => {
@@ -290,7 +314,7 @@ function initResizers() {
     resizerLeft,
     ev => {
       const w = Math.max(240, Math.min(480, ev.clientX));
-      sidebarEl.style.width = w + 'px';
+      rootStyle.setProperty('--sidebar-w', w + 'px');
     },
     () => { try { localStorage.setItem('ifly_sidebar_w', String(sidebarEl.offsetWidth)); } catch {} }
   );
@@ -298,7 +322,7 @@ function initResizers() {
     resizerRight,
     ev => {
       const w = Math.max(320, Math.min(Math.floor(window.innerWidth * 0.65), window.innerWidth - ev.clientX));
-      workbenchEl.style.width = w + 'px';
+      rootStyle.setProperty('--workbench-w', w + 'px');
     },
     () => {
       try { localStorage.setItem('ifly_workbench_w', String(workbenchEl.offsetWidth)); } catch {}
@@ -434,7 +458,10 @@ function renderHostHeader() {
 }
 
 function renderSidebar() {
-  sidebarList.innerHTML = renderSidebarHtml(store);
+  const html = renderSidebarHtml(store);
+  if (html === lastSidebarHtml) return;
+  lastSidebarHtml = html;
+  sidebarList.innerHTML = html;
 }
 
 function renderChatHeader() {
@@ -507,23 +534,131 @@ function renderChatHeader() {
   document.title = prefix + (a.title || 'iFlyTerm') + ' - iFlyTerm';
 }
 
-function hydrateDeliverableSizes() {
-  chatMessages.querySelectorAll('.file-card[data-file-card]').forEach(card => {
-    const p = card.dataset.fileCard;
-    if (!p || fileSizeCache.has(p)) return;
-    fileSizeCache.set(p, -2); // inflight sentinel
-    headFile(p).then(info => {
-      if (info && info.size >= 0) {
-        fileSizeCache.set(p, info.size);
-        const nameEl = card.querySelector('.file-card-name');
-        if (nameEl && !nameEl.textContent.includes('·')) {
-          nameEl.textContent = nameEl.textContent + ' · ' + formatFileSize(info.size);
+function hydrateDeliverableSizes(roots = [chatMessages]) {
+  for (const root of roots) {
+    if (!root || !root.querySelectorAll) continue;
+    root.querySelectorAll('.file-card[data-file-card]').forEach(card => {
+      const p = card.dataset.fileCard;
+      if (!p) return;
+      const existing = fileSizeCache.get(p);
+      if (existing !== undefined) {
+        if (existing > 0) {
+          const nameEl = card.querySelector('.file-card-name');
+          if (nameEl && !nameEl.textContent.includes('·')) {
+            nameEl.textContent = nameEl.textContent + ' · ' + formatFileSize(existing);
+          }
         }
-      } else {
-        fileSizeCache.set(p, -1);
+        return;
       }
-    }).catch(() => fileSizeCache.set(p, -1));
-  });
+      setBoundedMap(fileSizeCache, p, -2, 200); // inflight sentinel
+      headFile(p).then(info => {
+        if (info && info.size >= 0) {
+          setBoundedMap(fileSizeCache, p, info.size, 200);
+          const szText = ' · ' + formatFileSize(info.size);
+          chatMessages.querySelectorAll('.file-card[data-file-card]').forEach(c => {
+            if (c.dataset.fileCard !== p) return;
+            const nameEl = c.querySelector('.file-card-name');
+            if (nameEl && !nameEl.textContent.includes('·')) {
+              nameEl.textContent = nameEl.textContent + szText;
+            }
+          });
+        } else {
+          setBoundedMap(fileSizeCache, p, -1, 200);
+        }
+      }).catch(() => setBoundedMap(fileSizeCache, p, -1, 200));
+    });
+  }
+}
+
+function parseSingleElement(html) {
+  const tpl = document.createElement('template');
+  tpl.innerHTML = html.trim();
+  return tpl.content.firstElementChild;
+}
+
+function cancelScheduledFrameRender() {
+  if (frameRenderTimer) {
+    clearTimeout(frameRenderTimer);
+    frameRenderTimer = null;
+  }
+  if (frameRenderRaf) {
+    cancelAnimationFrame(frameRenderRaf);
+    frameRenderRaf = 0;
+  }
+  pendingFrameRender = null;
+}
+
+function patchMessagesDom() {
+  const spec = buildMessageNodeSpecs(store, fileSizeCache);
+  const sessTag = String(openSessionSeq);
+  if (spec.emptyMode) {
+    if (chatMessages.dataset.mode !== 'empty' || chatMessages.dataset.sessionSeq !== sessTag) {
+      chatMessages.innerHTML = spec.emptyHtml;
+      chatMessages.dataset.mode = 'empty';
+      chatMessages.dataset.sessionSeq = sessTag;
+    }
+    return;
+  }
+
+  let inner = chatMessages.firstElementChild;
+  if (
+    chatMessages.dataset.mode !== 'list' ||
+    chatMessages.dataset.sessionSeq !== sessTag ||
+    !inner ||
+    !inner.classList.contains('chat-messages-inner')
+  ) {
+    inner = document.createElement('div');
+    inner.className = 'chat-messages-inner';
+    chatMessages.innerHTML = '';
+    chatMessages.appendChild(inner);
+    chatMessages.dataset.mode = 'list';
+    chatMessages.dataset.sessionSeq = sessTag;
+  }
+
+  const existing = new Map();
+  for (const child of Array.from(inner.children)) {
+    const k = child.dataset && child.dataset.msgKey;
+    if (k) existing.set(k, child);
+    else child.remove();
+  }
+
+  const nextKeys = new Set(spec.nodes.map(n => n.key));
+  for (const [k, oldEl] of existing.entries()) {
+    if (!nextKeys.has(k)) {
+      oldEl.remove();
+      existing.delete(k);
+    }
+  }
+
+  const dirtyNodes = [];
+
+  for (let idx = 0; idx < spec.nodes.length; idx++) {
+    const ns = spec.nodes[idx];
+    let el = existing.get(ns.key);
+    if (el && el.dataset.renderSig === ns.sig) {
+      // Unchanged node: preserve DOM, text selection, scrollbars & images.
+    } else {
+      const nextEl = parseSingleElement(ns.renderHtml());
+      if (!nextEl) continue;
+      nextEl.dataset.msgKey = ns.key;
+      nextEl.dataset.renderSig = ns.sig;
+      if (el) {
+        inner.replaceChild(nextEl, el);
+      } else {
+        inner.insertBefore(nextEl, inner.children[idx] || null);
+      }
+      el = nextEl;
+      dirtyNodes.push(nextEl);
+    }
+    const curAtIdx = inner.children[idx];
+    if (curAtIdx !== el) {
+      inner.insertBefore(el, curAtIdx || null);
+    }
+  }
+
+  if (dirtyNodes.length > 0) {
+    hydrateDeliverableSizes(dirtyNodes);
+  }
 }
 
 function renderMessages({ preserveScroll = false, scrollToSeq = 0 } = {}) {
@@ -531,8 +666,7 @@ function renderMessages({ preserveScroll = false, scrollToSeq = 0 } = {}) {
   const prevHeight = chatMessages.scrollHeight;
   const shouldFollow = !preserveScroll && !scrollToSeq && followBottom;
 
-  chatMessages.innerHTML = renderMessagesHtml(store, fileSizeCache);
-  hydrateDeliverableSizes();
+  patchMessagesDom();
 
   if (scrollToSeq > 0) {
     const target = chatMessages.querySelector('.msg-row[data-seq="' + scrollToSeq + '"]');
@@ -552,12 +686,78 @@ function renderMessages({ preserveScroll = false, scrollToSeq = 0 } = {}) {
   updateScrollFab(!isNearBottom());
 }
 
+function flushScheduledFrameRender() {
+  frameRenderRaf = 0;
+  const req = pendingFrameRender;
+  pendingFrameRender = null;
+  if (!req || req.gen !== activeSocketGen) return;
+  lastFrameRenderAt = performance.now();
+  renderChatHeader();
+  renderMessages({ scrollToSeq: req.scrollToSeq });
+  if (store.active.highlightSeq && store.active.items.some(x => x.seq === store.active.highlightSeq)) {
+    const hitSeq = store.active.highlightSeq;
+    setTimeout(() => {
+      if (req.gen === activeSocketGen && !store.ui.inChatSearchOpen && store.active.highlightSeq === hitSeq) {
+        store.active.highlightSeq = 0;
+        renderMessages({ preserveScroll: true });
+      }
+    }, 1600);
+  }
+  renderPendingCards();
+  renderFooterMode();
+}
+
+function scheduleFrameRender(gen, { scrollToSeq = 0, immediate = false } = {}) {
+  const prevSeq = pendingFrameRender ? pendingFrameRender.scrollToSeq : 0;
+  pendingFrameRender = {
+    gen,
+    scrollToSeq: scrollToSeq || prevSeq
+  };
+  const queueRaf = () => {
+    if (!frameRenderRaf) {
+      frameRenderRaf = requestAnimationFrame(flushScheduledFrameRender);
+    }
+  };
+  if (immediate) {
+    if (frameRenderTimer) { clearTimeout(frameRenderTimer); frameRenderTimer = null; }
+    queueRaf();
+    return;
+  }
+  const elapsed = performance.now() - lastFrameRenderAt;
+  if (elapsed >= STREAM_RENDER_THROTTLE_MS) {
+    if (frameRenderTimer) { clearTimeout(frameRenderTimer); frameRenderTimer = null; }
+    queueRaf();
+  } else if (!frameRenderTimer) {
+    frameRenderTimer = setTimeout(() => {
+      frameRenderTimer = null;
+      queueRaf();
+    }, Math.max(16, STREAM_RENDER_THROTTLE_MS - elapsed));
+  }
+}
+
 function renderPendingCards() {
+  if (authExpireTimer) {
+    clearTimeout(authExpireTimer);
+    authExpireTimer = null;
+  }
+  if (store.active.pendingAuthPrompt && isAuthPromptExpired(store.active.pendingAuthPrompt)) {
+    store.active.pendingAuthPrompt = null;
+  }
+  const curAuth = store.active.pendingAuthPrompt;
+  if (curAuth && Number(curAuth.expires_at_ms || 0) > Date.now()) {
+    const remain = Math.min(2147483647, Number(curAuth.expires_at_ms) - Date.now() + 50);
+    authExpireTimer = setTimeout(() => {
+      authExpireTimer = null;
+      renderPendingCards();
+    }, remain);
+  }
+
   // Preserve focused textarea selection in question card if unchanged
   const authHtml = renderPendingAuthHtml(store);
   const prevAuthId = authPromptSlot.dataset.renderedId || '';
-  const curAuth = store.active.pendingAuthPrompt;
-  const curAuthSig = curAuth ? (curAuth.prompt_id + ':' + curAuth.kind + ':' + (curAuth.echo_state || '')) : '';
+  const curAuthSig = (curAuth && authHtml)
+    ? (curAuth.prompt_id + ':' + curAuth.kind + ':' + (curAuth.echo_state || '') + ':' + (curAuth.expires_at_ms || 0))
+    : '';
   if (curAuthSig !== prevAuthId) {
     authPromptSlot.innerHTML = authHtml;
     authPromptSlot.dataset.renderedId = curAuthSig;
@@ -682,21 +882,43 @@ function autoGrowComposer() {
 }
 
 // Draft sync
+function cancelPendingDraftSync() {
+  if (draftSyncTimer) {
+    clearTimeout(draftSyncTimer);
+    draftSyncTimer = null;
+  }
+  draftSyncSeq++;
+  localDraftDirty = false;
+}
+
 function scheduleDraftSync() {
   if (suppressDraftSync) return;
   const a = store.active;
   if (a.boundPid <= 0 || a.rootConversationId) return;
   if (draftSyncTimer) clearTimeout(draftSyncTimer);
+  localDraftDirty = true;
+  const seq = ++draftSyncSeq;
   const text = composerInput.value;
   const cid = a.conversationId;
   const pid = a.boundPid;
   draftSyncTimer = setTimeout(() => {
     draftSyncTimer = null;
-    if (!text) {
-      deleteDraft({ pid, conversationId: cid }).catch(() => {});
-    } else {
-      saveDraft({ pid, conversationId: cid, text }).catch(() => {});
-    }
+    if (seq !== draftSyncSeq) return;
+    const req = !text
+      ? deleteDraft({ pid, conversationId: cid })
+      : saveDraft({ pid, conversationId: cid, text });
+    req.then(resp => {
+      if (seq !== draftSyncSeq) return;
+      localDraftDirty = false;
+      if (store.active.boundPid === pid && store.active.conversationId === cid) {
+        store.active.draftText = text;
+        if (resp && Number(resp.draft_updated_at || 0) > (store.active.draftUpdatedAt || 0)) {
+          store.active.draftUpdatedAt = Number(resp.draft_updated_at);
+        }
+      }
+    }).catch(() => {
+      if (seq === draftSyncSeq) localDraftDirty = false;
+    });
   }, 400);
 }
 
@@ -712,9 +934,16 @@ const chatSocket = new ChatSocket({
   },
   onFrame(frame, gen) {
     if (gen !== activeSocketGen) return;
-    const prevDraft = store.active.draftText;
+    const prevDraftText = store.active.draftText || '';
+    const prevDraftUpdatedAt = Number(store.active.draftUpdatedAt || 0);
     const res = mergeChatFrame(store.active, frame);
     const isSide = !!store.active.rootConversationId;
+
+    if (res.cleared || res.convSwitched) {
+      store.ui.expandedThinkings.clear();
+      store.ui.expandedTools.clear();
+      store.ui.expandedToolFullOutput.clear();
+    }
 
     if (res.promoted || res.cleared || res.pidChanged || res.convSwitched) {
       chatSocket.updateTarget({
@@ -733,24 +962,29 @@ const chatSocket = new ChatSocket({
       if (res.promoted && !isSide && composerInput.value) {
         scheduleDraftSync();
       }
-      refreshConversationsList();
+      refreshConversationsList(false, { tabsOnly: false });
     }
 
-    // Apply server draft if user hasn't typed locally and draft changed
-    if (!isSide && frame.type === 'snapshot' && frame.draft_text !== undefined && !composerInput.value && frame.draft_text && frame.draft_text !== prevDraft) {
-      suppressDraftSync = true;
-      composerInput.value = frame.draft_text;
-      autoGrowComposer();
-      suppressDraftSync = false;
+    // Apply cross-device draft sync on both snapshot & tail frames when server draft_updated_at is strictly newer
+    if (!isSide && frame.draft_text !== undefined) {
+      const incomingAt = Number(frame.draft_updated_at || 0);
+      const isEditingLocally = localDraftDirty || !!draftSyncTimer || (document.activeElement === composerInput && composerInput.value !== prevDraftText);
+      const isStrictlyNewer = incomingAt > prevDraftUpdatedAt;
+      const isInitialFallback = frame.type === 'snapshot' && prevDraftUpdatedAt === 0 && incomingAt === 0 && !composerInput.value && !!frame.draft_text;
+      if (!isEditingLocally && (isStrictlyNewer || isInitialFallback)) {
+        const nextDraft = frame.draft_text || '';
+        if (composerInput.value !== nextDraft) {
+          suppressDraftSync = true;
+          composerInput.value = nextDraft;
+          autoGrowComposer();
+          updateComposerButtons();
+          suppressDraftSync = false;
+        }
+      }
     }
 
-    renderChatHeader();
-    renderMessages({ scrollToSeq: store.active.highlightSeq });
-    if (store.active.highlightSeq && store.active.items.some(x => x.seq === store.active.highlightSeq)) {
-      setTimeout(() => { store.active.highlightSeq = 0; }, 1600);
-    }
-    renderPendingCards();
-    renderFooterMode();
+    const immediate = frame.type === 'snapshot' || res.promoted || res.cleared || res.convSwitched;
+    scheduleFrameRender(gen, { scrollToSeq: store.active.highlightSeq, immediate });
 
     // Gap backfill protection if WS tail skipped seqs
     if (res.needsGapBackfill && Date.now() - lastGapBackfillAt > 1500) {
@@ -778,9 +1012,15 @@ async function openConversation({
   sideLabel = ''
 }) {
   const openSeq = ++openSessionSeq;
+  cancelPendingDraftSync();
+  cancelScheduledFrameRender();
   chatSocket.disconnect();
   closeSuggest();
   closePopover();
+  store.ui.expandedThinkings.clear();
+  store.ui.expandedTools.clear();
+  store.ui.expandedToolFullOutput.clear();
+  closeInChatSearch({ skipRender: true });
   const isSide = !!rootConversationId;
   const a = store.active;
   a.conversationId = conversationId;
@@ -842,8 +1082,11 @@ async function openConversation({
   }
 
   // Clear local composer & restore server draft if available
+  const initialDraft = isSide ? '' : ((tab && tab.draft_text) || (hist && hist.draft_text) || '');
+  a.draftText = initialDraft;
+  a.draftUpdatedAt = isSide ? 0 : Number((tab && tab.draft_updated_at) || (hist && hist.draft_updated_at) || 0);
   suppressDraftSync = true;
-  composerInput.value = isSide ? '' : ((tab && tab.draft_text) || (hist && hist.draft_text) || '');
+  composerInput.value = initialDraft;
   autoGrowComposer();
   suppressDraftSync = false;
   clearPendingImages();
@@ -916,16 +1159,26 @@ async function loadOlderMessages() {
 }
 
 // Refresh conversation list
-async function refreshConversationsList(isInitial = false) {
+async function refreshConversationsList(isInitial = false, { tabsOnly = false } = {}) {
+  const reqSeq = ++convRefreshSeq;
   try {
-    const data = await fetchConversations(false);
-    if (!data) return;
+    const data = await fetchConversations(tabsOnly);
+    if (reqSeq !== convRefreshSeq || !data) return;
     store.host.os = data.host_os || '';
     store.host.name = data.host_name || 'iFlyTerm';
     store.host.version = data.server_version || '';
     store.host.connected = true;
     store.tabs = Array.isArray(data.tabs) ? data.tabs : [];
-    store.conversations = Array.isArray(data.conversations) ? data.conversations : [];
+    if (!tabsOnly) {
+      store.conversations = Array.isArray(data.conversations) ? data.conversations : [];
+    }
+
+    const nextTabSig = store.tabs
+      .map(t => (t.wt_pid || 0) + ':' + (t.conversation_id || '') + ':' + (t.has_agy ? 1 : 0))
+      .sort()
+      .join('|');
+    const tabsChanged = !!lastTabSig && nextTabSig !== lastTabSig;
+    lastTabSig = nextTabSig;
 
     // Sync active cwd/team if open
     const lookupCid = store.active.rootConversationId || store.active.conversationId;
@@ -943,6 +1196,10 @@ async function refreshConversationsList(isInitial = false) {
     renderHostHeader();
     renderSidebar();
     renderChatHeader();
+
+    if (tabsOnly && tabsChanged) {
+      refreshConversationsList(false, { tabsOnly: false });
+    }
 
     if (isInitial) {
       const sp = new URLSearchParams(location.search);
@@ -970,6 +1227,7 @@ async function refreshConversationsList(isInitial = false) {
       }
     }
   } catch {
+    if (reqSeq !== convRefreshSeq) return;
     store.host.connected = false;
     renderHostHeader();
   }
@@ -979,7 +1237,9 @@ function scheduleNextPoll() {
   if (convPollTimer) clearTimeout(convPollTimer);
   const interval = document.hidden ? 20000 : 4000;
   convPollTimer = setTimeout(async () => {
-    await refreshConversationsList(false);
+    convPollCount++;
+    const needFull = (convPollCount % 5 === 0);
+    await refreshConversationsList(false, { tabsOnly: !needFull });
     scheduleNextPoll();
   }, interval);
 }
@@ -1091,6 +1351,21 @@ async function handlePrimaryAction(forceMode = '') {
   const hasImgs = store.ui.pendingImages.length > 0;
   const isRunning = a.runState === 'running';
 
+  // Block sending if an active (non-expired) directory trust confirmation card is pending
+  if (a.pendingAuthPrompt && isAuthPromptExpired(a.pendingAuthPrompt)) {
+    a.pendingAuthPrompt = null;
+    renderPendingCards();
+  }
+  if (
+    a.pendingAuthPrompt &&
+    a.pendingAuthPrompt.kind === 'tui_confirm' &&
+    !isAuthPromptExpired(a.pendingAuthPrompt) &&
+    (rawText || hasImgs || forceMode)
+  ) {
+    showToast('请先处理上方的目录信任确认卡');
+    return;
+  }
+
   // Running + empty -> Stop (Ctrl+C)
   if (!forceMode && isRunning && !rawText && !hasImgs) {
     try {
@@ -1110,10 +1385,16 @@ async function handlePrimaryAction(forceMode = '') {
     if (arg && a.conversationId) {
       try {
         await updateTitle({ conversationId: a.conversationId, title: arg });
+        cancelPendingDraftSync();
+        suppressDraftSync = true;
         composerInput.value = '';
         autoGrowComposer();
+        suppressDraftSync = false;
+        a.draftText = '';
+        updateComposerButtons();
+        deleteDraft({ pid: a.boundPid, conversationId: a.conversationId }).catch(() => {});
         showToast('已更新标题');
-        refreshConversationsList();
+        refreshConversationsList(false, { tabsOnly: false });
       } catch (e) { showToast('修改失败：' + e.message); }
       return;
     }
@@ -1136,10 +1417,12 @@ async function handlePrimaryAction(forceMode = '') {
     return;
   }
 
+  cancelPendingDraftSync();
   suppressDraftSync = true;
   composerInput.value = '';
   autoGrowComposer();
   suppressDraftSync = false;
+  a.draftText = '';
   clearPendingImages();
   closeSuggest();
   deleteDraft({ pid: a.boundPid, conversationId: a.conversationId }).catch(() => {});
@@ -1161,6 +1444,7 @@ async function handlePrimaryAction(forceMode = '') {
       composerInput.value = finalText;
       autoGrowComposer();
       updateComposerButtons();
+      scheduleDraftSync();
     }
     return;
   }
@@ -1203,7 +1487,7 @@ async function getCommandsForActive() {
   try {
     const resp = await fetchCommands(prov, cwd, false);
     const cmds = (resp && Array.isArray(resp.commands) && resp.commands.length) ? resp.commands : BUILTIN_FALLBACK_COMMANDS;
-    commandsCache.set(key, { at: Date.now(), commands: cmds });
+    setBoundedMap(commandsCache, key, { at: Date.now(), commands: cmds }, 200);
     return cmds;
   } catch {
     return BUILTIN_FALLBACK_COMMANDS;
@@ -1431,11 +1715,23 @@ function closeLightbox() {
 async function openImageLightbox(filePath) {
   closeLightbox();
   const baseName = filePath.replace(/^.*[/\\]/, '');
-  lightboxRoot.innerHTML = '<div style="color:#fff;font-size:13px">正在加载原图...</div>';
+  lightboxRoot.innerHTML = '<div style="color:#fff;font-size:13px">正在检查图片...</div>';
   lightboxRoot.classList.remove('hidden');
   const ac = new AbortController();
   activeLightboxAbort = ac;
   try {
+    const meta = await headFile(filePath).catch(() => null);
+    if (activeLightboxAbort !== ac) return;
+    if (meta && meta.size > MAX_LIGHTBOX_IMAGE_BYTES) {
+      lightboxRoot.innerHTML = '<div style="color:#f8fafc;max-width:460px;text-align:center;line-height:1.6;font-size:14px">'
+        + '图片体积较大（' + escapeHtml(formatFileSize(meta.size)) + '），已超过 20 MB 站内预览上限，为防止内存溢出请直接下载原图查看。</div>'
+        + '<div class="lightbox-bar"><span>' + escapeHtml(baseName) + '</span>'
+        + '<a class="btn-secondary" style="text-decoration:none" href="' + escapeHtml(fileDownloadUrl(filePath)) + '" download>下载原图</a>'
+        + '<button type="button" class="btn-primary" id="btnCloseLightbox">关闭</button></div>';
+      $('btnCloseLightbox').onclick = closeLightbox;
+      return;
+    }
+    lightboxRoot.innerHTML = '<div style="color:#fff;font-size:13px">正在加载原图...</div>';
     const blob = await fetchFileBlob(filePath, ac.signal);
     if (activeLightboxAbort !== ac) return;
     activeLightboxUrl = URL.createObjectURL(blob);
@@ -1638,7 +1934,10 @@ function openTitleModal() {
       };
       $('btnAutoTitle').onclick = () => apply({ mode: 'auto' });
       $('btnResetTitle').onclick = () => apply({ mode: 'reset' });
-      inp.onkeydown = e => { if (e.key === 'Enter') $('btnSaveTitle').click(); };
+      inp.onkeydown = e => {
+        if (e.isComposing || e.keyCode === 229) return;
+        if (e.key === 'Enter') $('btnSaveTitle').click();
+      };
     }
   });
 }
@@ -1746,7 +2045,7 @@ function openInChatSearch() {
   chatSearchInput.select();
 }
 
-function closeInChatSearch() {
+function closeInChatSearch({ skipRender = false } = {}) {
   store.ui.inChatSearchOpen = false;
   store.ui.inChatSearchQuery = '';
   store.ui.inChatSearchMatches = [];
@@ -1755,7 +2054,7 @@ function closeInChatSearch() {
   chatSearchCount.textContent = '0/0';
   chatSearchBar.classList.add('hidden');
   store.active.highlightSeq = 0;
-  renderMessages({ preserveScroll: true });
+  if (!skipRender) renderMessages({ preserveScroll: true });
 }
 
 function runInChatSearch(dir = 0) {
@@ -1918,6 +2217,7 @@ popoverRoot.onclick = async e => {
     composerInput.focus();
     autoGrowComposer();
     updateComposerButtons();
+    scheduleDraftSync();
     return;
   }
   if (pop === 'settings') openSettingsModal();
@@ -2125,6 +2425,7 @@ chatMessages.onclick = async e => {
       composerInput.value = it.content;
       autoGrowComposer();
       updateComposerButtons();
+      scheduleDraftSync();
       composerInput.focus();
     }
     return;
@@ -2142,6 +2443,7 @@ chatMessages.onclick = async e => {
       composerInput.value = op.text;
       autoGrowComposer();
       updateComposerButtons();
+      scheduleDraftSync();
       composerInput.focus();
     }
   }
@@ -2237,7 +2539,7 @@ questionSlot.oninput = e => {
 // Pending Auth Prompt events (all 4 kinds)
 authPromptSlot.onclick = async e => {
   const btn = e.target.closest('[data-auth-act]');
-  if (!btn) return;
+  if (!btn || btn.disabled) return;
   const card = btn.closest('.auth-card');
   if (!card) return;
   const promptId = card.dataset.authId;
@@ -2257,16 +2559,33 @@ authPromptSlot.onclick = async e => {
     copyText(btn.dataset.code || '', '已复制设备码');
     return;
   }
+
+  if (card.dataset.inflight === '1') return;
+  const setAuthCardBusy = busy => {
+    card.dataset.inflight = busy ? '1' : '0';
+    card.querySelectorAll('[data-auth-act]').forEach(el => {
+      const a = el.dataset.authAct;
+      if (a === 'toggle-pwd' || a === 'copy-code') return;
+      el.disabled = busy;
+    });
+  };
+
   if (act === 'cancel' || act === 'cancel-ctrlc') {
+    setAuthCardBusy(true);
     try {
       await authCancel({ promptId, wtPid, sendCtrlC: act === 'cancel-ctrlc' });
       store.active.pendingAuthPrompt = null;
       renderPendingCards();
       showToast('已取消该认证提示');
-    } catch (err) { showToast('取消失败：' + err.message); }
+    } catch (err) {
+      showToast('取消失败：' + err.message);
+    } finally {
+      if (card.isConnected) setAuthCardBusy(false);
+    }
     return;
   }
   if (act === 'tui-choice') {
+    setAuthCardBusy(true);
     try {
       await authSubmit({
         promptId,
@@ -2278,19 +2597,28 @@ authPromptSlot.onclick = async e => {
       store.active.pendingAuthPrompt = null;
       renderPendingCards();
       showToast('已发送确认选择');
-    } catch (err) { showToast('操作失败：' + err.message); }
+    } catch (err) {
+      showToast('操作失败：' + err.message);
+    } finally {
+      if (card.isConnected) setAuthCardBusy(false);
+    }
     return;
   }
   if (act === 'oauth-submit') {
     const inp = card.querySelector('#oauthCallbackInput');
     const cbUrl = inp ? inp.value.trim() : '';
     if (!cbUrl) return showToast('请粘贴回调地址');
+    setAuthCardBusy(true);
     try {
       const resp = await authOAuthCallback({ promptId, wtPid, callbackUrl: cbUrl });
       store.active.pendingAuthPrompt = null;
       renderPendingCards();
       showToast((resp && resp.message) || 'OAuth 回调已转发');
-    } catch (err) { showToast('转发失败：' + err.message); }
+    } catch (err) {
+      showToast('转发失败：' + err.message);
+    } finally {
+      if (card.isConnected) setAuthCardBusy(false);
+    }
     return;
   }
   if (act === 'submit-secret') {
@@ -2303,6 +2631,7 @@ authPromptSlot.onclick = async e => {
       if (!confirm('当前终端未确认关闭回显，提交的内容可能会短暂显示在电脑终端屏幕上。\n\n确认继续提交吗？')) return;
       confirmEchoOn = true;
     }
+    setAuthCardBusy(true);
     const doSubmit = async confirmFlag => {
       await authSubmit({ promptId, wtPid, manualMode: false, confirmEchoOn: confirmFlag, values });
       store.active.pendingAuthPrompt = null;
@@ -2319,6 +2648,8 @@ authPromptSlot.onclick = async e => {
       } else {
         showToast('提交失败：' + err.message);
       }
+    } finally {
+      if (card.isConnected) setAuthCardBusy(false);
     }
   }
 };
@@ -2364,6 +2695,7 @@ queueTray.onclick = async e => {
         composerInput.value = item.text;
         autoGrowComposer();
         updateComposerButtons();
+        scheduleDraftSync();
         composerInput.focus();
       }
     } catch (err) { showToast('操作失败：' + err.message); }
@@ -2531,6 +2863,7 @@ btnSteerSend.onclick = () => handlePrimaryAction('steer');
 // In-chat search events
 chatSearchInput.oninput = () => runInChatSearch(0);
 chatSearchInput.onkeydown = e => {
+  if (e.isComposing || e.keyCode === 229) return;
   if (e.key === 'Enter') { e.preventDefault(); runInChatSearch(e.shiftKey ? -1 : 1); }
   else if (e.key === 'Escape') { e.preventDefault(); closeInChatSearch(); }
 };
@@ -2540,6 +2873,7 @@ btnSearchClose.onclick = closeInChatSearch;
 
 // Keyboard shortcuts (strictly isolated: NEVER hijack Ctrl+K/B/F/J when focus is inside xterm!)
 window.addEventListener('keydown', e => {
+  if (e.isComposing || e.keyCode === 229) return;
   if (e.key === 'Escape') {
     if (!lightboxRoot.classList.contains('hidden')) { closeLightbox(); return; }
     if (!modalRoot.classList.contains('hidden')) { closeModal(); return; }

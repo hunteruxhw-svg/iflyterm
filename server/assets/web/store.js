@@ -32,6 +32,14 @@ export function normalizePromptText(text) {
   return String(text || '').replace(/\r\n/g, '\n').replace(/\s+/g, ' ').trim();
 }
 
+export function setBoundedMap(map, key, val, limit = 200) {
+  if (!map.has(key) && map.size >= limit) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) map.delete(oldestKey);
+  }
+  map.set(key, val);
+}
+
 export function effectiveActivityMs(lastActiveAt, updatedAt) {
   if (lastActiveAt && Number(lastActiveAt) > 0) {
     const n = Number(lastActiveAt);
@@ -153,6 +161,7 @@ export function createInitialStore() {
     active: {
       conversationId: '',
       rootConversationId: '', // non-empty when viewing a side subagent/btw session
+      rootBoundPid: 0, // main session's live wt_pid preserved while viewing a side session
       sideLabel: '',
       boundPid: 0,
       provider: '',
@@ -249,14 +258,20 @@ export function mergeChatFrame(active, frame) {
   active.conversationId = nextCid;
   if (frame.bound_pid !== undefined) active.boundPid = nextPid;
   if (frame.provider !== undefined) active.provider = frame.provider || active.provider;
-  if (frame.title !== undefined && frame.title !== '') active.title = frame.title;
-  else if (cleared) active.title = '新对话';
+  if (frame.title !== undefined && frame.title !== '') {
+    if (!active.rootConversationId || !active.sideLabel) {
+      active.title = frame.title;
+    }
+  } else if (cleared) active.title = '新对话';
   if (frame.run_state !== undefined) active.runState = frame.run_state || 'idle';
   if (frame.total_count !== undefined) active.totalCount = Number(frame.total_count || 0);
   if (Array.isArray(frame.queued_prompts)) active.queuedPrompts = frame.queued_prompts;
   if (frame.draft_text !== undefined) {
-    active.draftText = frame.draft_text || '';
-    active.draftUpdatedAt = Number(frame.draft_updated_at || 0);
+    const incomingAt = Number(frame.draft_updated_at || 0);
+    if (incomingAt >= (active.draftUpdatedAt || 0) || frame.type === 'snapshot' || cleared || (prevCid && nextCid && prevCid !== nextCid)) {
+      active.draftText = frame.draft_text || '';
+      active.draftUpdatedAt = incomingAt;
+    }
   }
   if (frame.pending_question !== undefined) active.pendingQuestion = frame.pending_question || null;
   if (frame.pending_auth_prompt !== undefined) active.pendingAuthPrompt = frame.pending_auth_prompt || null;

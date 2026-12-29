@@ -13,6 +13,25 @@ import {
   shortConvId
 } from './markdown.js';
 import { fileDownloadUrl } from './api.js';
+import { setBoundedMap } from './store.js';
+
+function fastTextSig(str) {
+  const s = String(str || '');
+  const len = s.length;
+  if (len === 0) return '0';
+  let h = 2166136261;
+  for (let i = 0; i < len; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return len + ':' + (h >>> 0).toString(36);
+}
+
+export function isAuthPromptExpired(ap) {
+  if (!ap || !ap.prompt_id) return true;
+  const exp = Number(ap.expires_at_ms || 0);
+  return exp > 0 && Date.now() >= exp;
+}
 
 const TEAM_PALETTE = [
   '#2563EB', '#7C3AED', '#059669', '#D97706',
@@ -79,7 +98,7 @@ export function renderSidebarHtml(store) {
   const q = (store.globalSearch.query || '').trim();
   const dyn = store.prefs.dynamicSort;
   const activeConv = store.active.rootConversationId || store.active.conversationId;
-  const activePid = store.active.boundPid;
+  const activePid = store.active.rootBoundPid || store.active.boundPid;
 
   const sortedTabs = store.stabilizer.sortTabs(store.tabs, dyn);
   const agyTabs = sortedTabs.filter(t => t.has_agy);
@@ -236,13 +255,13 @@ function buildDisplayEntries(items) {
   let prevTimeMs = 0;
   let prevDayKey = '';
 
-  const maybePushDivider = createdAt => {
+  const maybePushDivider = (createdAt, anchorSeq) => {
     const ts = Date.parse(createdAt || '');
     if (!Number.isFinite(ts) || ts <= 0) return;
     const d = new Date(ts);
     const dayKey = d.getFullYear() + '-' + d.getMonth() + '-' + d.getDate();
     if (prevTimeMs === 0 || dayKey !== prevDayKey || Math.abs(ts - prevTimeMs) >= 5 * 60_000) {
-      entries.push({ kind: 'divider', label: formatTimeDividerLabel(ts) });
+      entries.push({ kind: 'divider', key: 'div_' + anchorSeq, label: formatTimeDividerLabel(ts) });
     }
     prevTimeMs = ts;
     prevDayKey = dayKey;
@@ -260,11 +279,41 @@ function buildDisplayEntries(items) {
       entries.push({ kind: 'tool_group', items: group, key: 'tg_' + group[0].seq });
       continue;
     }
-    maybePushDivider(it.created_at);
+    maybePushDivider(it.created_at, it.seq);
     entries.push({ kind: 'msg', item: it });
     i++;
   }
   return entries;
+}
+
+function buildToolGroupSig(group, expandedTools, expandedFullOut, highlightSeq) {
+  const isOpen = expandedTools.has(group.key);
+  const isHit = group.items.some(x => x.seq === highlightSeq);
+  const parts = [group.key, isOpen ? '1' : '0', isHit ? '1' : '0'];
+  let toolIdx = 0;
+  for (const it of group.items) {
+    parts.push(String(it.seq), it.status || '', fastTextSig(it.thinking));
+    if (Array.isArray(it.tools) && it.tools.length > 0) {
+      for (const t of it.tools) {
+        const outKey = group.key + '_' + toolIdx;
+        parts.push(
+          t.name || '',
+          t.status || '',
+          t.exit_code === undefined || t.exit_code === null ? '' : String(t.exit_code),
+          fastTextSig(t.summary),
+          isOpen ? fastTextSig(t.args_preview) : '',
+          isOpen ? fastTextSig(t.output_preview) : '',
+          expandedFullOut.has(outKey) ? '1' : '0'
+        );
+        toolIdx++;
+      }
+    } else {
+      const outKey = group.key + '_' + toolIdx;
+      parts.push('raw', fastTextSig(it.content), expandedFullOut.has(outKey) ? '1' : '0');
+      toolIdx++;
+    }
+  }
+  return parts.join('|');
 }
 
 function renderToolGroupHtml(group, expandedTools, expandedFullOut, highlightSeq) {
@@ -355,148 +404,206 @@ function renderToolGroupHtml(group, expandedTools, expandedFullOut, highlightSeq
     + '</div></div>';
 }
 
-export function renderMessagesHtml(store, fileSizeCache) {
+export function buildMessageNodeSpecs(store, fileSizeCache) {
   const active = store.active;
   const hasSession = !!(active.conversationId || active.boundPid > 0);
   if (!hasSession) {
-    return '<div class="welcome-state"><div class="welcome-logo">iFlyTerm</div>'
-      + '<div class="welcome-desc">在左侧选择一个活跃会话或历史对话，或点击左上角 + 新建对话</div></div>';
+    return {
+      emptyMode: true,
+      emptyHtml: '<div class="welcome-state"><div class="welcome-logo">iFlyTerm</div>'
+        + '<div class="welcome-desc">在左侧选择一个活跃会话或历史对话，或点击左上角 + 新建对话</div></div>',
+      nodes: []
+    };
   }
 
-  const parts = ['<div class="chat-messages-inner">'];
+  const nodes = [];
   if (active.hasMore || active.loadingMore) {
-    parts.push('<div class="load-more-row"><button type="button" class="load-more-btn" data-act="load-more"'
-      + (active.loadingMore ? ' disabled' : '') + '>'
-      + (active.loadingMore ? '正在加载更早消息...' : '加载更早消息') + '</button></div>');
+    const loading = !!active.loadingMore;
+    nodes.push({
+      key: 'sys_load_more',
+      sig: loading ? '1' : '0',
+      renderHtml: () => '<div class="load-more-row"><button type="button" class="load-more-btn" data-act="load-more"'
+        + (loading ? ' disabled' : '') + '>'
+        + (loading ? '正在加载更早消息...' : '加载更早消息') + '</button></div>'
+    });
   }
 
   if (active.items.length === 0 && active.optimistic.length === 0) {
-    parts.push('<div class="empty-hint">'
-      + (active.boundPid > 0 ? '全新对话已就绪，在下方输入第一条消息开始交流' : '暂无消息记录')
-      + '</div>');
+    const live = active.boundPid > 0;
+    nodes.push({
+      key: 'sys_empty',
+      sig: live ? 'live' : 'hist',
+      renderHtml: () => '<div class="empty-hint">'
+        + (live ? '全新对话已就绪，在下方输入第一条消息开始交流' : '暂无消息记录')
+        + '</div>'
+    });
   }
 
   const entries = buildDisplayEntries(active.items);
   for (const entry of entries) {
     if (entry.kind === 'divider') {
-      parts.push('<div class="time-divider"><span>' + escapeHtml(entry.label) + '</span></div>');
+      nodes.push({
+        key: entry.key,
+        sig: entry.label,
+        renderHtml: () => '<div class="time-divider"><span>' + escapeHtml(entry.label) + '</span></div>'
+      });
       continue;
     }
     if (entry.kind === 'tool_group') {
-      parts.push(renderToolGroupHtml(entry, store.ui.expandedTools, store.ui.expandedToolFullOutput, active.highlightSeq));
+      const sig = buildToolGroupSig(entry, store.ui.expandedTools, store.ui.expandedToolFullOutput, active.highlightSeq);
+      nodes.push({
+        key: entry.key,
+        sig,
+        renderHtml: () => renderToolGroupHtml(entry, store.ui.expandedTools, store.ui.expandedToolFullOutput, active.highlightSeq)
+      });
       continue;
     }
     const it = entry.item;
-    const isHit = active.highlightSeq && it.seq === active.highlightSeq;
+    const isHit = !!(active.highlightSeq && it.seq === active.highlightSeq);
     const clock = formatShortClock(it.created_at);
 
     if (it.role === 'user') {
-      const { images, cleanText } = extractUserImages(it.content);
-      let imgHtml = '';
-      if (images.length > 0) {
-        imgHtml = '<div class="user-img-strip">'
-          + images.map(p => '<img class="user-img-thumb" src="' + escapeHtml(fileDownloadUrl(p))
-            + '" data-act="open-image" data-file-path="' + escapeHtml(p) + '" alt="附图" loading="lazy">').join('')
-          + '</div>';
-      }
-      parts.push('<div class="msg-row user' + (isHit ? ' highlight-hit' : '') + '" data-seq="' + it.seq + '">'
-        + imgHtml
-        + (cleanText ? '<div class="msg-bubble">' + escapeHtml(cleanText) + '</div>' : '')
-        + '<div class="msg-footer-bar">'
-        + (clock ? '<span>' + escapeHtml(clock) + '</span>' : '')
-        + '<button type="button" class="msg-act-link" data-act="copy-msg" data-seq="' + it.seq + '">复制</button>'
-        + '<button type="button" class="msg-act-link" data-act="refill-msg" data-seq="' + it.seq + '">重新填入</button>'
-        + '</div></div>');
+      const sig = 'u|' + it.seq + '|' + clock + '|' + (isHit ? '1' : '0') + '|' + fastTextSig(it.content);
+      nodes.push({
+        key: 'seq_' + it.seq,
+        sig,
+        renderHtml: () => {
+          const { images, cleanText } = extractUserImages(it.content);
+          let imgHtml = '';
+          if (images.length > 0) {
+            imgHtml = '<div class="user-img-strip">'
+              + images.map(p => '<img class="user-img-thumb" src="' + escapeHtml(fileDownloadUrl(p))
+                + '" data-act="open-image" data-file-path="' + escapeHtml(p) + '" alt="附图" loading="lazy">').join('')
+              + '</div>';
+          }
+          return '<div class="msg-row user' + (isHit ? ' highlight-hit' : '') + '" data-seq="' + it.seq + '">'
+            + imgHtml
+            + (cleanText ? '<div class="msg-bubble">' + escapeHtml(cleanText) + '</div>' : '')
+            + '<div class="msg-footer-bar">'
+            + (clock ? '<span>' + escapeHtml(clock) + '</span>' : '')
+            + '<button type="button" class="msg-act-link" data-act="copy-msg" data-seq="' + it.seq + '">复制</button>'
+            + '<button type="button" class="msg-act-link" data-act="refill-msg" data-seq="' + it.seq + '">重新填入</button>'
+            + '</div></div>';
+        }
+      });
       continue;
     }
 
     // Assistant or system bubble
     const thinkKey = 'th_' + it.seq;
     const thinkOpen = store.ui.expandedThinkings.has(thinkKey);
-    let thinkHtml = '';
-    if (it.thinking) {
-      thinkHtml = '<div class="thinking-box">'
-        + '<button type="button" class="thinking-toggle" data-act="toggle-thinking" data-key="' + thinkKey + '">'
-        + '<span>深度思考 · ' + (thinkOpen ? '点击收起' : '点击展开') + '</span><span>' + (thinkOpen ? '▴' : '▸') + '</span>'
-        + '</button>'
-        + (thinkOpen
-          ? '<div class="thinking-content">' + escapeHtml(it.thinking) + '</div>'
-            + '<div class="thinking-actions">'
-            + '<button type="button" class="mini-btn" data-act="copy-thinking" data-seq="' + it.seq + '">复制思考</button>'
-            + '<button type="button" class="mini-btn" data-act="toggle-thinking" data-key="' + thinkKey + '">收起思考 ▴</button>'
-            + '</div>'
-          : '')
-        + '</div>';
-    }
-
-    const bodyMd = renderMarkdown(it.content || '');
-    const files = extractAssistantFiles(it.content || '');
-    let filesHtml = '';
-    if (files.deliverables.length > 0) {
-      filesHtml += '<div class="file-attach-list">' + files.deliverables.map(f => {
-        const cachedSize = fileSizeCache.get(f.path);
-        const sizeLabel = cachedSize > 0 ? (' · ' + formatFileSize(cachedSize)) : '';
-        const isImg = /^(png|jpg|jpeg|webp|gif)$/i.test(f.ext);
-        return '<div class="file-card" data-file-card="' + escapeHtml(f.path) + '">'
-          + '<span class="file-ext-badge">' + escapeHtml(f.ext) + '</span>'
-          + '<div class="file-card-info"><div class="file-card-name">' + escapeHtml(f.name + sizeLabel) + '</div>'
-          + '<div class="file-card-path">' + escapeHtml(f.path) + '</div></div>'
-          + '<div class="file-card-actions">'
-          + '<button type="button" class="mini-btn" data-act="' + (isImg ? 'open-image' : 'preview-file') + '" data-file-path="' + escapeHtml(f.path) + '">预览</button>'
-          + '<a class="mini-btn" style="text-decoration:none" href="' + escapeHtml(fileDownloadUrl(f.path)) + '" download>下载</a>'
-          + '</div></div>';
-      }).join('') + '</div>';
-    }
-    if (files.pills.length > 0) {
-      filesHtml += '<div class="file-pill-row">' + files.pills.map(f =>
-        '<button type="button" class="file-pill" data-file-path="' + escapeHtml(f.path) + '" title="' + escapeHtml(f.path) + '">📄 <span>' + escapeHtml(f.name) + '</span></button>'
-      ).join('') + '</div>';
-    }
-
     const roleCls = it.role === 'system' ? 'system' : 'assistant';
-    parts.push('<div class="msg-row ' + roleCls + (isHit ? ' highlight-hit' : '') + '" data-seq="' + it.seq + '">'
-      + '<div class="msg-bubble">'
-      + thinkHtml
-      + '<div class="md-body">' + (bodyMd || (it.thinking ? '' : '<span style="color:var(--text-muted)">（空内容）</span>')) + '</div>'
-      + filesHtml
-      + '<div class="msg-footer-bar">'
-      + (clock ? '<span>' + escapeHtml(clock) + '</span>' : '')
-      + (it.model ? '<span>' + escapeHtml(it.model) + '</span>' : '')
-      + '<button type="button" class="msg-act-link" data-act="copy-msg" data-seq="' + it.seq + '">复制</button>'
-      + '</div></div></div>');
+    const sig = roleCls + '|' + it.seq + '|' + clock + '|' + (it.model || '')
+      + '|' + (isHit ? '1' : '0')
+      + '|' + (thinkOpen ? '1' : '0')
+      + '|' + fastTextSig(it.thinking)
+      + '|' + fastTextSig(it.content);
+
+    nodes.push({
+      key: 'seq_' + it.seq,
+      sig,
+      renderHtml: () => {
+        let thinkHtml = '';
+        if (it.thinking) {
+          thinkHtml = '<div class="thinking-box">'
+            + '<button type="button" class="thinking-toggle" data-act="toggle-thinking" data-key="' + thinkKey + '">'
+            + '<span>深度思考 · ' + (thinkOpen ? '点击收起' : '点击展开') + '</span><span>' + (thinkOpen ? '▴' : '▸') + '</span>'
+            + '</button>'
+            + (thinkOpen
+              ? '<div class="thinking-content">' + escapeHtml(it.thinking) + '</div>'
+                + '<div class="thinking-actions">'
+                + '<button type="button" class="mini-btn" data-act="copy-thinking" data-seq="' + it.seq + '">复制思考</button>'
+                + '<button type="button" class="mini-btn" data-act="toggle-thinking" data-key="' + thinkKey + '">收起思考 ▴</button>'
+                + '</div>'
+              : '')
+            + '</div>';
+        }
+
+        const bodyMd = renderMarkdown(it.content || '');
+        const files = extractAssistantFiles(it.content || '');
+        let filesHtml = '';
+        if (files.deliverables.length > 0) {
+          filesHtml += '<div class="file-attach-list">' + files.deliverables.map(f => {
+            const cachedSize = fileSizeCache.get(f.path);
+            const sizeLabel = cachedSize > 0 ? (' · ' + formatFileSize(cachedSize)) : '';
+            const isImg = /^(png|jpg|jpeg|webp|gif)$/i.test(f.ext);
+            return '<div class="file-card" data-file-card="' + escapeHtml(f.path) + '">'
+              + '<span class="file-ext-badge">' + escapeHtml(f.ext) + '</span>'
+              + '<div class="file-card-info"><div class="file-card-name">' + escapeHtml(f.name + sizeLabel) + '</div>'
+              + '<div class="file-card-path">' + escapeHtml(f.path) + '</div></div>'
+              + '<div class="file-card-actions">'
+              + '<button type="button" class="mini-btn" data-act="' + (isImg ? 'open-image' : 'preview-file') + '" data-file-path="' + escapeHtml(f.path) + '">预览</button>'
+              + '<a class="mini-btn" style="text-decoration:none" href="' + escapeHtml(fileDownloadUrl(f.path)) + '" download>下载</a>'
+              + '</div></div>';
+          }).join('') + '</div>';
+        }
+        if (files.pills.length > 0) {
+          filesHtml += '<div class="file-pill-row">' + files.pills.map(f =>
+            '<button type="button" class="file-pill" data-file-path="' + escapeHtml(f.path) + '" title="' + escapeHtml(f.path) + '">📄 <span>' + escapeHtml(f.name) + '</span></button>'
+          ).join('') + '</div>';
+        }
+
+        return '<div class="msg-row ' + roleCls + (isHit ? ' highlight-hit' : '') + '" data-seq="' + it.seq + '">'
+          + '<div class="msg-bubble">'
+          + thinkHtml
+          + '<div class="md-body">' + (bodyMd || (it.thinking ? '' : '<span style="color:var(--text-muted)">（空内容）</span>')) + '</div>'
+          + filesHtml
+          + '<div class="msg-footer-bar">'
+          + (clock ? '<span>' + escapeHtml(clock) + '</span>' : '')
+          + (it.model ? '<span>' + escapeHtml(it.model) + '</span>' : '')
+          + '<button type="button" class="msg-act-link" data-act="copy-msg" data-seq="' + it.seq + '">复制</button>'
+          + '</div></div></div>';
+      }
+    });
   }
 
   // Optimistic user prompts (4 states)
   for (const op of active.optimistic) {
-    const { images, cleanText } = extractUserImages(op.text);
-    let stHtml = '';
-    if (op.status === 'sending') {
-      stHtml = '<div class="opt-status sending">' + (op.mode === 'steer' ? '⚡ 正在引导发送...' : '发送中...') + '</div>';
-    } else if (op.status === 'sent') {
-      stHtml = '<div class="opt-status">已发出 · 等待终端响应</div>';
-    } else if (op.status === 'unconfirmed') {
-      stHtml = '<div class="opt-status unconfirmed">终端未确认 '
-        + '<button type="button" data-act="retry-opt" data-opt-id="' + escapeHtml(op.localId) + '">重发</button>'
-        + '<button type="button" data-act="edit-opt" data-opt-id="' + escapeHtml(op.localId) + '">编辑</button></div>';
-    } else if (op.status === 'failed') {
-      stHtml = '<div class="opt-status failed">发送失败' + (op.error ? '：' + escapeHtml(op.error) : '') + ' '
-        + '<button type="button" data-act="retry-opt" data-opt-id="' + escapeHtml(op.localId) + '">重试</button>'
-        + '<button type="button" data-act="edit-opt" data-opt-id="' + escapeHtml(op.localId) + '">编辑</button>'
-        + '<button type="button" data-act="drop-opt" data-opt-id="' + escapeHtml(op.localId) + '">放弃</button></div>';
-    }
-    parts.push('<div class="msg-row user">'
-      + (images.length ? '<div class="user-img-strip">' + images.map(p => '<img class="user-img-thumb" src="' + escapeHtml(fileDownloadUrl(p)) + '" alt="附图">').join('') + '</div>' : '')
-      + '<div class="msg-bubble">' + escapeHtml(cleanText || op.text) + '</div>'
-      + stHtml
-      + '</div>');
+    const sig = 'op|' + op.status + '|' + (op.mode || '') + '|' + (op.error || '') + '|' + fastTextSig(op.text);
+    nodes.push({
+      key: op.localId,
+      sig,
+      renderHtml: () => {
+        const { images, cleanText } = extractUserImages(op.text);
+        let stHtml = '';
+        if (op.status === 'sending') {
+          stHtml = '<div class="opt-status sending">' + (op.mode === 'steer' ? '⚡ 正在引导发送...' : '发送中...') + '</div>';
+        } else if (op.status === 'sent') {
+          stHtml = '<div class="opt-status">已发出 · 等待终端响应</div>';
+        } else if (op.status === 'unconfirmed') {
+          stHtml = '<div class="opt-status unconfirmed">终端未确认 '
+            + '<button type="button" data-act="retry-opt" data-opt-id="' + escapeHtml(op.localId) + '">重发</button>'
+            + '<button type="button" data-act="edit-opt" data-opt-id="' + escapeHtml(op.localId) + '">编辑</button></div>';
+        } else if (op.status === 'failed') {
+          stHtml = '<div class="opt-status failed">发送失败' + (op.error ? '：' + escapeHtml(op.error) : '') + ' '
+            + '<button type="button" data-act="retry-opt" data-opt-id="' + escapeHtml(op.localId) + '">重试</button>'
+            + '<button type="button" data-act="edit-opt" data-opt-id="' + escapeHtml(op.localId) + '">编辑</button>'
+            + '<button type="button" data-act="drop-opt" data-opt-id="' + escapeHtml(op.localId) + '">放弃</button></div>';
+        }
+        return '<div class="msg-row user">'
+          + (images.length ? '<div class="user-img-strip">' + images.map(p => '<img class="user-img-thumb" src="' + escapeHtml(fileDownloadUrl(p)) + '" alt="附图">').join('') + '</div>' : '')
+          + '<div class="msg-bubble">' + escapeHtml(cleanText || op.text) + '</div>'
+          + stHtml
+          + '</div>';
+      }
+    });
   }
 
   if (active.runState === 'running') {
-    parts.push('<div class="typing-footer"><span class="spinner"></span><span>思考 / 处理中...</span></div>');
+    nodes.push({
+      key: 'sys_typing',
+      sig: '1',
+      renderHtml: () => '<div class="typing-footer"><span class="spinner"></span><span>思考 / 处理中...</span></div>'
+    });
   }
 
-  parts.push('</div>');
-  return parts.join('');
+  return { emptyMode: false, emptyHtml: '', nodes };
+}
+
+export function renderMessagesHtml(store, fileSizeCache) {
+  const spec = buildMessageNodeSpecs(store, fileSizeCache);
+  if (spec.emptyMode) return spec.emptyHtml;
+  return '<div class="chat-messages-inner">' + spec.nodes.map(n => n.renderHtml()).join('') + '</div>';
 }
 
 // Render pending_question card with preserved user selection drafts.
@@ -507,11 +614,11 @@ export function renderPendingQuestionHtml(store) {
   }
   const qid = pq.id || ('q_' + pq.seq);
   if (!store.ui.questionDrafts.has(qid)) {
-    store.ui.questionDrafts.set(qid, pq.questions.map(() => ({
+    setBoundedMap(store.ui.questionDrafts, qid, pq.questions.map(() => ({
       selected: new Set(),
       useOther: false,
       otherText: ''
-    })));
+    })), 200);
   }
   const drafts = store.ui.questionDrafts.get(qid);
 
@@ -563,7 +670,7 @@ export function renderPendingQuestionHtml(store) {
 // Render all 4 kinds of pending_auth_prompt: askpass, pty_secret, oauth_handoff, tui_confirm.
 export function renderPendingAuthHtml(store) {
   const ap = store.active.pendingAuthPrompt;
-  if (!ap || !ap.prompt_id) return '';
+  if (!ap || !ap.prompt_id || isAuthPromptExpired(ap)) return '';
   const pid = ap.wt_pid || store.active.boundPid;
 
   if (ap.kind === 'tui_confirm') {
