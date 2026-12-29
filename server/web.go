@@ -10,6 +10,7 @@ import (
 	"embed"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -981,6 +982,63 @@ func runWebServer(args []string) (exitCode int) {
 	mux := http.NewServeMux()
 	checkAuth := newWebCheckAuth(token, noAuth, allowLAN, allowedHosts, relayMgr)
 	registerXtermAssetRoutes(mux, checkAuth)
+
+	mux.HandleFunc("/api/agy/auto-retry/config", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			cfg := loadAutoRetryPersistentConfigCached(false)
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			_ = json.NewEncoder(w).Encode(cfg)
+		case http.MethodPost:
+			r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
+			var patch struct {
+				Enabled      *bool   `json:"enabled"`
+				MaxAttempts  *int    `json:"max_attempts"`
+				BaseDelaySec *int    `json:"base_delay_sec"`
+				CooldownSec  *int    `json:"cooldown_sec"`
+				Prompt       *string `json:"prompt"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+				http.Error(w, "invalid json", http.StatusBadRequest)
+				return
+			}
+			saved, err := patchAutoRetryPersistentConfig(func(cur *AutoRetryPersistentConfig) {
+				if patch.Enabled != nil {
+					cur.Enabled = *patch.Enabled
+				}
+				if patch.MaxAttempts != nil {
+					cur.MaxAttempts = *patch.MaxAttempts
+				}
+				if patch.BaseDelaySec != nil {
+					cur.BaseDelaySec = *patch.BaseDelaySec
+				}
+				if patch.CooldownSec != nil {
+					cur.CooldownSec = *patch.CooldownSec
+				}
+				if patch.Prompt != nil {
+					cur.Prompt = *patch.Prompt
+				}
+			})
+			if err != nil {
+				var vErr autoRetryValidationError
+				if errors.As(err, &vErr) {
+					http.Error(w, vErr.Error(), http.StatusBadRequest)
+				} else {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+				}
+				return
+			}
+			legacyRetry.ReloadConfig()
+			go broadcastRetryConfigReload()
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			_ = json.NewEncoder(w).Encode(saved)
+		default:
+			http.Error(w, "GET or POST only", http.StatusMethodNotAllowed)
+		}
+	})
 
 	mux.HandleFunc("/api/sessions", func(w http.ResponseWriter, r *http.Request) {
 		if !checkAuth(w, r) {
@@ -2013,6 +2071,7 @@ const webIndexHTML = `<!DOCTYPE html>
     <span class="retry-text" id="retryText"></span>
     <button id="btnRetryNow">立即重试</button>
     <button id="btnRetryCancel">取消</button>
+    <button id="btnRetryDisable" title="关闭全局失败自动发“继续”">关闭自动重试</button>
   </div>
   <div id="termWrap">
     <button id="btnBottom" type="button" title="回到底部" aria-label="回到底部">
@@ -2061,6 +2120,7 @@ const retryBanner = document.getElementById('retryBanner');
 const retryText = document.getElementById('retryText');
 const btnRetryNow = document.getElementById('btnRetryNow');
 const btnRetryCancel = document.getElementById('btnRetryCancel');
+const btnRetryDisable = document.getElementById('btnRetryDisable');
 
 const urlParams = new URLSearchParams(location.search);
 const initialPidParam = urlParams.get('pid') || '';
@@ -3950,6 +4010,38 @@ btnRetryCancel.onclick = () => {
   updateRetryBanner();
   focusActiveTerm();
 };
+if (btnRetryDisable) {
+  btnRetryDisable.onclick = async () => {
+    btnRetryDisable.blur();
+    const p = activePane();
+    if (readOnly) {
+      if (p) setPaneStatus(p, '只读中（点「只读中」恢复输入）', 'warn');
+      return;
+    }
+    btnRetryDisable.disabled = true;
+    try {
+      const resp = await fetch('/api/agy/auto-retry/config', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: false })
+      });
+      if (resp.ok) {
+        if (p) {
+          applyRetryState(p.pid, null);
+          setPaneStatus(p, '已关闭全局自动重试（可在偏好设置重新开启）', 'ok');
+        }
+      } else if (p) {
+        setPaneStatus(p, '关闭自动重试失败（HTTP ' + resp.status + '）', 'err');
+      }
+    } catch (_) {
+      if (p) setPaneStatus(p, '关闭自动重试失败，请检查网络连接', 'err');
+    } finally {
+      btnRetryDisable.disabled = false;
+      focusActiveTerm();
+    }
+  };
+}
 
 ['pointerdown', 'pointerup', 'pointercancel', 'touchstart', 'touchmove', 'touchend', 'touchcancel'].forEach(evName => {
   btnBottom.addEventListener(evName, e => {

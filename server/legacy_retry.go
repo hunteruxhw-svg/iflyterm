@@ -165,6 +165,10 @@ func (m *legacyRetryManager) ensureGuard(s liveSession) {
 			m.publish(g.pid, st)
 		},
 	)
+	g.watcher.SetConfigReloader(loadEffectiveAutoRetryConfig)
+	g.watcher.SetSessionBusyHook(func() bool {
+		return isAgySessionBusyOrReviewing(g.pid)
+	})
 
 	m.mu.Lock()
 	if m.closed {
@@ -310,5 +314,20 @@ func (m *legacyRetryManager) RetryNow(pid uint32) {
 	m.mu.Unlock()
 	if g != nil && g.watcher != nil {
 		g.watcher.RetryNow()
+	}
+}
+
+func (m *legacyRetryManager) ReloadConfig() {
+	cfg := defaultAutoRetryConfigForce()
+	m.mu.Lock()
+	watchers := make([]*autoRetryWatcher, 0, len(m.guards))
+	for _, g := range m.guards {
+		if g != nil && g.watcher != nil {
+			watchers = append(watchers, g.watcher)
+		}
+	}
+	m.mu.Unlock()
+	for _, w := range watchers {
+		w.ApplyConfig(cfg)
 	}
 }

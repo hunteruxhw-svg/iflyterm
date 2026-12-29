@@ -2,8 +2,12 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
+	"net"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,15 +17,280 @@ import (
 )
 
 const (
-	autoRetryErrorPattern       = "agent executor error: generating and executing: request failed: post"
-	defaultAutoRetryMaxAttempts = 5
-	defaultAutoRetryBaseDelay   = 5 * time.Second
-	defaultAutoRetryPrompt      = "继续"
-	defaultPostSendCooldown     = 2500 * time.Millisecond
-	defaultSuccessResetWindow   = 120 * time.Second
-	defaultResizeGraceWindow    = 800 * time.Millisecond
-	defaultEnterDelay           = 80 * time.Millisecond
+	autoRetryErrorPattern         = "agent executor error: generating and executing: request failed: post"
+	defaultAutoRetryMaxAttempts   = 3
+	defaultAutoRetryBaseDelay     = 10 * time.Second
+	defaultAutoRetryPrompt        = "继续"
+	defaultPostSendCooldown       = 15 * time.Second
+	defaultSuccessResetWindow     = 120 * time.Second
+	defaultResizeGraceWindow      = 2500 * time.Millisecond
+	defaultEnterDelay             = 80 * time.Millisecond
+	defaultQuietActivityRunes     = 80
+	defaultHandledSigMemoryWindow = 10 * time.Minute
+	maxBusyDeferChecks            = 3
+	busyDeferInterval             = 1200 * time.Millisecond
+	wideContinuationRune          = rune(0)
 )
+
+type autoRetryValidationError struct {
+	msg string
+}
+
+func (e autoRetryValidationError) Error() string { return e.msg }
+
+// AutoRetryPersistentConfig is the user-editable persistent auto-retry configuration
+// stored under stateRootDir()/auto-retry-config.json and exposed via /api/agy/auto-retry/config.
+type AutoRetryPersistentConfig struct {
+	Enabled      bool   `json:"enabled"`
+	MaxAttempts  int    `json:"max_attempts"`
+	BaseDelaySec int    `json:"base_delay_sec"`
+	CooldownSec  int    `json:"cooldown_sec"`
+	Prompt       string `json:"prompt"`
+	EnvForcedOff bool   `json:"env_forced_off,omitempty"`
+}
+
+var (
+	autoRetryConfigPathOverride string
+	autoRetryConfigPathMu       sync.RWMutex
+	autoRetryConfigWriteMu      sync.Mutex
+	autoRetryConfigCacheMu      sync.Mutex
+	autoRetryConfigCachePath    string
+	autoRetryConfigCacheMtime   time.Time
+	autoRetryConfigCacheChecked time.Time
+	autoRetryConfigCacheVal     *AutoRetryPersistentConfig
+
+	agyBindingStateCacheMu      sync.Mutex
+	agyBindingStateCachePath    string
+	agyBindingStateCacheMtime   time.Time
+	agyBindingStateCacheChecked time.Time
+	agyBindingStateCacheMap     map[uint32]agyBinding
+	agyBindingsPathOverride     string
+
+	reTimerDurationToken = regexp.MustCompile(`\b\d+(?:\.\d+)?\s*(?:ms|s|m|h)\b|\b\d{1,2}:\d{2}(?::\d{2})?\b`)
+)
+
+func autoRetryConfigPath() string {
+	autoRetryConfigPathMu.RLock()
+	ov := autoRetryConfigPathOverride
+	autoRetryConfigPathMu.RUnlock()
+	if ov != "" {
+		return ov
+	}
+	return filepath.Join(stateRootDir(), "auto-retry-config.json")
+}
+
+func isAutoRetryEnvForcedOff() bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv("WT_MIRROR_AUTO_RETRY")))
+	return v == "0" || v == "false" || v == "off" || v == "no"
+}
+
+func defaultAutoRetryPersistentConfig() AutoRetryPersistentConfig {
+	return AutoRetryPersistentConfig{
+		Enabled:      true,
+		MaxAttempts:  defaultAutoRetryMaxAttempts,
+		BaseDelaySec: int(defaultAutoRetryBaseDelay / time.Second),
+		CooldownSec:  int(defaultPostSendCooldown / time.Second),
+		Prompt:       defaultAutoRetryPrompt,
+		EnvForcedOff: isAutoRetryEnvForcedOff(),
+	}
+}
+
+func normalizeAutoRetryPersistentConfig(in AutoRetryPersistentConfig) (AutoRetryPersistentConfig, error) {
+	out := in
+	if out.MaxAttempts == 0 {
+		out.MaxAttempts = defaultAutoRetryMaxAttempts
+	}
+	if out.MaxAttempts < 1 || out.MaxAttempts > 10 {
+		return out, autoRetryValidationError{msg: "max_attempts 必须在 1 到 10 之间"}
+	}
+	if out.BaseDelaySec == 0 {
+		out.BaseDelaySec = int(defaultAutoRetryBaseDelay / time.Second)
+	}
+	if out.BaseDelaySec < 3 || out.BaseDelaySec > 120 {
+		return out, autoRetryValidationError{msg: "base_delay_sec 必须在 3 到 120 秒之间"}
+	}
+	if out.CooldownSec == 0 {
+		out.CooldownSec = int(defaultPostSendCooldown / time.Second)
+	}
+	if out.CooldownSec < 5 || out.CooldownSec > 120 {
+		return out, autoRetryValidationError{msg: "cooldown_sec 必须在 5 到 120 秒之间"}
+	}
+	out.Prompt = sanitizeSingleLine(out.Prompt)
+	if out.Prompt == "" {
+		out.Prompt = defaultAutoRetryPrompt
+	}
+	if utf8.RuneCountInString(out.Prompt) > 64 {
+		return out, autoRetryValidationError{msg: "prompt 长度不能超过 64 个字符"}
+	}
+	for _, r := range out.Prompt {
+		if unicode.IsControl(r) {
+			return out, autoRetryValidationError{msg: "prompt 包含非法控制字符"}
+		}
+	}
+	out.EnvForcedOff = isAutoRetryEnvForcedOff()
+	return out, nil
+}
+
+func loadAutoRetryPersistentConfigCached(force bool) AutoRetryPersistentConfig {
+	cfgPath := autoRetryConfigPath()
+	now := time.Now()
+
+	autoRetryConfigCacheMu.Lock()
+	defer autoRetryConfigCacheMu.Unlock()
+
+	if !force && autoRetryConfigCachePath == cfgPath && autoRetryConfigCacheVal != nil &&
+		now.Sub(autoRetryConfigCacheChecked) < 2*time.Second {
+		cp := *autoRetryConfigCacheVal
+		cp.EnvForcedOff = isAutoRetryEnvForcedOff()
+		return cp
+	}
+	autoRetryConfigCacheChecked = now
+
+	fi, err := os.Stat(cfgPath)
+	if err != nil {
+		def := defaultAutoRetryPersistentConfig()
+		autoRetryConfigCachePath = cfgPath
+		autoRetryConfigCacheMtime = time.Time{}
+		autoRetryConfigCacheVal = &def
+		return def
+	}
+	if !force && autoRetryConfigCachePath == cfgPath && autoRetryConfigCacheVal != nil &&
+		fi.ModTime().Equal(autoRetryConfigCacheMtime) {
+		cp := *autoRetryConfigCacheVal
+		cp.EnvForcedOff = isAutoRetryEnvForcedOff()
+		return cp
+	}
+
+	raw, rerr := os.ReadFile(cfgPath)
+	if rerr != nil {
+		def := defaultAutoRetryPersistentConfig()
+		autoRetryConfigCachePath = cfgPath
+		autoRetryConfigCacheMtime = time.Time{}
+		autoRetryConfigCacheVal = &def
+		return def
+	}
+	loaded := defaultAutoRetryPersistentConfig()
+	if jerr := json.Unmarshal(raw, &loaded); jerr == nil {
+		if norm, nerr := normalizeAutoRetryPersistentConfig(loaded); nerr == nil {
+			loaded = norm
+		} else {
+			// Fall back to safe defaults if on-disk file was manually corrupted with out-of-range fields.
+			loaded = defaultAutoRetryPersistentConfig()
+		}
+	} else {
+		loaded = defaultAutoRetryPersistentConfig()
+	}
+	loaded.EnvForcedOff = isAutoRetryEnvForcedOff()
+	autoRetryConfigCachePath = cfgPath
+	autoRetryConfigCacheMtime = fi.ModTime()
+	cp := loaded
+	autoRetryConfigCacheVal = &cp
+	return loaded
+}
+
+func saveAutoRetryPersistentConfig(in AutoRetryPersistentConfig) (AutoRetryPersistentConfig, error) {
+	autoRetryConfigWriteMu.Lock()
+	defer autoRetryConfigWriteMu.Unlock()
+	return saveAutoRetryPersistentConfigLocked(in)
+}
+
+func patchAutoRetryPersistentConfig(mutate func(*AutoRetryPersistentConfig)) (AutoRetryPersistentConfig, error) {
+	autoRetryConfigWriteMu.Lock()
+	defer autoRetryConfigWriteMu.Unlock()
+	cur := loadAutoRetryPersistentConfigCached(true)
+	mutate(&cur)
+	return saveAutoRetryPersistentConfigLocked(cur)
+}
+
+func saveAutoRetryPersistentConfigLocked(in AutoRetryPersistentConfig) (AutoRetryPersistentConfig, error) {
+	norm, err := normalizeAutoRetryPersistentConfig(in)
+	if err != nil {
+		return norm, err
+	}
+	toDisk := struct {
+		Enabled      bool   `json:"enabled"`
+		MaxAttempts  int    `json:"max_attempts"`
+		BaseDelaySec int    `json:"base_delay_sec"`
+		CooldownSec  int    `json:"cooldown_sec"`
+		Prompt       string `json:"prompt"`
+	}{
+		Enabled:      norm.Enabled,
+		MaxAttempts:  norm.MaxAttempts,
+		BaseDelaySec: norm.BaseDelaySec,
+		CooldownSec:  norm.CooldownSec,
+		Prompt:       norm.Prompt,
+	}
+	data, err := json.MarshalIndent(toDisk, "", "  ")
+	if err != nil {
+		return norm, err
+	}
+	cfgPath := autoRetryConfigPath()
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
+		return norm, err
+	}
+	if err := atomicWriteFile(cfgPath, append(data, '\n')); err != nil {
+		return norm, err
+	}
+	autoRetryConfigCacheMu.Lock()
+	autoRetryConfigCachePath = cfgPath
+	if fi, serr := os.Stat(cfgPath); serr == nil {
+		autoRetryConfigCacheMtime = fi.ModTime()
+	}
+	autoRetryConfigCacheChecked = time.Now()
+	cp := norm
+	autoRetryConfigCacheVal = &cp
+	autoRetryConfigCacheMu.Unlock()
+	return norm, nil
+}
+
+// isAgySessionBusyOrReviewing checks agy-bindings.json (cached ~1s) to see whether
+// the agy session bound to wtPID is actively running or waiting for user review.
+// In either state, auto-retry MUST NOT fire or inject "继续".
+func isAgySessionBusyOrReviewing(wtPID uint32) bool {
+	if wtPID == 0 {
+		return false
+	}
+	agyBindingStateCacheMu.Lock()
+	bPath := agyBindingsPathOverride
+	if bPath == "" {
+		bPath = filepath.Join(stateRootDir(), "agy-bindings.json")
+	}
+	now := time.Now()
+	needRead := agyBindingStateCachePath != bPath ||
+		agyBindingStateCacheMap == nil ||
+		now.Sub(agyBindingStateCacheChecked) >= time.Second
+	if needRead {
+		agyBindingStateCacheChecked = now
+		fi, err := os.Stat(bPath)
+		if err != nil {
+			agyBindingStateCachePath = bPath
+			agyBindingStateCacheMtime = time.Time{}
+			agyBindingStateCacheMap = map[uint32]agyBinding{}
+		} else if agyBindingStateCachePath != bPath || !fi.ModTime().Equal(agyBindingStateCacheMtime) || agyBindingStateCacheMap == nil {
+			if raw, rerr := os.ReadFile(bPath); rerr == nil {
+				var list []agyBinding
+				if json.Unmarshal(raw, &list) == nil {
+					m := make(map[uint32]agyBinding, len(list))
+					for _, b := range list {
+						if b.WTPID != 0 {
+							m[b.WTPID] = b
+						}
+					}
+					agyBindingStateCacheMap = m
+					agyBindingStateCachePath = bPath
+					agyBindingStateCacheMtime = fi.ModTime()
+				}
+			}
+		}
+	}
+	b, ok := agyBindingStateCacheMap[wtPID]
+	agyBindingStateCacheMu.Unlock()
+	if !ok {
+		return false
+	}
+	st := freshHookRunState(b.RunState, b.UpdatedAt)
+	return st == "running" || st == "needs_review"
+}
 
 // AutoRetryState represents the current auto-retry state for a mirrored terminal session.
 type AutoRetryState struct {
@@ -47,54 +316,88 @@ type autoRetryConfig struct {
 	ResizeGraceWindow  time.Duration
 	EnterDelay         time.Duration
 	TickInterval       time.Duration
+	QuietActivityRunes int
+	BusyDeferInterval  time.Duration
 }
 
 func defaultAutoRetryConfig() autoRetryConfig {
-	enabled := true
-	if v := strings.TrimSpace(strings.ToLower(os.Getenv("WT_MIRROR_AUTO_RETRY"))); v == "0" || v == "false" || v == "off" || v == "no" {
-		enabled = false
+	return loadEffectiveAutoRetryConfig(false)
+}
+
+func defaultAutoRetryConfigForce() autoRetryConfig {
+	return loadEffectiveAutoRetryConfig(true)
+}
+
+func loadEffectiveAutoRetryConfig(force bool) autoRetryConfig {
+	p := loadAutoRetryPersistentConfigCached(force)
+	enabled := p.Enabled && !p.EnvForcedOff
+	prompt := p.Prompt
+	if envPrompt := sanitizeSingleLine(os.Getenv("WT_MIRROR_AUTO_RETRY_PROMPT")); envPrompt != "" {
+		prompt = envPrompt
 	}
-	prompt := strings.TrimSpace(os.Getenv("WT_MIRROR_AUTO_RETRY_PROMPT"))
-	if prompt == "" {
-		prompt = defaultAutoRetryPrompt
+	maxAttempts := p.MaxAttempts
+	if envMax := strings.TrimSpace(os.Getenv("WT_MIRROR_AUTO_RETRY_MAX_ATTEMPTS")); envMax != "" {
+		if n, err := strconv.Atoi(envMax); err == nil && n >= 1 && n <= 10 {
+			maxAttempts = n
+		}
+	}
+	baseDelay := time.Duration(p.BaseDelaySec) * time.Second
+	if envDelay := strings.TrimSpace(os.Getenv("WT_MIRROR_AUTO_RETRY_BASE_DELAY_SEC")); envDelay != "" {
+		if n, err := strconv.Atoi(envDelay); err == nil && n >= 3 && n <= 120 {
+			baseDelay = time.Duration(n) * time.Second
+		}
+	}
+	cooldown := time.Duration(p.CooldownSec) * time.Second
+	if envCd := strings.TrimSpace(os.Getenv("WT_MIRROR_AUTO_RETRY_COOLDOWN_SEC")); envCd != "" {
+		if n, err := strconv.Atoi(envCd); err == nil && n >= 5 && n <= 120 {
+			cooldown = time.Duration(n) * time.Second
+		}
 	}
 	return autoRetryConfig{
 		Enabled:            enabled,
-		MaxAttempts:        defaultAutoRetryMaxAttempts,
-		BaseDelay:          defaultAutoRetryBaseDelay,
+		MaxAttempts:        maxAttempts,
+		BaseDelay:          baseDelay,
 		Prompt:             prompt,
-		PostSendCooldown:   defaultPostSendCooldown,
+		PostSendCooldown:   cooldown,
 		SuccessResetWindow: defaultSuccessResetWindow,
 		ResizeGraceWindow:  defaultResizeGraceWindow,
 		EnterDelay:         defaultEnterDelay,
 		TickInterval:       time.Second,
+		QuietActivityRunes: defaultQuietActivityRunes,
+		BusyDeferInterval:  busyDeferInterval,
 	}
 }
 
 // autoRetryWatcher monitors a ConPTY VT output stream for agy's transient POST error
-// and triggers a linear-backoff countdown auto-retry (5s, 10s, 15s, 20s, 25s).
+// and triggers a linear-backoff countdown auto-retry (default 10s, 20s, 30s).
 type autoRetryWatcher struct {
 	cfg            autoRetryConfig
 	isTargetActive func() bool
+	isSessionBusy  func() bool
 	sendInput      func(data []byte) error
 	atomicSendFn   func(prompt []byte, enterDelay time.Duration, enter []byte) error
+	configReloader func(force bool) autoRetryConfig
 	onStateChange  func(st AutoRetryState)
 
-	mu                sync.Mutex
-	screen            *vtTextScreen
-	closed            bool
-	state             AutoRetryState
-	attempts          int // completed auto-retry sends in current failure streak (0..MaxAttempts)
-	baselineCount     int
-	baselineSig       string
-	lastRetrySentAt   time.Time
-	resizeGraceUntil  time.Time
-	lastScanAt        time.Time
-	gen               uint64
-	stopCountdown     chan struct{}
-	stopResetTimer    chan struct{}
-	deferredScanTimer *time.Timer
-	nowFunc           func() time.Time
+	mu                      sync.Mutex
+	screen                  *vtTextScreen
+	closed                  bool
+	state                   AutoRetryState
+	attempts                int // completed auto-retry sends in current failure streak (0..MaxAttempts)
+	baselineCount           int
+	baselineSig             string
+	lastHandledSig          string
+	lastHandledAt           time.Time
+	busyDeferCount          int
+	countingStartScreenText string
+	lastRetrySentAt         time.Time
+	resizeGraceUntil        time.Time
+	lastScanAt              time.Time
+	gen                     uint64
+	stopCountdown           chan struct{}
+	stopResetTimer          chan struct{}
+	deferredScanTimer       *time.Timer
+	nowFunc                 func() time.Time
 }
 
 func newAutoRetryWatcher(
@@ -116,6 +419,12 @@ func newAutoRetryWatcher(
 	if cfg.TickInterval <= 0 {
 		cfg.TickInterval = time.Second
 	}
+	if cfg.QuietActivityRunes <= 0 {
+		cfg.QuietActivityRunes = defaultQuietActivityRunes
+	}
+	if cfg.BusyDeferInterval <= 0 {
+		cfg.BusyDeferInterval = busyDeferInterval
+	}
 	return &autoRetryWatcher{
 		cfg:            cfg,
 		isTargetActive: isTargetActive,
@@ -132,6 +441,88 @@ func (w *autoRetryWatcher) now() time.Time {
 		return w.nowFunc()
 	}
 	return time.Now()
+}
+
+// SetConfigReloader installs a lightweight hot-reload hook (used by broker/legacyRetry)
+// so toggling auto-retry via /api/agy/auto-retry/config takes effect without restarting tabs.
+func (w *autoRetryWatcher) SetConfigReloader(fn func(force bool) autoRetryConfig) {
+	w.mu.Lock()
+	w.configReloader = fn
+	w.mu.Unlock()
+}
+
+// SetSessionBusyHook installs a hook that returns true while the bound agy session is actively
+// running or awaiting review (from agy-bindings.json). When busy, auto-retry defers briefly
+// instead of immediately absorbing the baseline so async hook transitions to idle never drop
+// a real POST failure.
+func (w *autoRetryWatcher) SetSessionBusyHook(fn func() bool) {
+	w.mu.Lock()
+	w.isSessionBusy = fn
+	w.mu.Unlock()
+}
+
+// ApplyConfig updates the watcher's runtime auto-retry config. Disabling auto-retry
+// immediately cancels any active countdown and returns state to idle.
+func (w *autoRetryWatcher) ApplyConfig(cfg autoRetryConfig) {
+	if cfg.MaxAttempts <= 0 {
+		cfg.MaxAttempts = defaultAutoRetryMaxAttempts
+	}
+	if cfg.BaseDelay <= 0 {
+		cfg.BaseDelay = defaultAutoRetryBaseDelay
+	}
+	if cfg.Prompt == "" {
+		cfg.Prompt = defaultAutoRetryPrompt
+	}
+	if cfg.TickInterval <= 0 {
+		cfg.TickInterval = time.Second
+	}
+	if cfg.QuietActivityRunes <= 0 {
+		cfg.QuietActivityRunes = defaultQuietActivityRunes
+	}
+	if cfg.BusyDeferInterval <= 0 {
+		cfg.BusyDeferInterval = busyDeferInterval
+	}
+
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return
+	}
+	wasEnabled := w.cfg.Enabled
+	w.cfg = cfg
+	w.state.MaxAttempts = cfg.MaxAttempts
+	if !cfg.Enabled {
+		// Fast path: already disabled and idle — avoid scanning screen or bumping gen on hot PTY Feed.
+		if !wasEnabled && w.state.Status == "idle" {
+			w.mu.Unlock()
+			return
+		}
+		changed := w.state.Status != "idle"
+		w.gen++
+		w.stopTimersLocked()
+		count, sig := w.screen.ScanError(autoRetryErrorPattern)
+		w.baselineCount = count
+		w.baselineSig = sig
+		if sig != "" {
+			w.lastHandledSig = sig
+			w.lastHandledAt = w.now()
+		}
+		w.attempts = 0
+		w.busyDeferCount = 0
+		w.countingStartScreenText = ""
+		w.state = AutoRetryState{
+			Status:      "idle",
+			MaxAttempts: cfg.MaxAttempts,
+		}
+		st := w.state
+		cb := w.onStateChange
+		w.mu.Unlock()
+		if changed && cb != nil {
+			cb(st)
+		}
+		return
+	}
+	w.mu.Unlock()
 }
 
 // State returns a snapshot of the current auto-retry state.
@@ -204,6 +595,10 @@ func (w *autoRetryWatcher) Seed(raw []byte) {
 	count, sig := w.screen.ScanError(autoRetryErrorPattern)
 	w.baselineCount = count
 	w.baselineSig = sig
+	if sig != "" {
+		w.lastHandledSig = sig
+		w.lastHandledAt = w.now()
+	}
 }
 
 // Resize notifies the virtual screen of terminal size changes and starts a short
@@ -247,7 +642,12 @@ func (w *autoRetryWatcher) cancelOrReset(resetStreak bool) {
 	w.baselineSig = sig
 	if resetStreak {
 		w.attempts = 0
+		w.lastRetrySentAt = time.Time{}
+		w.lastHandledSig = ""
+		w.lastHandledAt = time.Time{}
 	}
+	w.busyDeferCount = 0
+	w.countingStartScreenText = ""
 	w.state = AutoRetryState{
 		Status:      "idle",
 		MaxAttempts: w.cfg.MaxAttempts,
@@ -297,13 +697,35 @@ func (w *autoRetryWatcher) Feed(raw []byte) {
 	// Always keep the virtual text screen updated so SnapshotScreenLines() works even when
 	// auto-retry triggering itself is disabled (e.g. WT_MIRROR_AUTO_RETRY=0).
 	w.screen.Feed(raw)
+	reloader := w.configReloader
+	w.mu.Unlock()
+
+	if reloader != nil {
+		w.ApplyConfig(reloader(false))
+	}
+
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return
+	}
 	if !w.cfg.Enabled {
 		w.mu.Unlock()
 		return
 	}
 
-	// While a countdown is actively running, keep screen updated but do not re-trigger.
+	// While a countdown is actively running, check whether the virtual screen actually gained
+	// substantial new non-error text (net screen rune diff rather than static TUI redraws).
 	if w.state.Status == "counting" {
+		if !chunkMaybeHasErrorHint(raw) && w.cfg.QuietActivityRunes > 0 {
+			curScreenText := w.screen.normalizedVisibleText()
+			if netAddedRunes(w.countingStartScreenText, curScreenText) >= w.cfg.QuietActivityRunes {
+				gen := w.gen
+				w.mu.Unlock()
+				w.cancelCountdownAsRecovered(gen)
+				return
+			}
+		}
 		w.mu.Unlock()
 		return
 	}
@@ -321,6 +743,35 @@ func (w *autoRetryWatcher) Feed(raw []byte) {
 	w.evaluateScreen(false)
 }
 
+func (w *autoRetryWatcher) cancelCountdownAsRecovered(gen uint64) {
+	w.mu.Lock()
+	if w.closed || w.gen != gen || w.state.Status != "counting" {
+		w.mu.Unlock()
+		return
+	}
+	w.gen++
+	w.stopTimersLocked()
+	count, sig := w.screen.ScanError(autoRetryErrorPattern)
+	w.baselineCount = count
+	w.baselineSig = sig
+	if sig != "" {
+		w.lastHandledSig = sig
+		w.lastHandledAt = w.now()
+	}
+	w.busyDeferCount = 0
+	w.countingStartScreenText = ""
+	w.state = AutoRetryState{
+		Status:      "idle",
+		MaxAttempts: w.cfg.MaxAttempts,
+	}
+	st := w.state
+	cb := w.onStateChange
+	w.mu.Unlock()
+	if cb != nil {
+		cb(st)
+	}
+}
+
 func (w *autoRetryWatcher) evaluateScreen(fromDeferred bool) {
 	w.mu.Lock()
 	if w.closed || w.state.Status == "counting" {
@@ -332,8 +783,14 @@ func (w *autoRetryWatcher) evaluateScreen(fromDeferred bool) {
 
 	count, sig := w.screen.ScanError(autoRetryErrorPattern)
 
-	// If screen was cleared or old errors scrolled off, lower baseline accordingly.
+	// If screen was cleared or old errors scrolled off, lower baseline accordingly,
+	// while keeping lastHandledSig intact so TUI page switches / full redraws that bring
+	// the same old error back into view never re-trigger auto-retry.
 	if count < w.baselineCount {
+		if w.baselineSig != "" {
+			w.lastHandledSig = w.baselineSig
+			w.lastHandledAt = now
+		}
 		w.baselineCount = count
 		if count == 0 {
 			w.baselineSig = ""
@@ -348,6 +805,10 @@ func (w *autoRetryWatcher) evaluateScreen(fromDeferred bool) {
 	if now.Before(w.resizeGraceUntil) {
 		if count <= w.baselineCount {
 			w.baselineSig = sig
+			if sig != "" {
+				w.lastHandledSig = sig
+				w.lastHandledAt = now
+			}
 			w.mu.Unlock()
 			return
 		}
@@ -372,41 +833,88 @@ func (w *autoRetryWatcher) evaluateScreen(fromDeferred bool) {
 	isNewError := false
 	if count > 0 {
 		if count > w.baselineCount {
+			// Guard against screen clear -> redraw bringing the exact same old error(s) back (0 -> N).
+			if w.baselineCount == 0 && sig != "" && sig == w.lastHandledSig &&
+				!w.lastHandledAt.IsZero() && now.Sub(w.lastHandledAt) < defaultHandledSigMemoryWindow {
+				w.baselineCount = count
+				w.baselineSig = sig
+				w.mu.Unlock()
+				return
+			}
 			isNewError = true
 		} else if sig != "" && sig != w.baselineSig {
 			isNewError = true
 		}
 	}
 	if !isNewError {
+		w.busyDeferCount = 0
 		w.mu.Unlock()
 		return
 	}
 
-	// Already exhausted 5 attempts: absorb new baseline and stay stopped until user intervenes.
+	// Already exhausted attempts: absorb new baseline and stay stopped until user intervenes.
 	if w.state.Status == "exhausted" {
 		w.baselineCount = count
 		w.baselineSig = sig
+		if sig != "" {
+			w.lastHandledSig = sig
+			w.lastHandledAt = now
+		}
 		w.mu.Unlock()
 		return
 	}
 
-	// Verify target process (agy.exe) outside lock before triggering.
+	// Verify target process (agy.exe + echo + auth) and session busy state outside lock.
 	targetCheck := w.isTargetActive
+	busyCheck := w.isSessionBusy
 	w.mu.Unlock()
 
 	if targetCheck != nil && !targetCheck() {
-		// Not agy.exe (e.g. pwsh cat/grep/git diff): absorb baseline so it won't keep re-checking.
+		// Not agy.exe or terminal waiting for password/auth: absorb baseline immediately.
 		w.mu.Lock()
-		if !w.closed && w.state.Status == "idle" {
+		if !w.closed && (w.state.Status == "idle" || w.state.Status == "retrying") {
 			w.baselineCount = count
 			w.baselineSig = sig
+			if sig != "" {
+				w.lastHandledSig = sig
+				w.lastHandledAt = w.now()
+			}
+			w.busyDeferCount = 0
+		}
+		w.mu.Unlock()
+		return
+	}
+
+	if busyCheck != nil && busyCheck() {
+		// Hook state may lag a real POST failure by ~1s (async hook write + cache).
+		// Defer briefly a few times before absorbing so real POST failures aren't lost,
+		// while truly busy sessions that stay running never trigger auto-retry.
+		w.mu.Lock()
+		if !w.closed && (w.state.Status == "idle" || w.state.Status == "retrying") {
+			if w.deferredScanTimer != nil {
+				// A deferred recheck is already pending; don't burn defer quota on burst chunks.
+				w.mu.Unlock()
+				return
+			}
+			if w.busyDeferCount < maxBusyDeferChecks {
+				w.busyDeferCount++
+				w.scheduleDeferredScanLocked(w.cfg.BusyDeferInterval)
+			} else {
+				w.baselineCount = count
+				w.baselineSig = sig
+				if sig != "" {
+					w.lastHandledSig = sig
+					w.lastHandledAt = w.now()
+				}
+				w.busyDeferCount = 0
+			}
 		}
 		w.mu.Unlock()
 		return
 	}
 
 	w.mu.Lock()
-	if w.closed || w.state.Status == "counting" || w.state.Status == "exhausted" {
+	if w.closed || !w.cfg.Enabled || w.state.Status == "counting" || w.state.Status == "exhausted" {
 		w.mu.Unlock()
 		return
 	}
@@ -419,6 +927,12 @@ func (w *autoRetryWatcher) evaluateScreen(fromDeferred bool) {
 
 	w.baselineCount = count
 	w.baselineSig = sig
+	if sig != "" {
+		w.lastHandledSig = sig
+		w.lastHandledAt = w.now()
+	}
+	w.busyDeferCount = 0
+	w.countingStartScreenText = w.screen.normalizedVisibleText()
 	w.gen++
 	gen := w.gen
 	w.stopTimersLocked()
@@ -439,11 +953,12 @@ func (w *autoRetryWatcher) evaluateScreen(fromDeferred bool) {
 	}
 
 	nextAttempt := w.attempts + 1
-	delay := w.cfg.BaseDelay * time.Duration(nextAttempt) // Linear backoff: 5s, 10s, 15s, 20s, 25s
+	delay := w.cfg.BaseDelay * time.Duration(nextAttempt) // Linear backoff
 	delaySec := int(delay / time.Second)
 	if delaySec < 1 {
 		delaySec = 1
 	}
+	tickInterval := w.cfg.TickInterval
 	stopCh := make(chan struct{})
 	w.stopCountdown = stopCh
 	w.state = AutoRetryState{
@@ -460,11 +975,14 @@ func (w *autoRetryWatcher) evaluateScreen(fromDeferred bool) {
 	if w.onStateChange != nil {
 		w.onStateChange(st)
 	}
-	go w.runCountdown(gen, nextAttempt, delaySec, stopCh)
+	go w.runCountdown(gen, nextAttempt, delaySec, tickInterval, stopCh)
 }
 
-func (w *autoRetryWatcher) runCountdown(gen uint64, attempt int, totalSec int, stopCh <-chan struct{}) {
-	ticker := time.NewTicker(w.cfg.TickInterval)
+func (w *autoRetryWatcher) runCountdown(gen uint64, attempt int, totalSec int, tickInterval time.Duration, stopCh <-chan struct{}) {
+	if tickInterval <= 0 {
+		tickInterval = time.Second
+	}
+	ticker := time.NewTicker(tickInterval)
 	defer ticker.Stop()
 
 	rem := totalSec
@@ -473,13 +991,23 @@ func (w *autoRetryWatcher) runCountdown(gen uint64, attempt int, totalSec int, s
 		case <-stopCh:
 			return
 		case <-ticker.C:
+			w.mu.Lock()
+			targetCheck := w.isTargetActive
+			busyCheck := w.isSessionBusy
+			w.mu.Unlock()
+			// Re-check target/busy state during countdown: if agy resumed running or entered review,
+			// abort countdown immediately instead of waiting until 0.
+			if (targetCheck != nil && !targetCheck()) || (busyCheck != nil && busyCheck()) {
+				w.cancelCountdownAsRecovered(gen)
+				return
+			}
 			rem--
 			if rem <= 0 {
 				w.executeRetry(gen, attempt)
 				return
 			}
 			w.mu.Lock()
-			if w.closed || w.gen != gen || w.state.Status != "counting" {
+			if w.closed || !w.cfg.Enabled || w.gen != gen || w.state.Status != "counting" {
 				w.mu.Unlock()
 				return
 			}
@@ -502,13 +1030,24 @@ func (w *autoRetryWatcher) SetAtomicSendHook(fn func(prompt []byte, enterDelay t
 }
 
 func (w *autoRetryWatcher) executeRetry(gen uint64, attempt int) {
-	if w.isTargetActive != nil && !w.isTargetActive() {
-		w.cancelOrReset(true)
+	w.mu.Lock()
+	reloader := w.configReloader
+	targetCheck := w.isTargetActive
+	busyCheck := w.isSessionBusy
+	w.mu.Unlock()
+
+	if reloader != nil {
+		// Force bypass 2s TTL cache right before injecting "继续" so an emergency disable
+		// toggled during the final seconds of countdown always takes effect immediately.
+		w.ApplyConfig(reloader(true))
+	}
+	if (targetCheck != nil && !targetCheck()) || (busyCheck != nil && busyCheck()) {
+		w.cancelCountdownAsRecovered(gen)
 		return
 	}
 
 	w.mu.Lock()
-	if w.closed || w.gen != gen {
+	if w.closed || !w.cfg.Enabled || w.gen != gen {
 		w.mu.Unlock()
 		return
 	}
@@ -517,6 +1056,11 @@ func (w *autoRetryWatcher) executeRetry(gen uint64, attempt int) {
 	count, sig := w.screen.ScanError(autoRetryErrorPattern)
 	w.baselineCount = count
 	w.baselineSig = sig
+	// Clear remembered redraw sig for a fresh retry attempt, while keeping baselineCount/Sig.
+	w.lastHandledSig = ""
+	w.lastHandledAt = time.Time{}
+	w.busyDeferCount = 0
+	w.countingStartScreenText = ""
 
 	w.stopTimersLocked()
 	resetCh := make(chan struct{})
@@ -602,6 +1146,107 @@ func chunkMaybeHasErrorHint(raw []byte) bool {
 		bytes.Contains(lower, []byte("failed")) ||
 		bytes.Contains(lower, []byte("executor")) ||
 		bytes.Contains(lower, []byte("generating"))
+}
+
+func isSpinnerOrBoxRune(r rune) bool {
+	if r >= 0x2800 && r <= 0x28FF { // Braille spinners (⠋⠙⠹...)
+		return true
+	}
+	if r >= 0x2500 && r <= 0x257F { // Box drawing
+		return true
+	}
+	if r >= 0x2580 && r <= 0x259F { // Block elements
+		return true
+	}
+	switch r {
+	case '◐', '◓', '◑', '◒', '✶', '✻', '✽', '✢', '⟳', '⏳', '🔄':
+		return true
+	}
+	return false
+}
+
+func truncateSigRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || len(s) <= maxRunes {
+		return s
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i]
+		}
+		count++
+	}
+	return s
+}
+
+// normalizedVisibleText flattens visible screen lines with volatile spinner/timer tokens
+// stripped so static TUI footer redraws produce zero diff while real streaming prose grows.
+func (s *vtTextScreen) normalizedVisibleText() string {
+	var b strings.Builder
+	for _, row := range s.lines {
+		cl := cleanLineForMatch(s.rowToString(row))
+		if cl == "" {
+			continue
+		}
+		norm := normalizeContextLineForSig(strings.ToLower(cl))
+		if norm == "" {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(norm)
+	}
+	return b.String()
+}
+
+// netAddedRunes counts rune characters on lines present in afterText that were not present
+// in beforeText (order-insensitive line multiset diff), ignoring identical static redraws.
+func netAddedRunes(beforeText, afterText string) int {
+	if afterText == "" || beforeText == afterText {
+		return 0
+	}
+	beforeLines := make(map[string]int)
+	for _, line := range strings.Split(beforeText, "\n") {
+		if line != "" {
+			beforeLines[line]++
+		}
+	}
+	added := 0
+	for _, line := range strings.Split(afterText, "\n") {
+		if line == "" {
+			continue
+		}
+		if c := beforeLines[line]; c > 0 {
+			beforeLines[line] = c - 1
+			continue
+		}
+		added += utf8.RuneCountInString(line)
+	}
+	return added
+}
+
+// runeDisplayWidth returns terminal cell width (0, 1, or 2) for r so CJK/fullwidth lines
+// stay column-aligned during TUI cursor positioning.
+func runeDisplayWidth(r rune) int {
+	if r == 0 || unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) || unicode.Is(unicode.Cf, r) {
+		return 0
+	}
+	if r >= 0x1100 &&
+		(r <= 0x115F ||
+			r == 0x2329 || r == 0x232A ||
+			(r >= 0x2E80 && r <= 0xA4CF && r != 0x303F) ||
+			(r >= 0xAC00 && r <= 0xD7A3) ||
+			(r >= 0xF900 && r <= 0xFAFF) ||
+			(r >= 0xFE10 && r <= 0xFE19) ||
+			(r >= 0xFE30 && r <= 0xFE6F) ||
+			(r >= 0xFF00 && r <= 0xFF60) ||
+			(r >= 0xFFE0 && r <= 0xFFE6) ||
+			(r >= 0x1F300 && r <= 0x1FAFF) ||
+			(r >= 0x20000 && r <= 0x3FFFD)) {
+		return 2
+	}
+	return 1
 }
 
 // isMeaningfulUserInput returns true if raw contains actual keyboard input from the user,
@@ -709,11 +1354,13 @@ func isDigitsAndSemicolon(b []byte) bool {
 // It resolves cursor positioning, line wraps, clears, and alt-screen switches so error
 // detection works reliably on full-screen TUIs without false positives from redraws.
 type vtTextScreen struct {
-	cols, rows int
-	curRow     int
-	curCol     int
-	savedRow   int
-	savedCol   int
+	cols, rows   int
+	curRow       int
+	curCol       int
+	savedRow     int
+	savedCol     int
+	scrollTop    int
+	scrollBottom int
 
 	lines      [][]rune
 	scrollback []string
@@ -745,8 +1392,10 @@ func newVTTextScreen(cols, rows int) *vtTextScreen {
 		rows = maxTerminalRows
 	}
 	s := &vtTextScreen{
-		cols: cols,
-		rows: rows,
+		cols:         cols,
+		rows:         rows,
+		scrollTop:    0,
+		scrollBottom: rows - 1,
 	}
 	s.lines = makeScreenGrid(rows, cols)
 	return s
@@ -789,6 +1438,8 @@ func (s *vtTextScreen) Resize(cols, rows int) {
 	}
 	s.cols = cols
 	s.rows = rows
+	s.scrollTop = 0
+	s.scrollBottom = rows - 1
 	if s.curRow >= rows {
 		s.curRow = rows - 1
 	}
@@ -820,6 +1471,7 @@ func (s *vtTextScreen) Feed(raw []byte) {
 				s.lines = makeScreenGrid(s.rows, s.cols)
 				s.scrollback = nil
 				s.curRow, s.curCol = 0, 0
+				s.scrollTop, s.scrollBottom = 0, s.rows-1
 				s.altActive = false
 				s.mainLines = nil
 				s.pState = 0
@@ -830,10 +1482,10 @@ func (s *vtTextScreen) Feed(raw []byte) {
 				s.curRow, s.curCol = clampInt(s.savedRow, 0, s.rows-1), clampInt(s.savedCol, 0, s.cols-1)
 				s.pState = 0
 			case 'M': // Reverse index
-				if s.curRow > 0 {
-					s.curRow--
-				} else {
+				if s.curRow == s.scrollTop {
 					s.scrollDown(1)
+				} else if s.curRow > 0 {
+					s.curRow--
 				}
 				s.pState = 0
 			case '(', ')', '*', '+':
@@ -934,38 +1586,81 @@ func (s *vtTextScreen) handleGroundByte(b byte) {
 }
 
 func (s *vtTextScreen) putRune(r rune) {
+	w := runeDisplayWidth(r)
+	if w == 0 {
+		return
+	}
 	if s.curRow < 0 {
 		s.curRow = 0
 	}
 	if s.curRow >= s.rows {
 		s.curRow = s.rows - 1
 	}
-	if s.curCol >= s.cols {
+	if s.curCol >= s.cols || (w == 2 && s.curCol+1 >= s.cols) {
+		if s.curCol < s.cols {
+			s.clearCellOverlap(s.curRow, s.curCol)
+			s.lines[s.curRow][s.curCol] = ' '
+		}
 		s.curCol = 0
 		s.lineFeed()
 	}
+	s.clearCellOverlap(s.curRow, s.curCol)
 	s.lines[s.curRow][s.curCol] = r
-	s.curCol++
+	if w == 2 && s.curCol+1 < s.cols {
+		s.clearCellOverlap(s.curRow, s.curCol+1)
+		s.lines[s.curRow][s.curCol+1] = wideContinuationRune
+	}
+	s.curCol += w
+}
+
+func (s *vtTextScreen) clearCellOverlap(row, col int) {
+	if row < 0 || row >= s.rows || col < 0 || col >= s.cols {
+		return
+	}
+	if s.lines[row][col] == wideContinuationRune && col > 0 {
+		s.lines[row][col-1] = ' '
+	} else if col+1 < s.cols && s.lines[row][col+1] == wideContinuationRune {
+		s.lines[row][col+1] = ' '
+	}
+}
+
+func (s *vtTextScreen) rowToString(row []rune) string {
+	var b strings.Builder
+	b.Grow(len(row))
+	for _, r := range row {
+		if r == wideContinuationRune {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimRight(b.String(), " ")
 }
 
 func (s *vtTextScreen) lineFeed() {
-	if s.curRow+1 < s.rows {
-		s.curRow++
+	if s.curRow == s.scrollBottom {
+		s.scrollUp(1)
 		return
 	}
-	s.scrollUp(1)
+	if s.curRow+1 < s.rows {
+		s.curRow++
+	}
 }
 
 func (s *vtTextScreen) scrollUp(n int) {
 	if n <= 0 {
 		return
 	}
-	if n > s.rows {
-		n = s.rows
+	top, bot := s.scrollTop, s.scrollBottom
+	if top < 0 || bot >= s.rows || top > bot {
+		top, bot = 0, s.rows-1
 	}
-	for i := 0; i < n; i++ {
-		if !s.altActive {
-			lineStr := strings.TrimRight(string(s.lines[i]), " ")
+	regionRows := bot - top + 1
+	if n > regionRows {
+		n = regionRows
+	}
+	if !s.altActive && top == 0 {
+		for i := 0; i < n; i++ {
+			lineStr := s.rowToString(s.lines[top+i])
 			if lineStr != "" {
 				s.scrollback = append(s.scrollback, lineStr)
 				if len(s.scrollback) > maxScreenScrollback {
@@ -974,8 +1669,8 @@ func (s *vtTextScreen) scrollUp(n int) {
 			}
 		}
 	}
-	copy(s.lines, s.lines[n:])
-	for i := s.rows - n; i < s.rows; i++ {
+	copy(s.lines[top:bot+1-n], s.lines[top+n:bot+1])
+	for i := bot + 1 - n; i <= bot; i++ {
 		s.lines[i] = make([]rune, s.cols)
 		for j := range s.lines[i] {
 			s.lines[i][j] = ' '
@@ -987,11 +1682,16 @@ func (s *vtTextScreen) scrollDown(n int) {
 	if n <= 0 {
 		return
 	}
-	if n > s.rows {
-		n = s.rows
+	top, bot := s.scrollTop, s.scrollBottom
+	if top < 0 || bot >= s.rows || top > bot {
+		top, bot = 0, s.rows-1
 	}
-	copy(s.lines[n:], s.lines[:s.rows-n])
-	for i := 0; i < n; i++ {
+	regionRows := bot - top + 1
+	if n > regionRows {
+		n = regionRows
+	}
+	copy(s.lines[top+n:bot+1], s.lines[top:bot+1-n])
+	for i := top; i < top+n; i++ {
 		s.lines[i] = make([]rune, s.cols)
 		for j := range s.lines[i] {
 			s.lines[i][j] = ' '
@@ -1011,6 +1711,7 @@ func (s *vtTextScreen) enterAltScreen() {
 	s.lines = makeScreenGrid(s.rows, s.cols)
 	s.scrollback = nil
 	s.curRow, s.curCol = 0, 0
+	s.scrollTop, s.scrollBottom = 0, s.rows-1
 }
 
 func (s *vtTextScreen) exitAltScreen() {
@@ -1018,6 +1719,7 @@ func (s *vtTextScreen) exitAltScreen() {
 		return
 	}
 	s.altActive = false
+	s.scrollTop, s.scrollBottom = 0, s.rows-1
 	if s.mainLines != nil {
 		s.lines = s.mainLines
 		s.curRow = clampInt(s.mainRow, 0, s.rows-1)
@@ -1149,7 +1851,7 @@ func (s *vtTextScreen) handleCSI(params []byte, final byte) {
 			}
 		}
 	case 'X': // ECH
-		n := arg(0, 1)
+		n := clampInt(arg(0, 1), 1, s.cols)
 		for c := s.curCol; c < s.cols && c < s.curCol+n; c++ {
 			s.lines[s.curRow][c] = ' '
 		}
@@ -1158,7 +1860,7 @@ func (s *vtTextScreen) handleCSI(params []byte, final byte) {
 	case 'T': // SD
 		s.scrollDown(arg(0, 1))
 	case 'P': // DCH
-		n := arg(0, 1)
+		n := clampInt(arg(0, 1), 1, s.cols)
 		row := s.lines[s.curRow]
 		if s.curCol+n < s.cols {
 			copy(row[s.curCol:], row[s.curCol+n:])
@@ -1171,7 +1873,7 @@ func (s *vtTextScreen) handleCSI(params []byte, final byte) {
 			}
 		}
 	case '@': // ICH
-		n := arg(0, 1)
+		n := clampInt(arg(0, 1), 1, s.cols)
 		row := s.lines[s.curRow]
 		if s.curCol+n < s.cols {
 			copy(row[s.curCol+n:], row[s.curCol:s.cols-n])
@@ -1187,6 +1889,19 @@ func (s *vtTextScreen) handleCSI(params []byte, final byte) {
 		s.savedRow, s.savedCol = s.curRow, s.curCol
 	case 'u': // SCORC
 		s.curRow, s.curCol = clampInt(s.savedRow, 0, s.rows-1), clampInt(s.savedCol, 0, s.cols-1)
+	case 'r': // DECSTBM set top and bottom scroll margins
+		top := arg(0, 1) - 1
+		bot := arg(1, s.rows) - 1
+		top = clampInt(top, 0, s.rows-1)
+		bot = clampInt(bot, 0, s.rows-1)
+		if top < bot {
+			s.scrollTop = top
+			s.scrollBottom = bot
+		} else {
+			s.scrollTop = 0
+			s.scrollBottom = s.rows - 1
+		}
+		s.curRow, s.curCol = 0, 0
 	}
 }
 
@@ -1219,6 +1934,37 @@ func cleanLineForMatch(line string) string {
 	return strings.Join(fields, " ")
 }
 
+func isLikelyCodeLiteralErrorLine(lowerLine string) bool {
+	if !strings.Contains(lowerLine, `"agent executor error`) &&
+		!strings.Contains(lowerLine, `'agent executor error`) &&
+		!strings.Contains(lowerLine, "`agent executor error") {
+		return false
+	}
+	return strings.Contains(lowerLine, "=") ||
+		strings.Contains(lowerLine, "const ") ||
+		strings.Contains(lowerLine, "pattern") ||
+		strings.Contains(lowerLine, "grep") ||
+		strings.Contains(lowerLine, "rg ")
+}
+
+func normalizeContextLineForSig(lowerLine string) string {
+	// Strip braille spinners & box drawing runes and normalize ticking timers (12s, 1m 23s, 00:12)
+	// so live TUI status animations above an old error never destabilize its signature.
+	var b strings.Builder
+	b.Grow(len(lowerLine))
+	for _, r := range lowerLine {
+		if isSpinnerOrBoxRune(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	cleaned := strings.TrimSpace(reTimerDurationToken.ReplaceAllString(b.String(), "<t>"))
+	if cleaned == "" || cleaned == "<t>" {
+		return ""
+	}
+	return strings.Join(strings.Fields(cleaned), " ")
+}
+
 // ScanError inspects the virtual screen (plus recent scrollback) for occurrences of pattern
 // (assumed lowercase). It handles wrapped lines across narrow terminals and returns:
 //   - count: number of distinct non-overlapping occurrences currently visible/recent
@@ -1227,7 +1973,7 @@ func (s *vtTextScreen) ScanError(pattern string) (count int, latestSig string) {
 	rawLines := make([]string, 0, len(s.scrollback)+len(s.lines))
 	rawLines = append(rawLines, s.scrollback...)
 	for _, r := range s.lines {
-		rawLines = append(rawLines, string(r))
+		rawLines = append(rawLines, s.rowToString(r))
 	}
 
 	type lineSpan struct {
@@ -1243,6 +1989,9 @@ func (s *vtTextScreen) ScanError(pattern string) (count int, latestSig string) {
 			continue
 		}
 		lo := strings.ToLower(cl)
+		if isLikelyCodeLiteralErrorLine(lo) {
+			continue
+		}
 		cStart := compact.Len()
 		for i := 0; i < len(lo); i++ {
 			if lo[i] != ' ' && lo[i] != '\t' {
@@ -1293,23 +2042,22 @@ func (s *vtTextScreen) ScanError(pattern string) (count int, latestSig string) {
 		}
 	}
 
-	// Build stable signature from up to 2 preceding non-empty lines + the error starting line itself.
-	// Crucially, do NOT include lines *below* the error, because normal replies after a successful
-	// retry appear below the old error and must not alter its signature.
+	// Build stable signature from up to 2 preceding non-volatile lines + the error starting line itself.
+	// Volatile spinner/timer tokens are normalized so TUI animations above an old error do not re-trigger.
 	var prevParts []string
-	for i := lineIdx - 2; i < lineIdx; i++ {
-		if i >= 0 {
-			p := spans[i].lower
-			if len(p) > 64 {
-				p = p[:64]
-			}
-			prevParts = append(prevParts, p)
+	for i := lineIdx - 1; i >= 0 && len(prevParts) < 2; i-- {
+		p := normalizeContextLineForSig(spans[i].lower)
+		if p == "" {
+			continue
 		}
+		p = truncateSigRunes(p, 64)
+		prevParts = append([]string{p}, prevParts...)
 	}
-	errLine := spans[lineIdx].lower
-	if len(errLine) > 120 {
-		errLine = errLine[:120]
+	errLine := normalizeContextLineForSig(spans[lineIdx].lower)
+	if errLine == "" {
+		errLine = spans[lineIdx].lower
 	}
+	errLine = truncateSigRunes(errLine, 120)
 	latestSig = strings.Join(prevParts, " | ") + " || " + errLine
 	return count, latestSig
 }
@@ -1319,7 +2067,7 @@ func (s *vtTextScreen) ScanError(pattern string) (count int, latestSig string) {
 func (s *vtTextScreen) SnapshotScreenLines() ([]string, int, int) {
 	out := make([]string, len(s.lines))
 	for i, row := range s.lines {
-		out[i] = strings.TrimRight(string(row), " ")
+		out[i] = s.rowToString(row)
 	}
 	return out, s.curRow, s.cols
 }
@@ -1335,4 +2083,63 @@ func (w *autoRetryWatcher) SnapshotScreenLines() ([]string, int, int) {
 		return nil, 0, 0
 	}
 	return w.screen.SnapshotScreenLines()
+}
+
+// broadcastRetryConfigReload notifies all live broker processes to hot-reload
+// auto-retry-config.json immediately (best-effort, bounded concurrency and timeout).
+func broadcastRetryConfigReload() {
+	sessions := listLiveSessions()
+	sem := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	for _, sess := range sessions {
+		if !sess.Info.AutoRetryCapable || sess.File.Addr == "" {
+			continue
+		}
+		s := sess
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer func() {
+				<-sem
+				wg.Done()
+			}()
+			conn, err := net.DialTimeout("tcp", s.File.Addr, 300*time.Millisecond)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(600 * time.Millisecond))
+			authPayload, err := json.Marshal(authRequest{
+				Token:  s.File.Token,
+				NoSnap: true,
+				NoOut:  true,
+				Client: "retry-config-sync",
+			})
+			if err != nil {
+				return
+			}
+			if err := writeFrame(conn, msgAuth, authPayload); err != nil {
+				return
+			}
+			typ, _, err := readFrame(conn)
+			if err != nil || typ != msgAuthOK {
+				return
+			}
+			if err := writeFrame(conn, msgRetryCtrl, []byte("reload_config")); err != nil {
+				return
+			}
+			// Wait for a msgPong barrier so the broker has definitely processed msgRetryCtrl
+			// before the TCP connection closes.
+			if err := writeFrame(conn, msgPing, nil); err != nil {
+				return
+			}
+			for {
+				t, _, rerr := readFrame(conn)
+				if rerr != nil || t == msgPong {
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }

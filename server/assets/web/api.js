@@ -97,6 +97,17 @@ export function updateTitle({ conversationId, title = '', mode = '' }) {
   return requestJson('/api/agy/title', { method: 'POST', body: JSON.stringify(body) });
 }
 
+export function fetchAutoRetryConfig() {
+  return requestJson('/api/agy/auto-retry/config');
+}
+
+export function updateAutoRetryConfig(patch) {
+  return requestJson('/api/agy/auto-retry/config', {
+    method: 'POST',
+    body: JSON.stringify(patch || {})
+  });
+}
+
 export function searchGlobal(q, limit = 30) {
   const sp = new URLSearchParams({ q, limit: String(limit) });
   return requestJson('/api/agy/search?' + sp.toString());

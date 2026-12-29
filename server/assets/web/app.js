@@ -10,6 +10,8 @@ import {
   closeSession,
   setPin,
   updateTitle,
+  fetchAutoRetryConfig,
+  updateAutoRetryConfig,
   searchGlobal,
   fetchCommands,
   completeFsPath,
@@ -2432,6 +2434,28 @@ function openSettingsModal() {
       + '<div class="chip-row" id="setSendModeRow">'
       + [['enter', 'Enter 发送'], ['ctrl_enter', 'Ctrl+Enter 发送']].map(([v, l]) =>
         '<button type="button" class="chip-btn' + (store.prefs.sendMode === v ? ' active' : '') + '" data-send-v="' + v + '">' + l + '</button>').join('')
+      + '</div></div>'
+      + '<div class="setting-row" style="flex-direction:column;align-items:stretch;gap:8px">'
+      + '<div style="display:flex;align-items:center;justify-content:space-between;gap:12px">'
+      + '<div><div>失败自动续跑（自动发“继续”）</div><div class="setting-desc" id="autoRetryDesc">读取电脑端配置中...</div></div>'
+      + '<button type="button" class="btn-secondary" id="btnToggleAutoRetry" disabled>加载中</button>'
+      + '</div>'
+      + '<div id="autoRetryParams" class="hidden" style="display:flex;flex-direction:column;gap:8px;padding-top:4px">'
+      + '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">'
+      + '<span class="setting-desc">最大连续次数</span>'
+      + '<div class="chip-row" id="autoRetryMaxRow">'
+      + [1, 2, 3, 5].map(v => '<button type="button" class="chip-btn" data-ar-max="' + v + '">' + v + ' 次</button>').join('')
+      + '</div></div>'
+      + '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">'
+      + '<span class="setting-desc">首轮等待延迟</span>'
+      + '<div class="chip-row" id="autoRetryDelayRow">'
+      + [5, 10, 15, 30].map(v => '<button type="button" class="chip-btn" data-ar-delay="' + v + '">' + v + 's</button>').join('')
+      + '</div></div>'
+      + '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">'
+      + '<span class="setting-desc">发后冷却间隔</span>'
+      + '<div class="chip-row" id="autoRetryCoolRow">'
+      + [10, 15, 30, 60].map(v => '<button type="button" class="chip-btn" data-ar-cool="' + v + '">' + v + 's</button>').join('')
+      + '</div></div>'
       + '</div></div>',
     footHtml: '<button type="button" class="btn-primary" id="btnCloseSettings">完成</button>',
     onMount() {
@@ -2457,6 +2481,93 @@ function openSettingsModal() {
           $('setSendModeRow').querySelectorAll('.chip-btn').forEach(x => x.classList.toggle('active', x === btn));
         };
       });
+
+      const arBtn = $('btnToggleAutoRetry');
+      const arDesc = $('autoRetryDesc');
+      const arParams = $('autoRetryParams');
+      const arMaxRow = $('autoRetryMaxRow');
+      const arDelayRow = $('autoRetryDelayRow');
+      const arCoolRow = $('autoRetryCoolRow');
+      const allArChips = () => [
+        ...arMaxRow.querySelectorAll('[data-ar-max]'),
+        ...arDelayRow.querySelectorAll('[data-ar-delay]'),
+        ...arCoolRow.querySelectorAll('[data-ar-cool]')
+      ];
+      let arCfg = null;
+      let arSaving = false;
+      const renderAutoRetryUi = () => {
+        if (!arCfg || !arBtn.isConnected) return;
+        const effectiveOn = !!arCfg.enabled && !arCfg.env_forced_off;
+        arBtn.disabled = arSaving || !!arCfg.env_forced_off;
+        arBtn.textContent = arCfg.env_forced_off ? '环境变量禁用' : (effectiveOn ? '已开启' : '已关闭');
+        arDesc.textContent = arCfg.env_forced_off
+          ? '当前已被环境变量 WT_MIRROR_AUTO_RETRY=0 强制关闭'
+          : (effectiveOn
+            ? '仅在 agy 空闲且遇 POST 失败时触发：最多 ' + arCfg.max_attempts + ' 次，首轮 ' + arCfg.base_delay_sec + 's，冷却 ' + arCfg.cooldown_sec + 's'
+            : '已关闭，遇到请求失败后不再自动向终端发送“继续”');
+        arParams.classList.toggle('hidden', !effectiveOn);
+        arMaxRow.querySelectorAll('[data-ar-max]').forEach(b => {
+          b.classList.toggle('active', Number(b.dataset.arMax) === Number(arCfg.max_attempts));
+          b.disabled = arSaving || !effectiveOn;
+        });
+        arDelayRow.querySelectorAll('[data-ar-delay]').forEach(b => {
+          b.classList.toggle('active', Number(b.dataset.arDelay) === Number(arCfg.base_delay_sec));
+          b.disabled = arSaving || !effectiveOn;
+        });
+        arCoolRow.querySelectorAll('[data-ar-cool]').forEach(b => {
+          b.classList.toggle('active', Number(b.dataset.arCool) === Number(arCfg.cooldown_sec));
+          b.disabled = arSaving || !effectiveOn;
+        });
+      };
+      const patchAutoRetry = async patch => {
+        if (arSaving || !arCfg || arCfg.env_forced_off) return;
+        arSaving = true;
+        arBtn.disabled = true;
+        allArChips().forEach(b => { b.disabled = true; });
+        try {
+          const saved = await updateAutoRetryConfig(patch);
+          arCfg = saved;
+          if (!arBtn.isConnected) return;
+          showToast(saved.env_forced_off ? '电脑端已被环境变量强制禁用' : (saved.enabled ? '自动续跑配置已生效' : '已关闭失败自动续跑'));
+        } catch (e) {
+          if (arBtn.isConnected) showToast('保存失败：' + e.message);
+        } finally {
+          arSaving = false;
+          renderAutoRetryUi();
+        }
+      };
+      arBtn.onclick = () => {
+        if (!arCfg || arCfg.env_forced_off || arSaving) return;
+        patchAutoRetry({ enabled: !arCfg.enabled });
+      };
+      arMaxRow.querySelectorAll('[data-ar-max]').forEach(b => {
+        b.onclick = () => {
+          const v = Number(b.dataset.arMax);
+          if (arCfg && !arSaving && Number(arCfg.max_attempts) !== v) patchAutoRetry({ max_attempts: v });
+        };
+      });
+      arDelayRow.querySelectorAll('[data-ar-delay]').forEach(b => {
+        b.onclick = () => {
+          const v = Number(b.dataset.arDelay);
+          if (arCfg && !arSaving && Number(arCfg.base_delay_sec) !== v) patchAutoRetry({ base_delay_sec: v });
+        };
+      });
+      arCoolRow.querySelectorAll('[data-ar-cool]').forEach(b => {
+        b.onclick = () => {
+          const v = Number(b.dataset.arCool);
+          if (arCfg && !arSaving && Number(arCfg.cooldown_sec) !== v) patchAutoRetry({ cooldown_sec: v });
+        };
+      });
+      fetchAutoRetryConfig().then(cfg => {
+        arCfg = cfg;
+        renderAutoRetryUi();
+      }).catch(() => {
+        if (!arBtn.isConnected) return;
+        arBtn.disabled = true;
+        arBtn.textContent = '不可用';
+        arDesc.textContent = '当前电脑端版本不支持在线配置自动续跑';
+      });
+
       $('btnCloseSettings').onclick = closeModal;
     }
   });

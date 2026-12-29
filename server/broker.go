@@ -164,6 +164,10 @@ func newSessionBrokerWithHeadless(p terminalPTY, title, shell, cwd string, local
 			b.broadcastRetryState(st)
 		},
 	)
+	b.autoRetry.SetConfigReloader(loadEffectiveAutoRetryConfig)
+	b.autoRetry.SetSessionBusyHook(func() bool {
+		return isAgySessionBusyOrReviewing(uint32(os.Getpid()))
+	})
 	b.autoRetry.SetAtomicSendHook(func(prompt []byte, enterDelay time.Duration, enter []byte) error {
 		b.TouchActivity()
 		b.ptyWriteMu.Lock()
@@ -749,6 +753,8 @@ func (b *sessionBroker) handleConn(conn net.Conn) {
 					b.autoRetry.Cancel()
 				case "retry_now":
 					b.autoRetry.RetryNow()
+				case "reload_config":
+					b.autoRetry.ApplyConfig(defaultAutoRetryConfigForce())
 				}
 			}
 		case msgResize:
