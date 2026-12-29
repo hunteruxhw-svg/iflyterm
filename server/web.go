@@ -1004,6 +1004,16 @@ func runWebServer(args []string) (exitCode int) {
 					if json.Unmarshal(p, &st) == nil {
 						sendRetryStateWS(st)
 					}
+				} else if t == msgSizeNotify && len(p) == 4 {
+					szMsg, merr := json.Marshal(map[string]any{
+						"type": "size",
+						"pid":  chosen.Info.PID,
+						"cols": binary.BigEndian.Uint16(p[0:2]),
+						"rows": binary.BigEndian.Uint16(p[2:4]),
+					})
+					if merr == nil {
+						_ = ws.WriteFrame(wsOpText, szMsg)
+					}
 				}
 			}
 		}()
@@ -1039,17 +1049,22 @@ func runWebServer(args []string) (exitCode int) {
 					Cols  uint16 `json:"cols"`
 					Rows  uint16 `json:"rows"`
 					Value bool   `json:"value"`
+					Force bool   `json:"force"`
 				}
 				if json.Unmarshal(data, &ctrl) == nil {
 					switch ctrl.Type {
 					case "resize":
-						var b [4]byte
-						binary.BigEndian.PutUint16(b[0:2], ctrl.Cols)
-						binary.BigEndian.PutUint16(b[2:4], ctrl.Rows)
-						if !brokerRetryCapable {
-							legacyRetry.OnResize(chosen.Info.PID, int(ctrl.Cols), int(ctrl.Rows))
+						// Protect desktop terminal layout by default: readonly clients can never resize,
+						// and only headless sessions or explicit user opt-in ("force": true) may resize host PTY.
+						if !wsReadOnly && (authInfo.Headless || ctrl.Force) && ctrl.Cols > 0 && ctrl.Rows > 0 {
+							var b [4]byte
+							binary.BigEndian.PutUint16(b[0:2], ctrl.Cols)
+							binary.BigEndian.PutUint16(b[2:4], ctrl.Rows)
+							if !brokerRetryCapable {
+								legacyRetry.OnResize(chosen.Info.PID, int(ctrl.Cols), int(ctrl.Rows))
+							}
+							_ = sendBroker(msgResize, b[:])
 						}
-						_ = sendBroker(msgResize, b[:])
 					case "restore_size":
 						_ = sendBroker(msgRestoreSize, nil)
 					case "readonly":
@@ -1518,7 +1533,21 @@ const webIndexHTML = `<!DOCTYPE html>
     pointer-events: auto;
     z-index: 1;
   }
+  .term-pane.host-locked {
+    overflow-x: auto;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+  }
   .xterm { height: 100%; touch-action: none; }
+  .term-pane.host-locked .xterm {
+    position: relative;
+    width: fit-content;
+    min-width: 100%;
+    height: fit-content;
+    min-height: 100%;
+  }
   .xterm-viewport {
     background-color: var(--bg) !important;
     overflow-y: auto !important;
@@ -1637,6 +1666,7 @@ const webIndexHTML = `<!DOCTYPE html>
     <span id="status">未连接</span>
     <button id="btnRefresh" title="刷新标签列表">刷新</button>
     <button id="btnRO" title="切换只读/交互">交互中</button>
+    <button id="btnFitMode" title="默认锁定电脑原始宽度防止电脑端布局错乱，点击可切换适配本屏">电脑宽</button>
     <button id="btnFontDec" title="缩小字号">A-</button>
     <button id="btnFontInc" title="放大字号">A+</button>
     <button id="btnToggleKeys" title="显示/隐藏底部快捷按键条">键盘条</button>
@@ -1683,6 +1713,7 @@ const btnMobileCloseTab = document.getElementById('btnMobileCloseTab');
 const metaInfo = document.getElementById('metaInfo');
 const statusEl = document.getElementById('status');
 const btnRO = document.getElementById('btnRO');
+const btnFitMode = document.getElementById('btnFitMode');
 const btnBottom = document.getElementById('btnBottom');
 const btnToggleKeys = document.getElementById('btnToggleKeys');
 const mobilebar = document.getElementById('mobilebar');
@@ -1948,6 +1979,7 @@ function getOrCreatePane(pid) {
   term.loadAddon(fitAddon);
   term.open(el);
 
+  const initSess = sessions.find(x => String(x.pid) === pid);
   const pane = {
     pid,
     el,
@@ -1959,6 +1991,11 @@ function getOrCreatePane(pid) {
     missedPolls: 0,
     hasLoaded: false,
     everLoaded: false,
+    infoReceived: false,
+    hostHeadless: !!(initSess && initSess.headless),
+    hostCols: (initSess && initSess.cols > 0) ? initSess.cols : 0,
+    hostRows: (initSess && initSess.rows > 0) ? initSess.rows : 0,
+    fitLocalWidth: null, // null=auto (false for desktop tabs to protect PC layout, true for headless)
     followBottom: true,
     isResizing: false,
     isAutoScrolling: false,
@@ -2055,7 +2092,7 @@ function getOrCreatePane(pid) {
   //    mouse wheel (or cursor-key fallback) emission with kinetic momentum.
   const touchState = {
     active: false,
-    mode: '', // '' | 'normal' | 'alt'
+    mode: '', // '' | 'normal' | 'alt' | 'pan-x' | 'pan-y'
     dragging: false,
     brakedMomentum: false,
     scrollbarDragging: false,
@@ -2183,11 +2220,80 @@ function getOrCreatePane(pid) {
     return false;
   };
 
+  const applyPanXDelta = deltaPx => {
+    if (!deltaPx) return true;
+    const maxX = Math.max(0, el.scrollWidth - el.clientWidth);
+    if (maxX <= 1) return true;
+    const next = Math.max(0, Math.min(maxX, el.scrollLeft + deltaPx));
+    el.scrollLeft = next;
+    return (deltaPx < 0 && next <= 0.5) || (deltaPx > 0 && next >= maxX - 0.5);
+  };
+
+  const applyPanStageYDelta = deltaPx => {
+    if (!deltaPx) return true;
+    const maxY = Math.max(0, el.scrollHeight - el.clientHeight);
+    if (maxY <= 1) return true;
+    const next = Math.max(0, Math.min(maxY, el.scrollTop + deltaPx));
+    el.scrollTop = next;
+    return (deltaPx < 0 && next <= 0.5) || (deltaPx > 0 && next >= maxY - 0.5);
+  };
+
   const applyTouchPixelDelta = deltaPx => {
+    if (touchState.mode === 'pan-x') {
+      return applyPanXDelta(deltaPx);
+    }
+    if (touchState.mode === 'pan-y') {
+      return applyPanStageYDelta(deltaPx);
+    }
     if (touchState.mode === 'alt') {
+      // When host-locked canvas overflows vertically (e.g. IME open or zoomed font), let stage
+      // scroll pan to the obscured top/bottom (such as the input bar) before forwarding SGR wheel.
+      const maxStageY = el.classList.contains('host-locked') ? Math.max(0, el.scrollHeight - el.clientHeight) : 0;
+      if (maxStageY > 1) {
+        if (deltaPx < 0 && el.scrollTop > 0.5) {
+          const used = Math.min(el.scrollTop, -deltaPx);
+          el.scrollTop = Math.max(0, el.scrollTop - used);
+          const rem = deltaPx + used;
+          return rem < -0.1 ? applyAltPixelDelta(rem) : false;
+        }
+        if (deltaPx > 0 && el.scrollTop < maxStageY - 0.5) {
+          const used = Math.min(maxStageY - el.scrollTop, deltaPx);
+          el.scrollTop = Math.min(maxStageY, el.scrollTop + used);
+          const rem = deltaPx - used;
+          return rem > 0.1 ? applyAltPixelDelta(rem) : false;
+        }
+      }
       return applyAltPixelDelta(deltaPx);
     }
     if (touchState.mode === 'normal') {
+      // When host-locked canvas is taller than the visible pane (e.g. IME open), let stage scroll absorb edges cleanly.
+      const maxStageY = el.classList.contains('host-locked') ? Math.max(0, el.scrollHeight - el.clientHeight) : 0;
+      if (maxStageY > 1) {
+        if (deltaPx < 0 && el.scrollTop > 0.5) {
+          const used = Math.min(el.scrollTop, -deltaPx);
+          el.scrollTop = Math.max(0, el.scrollTop - used);
+          const rem = deltaPx + used;
+          return rem < -0.1 ? applyNormalPixelDelta(rem) : false;
+        }
+        const buf = term.buffer && term.buffer.active;
+        if (deltaPx > 0 && buf && buf.type !== 'alternate' && el.scrollTop < maxStageY - 0.5) {
+          if (buf.viewportY >= buf.baseY) {
+            return applyPanStageYDelta(deltaPx);
+          }
+          const { rowH } = getCellMetrics();
+          const maxScroll = buf.baseY * rowH;
+          const prevTop = (touchState.lastAppliedLine === buf.viewportY)
+            ? touchState.virtualScrollTop
+            : Math.max(0, Math.min(maxScroll, buf.viewportY * rowH + getLogicalSubRowPx()));
+          const availInner = Math.max(0, maxScroll - prevTop);
+          const hitInner = applyNormalPixelDelta(deltaPx);
+          if (hitInner) {
+            const rem = deltaPx - availInner;
+            return rem > 0.1 ? applyPanStageYDelta(rem) : false;
+          }
+          return false;
+        }
+      }
       return applyNormalPixelDelta(deltaPx);
     }
     return true;
@@ -2207,7 +2313,8 @@ function getOrCreatePane(pid) {
         }
         touchState.virtualScrollTop = Math.max(vpEl.scrollTop, maxScroll);
       }
-      if (el.scrollTop !== 0) el.scrollTop = 0;
+      const maxStageY = el.classList.contains('host-locked') ? Math.max(0, el.scrollHeight - el.clientHeight) : 0;
+      if (el.scrollTop !== maxStageY) el.scrollTop = maxStageY;
       if (document.documentElement.scrollTop !== 0) document.documentElement.scrollTop = 0;
       if (document.body.scrollTop !== 0) document.body.scrollTop = 0;
     } finally {
@@ -2228,6 +2335,8 @@ function getOrCreatePane(pid) {
               }
               touchState.virtualScrollTop = vpEl.scrollTop;
             }
+            const maxStageY2 = el.classList.contains('host-locked') ? Math.max(0, el.scrollHeight - el.clientHeight) : 0;
+            if (el.scrollTop !== maxStageY2) el.scrollTop = maxStageY2;
             if (document.documentElement.scrollTop !== 0) document.documentElement.scrollTop = 0;
             if (document.body.scrollTop !== 0) document.body.scrollTop = 0;
           }
@@ -2241,8 +2350,15 @@ function getOrCreatePane(pid) {
 
   const isNearBottom = () => {
     const buf = term.buffer && term.buffer.active;
-    if (!buf || buf.baseY <= 0) return true;
-    return (buf.baseY - buf.viewportY) <= 1;
+    const xtermAtBottom = !buf || buf.baseY <= 0 || (buf.baseY - buf.viewportY) <= 1;
+    if (!xtermAtBottom) return false;
+    if (el.classList.contains('host-locked')) {
+      const maxStageY = Math.max(0, el.scrollHeight - el.clientHeight);
+      if (maxStageY > 2 && (maxStageY - el.scrollTop) > 4) {
+        return false;
+      }
+    }
+    return true;
   };
 
   const updateFollow = (wakeFab = true) => {
@@ -2281,6 +2397,11 @@ function getOrCreatePane(pid) {
     }
   };
 
+  const canPanX = () =>
+    el.classList.contains('host-locked') && (el.scrollWidth > el.clientWidth + 2);
+  const canPanStageY = () =>
+    el.classList.contains('host-locked') && (el.scrollHeight > el.clientHeight + 2);
+
   const getCustomTouchMode = () => {
     if (!vpEl) return '';
     if (term.hasSelection && term.hasSelection()) return '';
@@ -2292,6 +2413,9 @@ function getOrCreatePane(pid) {
     }
     if (buf.baseY > 0) {
       return 'normal';
+    }
+    if (canPanStageY()) {
+      return 'pan-y';
     }
     return '';
   };
@@ -2319,8 +2443,10 @@ function getOrCreatePane(pid) {
       pane.lastTouchDragEndAt = performance.now();
     }
     stopTouchMomentum(hadMomentum);
-    const mode = (e.touches && e.touches.length === 1) ? getCustomTouchMode() : '';
-    if (!mode) {
+    const singleTouch = e.touches && e.touches.length === 1;
+    const mode = singleTouch ? getCustomTouchMode() : '';
+    const panXAvail = singleTouch && canPanX();
+    if (!mode && !panXAvail) {
       abortTouchDrag(true, hadMomentum);
       return;
     }
@@ -2350,16 +2476,23 @@ function getOrCreatePane(pid) {
 
   el.addEventListener('touchmove', e => {
     if (!touchState.active || !e.touches || e.touches.length !== 1) return;
-    const mode = getCustomTouchMode();
-    if (!mode) {
+    const verticalMode = getCustomTouchMode();
+    const panXAvail = canPanX();
+    if (!touchState.dragging && !verticalMode && !panXAvail) {
       abortTouchDrag(true, false);
       return;
     }
-    if (mode !== touchState.mode) {
-      touchState.mode = mode;
-      touchState.pendingDelta = 0;
-      touchState.altPendingPx = 0;
-      clearSubRowOffset(false);
+    if (touchState.dragging && touchState.mode !== 'pan-x') {
+      if (!verticalMode) {
+        abortTouchDrag(true, false);
+        return;
+      }
+      if (verticalMode !== touchState.mode) {
+        touchState.mode = verticalMode;
+        touchState.pendingDelta = 0;
+        touchState.altPendingPx = 0;
+        clearSubRowOffset(false);
+      }
     }
     const t = e.touches[0];
     let justStartedDrag = false;
@@ -2372,37 +2505,57 @@ function getOrCreatePane(pid) {
         return;
       }
       if (dx > dy * 1.25) {
-        abortTouchDrag(true, false);
-        e.stopImmediatePropagation();
-        return;
-      }
-      justStartedDrag = true;
-      touchState.dragging = true;
-      touchState.brakedMomentum = false;
-      touchState.lastUserScrollAt = performance.now();
-      pane.lastTouchDragEndAt = touchState.lastUserScrollAt;
-      if (mode === 'normal') {
-        el.classList.add('touch-scrolling');
-        const buf = term.buffer && term.buffer.active;
-        const { rowH } = getCellMetrics();
-        touchState.virtualScrollTop = buf ? (buf.viewportY * rowH + getLogicalSubRowPx()) : 0;
-        touchState.lastAppliedLine = buf ? buf.viewportY : -1;
-        if (t.clientY - touchState.startY > 0) {
-          cancelStickyBottomForUserScroll();
+        if (panXAvail) {
+          justStartedDrag = true;
+          touchState.mode = 'pan-x';
+          touchState.dragging = true;
+          touchState.brakedMomentum = false;
+          touchState.lastUserScrollAt = performance.now();
+          pane.lastTouchDragEndAt = touchState.lastUserScrollAt;
+          const signX = t.clientX >= touchState.startX ? 1 : -1;
+          touchState.lastX = touchState.startX + signX * 4;
+          touchState.lastY = t.clientY;
+        } else {
+          abortTouchDrag(true, false);
+          e.stopImmediatePropagation();
+          return;
         }
+      } else {
+        if (!verticalMode) {
+          abortTouchDrag(true, false);
+          e.stopImmediatePropagation();
+          return;
+        }
+        justStartedDrag = true;
+        touchState.mode = verticalMode;
+        touchState.dragging = true;
+        touchState.brakedMomentum = false;
+        touchState.lastUserScrollAt = performance.now();
+        pane.lastTouchDragEndAt = touchState.lastUserScrollAt;
+        if (verticalMode === 'normal') {
+          el.classList.add('touch-scrolling');
+          const buf = term.buffer && term.buffer.active;
+          const { rowH } = getCellMetrics();
+          touchState.virtualScrollTop = buf ? (buf.viewportY * rowH + getLogicalSubRowPx()) : 0;
+          touchState.lastAppliedLine = buf ? buf.viewportY : -1;
+          if (t.clientY - touchState.startY > 0) {
+            cancelStickyBottomForUserScroll();
+          }
+        }
+        // Preserve initial drag progress past the 4px deadzone for immediate finger response.
+        const signY = t.clientY >= touchState.startY ? 1 : -1;
+        touchState.lastY = touchState.startY + signY * 4;
+        touchState.lastX = t.clientX;
       }
-      // Preserve initial drag progress past the 4px deadzone for immediate finger response.
-      const signY = t.clientY >= touchState.startY ? 1 : -1;
-      touchState.lastY = touchState.startY + signY * 4;
-      touchState.lastX = t.clientX;
     }
     e.preventDefault();
     e.stopImmediatePropagation();
     const now = performance.now();
     touchState.lastUserScrollAt = now;
-    const deltaY = touchState.lastY - t.clientY;
-    if (mode === 'normal') {
-      if (deltaY < 0) {
+    const mode = touchState.mode;
+    const delta = (mode === 'pan-x') ? (touchState.lastX - t.clientX) : (touchState.lastY - t.clientY);
+    if (mode === 'normal' || mode === 'pan-y' || (mode === 'alt' && canPanStageY())) {
+      if (delta < 0) {
         if (pane.followBottom || pane.stickBottomUntil > 0 || pane.isAutoScrolling || pane.isResizing) {
           cancelStickyBottomForUserScroll();
         } else if (String(currentPid) === pid) {
@@ -2415,16 +2568,16 @@ function getOrCreatePane(pid) {
     pane.lastTouchDragEndAt = now;
     if (justStartedDrag) {
       const dt0 = Math.max(12, now - touchState.lastTime);
-      touchState.velocity = Math.max(-6, Math.min(6, deltaY / dt0));
+      touchState.velocity = Math.max(-6, Math.min(6, delta / dt0));
     } else {
       const dt = Math.max(1, now - touchState.lastTime);
-      const instV = deltaY / dt;
+      const instV = delta / dt;
       touchState.velocity = Math.max(-6, Math.min(6, touchState.velocity * 0.35 + instV * 0.65));
     }
     touchState.lastX = t.clientX;
     touchState.lastY = t.clientY;
     touchState.lastTime = now;
-    touchState.pendingDelta += deltaY;
+    touchState.pendingDelta += delta;
     if (!touchState.dragRaf) {
       touchState.dragRaf = requestAnimationFrame(() => {
         touchState.dragRaf = null;
@@ -2461,24 +2614,26 @@ function getOrCreatePane(pid) {
     }
     pane.lastTouchDragEndAt = performance.now();
     touchState.lastUserScrollAt = pane.lastTouchDragEndAt;
+    const syncFollow = mode === 'normal' || mode === 'pan-y' || (mode === 'alt' && canPanStageY());
     const minVel = mode === 'alt' ? 0.16 : 0.12;
     // Never launch kinetic momentum if interrupted by touchcancel or if finger paused before lifting.
     if (cancelled || performance.now() - touchState.lastTime > 80 || Math.abs(touchState.velocity) < minVel) {
       touchState.velocity = 0;
       touchState.altPendingPx = 0;
       clearSubRowOffset(true);
-      if (mode === 'normal') updateFollow(true);
+      if (syncFollow) updateFollow(true);
       return;
     }
     const decayBase = mode === 'alt' ? 0.915 : 0.945;
     const stopVel = mode === 'alt' ? 0.08 : 0.04;
     let prevTs = performance.now();
     const stepMomentum = ts => {
-      if (tabPanes.get(pid) !== pane || getCustomTouchMode() !== mode) {
+      const modeStillValid = mode === 'pan-x' ? canPanX() : (getCustomTouchMode() === mode);
+      if (tabPanes.get(pid) !== pane || !modeStillValid) {
         touchState.momentumRaf = null;
         touchState.velocity = 0;
         clearSubRowOffset(true);
-        if (mode === 'normal') updateFollow(true);
+        if (syncFollow) updateFollow(true);
         return;
       }
       touchState.lastUserScrollAt = performance.now();
@@ -2491,7 +2646,7 @@ function getOrCreatePane(pid) {
         touchState.velocity = 0;
         touchState.altPendingPx = 0;
         clearSubRowOffset(true);
-        if (mode === 'normal') updateFollow(true);
+        if (syncFollow) updateFollow(true);
         return;
       }
       touchState.momentumRaf = requestAnimationFrame(stepMomentum);
@@ -2509,6 +2664,31 @@ function getOrCreatePane(pid) {
     term.attachCustomWheelEventHandler(e => {
       const buf = term.buffer && term.buffer.active;
       const mouseActive = !!(term.modes && term.modes.mouseTrackingMode && term.modes.mouseTrackingMode !== 'none');
+      const isAltOrMouse = !!(buf && buf.type === 'alternate') || mouseActive;
+      if (isAltOrMouse && e.deltaY !== 0 && !e.shiftKey && el.classList.contains('host-locked')) {
+        const maxStageY = Math.max(0, el.scrollHeight - el.clientHeight);
+        if (maxStageY > 2) {
+          const { rowH } = getCellMetrics();
+          const deltaPx = e.deltaMode === WheelEvent.DOM_DELTA_LINE
+            ? e.deltaY * Math.max(12, rowH * 3)
+            : (e.deltaMode === WheelEvent.DOM_DELTA_PAGE ? e.deltaY * Math.max(80, el.clientHeight) : e.deltaY);
+          if ((deltaPx > 0 && el.scrollTop < maxStageY - 1) || (deltaPx < 0 && el.scrollTop > 1)) {
+            stopTouchMomentum(false);
+            touchState.lastUserScrollAt = performance.now();
+            if (deltaPx < 0) {
+              cancelStickyBottomForUserScroll();
+            } else if (String(currentPid) === pid) {
+              keepBottomFabAwake(true);
+            }
+            el.scrollTop = Math.max(0, Math.min(maxStageY, el.scrollTop + deltaPx));
+            altWheelRemainder = 0;
+            e.preventDefault();
+            e.stopPropagation();
+            updateFollow(true);
+            return false;
+          }
+        }
+      }
       if (!buf || buf.type !== 'alternate' || mouseActive || !shouldUseSgrWheelForPane()) {
         altWheelRemainder = 0;
         return true;
@@ -2545,7 +2725,8 @@ function getOrCreatePane(pid) {
   }
   el.addEventListener('wheel', e => {
     const buf = term.buffer && term.buffer.active;
-    if (buf && buf.baseY > 0) {
+    const stageOverflow = el.classList.contains('host-locked') && (el.scrollHeight - el.clientHeight > 2);
+    if ((buf && buf.baseY > 0) || stageOverflow) {
       stopTouchMomentum(false);
       touchState.lastUserScrollAt = performance.now();
       if (e.deltaY < 0) {
@@ -2555,6 +2736,7 @@ function getOrCreatePane(pid) {
       }
     }
   }, { passive: true });
+  el.addEventListener('scroll', () => updateFollow(isRecentUserScroll()), { passive: true });
 
   const isRecentUserScroll = () =>
     touchState.dragging ||
@@ -2605,13 +2787,18 @@ function getOrCreatePane(pid) {
     if (outerOverflow <= 2) return;
     if (e.deltaY > 0) {
       const innerAtBottom = (vp.scrollHeight - vp.clientHeight - vp.scrollTop) <= 2;
-      if (innerAtBottom) {
-        el.scrollTop += e.deltaY;
+      if (innerAtBottom && el.scrollTop < outerOverflow) {
+        touchState.lastUserScrollAt = performance.now();
+        el.scrollTop = Math.min(outerOverflow, el.scrollTop + e.deltaY);
+        updateFollow(true);
       }
     } else if (e.deltaY < 0) {
       const innerAtTop = vp.scrollTop <= 2;
       if (innerAtTop && el.scrollTop > 0) {
-        el.scrollTop += e.deltaY;
+        touchState.lastUserScrollAt = performance.now();
+        cancelStickyBottomForUserScroll();
+        el.scrollTop = Math.max(0, el.scrollTop + e.deltaY);
+        updateFollow(true);
       }
     }
   }, { passive: true });
@@ -2821,22 +3008,62 @@ function markResizeStart(stickyMs = 1500) {
     p.updateFollow(false);
   }, 600);
 }
+function isHostWidthLocked(p) {
+  if (!p) return true;
+  if (p.hostHeadless) return false;
+  return !p.fitLocalWidth;
+}
+
+function updateFitModeButton() {
+  if (!btnFitMode) return;
+  const p = activePane();
+  if (!p || !p.infoReceived) {
+    btnFitMode.textContent = '电脑宽';
+    btnFitMode.disabled = true;
+    btnFitMode.classList.remove('active');
+    return;
+  }
+  if (p.hostHeadless) {
+    btnFitMode.textContent = '自适应';
+    btnFitMode.disabled = true;
+    btnFitMode.classList.remove('active');
+    btnFitMode.title = '无头后台会话，自动适配当前屏幕尺寸';
+    return;
+  }
+  const locked = isHostWidthLocked(p);
+  btnFitMode.disabled = readOnly && locked;
+  btnFitMode.textContent = locked ? '电脑宽' : '适配本屏';
+  btnFitMode.classList.toggle('active', !locked);
+  btnFitMode.title = readOnly && locked
+    ? '只读模式下已锁定电脑原始宽度，无法调整电脑终端尺寸'
+    : (locked
+      ? '当前锁定电脑原始宽度（可横向滑动），不改变电脑终端布局；点击可切换适配本屏'
+      : '当前正在同步本屏宽度到电脑终端（退出自动恢复）；点击可恢复锁定电脑原始宽度');
+}
+
 function sendPtyResizeNow(p, forceSend = false) {
   if (!p || tabPanes.get(p.pid) !== p || String(currentPid) !== p.pid) return;
   if (p.ptyResizeTimer) { clearTimeout(p.ptyResizeTimer); p.ptyResizeTimer = null; }
+  if (readOnly || isHostWidthLocked(p)) return;
   const dimsChanged = forceSend || p.lastCols !== p.term.cols || p.lastRows !== p.term.rows;
   if (dimsChanged && p.term.cols > 0 && p.term.rows > 0 && p.ws && p.ws.readyState === WebSocket.OPEN) {
-    p.ws.send(JSON.stringify({ type: 'resize', cols: p.term.cols, rows: p.term.rows }));
+    p.ws.send(JSON.stringify({
+      type: 'resize',
+      cols: p.term.cols,
+      rows: p.term.rows,
+      force: !p.hostHeadless
+    }));
     p.lastCols = p.term.cols;
     p.lastRows = p.term.rows;
   }
 }
 function applyResize(forceSend = false, stickyMs = 1500, debouncePtyMs = 0) {
   const p = activePane();
-  if (!p || tabPanes.get(p.pid) !== p) return;
-  // Guard against transient 0x0 / tiny container sizes (e.g. minimized window or split-screen IME)
-  // because FitAddon clamps 0x0 to 2x1 and would reflow all scrollback into 2 columns.
-  if (!p.el || p.el.clientWidth < 32 || p.el.clientHeight < 20) return;
+  if (!p || tabPanes.get(p.pid) !== p || !p.el) return;
+  const locked = isHostWidthLocked(p);
+  // Guard against transient 0x0 / tiny container sizes only for FitAddon auto-fit mode;
+  // host-locked mode uses exact hostCols x hostRows regardless of transient WebView layout.
+  if (!locked && (p.el.clientWidth < 32 || p.el.clientHeight < 20)) return;
   if (p.stopTouchMomentum) p.stopTouchMomentum();
   const shouldStayBottom = p.followBottom || (Date.now() < p.stickBottomUntil);
   const buf = p.term.buffer && p.term.buffer.active;
@@ -2847,19 +3074,33 @@ function applyResize(forceSend = false, stickyMs = 1500, debouncePtyMs = 0) {
   if (p.stickScrollTimer) { clearTimeout(p.stickScrollTimer); p.stickScrollTimer = null; }
   if (p.stickScrollTimer2) { clearTimeout(p.stickScrollTimer2); p.stickScrollTimer2 = null; }
 
+  p.el.classList.toggle('host-locked', locked);
+  updateFitModeButton();
+
   p.isResizing = true;
   try {
-    // Fit xterm canvas immediately in the current layout frame so shrinking the viewport
-    // never briefly clips to the top rows of the previous taller canvas.
-    p.fitAddon.fit();
-    if (debouncePtyMs > 0 && !forceSend) {
-      if (p.ptyResizeTimer) clearTimeout(p.ptyResizeTimer);
-      p.ptyResizeTimer = setTimeout(() => {
-        p.ptyResizeTimer = null;
-        sendPtyResizeNow(p, false);
-      }, debouncePtyMs);
+    if (locked) {
+      if (p.ptyResizeTimer) { clearTimeout(p.ptyResizeTimer); p.ptyResizeTimer = null; }
+      if (p.hostCols > 0 && p.hostRows > 0) {
+        if (p.term.cols !== p.hostCols || p.term.rows !== p.hostRows) {
+          p.term.resize(p.hostCols, p.hostRows);
+        }
+      }
     } else {
-      sendPtyResizeNow(p, forceSend);
+      if (p.el.scrollLeft !== 0) p.el.scrollLeft = 0;
+      if (p.el.scrollTop !== 0) p.el.scrollTop = 0;
+      // Fit xterm canvas immediately in the current layout frame so shrinking the viewport
+      // never briefly clips to the top rows of the previous taller canvas.
+      p.fitAddon.fit();
+      if (debouncePtyMs > 0 && !forceSend) {
+        if (p.ptyResizeTimer) clearTimeout(p.ptyResizeTimer);
+        p.ptyResizeTimer = setTimeout(() => {
+          p.ptyResizeTimer = null;
+          sendPtyResizeNow(p, false);
+        }, debouncePtyMs);
+      } else {
+        sendPtyResizeNow(p, forceSend);
+      }
     }
     if (shouldStayBottom) {
       p.followBottom = true;
@@ -2957,6 +3198,11 @@ function switchTab(pid) {
       // Release resize lock on the tab we are leaving so office WT restores it immediately.
       try { prevPane.ws.send(JSON.stringify({ type: 'restore_size' })); } catch {}
     }
+    if (!prevPane.hostHeadless) {
+      prevPane.fitLocalWidth = false;
+      prevPane.lastCols = 0;
+      prevPane.lastRows = 0;
+    }
     // On mobile/embedded connections (often over cellular/relay), keep only the active tab's WS
     // alive so background tabs never consume bandwidth or stall switching.
     if (isMobile) {
@@ -2994,7 +3240,9 @@ function switchTab(pid) {
       pane.scrollToBottom();
     }
     setBottomFabVisible(!pane.followBottom, true);
-    pane.term.focus();
+    if (!isMobile) {
+      pane.term.focus();
+    }
   });
 }
 
@@ -3018,6 +3266,15 @@ function connectPane(pane, keepScrollback = false) {
     const oldWs = pane.ws;
     pane.ws = null;
     try { oldWs.onclose = null; oldWs.close(); } catch {}
+  }
+  pane.infoReceived = false;
+  if (pane.ptyResizeTimer) { clearTimeout(pane.ptyResizeTimer); pane.ptyResizeTimer = null; }
+  if (pane.fitLocalWidth !== null && !pane.hostHeadless) {
+    // Reconnecting a desktop tab always returns to host-locked mode so we never re-shrink
+    // a PC terminal that was reclaimed while disconnected.
+    pane.fitLocalWidth = false;
+    pane.lastCols = 0;
+    pane.lastRows = 0;
   }
   if (!keepScrollback) {
     if (pane.stopTouchMomentum) pane.stopTouchMomentum(false);
@@ -3045,8 +3302,14 @@ function connectPane(pane, keepScrollback = false) {
     pane.everLoaded = true;
     setPaneStatus(pane, readOnly ? '● 只读中' : '● 已连接', readOnly ? 'warn' : 'ok');
     if (String(currentPid) === pane.pid) {
-      applyResize(true);
-      if (document.activeElement !== imeInput) pane.term.focus();
+      // Wait for initial 'info' frame before deciding whether to send PTY resize so desktop tabs
+      // are never shrunk before we know hostHeadless/hostCols/hostRows.
+      if (pane.infoReceived) {
+        applyResize(!isHostWidthLocked(pane));
+      } else {
+        updateFitModeButton();
+      }
+      if (!isMobile && document.activeElement !== imeInput) pane.term.focus();
     }
   };
   sock.onmessage = ev => {
@@ -3058,6 +3321,21 @@ function connectPane(pane, keepScrollback = false) {
         const msg = JSON.parse(ev.data);
         if (msg.type === 'info' && msg.data) {
           altMouseCapableByPid[String(msg.data.pid)] = !!msg.data.alt_mouse_capable;
+          pane.infoReceived = true;
+          pane.hostHeadless = !!msg.data.headless;
+          if (msg.data.cols > 0) pane.hostCols = msg.data.cols;
+          if (msg.data.rows > 0) pane.hostRows = msg.data.rows;
+          if (pane.fitLocalWidth === null) {
+            pane.fitLocalWidth = pane.hostHeadless;
+          }
+          if (String(currentPid) === pane.pid) {
+            applyResize(!isHostWidthLocked(pane));
+          } else if (isHostWidthLocked(pane) && pane.hostCols > 0 && pane.hostRows > 0) {
+            pane.el.classList.add('host-locked');
+            if (pane.term.cols !== pane.hostCols || pane.term.rows !== pane.hostRows) {
+              pane.term.resize(pane.hostCols, pane.hostRows);
+            }
+          }
           if (msg.data.title && msg.data.title.toLowerCase() !== (msg.data.shell || '').toLowerCase()) {
             liveTitles[msg.data.pid] = msg.data.title;
             if (String(currentPid) === pane.pid) {
@@ -3067,6 +3345,26 @@ function connectPane(pane, keepScrollback = false) {
           }
           if (msg.data.auto_retry) {
             applyRetryState(msg.data.pid, msg.data.auto_retry);
+          }
+        } else if (msg.type === 'size' && msg.cols > 0 && msg.rows > 0) {
+          pane.hostCols = msg.cols;
+          pane.hostRows = msg.rows;
+          if (!pane.hostHeadless && pane.fitLocalWidth) {
+            // Host reclaimed its desktop viewport size (e.g. local keyboard input or window resize).
+            pane.fitLocalWidth = false;
+            pane.lastCols = 0;
+            pane.lastRows = 0;
+            setPaneStatus(pane, readOnly ? '● 只读中' : '● 已锁定电脑宽', readOnly ? 'warn' : 'ok');
+          }
+          if (isHostWidthLocked(pane)) {
+            if (String(currentPid) === pane.pid) {
+              applyResize(false);
+            } else {
+              pane.el.classList.add('host-locked');
+              if (pane.term.cols !== msg.cols || pane.term.rows !== msg.rows) {
+                pane.term.resize(msg.cols, msg.rows);
+              }
+            }
           }
         } else if (msg.type === 'title' && msg.title) {
           liveTitles[msg.pid] = msg.title;
@@ -3351,27 +3649,71 @@ btnRO.onclick = () => {
   readOnly = !readOnly;
   btnRO.textContent = readOnly ? '只读中' : '交互中';
   btnRO.classList.toggle('active', readOnly);
+  let activeReset = false;
   for (const p of tabPanes.values()) {
+    if (readOnly && !p.hostHeadless && p.fitLocalWidth) {
+      if (p.ptyResizeTimer) { clearTimeout(p.ptyResizeTimer); p.ptyResizeTimer = null; }
+      p.fitLocalWidth = false;
+      p.lastCols = 0;
+      p.lastRows = 0;
+      if (String(currentPid) === p.pid) {
+        activeReset = true;
+      } else {
+        p.el.classList.add('host-locked');
+        if (p.hostCols > 0 && p.hostRows > 0 && (p.term.cols !== p.hostCols || p.term.rows !== p.hostRows)) {
+          p.term.resize(p.hostCols, p.hostRows);
+        }
+      }
+    }
     if (p.ws && p.ws.readyState === WebSocket.OPEN) {
       p.ws.send(JSON.stringify({ type: 'readonly', value: readOnly }));
       setPaneStatus(p, readOnly ? '● 只读中' : '● 已连接', readOnly ? 'warn' : 'ok');
     }
   }
-  focusActiveTerm();
+  if (activeReset) {
+    applyResize(false);
+  } else {
+    updateFitModeButton();
+  }
+  if (!isMobile) focusActiveTerm();
+};
+btnFitMode.onclick = () => {
+  btnFitMode.blur();
+  const p = activePane();
+  if (!p || p.hostHeadless || !p.infoReceived) return;
+  const nextFitLocal = !p.fitLocalWidth;
+  if (nextFitLocal && readOnly) {
+    setPaneStatus(p, '只读中无法调整电脑终端宽度', 'warn');
+    updateFitModeButton();
+    return;
+  }
+  p.fitLocalWidth = nextFitLocal;
+  if (!nextFitLocal) {
+    p.lastCols = 0;
+    p.lastRows = 0;
+    if (p.ws && p.ws.readyState === WebSocket.OPEN) {
+      try { p.ws.send(JSON.stringify({ type: 'restore_size' })); } catch {}
+    }
+    setPaneStatus(p, readOnly ? '● 只读中' : '● 已锁定电脑宽', readOnly ? 'warn' : 'ok');
+  } else {
+    setPaneStatus(p, '● 已适配本屏', 'warn');
+  }
+  applyResize(nextFitLocal);
+  if (!isMobile) focusActiveTerm();
 };
 document.getElementById('btnFontDec').onclick = e => {
   e.currentTarget.blur();
-  fontSize = Math.max(9, fontSize - 1);
+  fontSize = Math.max(7, fontSize - 1);
   for (const p of tabPanes.values()) p.term.options.fontSize = fontSize;
   applyResize();
-  focusActiveTerm();
+  if (!isMobile) focusActiveTerm();
 };
 document.getElementById('btnFontInc').onclick = e => {
   e.currentTarget.blur();
   fontSize = Math.min(24, fontSize + 1);
   for (const p of tabPanes.values()) p.term.options.fontSize = fontSize;
   applyResize();
-  focusActiveTerm();
+  if (!isMobile) focusActiveTerm();
 };
 btnToggleKeys.onclick = () => {
   btnToggleKeys.blur();

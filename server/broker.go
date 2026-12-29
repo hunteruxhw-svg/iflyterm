@@ -52,10 +52,13 @@ type sessionBroker struct {
 	autoRetry   *autoRetryWatcher
 	authWatcher *authPromptWatcher
 
-	onLocalTitle func(title string)
+	onLocalTitle   func(title string)
+	onLocalRestore func()
+	headless       bool
 
 	mu           sync.Mutex
 	ptyWriteMu   sync.Mutex
+	resizeMu     sync.Mutex
 	clients      map[*remoteClient]struct{}
 	resizeOwner  *remoteClient
 	localCols    uint16
@@ -65,6 +68,10 @@ type sessionBroker struct {
 }
 
 func newSessionBroker(p terminalPTY, title, shell, cwd string, localCols, localRows uint16) (*sessionBroker, error) {
+	return newSessionBrokerWithHeadless(p, title, shell, cwd, localCols, localRows, false)
+}
+
+func newSessionBrokerWithHeadless(p terminalPTY, title, shell, cwd string, localCols, localRows uint16, headless bool) (*sessionBroker, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, fmt.Errorf("listen local broker: %w", err)
@@ -79,6 +86,7 @@ func newSessionBroker(p terminalPTY, title, shell, cwd string, localCols, localR
 		title:        title,
 		shell:        shell,
 		cwd:          cwd,
+		headless:     headless,
 		startedAt:    now,
 		lastActivity: now,
 		ring:         newVTRingBuffer(8 * 1024 * 1024),
@@ -95,6 +103,7 @@ func newSessionBroker(p terminalPTY, title, shell, cwd string, localCols, localR
 		Title:     title,
 		Shell:     shell,
 		Cwd:       cwd,
+		Headless:  headless,
 		StartedAt: now,
 	}
 	sp, err := writeSessionFile(sf)
@@ -211,6 +220,83 @@ func (b *sessionBroker) SetLocalTitleHook(fn func(title string)) {
 	b.mu.Unlock()
 }
 
+// SetLocalRestoreHook registers a callback invoked on the host terminal right before
+// restoring PTY size from a remote resize back to the desktop viewport dimensions.
+func (b *sessionBroker) SetLocalRestoreHook(fn func()) {
+	b.mu.Lock()
+	b.onLocalRestore = fn
+	b.mu.Unlock()
+}
+
+func (b *sessionBroker) broadcastSizeNotify(cols, rows uint16, exclude *remoteClient) {
+	if cols == 0 || rows == 0 {
+		return
+	}
+	payload := make([]byte, 4)
+	binary.BigEndian.PutUint16(payload[0:2], cols)
+	binary.BigEndian.PutUint16(payload[2:4], rows)
+	frame := brokerFrame{typ: msgSizeNotify, data: payload}
+
+	b.mu.Lock()
+	clients := make([]*remoteClient, 0, len(b.clients))
+	for c := range b.clients {
+		if c != exclude {
+			clients = append(clients, c)
+		}
+	}
+	b.mu.Unlock()
+
+	for _, c := range clients {
+		select {
+		case c.send <- frame:
+		default:
+			// Drop one oldest buffered frame so size notifications survive burst output.
+			select {
+			case <-c.send:
+			default:
+			}
+			select {
+			case c.send <- frame:
+			default:
+			}
+		}
+	}
+}
+
+// applyLocalSizeRestoreLocked must be called with b.resizeMu held and b.mu NOT held.
+func (b *sessionBroker) applyLocalSizeRestoreLocked(cols, rows uint16, restoreHook func()) {
+	curCols, curRows := b.pty.Size()
+	changed := curCols != cols || curRows != rows
+	widened := curCols > 0 && curCols < cols
+	if widened && restoreHook != nil && !b.headless {
+		restoreHook()
+	}
+	if changed {
+		_ = b.pty.Resize(cols, rows)
+		if b.autoRetry != nil {
+			b.autoRetry.Resize(int(cols), int(rows))
+		}
+		b.broadcastSizeNotify(cols, rows, nil)
+	}
+}
+
+func (b *sessionBroker) reclaimLocalSizeIfRemoteOwned() {
+	b.resizeMu.Lock()
+	defer b.resizeMu.Unlock()
+
+	b.mu.Lock()
+	if b.resizeOwner == nil {
+		b.mu.Unlock()
+		return
+	}
+	b.resizeOwner = nil
+	localCols, localRows := b.localCols, b.localRows
+	restoreHook := b.onLocalRestore
+	b.mu.Unlock()
+
+	b.applyLocalSizeRestoreLocked(localCols, localRows, restoreHook)
+}
+
 func (b *sessionBroker) OnLocalInput(data []byte) {
 	b.TouchActivity()
 	if b.autoRetry != nil {
@@ -225,6 +311,9 @@ func (b *sessionBroker) OnLocalInput(data []byte) {
 // interactive desktop keystrokes never interleave with atomic auto-retry or remote writes.
 func (b *sessionBroker) WriteLocalInput(data []byte) error {
 	b.OnLocalInput(data)
+	if !b.headless && isMeaningfulUserInput(data) {
+		b.reclaimLocalSizeIfRemoteOwned()
+	}
 	b.ptyWriteMu.Lock()
 	defer b.ptyWriteMu.Unlock()
 	_, err := b.pty.Write(data)
@@ -285,17 +374,25 @@ func (b *sessionBroker) broadcastRetryState(st AutoRetryState) {
 }
 
 func (b *sessionBroker) OnLocalResize(cols, rows uint16) {
+	b.resizeMu.Lock()
+	defer b.resizeMu.Unlock()
+
 	b.mu.Lock()
 	b.localCols = cols
 	b.localRows = rows
+	wasRemoteOwner := b.resizeOwner != nil
+	if !b.headless && wasRemoteOwner {
+		b.resizeOwner = nil
+	}
 	hasRemoteOwner := b.resizeOwner != nil
+	var restoreHook func()
+	if wasRemoteOwner {
+		restoreHook = b.onLocalRestore
+	}
 	b.mu.Unlock()
 
 	if !hasRemoteOwner {
-		_ = b.pty.Resize(cols, rows)
-		if b.autoRetry != nil {
-			b.autoRetry.Resize(int(cols), int(rows))
-		}
+		b.applyLocalSizeRestoreLocked(cols, rows, restoreHook)
 	}
 }
 
@@ -337,6 +434,7 @@ func (b *sessionBroker) SnapshotInfo() SessionInfo {
 		Cwd:              cwd,
 		Cols:             cols,
 		Rows:             rows,
+		Headless:         b.headless,
 		Viewers:          viewers,
 		StartedAt:        b.startedAt,
 		LastActivity:     lastAct,
@@ -466,20 +564,21 @@ func (b *sessionBroker) handleConn(conn net.Conn) {
 
 	defer func() {
 		client.close()
+		b.resizeMu.Lock()
+		defer b.resizeMu.Unlock()
+
 		b.mu.Lock()
 		delete(b.clients, client)
 		needRestore := false
 		localCols, localRows := b.localCols, b.localRows
+		restoreHook := b.onLocalRestore
 		if b.resizeOwner == client {
 			b.resizeOwner = nil
 			needRestore = true
 		}
 		b.mu.Unlock()
 		if needRestore {
-			_ = b.pty.Resize(localCols, localRows)
-			if b.autoRetry != nil {
-				b.autoRetry.Resize(int(localCols), int(localRows))
-			}
+			b.applyLocalSizeRestoreLocked(localCols, localRows, restoreHook)
 		}
 	}()
 
@@ -630,30 +729,62 @@ func (b *sessionBroker) handleConn(conn net.Conn) {
 			if len(mpay) == 4 {
 				cols := binary.BigEndian.Uint16(mpay[0:2])
 				rows := binary.BigEndian.Uint16(mpay[2:4])
+				if cols < 20 {
+					cols = 20
+				}
+				if rows < 5 {
+					rows = 5
+				}
+				b.resizeMu.Lock()
 				b.mu.Lock()
+				if client.readonly {
+					b.mu.Unlock()
+					b.resizeMu.Unlock()
+					continue
+				}
 				b.resizeOwner = client
 				b.mu.Unlock()
 				_ = b.pty.Resize(cols, rows)
 				if b.autoRetry != nil {
 					b.autoRetry.Resize(int(cols), int(rows))
 				}
+				b.broadcastSizeNotify(cols, rows, client)
+				b.resizeMu.Unlock()
 			}
 		case msgRestoreSize:
+			b.resizeMu.Lock()
 			b.mu.Lock()
 			localCols, localRows := b.localCols, b.localRows
-			if b.resizeOwner == client {
+			wasOwner := b.resizeOwner == client
+			if wasOwner {
 				b.resizeOwner = nil
 			}
+			restoreHook := b.onLocalRestore
 			b.mu.Unlock()
-			_ = b.pty.Resize(localCols, localRows)
-			if b.autoRetry != nil {
-				b.autoRetry.Resize(int(localCols), int(localRows))
+			if wasOwner {
+				b.applyLocalSizeRestoreLocked(localCols, localRows, restoreHook)
 			}
+			b.resizeMu.Unlock()
 		case msgSetMode:
 			if len(mpay) >= 1 {
+				ro := mpay[0] != 0
+				b.resizeMu.Lock()
 				b.mu.Lock()
-				client.readonly = mpay[0] != 0
+				client.readonly = ro
+				var releaseOwner bool
+				var localCols, localRows uint16
+				var restoreHook func()
+				if ro && b.resizeOwner == client {
+					b.resizeOwner = nil
+					releaseOwner = true
+					localCols, localRows = b.localCols, b.localRows
+					restoreHook = b.onLocalRestore
+				}
 				b.mu.Unlock()
+				if releaseOwner {
+					b.applyLocalSizeRestoreLocked(localCols, localRows, restoreHook)
+				}
+				b.resizeMu.Unlock()
 			}
 		case msgPing:
 			timer := time.NewTimer(2 * time.Second)

@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -515,5 +517,313 @@ func TestSendStepsToBrokerAddrWaitsForSlowPTYBeforeSubmitGap(t *testing.T) {
 	// Allow modest scheduler jitter (-30ms) while proving the sleep ran strictly AFTER Write() returned.
 	if actualGap < expectedWait-30*time.Millisecond {
 		t.Fatalf("expected submit gap >= %v after slow PTY write finished, got %v", expectedWait-30*time.Millisecond, actualGap)
+	}
+}
+
+func TestBrokerDesktopResizeProtectionAndReclaim(t *testing.T) {
+	pty := &fakeBrokerPTY{cols: 120, rows: 30}
+	b := newTestBroker(t, pty)
+
+	var restoreCalls atomic.Int32
+	b.SetLocalRestoreHook(func() {
+		restoreCalls.Add(1)
+	})
+
+	dialViewer := func(name string) net.Conn {
+		t.Helper()
+		conn, err := net.DialTimeout("tcp", b.ln.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial %s: %v", name, err)
+		}
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		authBytes, _ := json.Marshal(authRequest{Token: b.token, NoSnap: true, Client: name})
+		if err := writeFrame(conn, msgAuth, authBytes); err != nil {
+			t.Fatalf("auth %s: %v", name, err)
+		}
+		ft, pay, err := readFrame(conn)
+		if err != nil || ft != msgAuthOK {
+			t.Fatalf("authOK %s: typ=%d err=%v", name, ft, err)
+		}
+		var info SessionInfo
+		if err := json.Unmarshal(pay, &info); err != nil {
+			t.Fatalf("decode info %s: %v", name, err)
+		}
+		if info.Headless {
+			t.Fatalf("expected desktop session Headless=false, got true")
+		}
+		if info.Cols != 120 || info.Rows != 30 {
+			t.Fatalf("expected initial 120x30, got %dx%d", info.Cols, info.Rows)
+		}
+		return conn
+	}
+
+	readNextSizeNotify := func(conn net.Conn) (uint16, uint16) {
+		t.Helper()
+		for {
+			ft, pay, err := readFrame(conn)
+			if err != nil {
+				t.Fatalf("readFrame waiting for msgSizeNotify: %v", err)
+			}
+			if ft == msgSizeNotify && len(pay) == 4 {
+				return binary.BigEndian.Uint16(pay[0:2]), binary.BigEndian.Uint16(pay[2:4])
+			}
+		}
+	}
+
+	c1 := dialViewer("viewer-1")
+	defer c1.Close()
+	c2 := dialViewer("viewer-2")
+	defer c2.Close()
+
+	// 1) Explicit remote resize shrinks PTY to 44x30 and notifies other viewers.
+	var sz [4]byte
+	binary.BigEndian.PutUint16(sz[0:2], 44)
+	binary.BigEndian.PutUint16(sz[2:4], 30)
+	if err := writeFrame(c1, msgResize, sz[:]); err != nil {
+		t.Fatalf("write resize: %v", err)
+	}
+	if nc, nr := readNextSizeNotify(c2); nc != 44 || nr != 30 {
+		t.Fatalf("expected viewer-2 size notify 44x30, got %dx%d", nc, nr)
+	}
+	if c, r := pty.Size(); c != 44 || r != 30 {
+		t.Fatalf("expected pty resized to 44x30, got %dx%d", c, r)
+	}
+
+	// 2) Non-owner msgRestoreSize must NOT stomp owner c1's active resize.
+	if err := writeFrame(c2, msgRestoreSize, nil); err != nil {
+		t.Fatalf("write non-owner restore: %v", err)
+	}
+	if err := writeFrame(c2, msgPing, []byte("p1")); err != nil {
+		t.Fatalf("write ping: %v", err)
+	}
+	for {
+		ft, _, err := readFrame(c2)
+		if err != nil {
+			t.Fatalf("readFrame ping: %v", err)
+		}
+		if ft == msgPong {
+			break
+		}
+	}
+	if c, r := pty.Size(); c != 44 || r != 30 {
+		t.Fatalf("non-owner restore unexpectedly changed pty size to %dx%d", c, r)
+	}
+
+	// 3) Local desktop typing immediately reclaims localCols x localRows and fires restore hook.
+	if err := b.WriteLocalInput([]byte("ls\r")); err != nil {
+		t.Fatalf("WriteLocalInput: %v", err)
+	}
+	if c, r := pty.Size(); c != 120 || r != 30 {
+		t.Fatalf("expected local input to reclaim 120x30, got %dx%d", c, r)
+	}
+	if restoreCalls.Load() != 1 {
+		t.Fatalf("expected 1 local restore hook call after WriteLocalInput, got %d", restoreCalls.Load())
+	}
+	if nc, nr := readNextSizeNotify(c1); nc != 120 || nr != 30 {
+		t.Fatalf("expected c1 size notify 120x30, got %dx%d", nc, nr)
+	}
+	if nc, nr := readNextSizeNotify(c2); nc != 120 || nr != 30 {
+		t.Fatalf("expected c2 size notify 120x30, got %dx%d", nc, nr)
+	}
+
+	// 4) Remote resizes again, then local PC window resizes to 140x36 -> PC always wins and notifies viewers.
+	if err := writeFrame(c1, msgResize, sz[:]); err != nil {
+		t.Fatalf("write resize 2: %v", err)
+	}
+	if nc, nr := readNextSizeNotify(c2); nc != 44 || nr != 30 {
+		t.Fatalf("expected c2 size notify 44x30, got %dx%d", nc, nr)
+	}
+	b.OnLocalResize(140, 36)
+	if c, r := pty.Size(); c != 140 || r != 36 {
+		t.Fatalf("expected OnLocalResize to reclaim 140x36, got %dx%d", c, r)
+	}
+	if restoreCalls.Load() != 2 {
+		t.Fatalf("expected 2 local restore hook calls after OnLocalResize, got %d", restoreCalls.Load())
+	}
+	if nc, nr := readNextSizeNotify(c1); nc != 140 || nr != 36 {
+		t.Fatalf("expected c1 size notify 140x36, got %dx%d", nc, nr)
+	}
+	if nc, nr := readNextSizeNotify(c2); nc != 140 || nr != 36 {
+		t.Fatalf("expected c2 size notify 140x36, got %dx%d", nc, nr)
+	}
+
+	// 4b) Read-only client must NOT be able to resize PTY.
+	roConn, err := net.DialTimeout("tcp", b.ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial ro: %v", err)
+	}
+	defer roConn.Close()
+	_ = roConn.SetDeadline(time.Now().Add(5 * time.Second))
+	roAuth, _ := json.Marshal(authRequest{Token: b.token, ReadOnly: true, NoSnap: true, Client: "viewer-ro"})
+	if err := writeFrame(roConn, msgAuth, roAuth); err != nil {
+		t.Fatalf("auth ro: %v", err)
+	}
+	if ft, _, err := readFrame(roConn); err != nil || ft != msgAuthOK {
+		t.Fatalf("authOK ro: typ=%d err=%v", ft, err)
+	}
+	if err := writeFrame(roConn, msgResize, sz[:]); err != nil {
+		t.Fatalf("ro resize: %v", err)
+	}
+	if err := writeFrame(roConn, msgPing, []byte("ro")); err != nil {
+		t.Fatalf("ro ping: %v", err)
+	}
+	for {
+		ft, _, err := readFrame(roConn)
+		if err != nil {
+			t.Fatalf("ro readFrame: %v", err)
+		}
+		if ft == msgPong {
+			break
+		}
+	}
+	if c, r := pty.Size(); c != 140 || r != 36 {
+		t.Fatalf("readonly client unexpectedly resized pty to %dx%d", c, r)
+	}
+
+	// 4c) Same-size OnLocalResize is a no-op (no spurious restore hook or size notify).
+	b.OnLocalResize(140, 36)
+	if restoreCalls.Load() != 2 {
+		t.Fatalf("same-size OnLocalResize should not fire restore hook, got %d", restoreCalls.Load())
+	}
+
+	// 4d) Remote client resizes height-only (width unchanged 140>=140) -> toggling readonly=true
+	// releases resizeOwner and restores 140x36 without firing the Windows narrow-to-wide clear hook.
+	var heightOnly [4]byte
+	binary.BigEndian.PutUint16(heightOnly[0:2], 140)
+	binary.BigEndian.PutUint16(heightOnly[2:4], 20)
+	if err := writeFrame(c1, msgResize, heightOnly[:]); err != nil {
+		t.Fatalf("write height-only resize: %v", err)
+	}
+	if nc, nr := readNextSizeNotify(c2); nc != 140 || nr != 20 {
+		t.Fatalf("expected c2 size notify 140x20, got %dx%d", nc, nr)
+	}
+	if err := writeFrame(c1, msgSetMode, []byte{1}); err != nil {
+		t.Fatalf("write msgSetMode readonly=1: %v", err)
+	}
+	if nc, nr := readNextSizeNotify(c1); nc != 140 || nr != 36 {
+		t.Fatalf("expected c1 size notify 140x36 after readonly toggle, got %dx%d", nc, nr)
+	}
+	if nc, nr := readNextSizeNotify(c2); nc != 140 || nr != 36 {
+		t.Fatalf("expected c2 size notify 140x36 after readonly toggle, got %dx%d", nc, nr)
+	}
+	if c, r := pty.Size(); c != 140 || r != 36 {
+		t.Fatalf("expected pty restored to 140x36 on readonly toggle, got %dx%d", c, r)
+	}
+	if restoreCalls.Load() != 2 {
+		t.Fatalf("height-only restore should not invoke narrow-to-wide clear hook, got %d", restoreCalls.Load())
+	}
+	// Restore c1 to interactive mode, shrink width to 44x30, then toggle readonly=true -> must fire clear hook.
+	if err := writeFrame(c1, msgSetMode, []byte{0}); err != nil {
+		t.Fatalf("write msgSetMode readonly=0: %v", err)
+	}
+	if err := writeFrame(c1, msgResize, sz[:]); err != nil {
+		t.Fatalf("write narrow resize before readonly: %v", err)
+	}
+	if nc, nr := readNextSizeNotify(c2); nc != 44 || nr != 30 {
+		t.Fatalf("expected c2 size notify 44x30, got %dx%d", nc, nr)
+	}
+	if err := writeFrame(c1, msgSetMode, []byte{1}); err != nil {
+		t.Fatalf("write msgSetMode readonly=1 (narrow): %v", err)
+	}
+	if nc, nr := readNextSizeNotify(c1); nc != 140 || nr != 36 {
+		t.Fatalf("expected c1 size notify 140x36 after narrow readonly toggle, got %dx%d", nc, nr)
+	}
+	if nc, nr := readNextSizeNotify(c2); nc != 140 || nr != 36 {
+		t.Fatalf("expected c2 size notify 140x36 after narrow readonly toggle, got %dx%d", nc, nr)
+	}
+	if restoreCalls.Load() != 3 {
+		t.Fatalf("narrow-to-wide restore on readonly toggle should fire clear hook, got %d", restoreCalls.Load())
+	}
+	// Switch c1 back to interactive for step 5.
+	if err := writeFrame(c1, msgSetMode, []byte{0}); err != nil {
+		t.Fatalf("write msgSetMode readonly=0 (step 5): %v", err)
+	}
+
+	// 5) Remote resizes a third time, then disconnects -> restores 140x36 cleanly with restore hook.
+	if err := writeFrame(c1, msgResize, sz[:]); err != nil {
+		t.Fatalf("write resize 3: %v", err)
+	}
+	if nc, nr := readNextSizeNotify(c2); nc != 44 || nr != 30 {
+		t.Fatalf("expected c2 size notify 44x30, got %dx%d", nc, nr)
+	}
+	_ = c1.Close()
+	if nc, nr := readNextSizeNotify(c2); nc != 140 || nr != 36 {
+		t.Fatalf("expected c2 size notify 140x36 after c1 disconnect, got %dx%d", nc, nr)
+	}
+	if c, r := pty.Size(); c != 140 || r != 36 {
+		t.Fatalf("expected pty restored to 140x36 after owner disconnect, got %dx%d", c, r)
+	}
+	if restoreCalls.Load() != 4 {
+		t.Fatalf("expected 4 local restore hook calls, got %d", restoreCalls.Load())
+	}
+}
+
+func TestBrokerHeadlessReportsFlagAndSkipsLocalRestoreHook(t *testing.T) {
+	t.Setenv("IFLYTERM_STATE_DIR", t.TempDir())
+	pty := &fakeBrokerPTY{cols: 120, rows: 32}
+	b, err := newSessionBrokerWithHeadless(pty, "headless-test", "pwsh.exe", ".", 120, 32, true)
+	if err != nil {
+		t.Fatalf("newSessionBrokerWithHeadless: %v", err)
+	}
+	t.Cleanup(func() { b.Close() })
+
+	var restoreCalls atomic.Int32
+	b.SetLocalRestoreHook(func() { restoreCalls.Add(1) })
+
+	conn, err := net.DialTimeout("tcp", b.ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	authBytes, _ := json.Marshal(authRequest{Token: b.token, NoSnap: true, Client: "mobile"})
+	if err := writeFrame(conn, msgAuth, authBytes); err != nil {
+		t.Fatalf("auth: %v", err)
+	}
+	ft, pay, err := readFrame(conn)
+	if err != nil || ft != msgAuthOK {
+		t.Fatalf("authOK: typ=%d err=%v", ft, err)
+	}
+	var info SessionInfo
+	if err := json.Unmarshal(pay, &info); err != nil {
+		t.Fatalf("decode info: %v", err)
+	}
+	if !info.Headless {
+		t.Fatalf("expected Headless=true in msgAuthOK")
+	}
+
+	var sz [4]byte
+	binary.BigEndian.PutUint16(sz[0:2], 48)
+	binary.BigEndian.PutUint16(sz[2:4], 28)
+	if err := writeFrame(conn, msgResize, sz[:]); err != nil {
+		t.Fatalf("resize: %v", err)
+	}
+	if err := writeFrame(conn, msgPing, []byte("ok")); err != nil {
+		t.Fatalf("ping: %v", err)
+	}
+	for {
+		ft, _, err := readFrame(conn)
+		if err != nil {
+			t.Fatalf("readFrame: %v", err)
+		}
+		if ft == msgPong {
+			break
+		}
+	}
+	if c, r := pty.Size(); c != 48 || r != 28 {
+		t.Fatalf("expected headless PTY resized to 48x28, got %dx%d", c, r)
+	}
+	_ = conn.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if c, r := pty.Size(); c == 120 && r == 32 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if c, r := pty.Size(); c != 120 || r != 32 {
+		t.Fatalf("expected headless PTY restored to 120x32 after disconnect, got %dx%d", c, r)
+	}
+	if restoreCalls.Load() != 0 {
+		t.Fatalf("headless broker must not invoke local restore hook, got %d", restoreCalls.Load())
 	}
 }

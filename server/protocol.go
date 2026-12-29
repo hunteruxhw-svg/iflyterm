@@ -36,6 +36,7 @@ const (
 	msgRetryCtrl   byte = 14
 	msgSecretIn    byte = 15
 	msgSecretResp  byte = 16
+	msgSizeNotify  byte = 17
 
 	maxFrameSize = 4 * 1024 * 1024
 )
@@ -48,6 +49,7 @@ type SessionFile struct {
 	Title     string    `json:"title"`
 	Shell     string    `json:"shell"`
 	Cwd       string    `json:"cwd"`
+	Headless  bool      `json:"headless,omitempty"`
 	StartedAt time.Time `json:"started_at"`
 }
 
@@ -61,6 +63,7 @@ type SessionInfo struct {
 	Cwd          string    `json:"cwd"`
 	Cols         uint16    `json:"cols"`
 	Rows         uint16    `json:"rows"`
+	Headless     bool      `json:"headless,omitempty"`
 	Viewers          int             `json:"viewers"`
 	StartedAt        time.Time       `json:"started_at"`
 	LastActivity     time.Time       `json:"last_activity"`

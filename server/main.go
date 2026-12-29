@@ -225,7 +225,7 @@ func runMirror(args []string, guardDecision startupGuardDecision) (exitCode int)
 		consoleCtrl.SetProcessRootPID(pty.ChildPID())
 	}
 
-	broker, err := newSessionBroker(pty, title, shellName, cwd, cols, rows)
+	broker, err := newSessionBrokerWithHeadless(pty, title, shellName, cwd, cols, rows, headless)
 	if err != nil {
 		restoreConsole()
 		_ = pty.Close()
@@ -270,6 +270,13 @@ func runMirror(args []string, guardDecision startupGuardDecision) (exitCode int)
 			}
 			consoleCtrl.WriteStdout([]byte("\x1b]0;" + t + "\x07"))
 		})
+		if runtime.GOOS == "windows" {
+			broker.SetLocalRestoreHook(func() {
+				// Wipe any right-side ghost columns painted on the outer Windows desktop
+				// terminal while ConPTY was temporarily shrunk for a remote client.
+				consoleCtrl.WriteStdout([]byte("\x1b[2J\x1b[H"))
+			})
+		}
 	}
 
 	// 1. ConPTY stdout -> local stdout (1:1 raw, unless headless) + non-blocking remote mirror broadcast.
