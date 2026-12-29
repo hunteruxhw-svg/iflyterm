@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -146,13 +147,54 @@ func newTelemetryStore() *telemetryStore {
 	}
 }
 
+var (
+	modelContextBracketRe = regexp.MustCompile(`(?i)[\[\(]\s*(\d+(?:\.\d+)?)\s*([mk])\s*[\]\)]`)
+	modelContextTokenMRe  = regexp.MustCompile(`(?i)(?:^|[\s/_-])([1-8])m(?:$|[\s/_-])`)
+)
+
+// parseExplicitModelContextSuffix extracts an explicit context window annotation
+// from a model ID such as "deepseek-v4.1-flash[1m]", "claude-opus-4-6[1m]",
+// "group/smart-split(2m)", or "custom-model[200k]". Returns 0 if none is present.
+func parseExplicitModelContextSuffix(model string) int {
+	if m := modelContextBracketRe.FindStringSubmatch(model); len(m) == 3 {
+		v, err := strconv.ParseFloat(m[1], 64)
+		if err == nil && v > 0 {
+			switch strings.ToLower(m[2]) {
+			case "m":
+				if v >= 0.5 && v <= 16 {
+					return int(math.Round(v * 1_000_000))
+				}
+			case "k":
+				if v >= 4 && v <= 4096 {
+					return int(math.Round(v * 1_000))
+				}
+			}
+		}
+	}
+	if m := modelContextTokenMRe.FindStringSubmatch(model); len(m) == 2 {
+		if v, err := strconv.Atoi(m[1]); err == nil && v >= 1 && v <= 8 {
+			return v * 1_000_000
+		}
+	}
+	return 0
+}
+
 func estimateModelContextLimit(model string) int {
-	lower := strings.ToLower(model)
+	if explicit := parseExplicitModelContextSuffix(model); explicit > 0 {
+		return explicit
+	}
+	lower := strings.ToLower(strings.TrimSpace(model))
 	switch {
-	case strings.Contains(lower, "gemini"), strings.Contains(lower, "1m"):
+	case strings.Contains(lower, "gemini"):
 		return 1_000_000
+	case strings.Contains(lower, "deepseek-v4"), strings.Contains(lower, "deepseek_v4"):
+		return 1_000_000
+	case strings.Contains(lower, "deepseek"):
+		return 128_000
 	case strings.Contains(lower, "claude"):
 		return 200_000
+	case strings.Contains(lower, "gpt-4.1"):
+		return 1_000_000
 	case strings.Contains(lower, "gpt"):
 		return 200_000
 	default:

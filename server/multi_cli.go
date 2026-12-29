@@ -1261,9 +1261,247 @@ func summarizeGenericToolInput(name string, input map[string]any) (summary, prev
 // Claude Code JSONL Parser (~/.claude/projects/<slug>/<uuid>.jsonl)
 // ============================================================================
 
+type claudeModelUsageEntry struct {
+	ContextWindow int `json:"contextWindow"`
+}
+
+func claudeBetaContextLimit(betas []string) int {
+	best := 0
+	for _, b := range betas {
+		lower := strings.ToLower(strings.TrimSpace(b))
+		switch {
+		case strings.Contains(lower, "context-2m"):
+			if best < 2_000_000 {
+				best = 2_000_000
+			}
+		case strings.Contains(lower, "context-1m"):
+			if best < 1_000_000 {
+				best = 1_000_000
+			}
+		}
+	}
+	return best
+}
+
+func modelKeyMatchesBase(candidate, base string) bool {
+	cand := strings.ToLower(strings.TrimSpace(candidate))
+	b := strings.ToLower(strings.TrimSpace(base))
+	if cand == "" || b == "" {
+		return false
+	}
+	if cand == b {
+		return true
+	}
+	if strings.HasPrefix(cand, b) {
+		rest := cand[len(b):]
+		return strings.HasPrefix(rest, "[") || strings.HasPrefix(rest, "(")
+	}
+	return false
+}
+
+func matchClaudeCostStateContext(modelUsage map[string]claudeModelUsageEntry, currentModel string, allowSuffixUpgrade bool, betaConfirmed1M bool) (matchedModel string, contextLimit int) {
+	if len(modelUsage) == 0 {
+		return "", 0
+	}
+	keys := make([]string, 0, len(modelUsage))
+	for k := range modelUsage {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	pick := func(k string, entry claudeModelUsageEntry) (string, int) {
+		if entry.ContextWindow > 0 {
+			return k, entry.ContextWindow
+		}
+		if explicit := parseExplicitModelContextSuffix(k); explicit > 0 {
+			return k, explicit
+		}
+		return k, 0
+	}
+
+	cur := strings.TrimSpace(currentModel)
+	if cur != "" {
+		lowerCur := strings.ToLower(cur)
+		exactKey := ""
+		var exactEntry claudeModelUsageEntry
+		for _, k := range keys {
+			if strings.ToLower(strings.TrimSpace(k)) == lowerCur {
+				exactKey = k
+				exactEntry = modelUsage[k]
+				break
+			}
+		}
+		if exactKey != "" {
+			mk, lim := pick(exactKey, exactEntry)
+			if lim > 0 {
+				return mk, lim
+			}
+			// Both an exact unsuffixed key and a suffixed variant (e.g. "claude-sonnet-4"
+			// and "claude-sonnet-4[1m]") coexist after switching modes in the same session:
+			// only upgrade to the suffixed variant if the latest api-request confirmed 1M beta.
+			if !betaConfirmed1M || !allowSuffixUpgrade {
+				return exactKey, 0
+			}
+		}
+		if allowSuffixUpgrade {
+			for _, k := range keys {
+				if !modelKeyMatchesBase(k, cur) {
+					continue
+				}
+				mk, lim := pick(k, modelUsage[k])
+				if lim > 0 {
+					return mk, lim
+				}
+			}
+		}
+		return exactKey, 0
+	}
+	if len(keys) == 1 {
+		return pick(keys[0], modelUsage[keys[0]])
+	}
+	return "", 0
+}
+
+var (
+	claudeSettingsCtxMu      sync.Mutex
+	claudeSettingsCtxPath    string
+	claudeSettingsCtxModTime time.Time
+	claudeSettingsCtxSize    int64
+	claudeSettingsCtxModels  []string
+
+	piModelsCtxMu      sync.Mutex
+	piModelsCtxPath    string
+	piModelsCtxModTime time.Time
+	piModelsCtxSize    int64
+	piModelsCtxByKey   map[string]int
+	piModelsCtxByID    map[string]int
+)
+
+func lookupClaudeSettingsModelContext(baseModel string) (string, int) {
+	if strings.TrimSpace(baseModel) == "" {
+		return "", 0
+	}
+	settingsPath := filepath.Join(homeDirSafe(), ".claude", "settings.json")
+	fi, err := os.Stat(settingsPath)
+	if err != nil {
+		return "", 0
+	}
+
+	claudeSettingsCtxMu.Lock()
+	var models []string
+	if claudeSettingsCtxPath == settingsPath && claudeSettingsCtxModTime.Equal(fi.ModTime()) && claudeSettingsCtxSize == fi.Size() {
+		models = claudeSettingsCtxModels
+	} else {
+		var parsed []string
+		ok := false
+		if raw, rerr := os.ReadFile(settingsPath); rerr == nil {
+			var cfg struct {
+				Model string `json:"model"`
+				Env   struct {
+					AnthropicModel string `json:"ANTHROPIC_MODEL"`
+				} `json:"env"`
+			}
+			if json.Unmarshal(raw, &cfg) == nil {
+				ok = true
+				if m := strings.TrimSpace(cfg.Model); m != "" {
+					parsed = append(parsed, m)
+				}
+				if m := strings.TrimSpace(cfg.Env.AnthropicModel); m != "" {
+					parsed = append(parsed, m)
+				}
+			}
+		}
+		if ok {
+			claudeSettingsCtxPath = settingsPath
+			claudeSettingsCtxModTime = fi.ModTime()
+			claudeSettingsCtxSize = fi.Size()
+			claudeSettingsCtxModels = parsed
+			models = parsed
+		} else if claudeSettingsCtxPath == settingsPath {
+			models = claudeSettingsCtxModels
+		}
+	}
+	claudeSettingsCtxMu.Unlock()
+
+	for _, cand := range models {
+		if modelKeyMatchesBase(cand, baseModel) {
+			if lim := parseExplicitModelContextSuffix(cand); lim > 0 {
+				return cand, lim
+			}
+		}
+	}
+	return "", 0
+}
+
+func lookupPiModelContextWindow(provider, modelID string) int {
+	id := strings.ToLower(strings.TrimSpace(modelID))
+	if id == "" {
+		return 0
+	}
+	prov := strings.ToLower(strings.TrimSpace(provider))
+	modelsPath := filepath.Join(homeDirSafe(), ".pi", "agent", "models.json")
+	fi, err := os.Stat(modelsPath)
+	if err != nil {
+		return 0
+	}
+
+	piModelsCtxMu.Lock()
+	defer piModelsCtxMu.Unlock()
+	byKey := piModelsCtxByKey
+	byID := piModelsCtxByID
+	if piModelsCtxPath != modelsPath || !piModelsCtxModTime.Equal(fi.ModTime()) || piModelsCtxSize != fi.Size() {
+		nextByKey := make(map[string]int)
+		nextByID := make(map[string]int)
+		ok := false
+		if raw, rerr := os.ReadFile(modelsPath); rerr == nil {
+			var cfg struct {
+				Providers map[string]struct {
+					Models []struct {
+						ID            string `json:"id"`
+						ContextWindow int    `json:"contextWindow"`
+					} `json:"models"`
+				} `json:"providers"`
+			}
+			if json.Unmarshal(raw, &cfg) == nil {
+				ok = true
+				for pName, pCfg := range cfg.Providers {
+					lp := strings.ToLower(strings.TrimSpace(pName))
+					for _, m := range pCfg.Models {
+						lid := strings.ToLower(strings.TrimSpace(m.ID))
+						if lid == "" || m.ContextWindow <= 0 {
+							continue
+						}
+						nextByKey[lp+"/"+lid] = m.ContextWindow
+						if prev, exists := nextByID[lid]; !exists || m.ContextWindow > prev {
+							nextByID[lid] = m.ContextWindow
+						}
+					}
+				}
+			}
+		}
+		if ok {
+			piModelsCtxPath = modelsPath
+			piModelsCtxModTime = fi.ModTime()
+			piModelsCtxSize = fi.Size()
+			piModelsCtxByKey = nextByKey
+			piModelsCtxByID = nextByID
+			byKey = nextByKey
+			byID = nextByID
+		} else if piModelsCtxPath != modelsPath {
+			return 0
+		}
+	}
+
+	if prov != "" {
+		if lim := byKey[prov+"/"+id]; lim > 0 {
+			return lim
+		}
+	}
+	return byID[id]
+}
+
 func parseClaudeJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyContextStats, error) {
 	var stats AgyContextStats
-	stats.ContextLimit = 200_000
 
 	f, err := os.Open(path)
 	if err != nil {
@@ -1275,6 +1513,10 @@ func parseClaudeJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyCo
 	toolCardByUseID := make(map[string]struct{ itemIdx, toolIdx int })
 	runState := "idle"
 	seq := 0
+	lastReqModel := ""
+	lastReqHasBetas := false
+	betaContextLimit := 0
+	var lastCostModelUsage map[string]claudeModelUsageEntry
 
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 64*1024), 12*1024*1024)
@@ -1289,7 +1531,12 @@ func parseClaudeJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyCo
 			Subtype     string `json:"subtype"`
 			IsSidechain bool   `json:"isSidechain"`
 			Timestamp   string `json:"timestamp"`
-			Message     *struct {
+			Params      *struct {
+				Model string   `json:"model"`
+				Betas []string `json:"betas"`
+			} `json:"params"`
+			ModelUsage map[string]claudeModelUsageEntry `json:"modelUsage"`
+			Message    *struct {
 				Role       string          `json:"role"`
 				Model      string          `json:"model"`
 				StopReason string          `json:"stop_reason"`
@@ -1307,8 +1554,21 @@ func parseClaudeJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyCo
 		}
 		if rec.Message == nil {
 			switch rec.Type {
-			case "api-request", "call-started":
+			case "api-request":
 				runState = "running"
+				if rec.Params != nil {
+					if m := strings.TrimSpace(rec.Params.Model); m != "" {
+						lastReqModel = m
+					}
+					lastReqHasBetas = len(rec.Params.Betas) > 0
+					betaContextLimit = claudeBetaContextLimit(rec.Params.Betas)
+				}
+			case "call-started":
+				runState = "running"
+			case "cost-state":
+				if len(rec.ModelUsage) > 0 {
+					lastCostModelUsage = rec.ModelUsage
+				}
 			case "system":
 				if rec.Subtype == "turn_duration" || rec.Subtype == "stop_hook_summary" {
 					runState = "idle"
@@ -1474,6 +1734,35 @@ func parseClaudeJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyCo
 		}
 	}
 
+	if stats.Model == "" && lastReqModel != "" {
+		stats.Model = lastReqModel
+	}
+	reqMatchesModel := lastReqModel == "" || modelKeyMatchesBase(lastReqModel, stats.Model) || modelKeyMatchesBase(stats.Model, lastReqModel)
+	betaConfirmed1M := reqMatchesModel && betaContextLimit > 0
+	explicitNon1M := reqMatchesModel && lastReqHasBetas && betaContextLimit == 0
+
+	if matchedModel, costLimit := matchClaudeCostStateContext(lastCostModelUsage, stats.Model, !explicitNon1M, betaConfirmed1M); matchedModel != "" {
+		if parseExplicitModelContextSuffix(stats.Model) == 0 && parseExplicitModelContextSuffix(matchedModel) > 0 {
+			stats.Model = matchedModel
+		}
+		if costLimit > 0 {
+			stats.ContextLimit = costLimit
+		}
+	}
+	if stats.ContextLimit <= 0 && betaConfirmed1M {
+		stats.ContextLimit = betaContextLimit
+	}
+	if stats.ContextLimit <= 0 {
+		if explicit := parseExplicitModelContextSuffix(stats.Model); explicit > 0 {
+			stats.ContextLimit = explicit
+		} else if !explicitNon1M {
+			if settingsModel, settingsLimit := lookupClaudeSettingsModelContext(stats.Model); settingsLimit > 0 {
+				stats.Model = settingsModel
+				stats.ContextLimit = settingsLimit
+			}
+		}
+	}
+
 	finalizeProviderRunStateAndStats(path, items, &runState, &stats)
 	if limit > 0 && len(items) > limit {
 		items = items[len(items)-limit:]
@@ -1487,7 +1776,6 @@ func parseClaudeJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyCo
 
 func parsePiJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyContextStats, error) {
 	var stats AgyContextStats
-	stats.ContextLimit = 200_000
 
 	f, err := os.Open(path)
 	if err != nil {
@@ -1499,6 +1787,7 @@ func parsePiJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyContex
 	toolCardByCallID := make(map[string]struct{ itemIdx, toolIdx int })
 	runState := "idle"
 	seq := 0
+	lastProvider := ""
 
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 64*1024), 12*1024*1024)
@@ -1511,6 +1800,7 @@ func parsePiJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyContex
 		var rec struct {
 			Type      string `json:"type"`
 			Timestamp string `json:"timestamp"`
+			Provider  string `json:"provider"`
 			ModelID   string `json:"modelId"`
 			Message   *struct {
 				Role       string          `json:"role"`
@@ -1536,6 +1826,9 @@ func parsePiJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyContex
 
 		if rec.Type == "model_change" && rec.ModelID != "" {
 			stats.Model = rec.ModelID
+			if rec.Provider != "" {
+				lastProvider = rec.Provider
+			}
 			continue
 		}
 		if rec.Type != "message" || rec.Message == nil {
@@ -1661,6 +1954,12 @@ func parsePiJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyContex
 		}
 	}
 
+	if stats.ContextLimit <= 0 {
+		if lim := lookupPiModelContextWindow(lastProvider, stats.Model); lim > 0 {
+			stats.ContextLimit = lim
+		}
+	}
+
 	finalizeProviderRunStateAndStats(path, items, &runState, &stats)
 	if limit > 0 && len(items) > limit {
 		items = items[len(items)-limit:]
@@ -1674,7 +1973,6 @@ func parsePiJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyContex
 
 func parseCodexJSONL(path string, limit int) ([]AgyChatItem, string, int, AgyContextStats, error) {
 	var stats AgyContextStats
-	stats.ContextLimit = 200_000
 
 	f, err := os.Open(path)
 	if err != nil {
@@ -1927,6 +2225,17 @@ func finalizeProviderRunStateAndStats(path string, items []AgyChatItem, runState
 	}
 	if stats.ContextLimit <= 0 {
 		stats.ContextLimit = estimateModelContextLimit(stats.Model)
+	}
+	// Physical reality guard: if actual prompt usage exceeds the estimated/default window
+	// by more than 20% (e.g. 839.8K tokens on an unannotated 1M model previously capped at 200K),
+	// promote the window to the next standard tier rather than showing an impossible >100% ratio.
+	if stats.ContextLimit > 0 && stats.ContextUsed > stats.ContextLimit+stats.ContextLimit/5 {
+		switch {
+		case stats.ContextUsed <= 1_000_000 && stats.ContextLimit < 1_000_000:
+			stats.ContextLimit = 1_000_000
+		case stats.ContextUsed <= 2_000_000 && stats.ContextLimit < 2_000_000:
+			stats.ContextLimit = 2_000_000
+		}
 	}
 	if stats.ContextLimit > 0 && stats.ContextUsed > 0 {
 		stats.ContextPercent = float64(stats.ContextUsed) * 100.0 / float64(stats.ContextLimit)
