@@ -47,9 +47,10 @@ import {
   isAuthPromptExpired,
   teamColor
 } from './components.js';
-import { escapeHtml, shortConvId, formatFileSize } from './markdown.js';
+import { escapeHtml, shortConvId, formatFileSize, formatShortClock, extractUserImages } from './markdown.js';
 import { InlineTerminalController } from './inline_term.js';
 import { FilePreviewController, MonitorPanelController, openCommandPalette } from './workbench.js';
+import { openShareModal } from './share.js';
 
 const store = createInitialStore();
 const fileSizeCache = new Map();
@@ -336,6 +337,7 @@ function initResizers() {
 }
 
 function triggerQuickPalette() {
+  if (typeof modalRoot._shareClose === 'function') closeModal();
   openCommandPalette({
     rootEl: modalRoot,
     store,
@@ -1782,11 +1784,18 @@ function openPopover(anchorEl, html) {
 }
 
 function closeModal() {
+  if (typeof modalRoot._shareClose === 'function') {
+    const fn = modalRoot._shareClose;
+    modalRoot._shareClose = null;
+    fn();
+    return;
+  }
   modalRoot.classList.add('hidden');
   modalRoot.innerHTML = '';
 }
 
 function openModal({ title, bodyHtml, footHtml = '', wide = false, onMount = null }) {
+  if (typeof modalRoot._shareClose === 'function') closeModal();
   modalRoot.innerHTML = '<div class="modal-card' + (wide ? ' wide' : '') + '">'
     + '<div class="modal-head"><span>' + escapeHtml(title) + '</span>'
     + '<button type="button" class="mini-btn" id="btnCloseModal">×</button></div>'
@@ -2242,6 +2251,95 @@ btnGlobalMore.onclick = () => {
     + '<button type="button" class="popover-item" data-pop="open-term">打开全屏终端视图</button>');
 };
 
+function resolveShareMeta() {
+  const a = store.active;
+  const rawTitle = String(a.title || '').trim();
+  const cleanTitle = (rawTitle === '新对话' || rawTitle === '加载中...') ? '' : rawTitle;
+  let provider = a.provider || '';
+  if (!provider && a.conversationId) {
+    if (a.conversationId.startsWith('claude:')) provider = 'claude';
+    else if (a.conversationId.startsWith('codex:')) provider = 'codex';
+    else if (a.conversationId.startsWith('pi:')) provider = 'pi';
+    else provider = 'agy';
+  }
+  return { sessionTitle: cleanTitle, provider };
+}
+
+function findPrecedingUserQuestion(targetSeq) {
+  const items = store.active.items || [];
+  let idx = items.findIndex(x => x.seq === targetSeq);
+  if (idx < 0) return '';
+  for (let i = idx - 1; i >= 0; i--) {
+    if (items[i].role === 'user') {
+      const { cleanText } = extractUserImages(items[i].content || '');
+      if (cleanText.trim()) return cleanText.trim();
+    }
+  }
+  return '';
+}
+
+function openShareForMessage(seq) {
+  const it = (store.active.items || []).find(x => x.seq === seq);
+  if (!it || !(it.content || '').trim()) {
+    showToast('当前消息暂无可分享正文');
+    return;
+  }
+  const { sessionTitle, provider } = resolveShareMeta();
+  const tsLabel = formatShortClock(it.created_at) || '';
+  const questionText = findPrecedingUserQuestion(seq);
+  closeModal();
+  openShareModal({
+    rootEl: modalRoot,
+    mode: 'single',
+    singlePayload: {
+      answerMarkdown: it.content,
+      questionText,
+      sessionTitle,
+      provider,
+      timestampLabel: tsLabel
+    },
+    onCopyText: copyText,
+    onToast: showToast
+  });
+}
+
+function openShareForSession() {
+  const items = store.active.items || [];
+  const turns = [];
+  for (const it of items) {
+    if (it.role === 'user') {
+      const { cleanText } = extractUserImages(it.content || '');
+      if (cleanText.trim()) {
+        turns.push({ role: 'user', seq: it.seq, clock: formatShortClock(it.created_at), content: cleanText.trim() });
+      }
+    } else if (it.role === 'assistant' && !(Array.isArray(it.tools) && it.tools.length > 0 && !(it.content || '').trim())) {
+      const txt = String(it.content || '').trim();
+      if (txt) {
+        turns.push({ role: 'assistant', seq: it.seq, model: it.model || '', clock: formatShortClock(it.created_at), content: txt });
+      }
+    }
+  }
+  if (!turns.length) {
+    showToast('当前会话暂无可分享文本消息');
+    return;
+  }
+  const { sessionTitle, provider } = resolveShareMeta();
+  const lastClock = turns[turns.length - 1].clock || '';
+  closeModal();
+  openShareModal({
+    rootEl: modalRoot,
+    mode: 'session',
+    sessionPayload: {
+      turns,
+      sessionTitle,
+      provider,
+      timestampLabel: lastClock
+    },
+    onCopyText: copyText,
+    onToast: showToast
+  });
+}
+
 btnChatMore.onclick = () => {
   const a = store.active;
   const hasConv = !!a.conversationId;
@@ -2249,6 +2347,7 @@ btnChatMore.onclick = () => {
   let html = '';
   if (hasConv) {
     html += '<div class="popover-label">' + (a.rootConversationId ? '当前子会话' : '当前会话') + '</div>'
+      + '<button type="button" class="popover-item" data-pop="share-session">分享 / 导出当前会话</button>'
       + '<button type="button" class="popover-item" data-pop="copy-short">复制会话编号 ' + escapeHtml(shortConvId(a.conversationId)) + '</button>'
       + (!a.rootConversationId ? '<button type="button" class="popover-item" data-pop="rename">修改 / 自动更新标题</button>' : '')
       + '<button type="button" class="popover-item" data-pop="chat-search">搜索本会话消息</button>'
@@ -2322,6 +2421,7 @@ popoverRoot.onclick = async e => {
   else if (pop === 'refresh') { await refreshConversationsList(false); showToast('已刷新'); }
   else if (pop === 'open-term') openTerminalUrl(activeTerminalPid());
   else if (pop === 'copy-short') copyText(shortConvId(store.active.conversationId), '已复制会话编号');
+  else if (pop === 'share-session') openShareForSession();
   else if (pop === 'rename') openTitleModal();
   else if (pop === 'chat-search') openInChatSearch();
   else if (pop === 'monitor') openWorkbench('monitor');
@@ -2513,6 +2613,10 @@ chatMessages.onclick = async e => {
     const seq = Number(btn.dataset.seq);
     const it = store.active.items.find(x => x.seq === seq);
     if (it) copyText(it.content || '', '已复制消息');
+    return;
+  }
+  if (act === 'share-msg') {
+    openShareForMessage(Number(btn.dataset.seq));
     return;
   }
   if (act === 'refill-msg') {

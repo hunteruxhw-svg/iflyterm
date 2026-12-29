@@ -552,6 +552,9 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
           + (clock ? '<span>' + escapeHtml(clock) + '</span>' : '')
           + (it.model ? '<span>' + escapeHtml(it.model) + '</span>' : '')
           + '<button type="button" class="msg-act-link" data-act="copy-msg" data-seq="' + it.seq + '">复制</button>'
+          + (it.role !== 'system' && (it.content || '').trim()
+            ? '<button type="button" class="msg-act-link" data-act="share-msg" data-seq="' + it.seq + '">分享卡片</button>'
+            : '')
           + '</div></div></div>';
       }
     });

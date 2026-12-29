@@ -30,7 +30,7 @@ import (
 //go:embed assets/xterm/xterm.js.gz assets/xterm/xterm.css assets/xterm/addon-fit.js assets/xterm/addon-webgl.js.gz
 var xtermFS embed.FS
 
-//go:embed assets/web/index.html assets/web/theme.js assets/web/styles.css assets/web/api.js assets/web/markdown.js assets/web/store.js assets/web/components.js assets/web/inline_term.js assets/web/workbench.js assets/web/app.js
+//go:embed assets/web/index.html assets/web/theme.js assets/web/styles.css assets/web/api.js assets/web/markdown.js assets/web/store.js assets/web/components.js assets/web/inline_term.js assets/web/workbench.js assets/web/share.js assets/web/app.js
 var webChatFS embed.FS
 
 const (
@@ -49,6 +49,7 @@ var webChatAssetTypes = map[string]string{
 	"components.js":  "application/javascript; charset=utf-8",
 	"inline_term.js": "application/javascript; charset=utf-8",
 	"workbench.js":   "application/javascript; charset=utf-8",
+	"share.js":       "application/javascript; charset=utf-8",
 	"app.js":         "application/javascript; charset=utf-8",
 }
 
