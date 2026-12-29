@@ -58,6 +58,15 @@ data class ResumeConversationResult(
     val reused: Boolean = false
 )
 
+data class AutoRetryConfig(
+    val enabled: Boolean = true,
+    val maxAttempts: Int = 3,
+    val baseDelaySec: Int = 10,
+    val cooldownSec: Int = 15,
+    val prompt: String = "继续",
+    val envForcedOff: Boolean = false
+)
+
 data class ServerRollbackInfo(
     val fromVersion: String = "",
     val toVersion: String = "",

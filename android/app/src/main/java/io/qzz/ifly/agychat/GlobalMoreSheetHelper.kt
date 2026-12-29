@@ -23,10 +23,17 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
+import com.google.android.material.button.MaterialButton
 import io.qzz.ifly.agychat.data.AppUpdateManager
+import io.qzz.ifly.agychat.data.AutoRetryConfig
 import io.qzz.ifly.agychat.data.ServerUpgradeManager
 import io.qzz.ifly.agychat.data.SoundEffectManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Unified WeChat-Settings style categorized "更多" sheet + "关于 iFlyTerm" sheet.
@@ -117,6 +124,18 @@ object GlobalMoreSheetHelper {
         )
 
         val sysItems = mutableListOf<MenuItem>()
+        val app = AgyChatApp.instance
+        val activeHostId = app.getActiveHostId()
+        if (activeHostId.isNotBlank()) {
+            sysItems.add(
+                MenuItem.Action(
+                    title = "失败自动续跑（发“继续”）",
+                    subtitle = "控制电脑端遇到 agy POST 报错时是否自动重试及退避间隔"
+                ) {
+                    showAutoRetrySettingsSheet(context, scope)
+                }
+            )
+        }
         if (includeDiagShortcut) {
             sysItems.add(
                 MenuItem.Action(
@@ -141,8 +160,6 @@ object GlobalMoreSheetHelper {
                 }
             )
         }
-        val app = AgyChatApp.instance
-        val activeHostId = app.getActiveHostId()
         val serverHealth = app.getServerHealth(activeHostId)
         val upgradeStatus = ServerUpgradeManager.getHostStatus(activeHostId, serverHealth)
         if (serverHealth != null && (serverHealth.serverVersion.isNotBlank() ||
@@ -210,6 +227,283 @@ object GlobalMoreSheetHelper {
         )
 
         attachLifecycleAndShow(context, sheet, root)
+    }
+
+    fun showAutoRetrySettingsSheet(
+        context: Activity,
+        scope: CoroutineScope
+    ) {
+        if (context.isFinishing || context.isDestroyed) return
+        val app = AgyChatApp.instance
+        val hostId = app.getActiveHostId()
+        val hostEpoch = app.currentHostEpoch()
+        if (hostId.isBlank()) {
+            Toast.makeText(context, "请先选择目标电脑主机", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val dp = context.resources.displayMetrics.density
+        val (sheet, root) = createSettingsSheet(context)
+        root.addView(
+            ThemeHelper.createSheetHeader(
+                context,
+                "失败自动续跑设置",
+                "仅在 agy 空闲且遇到 POST 请求失败时触发，实时同步到「${app.getActiveHostName()}」全部终端"
+            )
+        )
+
+        val content = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, (4 * dp).toInt(), 0, (4 * dp).toInt())
+        }
+        val tvStatus = TextView(context).apply {
+            text = "正在读取电脑端配置..."
+            textSize = 13f
+            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            setPadding(0, (4 * dp).toInt(), 0, (10 * dp).toInt())
+        }
+        content.addView(tvStatus)
+
+        val btnToggle = MaterialButton(context).apply {
+            text = "加载中..."
+            textSize = 13.5f
+            isEnabled = false
+        }
+        content.addView(
+            btnToggle,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = (10 * dp).toInt()
+            }
+        )
+
+        val paramsBox = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+
+        fun buildChipRow(
+            label: String,
+            options: List<Pair<String, Int>>,
+            onPick: (Int) -> Unit
+        ): List<Pair<TextView, Int>> {
+            paramsBox.addView(ThemeHelper.createFieldLabel(context, label))
+            val scroll = android.widget.HorizontalScrollView(context).apply {
+                isHorizontalScrollBarEnabled = false
+            }
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, (2 * dp).toInt(), 0, (8 * dp).toInt())
+            }
+            val chips = mutableListOf<Pair<TextView, Int>>()
+            for ((txt, value) in options) {
+                val tv = TextView(context).apply {
+                    text = txt
+                    textSize = 12.5f
+                    setPadding((12 * dp).toInt(), (6 * dp).toInt(), (12 * dp).toInt(), (6 * dp).toInt())
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener { onPick(value) }
+                }
+                chips.add(tv to value)
+                row.addView(
+                    tv,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        marginEnd = (8 * dp).toInt()
+                    }
+                )
+            }
+            scroll.addView(row)
+            paramsBox.addView(scroll)
+            return chips
+        }
+
+        var currentCfg: AutoRetryConfig? = null
+        var saving = false
+        var fetchJob: Job? = null
+        var saveJob: Job? = null
+        lateinit var maxChips: List<Pair<TextView, Int>>
+        lateinit var delayChips: List<Pair<TextView, Int>>
+        lateinit var coolChips: List<Pair<TextView, Int>>
+
+        fun isHostAndSheetValid(): Boolean =
+            !context.isFinishing &&
+                !context.isDestroyed &&
+                sheet.isShowing &&
+                app.getActiveHostId() == hostId &&
+                app.currentHostEpoch() == hostEpoch
+
+        fun applyChipSelection(chips: List<Pair<TextView, Int>>, selectedVal: Int, interactive: Boolean) {
+            for ((tv, v) in chips) {
+                val sel = v == selectedVal
+                tv.setBackgroundResource(if (sel) R.drawable.bg_option_selected else R.drawable.bg_option_normal)
+                tv.setTextColor(
+                    ContextCompat.getColor(
+                        context,
+                        if (sel) R.color.accent_blue else R.color.text_secondary
+                    )
+                )
+                tv.isEnabled = interactive
+                tv.alpha = if (interactive) 1f else 0.55f
+            }
+        }
+
+        fun updateControlsInteractivity(cfg: AutoRetryConfig) {
+            val effectiveOn = cfg.enabled && !cfg.envForcedOff
+            val interactive = !saving && !cfg.envForcedOff
+            btnToggle.isEnabled = interactive
+            applyChipSelection(maxChips, cfg.maxAttempts, interactive && effectiveOn)
+            applyChipSelection(delayChips, cfg.baseDelaySec, interactive && effectiveOn)
+            applyChipSelection(coolChips, cfg.cooldownSec, interactive && effectiveOn)
+        }
+
+        fun renderConfig(cfg: AutoRetryConfig) {
+            currentCfg = cfg
+            val effectiveOn = cfg.enabled && !cfg.envForcedOff
+            btnToggle.text = when {
+                cfg.envForcedOff -> "已被环境变量强制关闭"
+                effectiveOn -> "自动续跑：已开启（点击关闭）"
+                else -> "自动续跑：已关闭（点击开启）"
+            }
+            tvStatus.text = when {
+                cfg.envForcedOff -> "电脑端已设置 WT_MIRROR_AUTO_RETRY=0，所有终端均已禁用自动重试。"
+                effectiveOn -> "当前策略：最多 ${cfg.maxAttempts} 次，首轮等待 ${cfg.baseDelaySec}s（线性退避），发后冷却 ${cfg.cooldownSec}s，文案「${cfg.prompt}」。"
+                else -> "当前已关闭，遇到请求失败时不再自动向终端发送「${cfg.prompt}」。"
+            }
+            paramsBox.visibility = if (effectiveOn) View.VISIBLE else View.GONE
+            updateControlsInteractivity(cfg)
+        }
+
+        fun submitPatch(
+            enabled: Boolean? = null,
+            maxAttempts: Int? = null,
+            baseDelaySec: Int? = null,
+            cooldownSec: Int? = null
+        ) {
+            val cfg = currentCfg ?: return
+            if (saving || cfg.envForcedOff) return
+            if (!isHostAndSheetValid()) {
+                if (!context.isFinishing && !context.isDestroyed) {
+                    Toast.makeText(context, "主机已切换，已取消保存", Toast.LENGTH_SHORT).show()
+                }
+                return
+            }
+            saving = true
+            updateControlsInteractivity(cfg)
+            val tag = HostTag(hostId, hostEpoch)
+            saveJob = scope.launch {
+                try {
+                    val saved = withContext(Dispatchers.IO) {
+                        app.api.updateAutoRetryConfig(
+                            enabled = enabled,
+                            maxAttempts = maxAttempts,
+                            baseDelaySec = baseDelaySec,
+                            cooldownSec = cooldownSec,
+                            hostTag = tag
+                        )
+                    }
+                    if (!isHostAndSheetValid()) return@launch
+                    saving = false
+                    renderConfig(saved)
+                    val toastText = when {
+                        saved.envForcedOff -> "电脑端已被环境变量强制禁用自动续跑"
+                        saved.enabled -> "自动续跑配置已生效"
+                        else -> "已关闭自动续跑"
+                    }
+                    Toast.makeText(context, toastText, Toast.LENGTH_SHORT).show()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    if (t is HostSwitchingException || !isHostAndSheetValid()) {
+                        return@launch
+                    }
+                    Toast.makeText(context, "保存失败: ${t.message}", Toast.LENGTH_LONG).show()
+                } finally {
+                    saving = false
+                    if (isHostAndSheetValid()) {
+                        currentCfg?.let { renderConfig(it) }
+                    }
+                }
+            }
+        }
+
+        maxChips = buildChipRow(
+            "最大连续重试次数",
+            listOf("1 次" to 1, "2 次" to 2, "3 次" to 3, "5 次" to 5)
+        ) { v ->
+            if (currentCfg?.maxAttempts == v) return@buildChipRow
+            submitPatch(maxAttempts = v)
+        }
+
+        delayChips = buildChipRow(
+            "首轮等待延迟（后续线性退避）",
+            listOf("5s" to 5, "10s" to 10, "15s" to 15, "30s" to 30)
+        ) { v ->
+            if (currentCfg?.baseDelaySec == v) return@buildChipRow
+            submitPatch(baseDelaySec = v)
+        }
+
+        coolChips = buildChipRow(
+            "发送后冷却时间（防连发）",
+            listOf("10s" to 10, "15s" to 15, "30s" to 30, "60s" to 60)
+        ) { v ->
+            if (currentCfg?.cooldownSec == v) return@buildChipRow
+            submitPatch(cooldownSec = v)
+        }
+
+        btnToggle.setOnClickListener {
+            val cfg = currentCfg ?: return@setOnClickListener
+            if (cfg.envForcedOff) return@setOnClickListener
+            submitPatch(enabled = !cfg.enabled)
+        }
+
+        content.addView(paramsBox)
+        val btnClose = MaterialButton(
+            context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = "关闭"
+            textSize = 13.5f
+            setOnClickListener { sheet.dismiss() }
+        }
+        content.addView(
+            btnClose,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (8 * dp).toInt()
+            }
+        )
+
+        val maxH = (context.resources.displayMetrics.heightPixels * 0.72f).toInt()
+        val scroll = MaxHeightScrollView(context, maxH).apply {
+            isVerticalScrollBarEnabled = false
+            addView(content)
+        }
+        root.addView(
+            scroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
+        attachLifecycleAndShow(context, sheet, root) {
+            fetchJob?.cancel()
+            saveJob?.cancel()
+        }
+
+        val tag = HostTag(hostId, hostEpoch)
+        fetchJob = scope.launch {
+            try {
+                val cfg = withContext(Dispatchers.IO) {
+                    app.api.getAutoRetryConfig(hostTag = tag)
+                }
+                if (!isHostAndSheetValid()) return@launch
+                renderConfig(cfg)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                if (t is HostSwitchingException || !isHostAndSheetValid()) {
+                    return@launch
+                }
+                tvStatus.text = t.message ?: "读取失败，请确认电脑端已在线"
+                btnToggle.text = "暂不可用"
+                btnToggle.isEnabled = false
+            }
+        }
     }
 
     fun showAboutSheet(
@@ -870,7 +1164,8 @@ object GlobalMoreSheetHelper {
     private fun attachLifecycleAndShow(
         activity: Activity,
         dialog: BottomSheetDialog,
-        root: LinearLayout
+        root: LinearLayout,
+        onDismiss: (() -> Unit)? = null
     ) {
         if (activity.isFinishing || activity.isDestroyed) return
         dialog.setContentView(root)
@@ -893,6 +1188,7 @@ object GlobalMoreSheetHelper {
             if (owner != null && observer != null) {
                 owner.lifecycle.removeObserver(observer)
             }
+            onDismiss?.invoke()
         }
         app.addHostSwitchListener(switchListener)
         if (owner != null && observer != null) {

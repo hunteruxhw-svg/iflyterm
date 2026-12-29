@@ -731,6 +731,64 @@ class AgyApiClient(
         return JSONObject(resp).optString("title", title)
     }
 
+    fun getAutoRetryConfig(hostTag: HostTag): AutoRetryConfig {
+        val base = requireBaseUrl()
+        val req = newReq("$base/api/agy/auto-retry/config", hostTag).get().build()
+        client.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (resp.code == 404 || resp.code == 405) {
+                throw IOException("当前电脑端版本暂不支持在线配置自动续跑，请先升级电脑端")
+            }
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}: ${body.take(160)}")
+            }
+            return parseAutoRetryConfig(body)
+        }
+    }
+
+    fun updateAutoRetryConfig(
+        enabled: Boolean? = null,
+        maxAttempts: Int? = null,
+        baseDelaySec: Int? = null,
+        cooldownSec: Int? = null,
+        prompt: String? = null,
+        hostTag: HostTag
+    ): AutoRetryConfig {
+        val base = requireBaseUrl()
+        val payload = JSONObject().apply {
+            if (enabled != null) put("enabled", enabled)
+            if (maxAttempts != null) put("max_attempts", maxAttempts)
+            if (baseDelaySec != null) put("base_delay_sec", baseDelaySec)
+            if (cooldownSec != null) put("cooldown_sec", cooldownSec)
+            if (prompt != null) put("prompt", prompt)
+        }
+        val req = newReq("$base/api/agy/auto-retry/config", hostTag)
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (resp.code == 404 || resp.code == 405) {
+                throw IOException("当前电脑端版本暂不支持在线配置自动续跑，请先升级电脑端")
+            }
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}: ${body.take(160)}")
+            }
+            return parseAutoRetryConfig(body)
+        }
+    }
+
+    private fun parseAutoRetryConfig(body: String): AutoRetryConfig {
+        val o = JSONObject(body)
+        return AutoRetryConfig(
+            enabled = o.optBoolean("enabled", true),
+            maxAttempts = o.optInt("max_attempts", 3),
+            baseDelaySec = o.optInt("base_delay_sec", 10),
+            cooldownSec = o.optInt("cooldown_sec", 15),
+            prompt = o.optString("prompt", "继续").ifBlank { "继续" },
+            envForcedOff = o.optBoolean("env_forced_off", false)
+        )
+    }
+
     fun uploadDiagLog(
         report: String,
         device: String = "",
