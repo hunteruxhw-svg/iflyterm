@@ -80,6 +80,7 @@ type AgyTabSummary struct {
 	RunState       string `json:"run_state"`             // "idle" | "running"
 	Preview        string           `json:"preview,omitempty"`
 	UpdatedAt      string           `json:"updated_at,omitempty"`
+	StartedAt      int64            `json:"started_at,omitempty"`
 	LastActiveAt   int64            `json:"last_active_at,omitempty"`
 	Pinned         bool             `json:"pinned,omitempty"`
 	PinnedAt       int64            `json:"pinned_at,omitempty"`
@@ -3444,6 +3445,7 @@ func (m *agyManager) listConversationsAndTabs(getCachedTitle func(uint32) string
 		if i < len(tabStartByIdx) && !tabStartByIdx[i].IsZero() {
 			startMs = tabStartByIdx[i].UnixMilli()
 		}
+		tabs[i].StartedAt = startMs
 		var clearedMs int64
 		if b, ok := savedBindings[tabs[i].WTPID]; ok && b.Cleared && !b.ClearedAt.IsZero() {
 			clearedMs = b.ClearedAt.UnixMilli()
@@ -3530,6 +3532,10 @@ func (m *agyManager) listLiveTabsOnly(getCachedTitle func(uint32) string) []AgyT
 		if convID != "" {
 			runState = resolveEffectiveRunState("idle", hookRunState, liveT)
 		}
+		var startedMs int64
+		if !ls.Info.StartedAt.IsZero() {
+			startedMs = ls.Info.StartedAt.UnixMilli()
+		}
 		tabs = append(tabs, AgyTabSummary{
 			WTPID:          ls.Info.PID,
 			AgyPID:         agyPID,
@@ -3540,6 +3546,7 @@ func (m *agyManager) listLiveTabsOnly(getCachedTitle func(uint32) string) []AgyT
 			ConversationID: convID,
 			BindSource:     bindSrc,
 			RunState:       runState,
+			StartedAt:      startedMs,
 			LastActiveAt:   ls.Info.LastActivity.UnixMilli(),
 		})
 	}

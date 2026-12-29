@@ -85,7 +85,6 @@ class MainActivity : AppCompatActivity() {
     private var currentAuthUrl: String = ""
     private var lastLoadedOk = false
     private var hasLiveLoaded = false
-    private var inFlightResetOrder = false
     private var lastFetchError: String = ""
     private var lastFetchRttMs: Int = 0
     private var addMenuPopup: PopupWindow? = null
@@ -129,7 +128,6 @@ class MainActivity : AppCompatActivity() {
             isFetchingConversations = false
             lastLoadedOk = false
             hasLiveLoaded = false
-            inFlightResetOrder = false
             lastFetchError = ""
             lastFetchRttMs = 0
             latestPayload = null
@@ -331,7 +329,7 @@ class MainActivity : AppCompatActivity() {
         binding.swipeRefresh.setOnRefreshListener {
             adapter.closeOpenSwipe(animate = true)
             app.pokeNetworkAsync()
-            loadConversations(showErrors = true, resetOrder = true)
+            loadConversations(showErrors = true)
         }
         binding.btnHostSwitcher.setOnClickListener { showHostManagerSheet() }
         binding.btnNetworkSignal.setOnClickListener { showNetworkStatusSheet() }
@@ -433,7 +431,7 @@ class MainActivity : AppCompatActivity() {
                 subtitle = if (dynamicSortEnabled) {
                     "有新动态时自动按最新活跃重排（点击关闭）"
                 } else {
-                    "保持顺序稳定防误触，下拉刷新可重排（点击开启）"
+                    "固定顺序不随新消息或下拉刷新变动（点击开启）"
                 },
                 showChevron = false
             ) {
@@ -445,7 +443,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 Toast.makeText(
                     this,
-                    if (next) "已开启：会话列表将按最新活跃动态重排" else "已关闭：会话顺序保持稳定（下拉刷新可重排）",
+                    if (next) "已开启：会话列表将按最新活跃动态重排" else "已关闭：会话按固定顺序排列，不再变动",
                     Toast.LENGTH_SHORT
                 ).show()
             }
@@ -1711,8 +1709,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun loadConversations(
         showErrors: Boolean,
-        force: Boolean = false,
-        resetOrder: Boolean = false
+        force: Boolean = false
     ) {
         if (isFetchingConversations && !showErrors && !force) return
         val app = AgyChatApp.instance
@@ -1723,13 +1720,11 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val effectiveResetOrder = resetOrder || (isFetchingConversations && inFlightResetOrder)
         if (showErrors || force) {
             fetchJob?.cancel()
         }
         val myFetchSeq = ++fetchSeq
         isFetchingConversations = true
-        inFlightResetOrder = effectiveResetOrder
         fetchJob = scope.launch {
             val t0 = android.os.SystemClock.elapsedRealtime()
             try {
@@ -1791,7 +1786,7 @@ class MainActivity : AppCompatActivity() {
                 refreshStatusUi()
                 ChatSessionStore.putCachedConversations(reqHostId, payload)
                 binding.cardConnecting.visibility = View.GONE
-                renderPayload(payload, fromLiveFetch = true, resetOrder = effectiveResetOrder)
+                renderPayload(payload, fromLiveFetch = true)
                 SessionNotifier.onTabsPolled(this@MainActivity, reqHostId, reqEpoch, payload.tabs)
                 DiagSyncAgent.ensureConnected(app, "conv_loaded")
             } catch (t: Throwable) {
@@ -1808,7 +1803,6 @@ class MainActivity : AppCompatActivity() {
             } finally {
                 if (app.currentHostEpoch() == reqEpoch && fetchSeq == myFetchSeq) {
                     isFetchingConversations = false
-                    inFlightResetOrder = false
                     binding.swipeRefresh.isRefreshing = false
                 }
             }
@@ -2130,7 +2124,6 @@ class MainActivity : AppCompatActivity() {
             hostId = hostId,
             payload = payload,
             dynamicSort = dynamicSort,
-            fromLiveFetch = fromLiveFetch,
             resetAnchor = resetOrder,
             activityMs = ::effectiveActivityMs
         )
@@ -3854,25 +3847,27 @@ fun formatRelativeTime(isoUtc: String): String {
 }
 
 /**
- * Anchors tab & unbound history order per host so background auto-polls never jump cards
- * under the user's finger when "动态更新会话顺序" is turned off (default).
- * Re-anchors on first live fetch, host switch, explicit pull-to-refresh, or mode toggle.
+ * Keeps conversation order strictly static when "动态更新会话顺序" is turned off (default):
+ * - Active tabs use immutable server `started_at` ascending (matching desktop terminal tab order),
+ *   with a persisted per-host PID fallback for older servers that do not send `started_at`.
+ * - Pull-to-refresh, cache->live transitions, app restarts, and transient poll hiccups NEVER
+ *   shuffle existing tabs when dynamic sorting is disabled.
  */
 internal class ConversationOrderStabilizer {
     private var anchoredHostId: String = ""
-    private var hasAnchored: Boolean = false
-    private var anchoredFromLive: Boolean = false
-    private val tabRanks = HashMap<Long, Int>()
+    private var hasAnchoredHistory: Boolean = false
+    private var legacyOrderLoaded: Boolean = false
+    private val legacyTabOrder = LinkedHashSet<Long>()
+    private val legacyTabRanks = HashMap<Long, Int>()
     private val historyRanks = HashMap<String, Int>()
-    private var nextNewTabRank: Int = -1
     private var nextNewHistoryRank: Int = -1
 
     fun reset() {
-        hasAnchored = false
-        anchoredFromLive = false
-        tabRanks.clear()
+        hasAnchoredHistory = false
+        legacyOrderLoaded = false
+        legacyTabOrder.clear()
+        legacyTabRanks.clear()
         historyRanks.clear()
-        nextNewTabRank = -1
         nextNewHistoryRank = -1
     }
 
@@ -3894,11 +3889,17 @@ internal class ConversationOrderStabilizer {
         compareByDescending<AgyConversationSummary> { it.pinned }
             .then(activityHistoryComparator(activityMs))
 
+    private fun rebuildLegacyRanks() {
+        legacyTabRanks.clear()
+        legacyTabOrder.forEachIndexed { idx, pid ->
+            legacyTabRanks[pid] = idx
+        }
+    }
+
     fun syncAnchors(
         hostId: String,
         payload: ConversationsPayload,
         dynamicSort: Boolean,
-        fromLiveFetch: Boolean,
         resetAnchor: Boolean,
         activityMs: (Long, String) -> Long
     ) {
@@ -3910,41 +3911,68 @@ internal class ConversationOrderStabilizer {
             reset()
             return
         }
-        val actTabCmp = activityTabComparator(activityMs)
+
+        // Only read/write persisted legacy PID order when older servers omit `started_at`.
+        val legacyTabs = payload.tabs.filter { it.startedAt <= 0L && it.wtPid > 0L }
+        if (legacyTabs.isNotEmpty()) {
+            if (!legacyOrderLoaded && hostId.isNotBlank()) {
+                legacyOrderLoaded = true
+                val saved = AgyChatApp.instance.getStaticTabOrder(hostId)
+                if (saved.isNotEmpty()) {
+                    legacyTabOrder.addAll(saved)
+                    rebuildLegacyRanks()
+                }
+            }
+            var orderChanged = false
+            val unseen = legacyTabs.filter { it.wtPid !in legacyTabRanks }
+            if (unseen.isNotEmpty()) {
+                // First seed on an empty store keeps the server's order; subsequent new tabs append at end.
+                val ordered = if (legacyTabOrder.isEmpty()) unseen else unseen.sortedBy { it.wtPid }
+                for (tab in ordered) {
+                    if (legacyTabOrder.add(tab.wtPid)) {
+                        orderChanged = true
+                    }
+                }
+            }
+            if (legacyTabOrder.size > 128) {
+                val livePids = payload.tabs.mapTo(HashSet()) { it.wtPid }
+                // First evict oldest non-live PIDs one by one until <= 128 to spare transiently absent tabs.
+                val iter = legacyTabOrder.iterator()
+                while (legacyTabOrder.size > 128 && iter.hasNext()) {
+                    if (iter.next() !in livePids) {
+                        iter.remove()
+                        orderChanged = true
+                    }
+                }
+                // If still > 128 (all live), drop oldest from front to stay aligned with saveStaticTabOrder().
+                val frontIter = legacyTabOrder.iterator()
+                while (legacyTabOrder.size > 128 && frontIter.hasNext()) {
+                    frontIter.next()
+                    frontIter.remove()
+                    orderChanged = true
+                }
+            }
+            if (orderChanged) {
+                rebuildLegacyRanks()
+                if (hostId.isNotBlank()) {
+                    AgyChatApp.instance.saveStaticTabOrder(hostId, legacyTabOrder.toList())
+                }
+            }
+        }
+
         val actHistCmp = activityHistoryComparator(activityMs)
         val unbound = payload.conversations.filter { it.boundPid == 0L }
-        if (resetAnchor || !hasAnchored || (fromLiveFetch && !anchoredFromLive)) {
-            tabRanks.clear()
-            payload.tabs.sortedWith(actTabCmp).forEachIndexed { idx, tab ->
-                tabRanks[tab.wtPid] = idx
-            }
-            nextNewTabRank = -1
-
+        if (resetAnchor || !hasAnchoredHistory) {
             historyRanks.clear()
             unbound.sortedWith(actHistCmp).forEachIndexed { idx, conv ->
                 historyRanks[conv.conversationId] = idx
             }
             nextNewHistoryRank = -1
-
-            hasAnchored = true
-            anchoredFromLive = fromLiveFetch
+            hasAnchoredHistory = true
             return
         }
 
-        if (fromLiveFetch) {
-            val liveTabPids = payload.tabs.mapTo(HashSet()) { it.wtPid }
-            tabRanks.keys.retainAll(liveTabPids)
-            val liveHistoryIds = unbound.mapTo(HashSet()) { it.conversationId }
-            historyRanks.keys.retainAll(liveHistoryIds)
-        }
-
-        val newTabs = payload.tabs.filter { it.wtPid !in tabRanks }
-        if (newTabs.isNotEmpty()) {
-            // Assign lower negative ranks to the newest items so newly created tabs land at top.
-            newTabs.sortedWith(actTabCmp).asReversed().forEach { tab ->
-                tabRanks[tab.wtPid] = nextNewTabRank--
-            }
-        }
+        // Never drop existing historyRanks on transient absence; only newly closed conversations enter at top.
         val newHistory = unbound.filter { it.conversationId !in historyRanks }
         if (newHistory.isNotEmpty()) {
             newHistory.sortedWith(actHistCmp).asReversed().forEach { conv ->
@@ -3958,8 +3986,12 @@ internal class ConversationOrderStabilizer {
         activityMs: (Long, String) -> Long
     ): Comparator<AgyTabSummary> {
         if (dynamicSort) return liveTabComparator(activityMs)
-        return compareByDescending<AgyTabSummary> { it.pinned }
-            .thenBy { tabRanks[it.wtPid] ?: Int.MAX_VALUE }
+        // Strict lexicographic total order: pinned first (by pinnedAt desc), then immutable startedAt asc
+        // (or persisted legacy PID order asc for older servers), then wtPid asc.
+        return compareBy<AgyTabSummary> { !it.pinned }
+            .thenByDescending { if (it.pinned) it.pinnedAt else 0L }
+            .thenBy { if (it.startedAt > 0L) 0 else 1 }
+            .thenBy { if (it.startedAt > 0L) it.startedAt else (legacyTabRanks[it.wtPid]?.toLong() ?: Long.MAX_VALUE) }
             .thenBy { it.wtPid }
     }
 
@@ -3968,7 +4000,8 @@ internal class ConversationOrderStabilizer {
         activityMs: (Long, String) -> Long
     ): Comparator<AgyConversationSummary> {
         if (dynamicSort) return liveHistoryComparator(activityMs)
-        return compareByDescending<AgyConversationSummary> { it.pinned }
+        return compareBy<AgyConversationSummary> { !it.pinned }
+            .thenByDescending { if (it.pinned) it.pinnedAt else 0L }
             .thenBy { historyRanks[it.conversationId] ?: Int.MAX_VALUE }
             .thenBy { it.conversationId }
     }

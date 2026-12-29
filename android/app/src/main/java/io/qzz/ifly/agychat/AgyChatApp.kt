@@ -637,6 +637,7 @@ class AgyChatApp : Application() {
         prefs.edit()
             .remove("recent_cwds::$hostId")
             .remove("recent_presets::$hostId")
+            .remove(KEY_STATIC_TAB_ORDER_PREFIX + hostId)
             .apply()
         ChatSessionStore.clearHostCache(hostId)
         ChatImageHelper.clearHostThumbnails(hostId)
@@ -1149,6 +1150,21 @@ class AgyChatApp : Application() {
         prefs.edit().putBoolean(KEY_DYNAMIC_SORT_CONVERSATIONS, enabled).apply()
     }
 
+    fun getStaticTabOrder(hostId: String): List<Long> {
+        if (hostId.isBlank()) return emptyList()
+        val raw = prefs.getString(KEY_STATIC_TAB_ORDER_PREFIX + hostId, "").orEmpty()
+        if (raw.isBlank()) return emptyList()
+        return raw.split(',').mapNotNull { it.trim().toLongOrNull()?.takeIf { pid -> pid > 0L } }
+    }
+
+    fun saveStaticTabOrder(hostId: String, pids: List<Long>) {
+        if (hostId.isBlank()) return
+        val trimmed = pids.asSequence().filter { it > 0L }.distinct().toList().takeLast(128)
+        prefs.edit()
+            .putString(KEY_STATIC_TAB_ORDER_PREFIX + hostId, trimmed.joinToString(","))
+            .apply()
+    }
+
     companion object {
         lateinit var instance: AgyChatApp
             private set
@@ -1198,6 +1214,7 @@ class AgyChatApp : Application() {
         const val KEY_LAUNCH_ARGS = "launch_args"
         const val KEY_LAUNCH_CWD = "launch_cwd"
         const val KEY_DYNAMIC_SORT_CONVERSATIONS = "dynamic_sort_conversations"
+        const val KEY_STATIC_TAB_ORDER_PREFIX = "static_tab_order_"
 
         const val DEFAULT_TARGET_ADDR = ""
         const val DEFAULT_TARGET_HOST = ""
