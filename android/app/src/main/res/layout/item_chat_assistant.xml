@@ -163,6 +163,8 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
+                android:ellipsize="end"
+                android:maxLines="1"
                 android:textColor="@color/text_muted"
                 android:textSize="11sp" />
 
@@ -170,19 +172,50 @@
                 android:id="@+id/btnSelectReply"
                 android:layout_width="wrap_content"
                 android:layout_height="28dp"
-                android:layout_marginEnd="6dp"
+                android:layout_marginEnd="4dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:clickable="true"
                 android:focusable="true"
                 android:gravity="center_vertical"
                 android:paddingStart="6dp"
                 android:paddingEnd="6dp"
+                android:maxLines="1"
                 android:text="自由选字"
                 android:textColor="@color/text_muted"
                 android:textSize="11.5sp" />
 
             <LinearLayout
                 android:id="@+id/btnCopyReply"
+                android:layout_width="wrap_content"
+                android:layout_height="28dp"
+                android:layout_marginEnd="4dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingStart="6dp"
+                android:paddingEnd="6dp">
+
+                <ImageView
+                    android:layout_width="14dp"
+                    android:layout_height="14dp"
+                    android:alpha="0.65"
+                    android:contentDescription="复制全部"
+                    android:src="@drawable/ic_copy" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="4dp"
+                    android:maxLines="1"
+                    android:text="复制"
+                    android:textColor="@color/text_muted"
+                    android:textSize="11.5sp" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/btnShareReply"
                 android:layout_width="wrap_content"
                 android:layout_height="28dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
@@ -197,14 +230,15 @@
                     android:layout_width="14dp"
                     android:layout_height="14dp"
                     android:alpha="0.65"
-                    android:contentDescription="复制全部"
-                    android:src="@drawable/ic_copy" />
+                    android:contentDescription="分享"
+                    android:src="@drawable/ic_share" />
 
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginStart="4dp"
-                    android:text="复制全部"
+                    android:maxLines="1"
+                    android:text="分享"
                     android:textColor="@color/text_muted"
                     android:textSize="11.5sp" />
             </LinearLayout>

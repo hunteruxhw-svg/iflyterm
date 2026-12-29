@@ -333,6 +333,7 @@ class ChatActivity : AppCompatActivity() {
             onOpenUrl = { url -> handleMarkdownLink(this, url) },
             onCopyText = { text -> copyToClipboard(text) },
             onFreeSelectText = { title, text -> showFreeSelectDialog(title, text) },
+            onShareReply = { item -> openShareSheetForReply(item) },
             onUserLongPress = { item -> showUserMessageMenu(item) },
             onOptimisticClick = { opt -> handleOptimisticTap(opt) },
             onLoadMoreClick = { loadOlderMessages() }
@@ -559,6 +560,37 @@ class ChatActivity : AppCompatActivity() {
             monospace = true,
             primaryActionText = "复制全部",
             onPrimaryAction = { copyToClipboard(text) }
+        )
+    }
+
+    private fun openShareSheetForReply(item: AgyChatItem) {
+        val rawTitle = binding.tvChatTitle.text?.toString().orEmpty().trim()
+        val cleanTitle = if (rawTitle == "加载中..." || rawTitle == "新会话" || rawTitle.isBlank()) {
+            ""
+        } else {
+            rawTitle
+        }
+        val provider = when {
+            conversationId.startsWith("claude:") -> "claude"
+            conversationId.startsWith("codex:") -> "codex"
+            conversationId.startsWith("pi:") -> "pi"
+            conversationId.isNotBlank() -> "agy"
+            else -> ""
+        }
+        val tsLabel = UiFormatHelper.parseIsoUtcMillis(item.createdAt)
+            ?.let { UiFormatHelper.formatBubbleTime(it) }
+            ?: formatRelativeTime(item.createdAt)
+        val questionText = adapter.findPrecedingUserQuestion(item)
+        MessageShareHelper.showShareSheet(
+            activity = this,
+            scope = scope,
+            payload = MessageShareHelper.SharePayload(
+                answerMarkdown = item.content,
+                questionText = questionText,
+                sessionTitle = cleanTitle,
+                provider = provider,
+                timestampLabel = tsLabel
+            )
         )
     }
 
@@ -4073,6 +4105,7 @@ class ChatMessageAdapter(
     private val onOpenUrl: (String) -> Unit,
     private val onCopyText: (String) -> Unit,
     private val onFreeSelectText: (String, String) -> Unit,
+    private val onShareReply: (AgyChatItem) -> Unit,
     private val onUserLongPress: (AgyChatItem) -> Unit,
     private val onOptimisticClick: (OptimisticPrompt) -> Unit,
     private val onLoadMoreClick: () -> Unit
@@ -4107,6 +4140,24 @@ class ChatMessageAdapter(
     private var showTypingFooter = false
 
     fun oldestSeq(): Int? = items.firstOrNull()?.seq
+
+    fun findPrecedingUserQuestion(target: AgyChatItem): String {
+        val idx = when {
+            target.id.isNotBlank() -> items.indexOfLast { it.id == target.id }
+            target.seq > 0 -> items.indexOfLast { it.seq == target.seq }
+            else -> -1
+        }.let { found ->
+            if (found >= 0) found else if (target.seq > 0) items.indexOfLast { it.seq == target.seq } else -1
+        }
+        if (idx <= 0) return ""
+        for (i in (idx - 1) downTo 0) {
+            val candidate = items[i]
+            if (candidate.role == "user") {
+                return candidate.content.trim()
+            }
+        }
+        return ""
+    }
 
     data class SeqLocateResult(val adapterPos: Int, val collapsedToolGroupKey: String?)
 
@@ -4464,7 +4515,7 @@ class ChatMessageAdapter(
                     val item = row.item
                     when (holder) {
                         is UserVH -> holder.bindReal(item, scope, hostTagProvider(), onPreviewImage, onOpenUrl, onUserLongPress)
-                        is AssistantVH -> holder.bind(item, markwon, scope, hostTagProvider(), expandedThinkingIds, onDownloadFile, onOpenUrl, onCopyText, onFreeSelectText)
+                        is AssistantVH -> holder.bind(item, markwon, scope, hostTagProvider(), expandedThinkingIds, onDownloadFile, onOpenUrl, onCopyText, onFreeSelectText, onShareReply)
                         is ToolVH -> holder.bind(item, expandedToolIds, onCopyText, onFreeSelectText)
                     }
                 }
@@ -4681,7 +4732,8 @@ class ChatMessageAdapter(
             onDownloadFile: (String) -> Unit,
             onOpenUrl: (String) -> Unit,
             onCopyText: (String) -> Unit,
-            onFreeSelectText: (String, String) -> Unit
+            onFreeSelectText: (String, String) -> Unit,
+            onShareReply: (AgyChatItem) -> Unit
         ) {
             bindThinking(item, expandedSet, onCopyText)
             b.tvAssistantTime.text = UiFormatHelper.parseIsoUtcMillis(item.createdAt)
@@ -4689,6 +4741,8 @@ class ChatMessageAdapter(
                 ?: formatRelativeTime(item.createdAt)
             b.btnCopyReply.setOnClickListener { onCopyText(item.content) }
             b.btnSelectReply.setOnClickListener { onFreeSelectText("自由选择复制", item.content) }
+            b.btnShareReply.visibility = if (item.content.isNotBlank()) View.VISIBLE else View.GONE
+            b.btnShareReply.setOnClickListener { onShareReply(item) }
 
             val contentKey = "${hostTag.hostId}:${item.id}:${item.content.length}:${item.content.hashCode()}"
             if (contentKey == boundContentKey) {
